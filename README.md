@@ -122,257 +122,127 @@ assignments and query their results. Inspect retained work with
 
 ## Fleet and conversations
 
-In Pi, coordinator calls to `pinata_run` watch the exact assignments they launch.
-The coordinator can keep working or use `pinata_wait` to collect results. When all
-outstanding watched assignments settle, Pi resumes an idle coordinator or continues
-an active coordinator at its next settlement boundary. One batch update includes
-completed, failed and canceled outcomes; the coordinator decides what to do next.
-Results already collected by a foreground wait or included in a provider request
-do not trigger another completion turn.
+### 1. See who's working
 
-Use `notify: "none"` alongside `command` in a `pinata_run` call to launch work
-without an automatic return. The default is `notify: "all"`. This setting applies
-to that call's new assignments; `background` releases a foreground wait and keeps
-existing completion watches. Direct `@agent` input and fleet controls remain
-available without starting a coordinator turn.
+Press `Shift+Down` in Pi (or type `/pinata`) to open the fleet. Each row is an
+assignment. Use the arrow keys to select one. The details beside or below the
+list show what you asked the worker to do and what it's doing now.
 
-Completion watches persist in the Pi session. Aborting the coordinator pauses its
-automatic returns until the next user turn. Closing the session stops wake-ups;
-reopening it restores retained watches. These continuations use the shared engine's
-settled results. Embedded hosts own their notification policy.
+If a worker is queued, look under **Depends on** to see what it's waiting for.
+**Needed by** shows the same relationship from the other end. Here, the scout
+is reading the Relay starter code. The reviewer will start when the scout finishes.
 
-The coordinator shows a compact Agents tree while work is active or queued. Child
-assignments branch beneath their parent.
-Open the full fleet with `/pinata`.
-Type `/pinata` followed by a space in the main prompt to see its subcommands.
+![Live fleet with scout/1 running and review/1 queued. Under the scout, Needed by lists the reviewer.](media/relay/fleet.png)
 
-While a worker runs, its fleet row shows the model turn or tool in progress and how
-long it has been active. Parallel tool calls show a count. The selected worker’s
-details include the last action and its duration, the prompt, and the latest
-assistant message when one exists. Wide terminals place this pane on the right.
-Smaller terminals stack it below the list. Right focuses details when the row has no dependencies
-or folded branch to open. Press `d` to expand and focus details on any assignment.
-Use Up and Down to scroll, and Left to return to the list. Press `d` again to
-collapse details. Cleanup problems stay visible in the preview. Page keys scroll
-the focused pane, and the wheel scrolls the pane under the pointer. Enter on an
-assignment opens its conversation.
+### 2. Talk to a worker
 
-The selected assignment groups its links under **Depends on** and **Needed by**.
-A queued row shows how many assignments it’s waiting on. When only one remains,
-the row names it. A group starts folded when every assignment completed with
-confirmed cleanup. Open a group to see each assignment’s status.
+Select an assignment and press `Enter` to open its conversation. Type in the
+message box and press `Enter` to send. While the worker is running, your message
+steers its current task. After it finishes, a message starts a follow-up in the
+same conversation. The box tells you which action you'll take. “Message queued”
+means Piñata saved the message; the worker may not have read it yet.
 
-The moving `c` marks active work in the widget, fleet rows and dependency links.
-An open circle marks queued work. When a visible worker completes with confirmed
-cleanup, pellets appear just ahead of the `c` in the worker’s name and activity.
-The `c` keeps its pace of one cell per quarter second. A line of dashes remains
-for two beats before the row clears. The result is already available in Finished.
-Failures and cleanup problems carry text labels. Reduced or disabled motion
-keeps the track still and skips the finish animation. ASCII mode uses text glyphs.
+![The scout answers a follow-up about what to test. The message box below the answer now says Follow up.](media/relay/conversation.png)
 
-Use Up and Down to move between assignments. Press Right to enter dependencies.
-If there’s one group, this opens it and moves to its first link. Inside
-dependencies, Up and Down browse links and group headings. Left returns directly
-to the originating assignment.
+Scroll up to read earlier messages; scroll back to the bottom to follow new
+output. Press `Escape` to return to the fleet. Leaving the conversation doesn't
+stop the worker, and its unsent draft stays there for you.
 
-Enter toggles a group heading or opens a linked conversation. Clicking a link
-also opens its conversation. Escape returns to the originating fleet row with
-the scroll position and open groups restored. To show a linked assignment in
-the fleet, press Right on its link. This can reveal assignments hidden by a
-filter, search or collapsed branch. Backspace retraces those jumps.
-When a settlement makes a dependent ready, the inspector briefly shows a candy
-moving between their names. ASCII and reduced motion use a stationary arrow.
+### 3. Check the result
 
-Finished assignments show their result summary. Expand the inspector for the report
-reference and handoff details. Enter opens the transcript, including any submitted
-report. For a worktree, `p` opens a patch preview in the owning host. It compares
-current files
-with the frozen base, including eligible untracked files, and displays up to
-32 KiB. Later edits can change the preview. A saved viewer shows the checkout and
-Git inspection commands. Older assignments with a retained snapshot show their
-recorded file changes.
+In the fleet, press `h` to see finished assignments. Select one to read its
+result, or press `Enter` for the transcript. Press `h` again to return to your
+previous view. **Finished** means execution ended and cleanup was confirmed.
+Check the status and report before accepting the work.
 
-The filter strip counts Unfinished, Working, Queued, Attention and Finished work.
-Working includes preparing, running and stopping; rows keep those exact states.
-Attention includes unresolved cleanup and failed or interrupted assignments that
-are latest for their worker or still have queued dependents. It also includes
-assignments with an open question for the coordinator. A `?` marks the worker’s
-row. Select it to read the question and see whether the worker is waiting or
-still working. Press `d` to see every question and the coordinator’s recorded
-answers. To weigh in, steer the coordinator in the main thread.
+![Finished fleet with the scout selected. Its result cites the requirement and the unimplemented parser.](media/relay/finished.png)
 
-Finished means execution ended
-with confirmed cleanup, not necessarily success or acceptance. Counts apply after
-search and before branch collapse; parents shown only for context do not add to
-counts. Tab advances to the next status. `h` selects Finished, including earlier
-assignments, and `w` selects Queued. Press `h` or `w` again to restore the previous
-filter and selection. Dependencies do not create parent/child branches.
+### When you need something else
 
-Search with `/`, apply with Enter, cancel with Escape, or clear with Ctrl+U.
-Cancelling restores the previous query and selection. The inspector shows the model
-settings and the time this viewer has observed execution. A dash means the
-viewer missed the start.
+- **Find a worker.** Press `/` in the fleet to search workers and tasks. From
+  Pi's main prompt, type `@` to pick a worker. Send `@scout` on its own to
+  open the scout, or add a message to give it work.
+- **Find out who needs help.** Select **Attention**. A `?` marks a worker with
+  a question. Press `d` to read it and any answers. To weigh in, message the
+  coordinator in the main Pi conversation.
+- **Stop work.** Press `a` in the fleet and choose what to stop: one assignment,
+  a worker and its children, or the whole run. Stopping a run includes workers
+  hidden by filters. Output and file edits remain. To leave a foreground wait
+  *without* stopping workers, use `/background`.
+- **Revisit an earlier run.** Press `r` and choose a run from this project.
+  Saved runs are read-only: you can inspect results without restarting workers.
 
-Last-message previews use retained assistant text for the selected assignment,
-excluding thinking and tool payloads. Live action labels work in both UI modes.
-Opening the fleet mid-turn uses the start time reported by the backend. A model
-turn includes request preparation and the provider response. Saved runs retain
-the transcript and results. The viewer bounds preview reads, caches them by artifact
-and refreshes only the visible selection. Incomplete evidence and disconnected previews
-are labeled. A whole-worker checkpoint is never attributed to a later assignment.
+<details>
+<summary>When Pi notifies the coordinator</summary>
 
-Press `r` for runs in this project. Related Git worktrees share a run list, with
-workspace paths to distinguish them; non-Git folders use their canonical workspace
-root. Matching runs already bound to custom stores also appear. Opening saved
-evidence is read-only and does not acquire ownership or start workers. Each run
-keeps its selection, filters and drafts. Fleet controls target only the selected run,
-including its hidden assignments.
+By default, Pi notifies the coordinator when all assignments it's watching have
+ended, including failures and cancellations. The coordinator can keep working
+or wait for results. Results it already collected don't trigger another turn.
+To skip automatic notification for new assignments, pass `notify: "none"`
+alongside `command` in `pinata_run`. Releasing a foreground wait leaves existing
+notifications in place.
 
-Fleet and conversation screens fill the terminal. Worker conversations in Pi use
-the host theme, Markdown spacing, thinking visibility, tool expansion state and
-keybindings when the fleet opens. Piñata key overrides take precedence, and
-conversation toggles apply within the fleet. Folded tool output summarizes
-dependency results and keeps the retained payload available when expanded.
-Folded completion cards show the worker, outcome, a short summary and the
-conversation command. Expand a card
-for its retained evidence, including small typed reports, worktree details and
-cleanup status when available.
+Aborting the coordinator pauses automatic returns until the next user turn.
+Closing Pi pauses them until you reopen the session. Embedded hosts choose
+their own notification policy.
 
-| Input                                             | Action                                                      |
-| ------------------------------------------------- | ----------------------------------------------------------- |
-| Shift+Down                                        | Open the fleet, including from a worker conversation.       |
-| Shift+Up or Escape                                | Return to the parent screen.                                |
-| Up/Down, Enter in the fleet                       | Browse assignments or links, open chats, toggle groups.     |
-| Shift+Left/Right                                  | Select the previous/next worker.                            |
-| Alt+Left/Right                                    | Browse earlier/later assignments for that worker.           |
-| Left/Right in the fleet                           | Move between the list, branches, links and details.         |
-| Backspace in the fleet                            | Return after showing a link in the fleet.                   |
-| Mouse click/double click                          | Toggle groups, open links or select/open assignments.       |
-| Mouse wheel, PageUp/PageDown, Alt+PageUp/PageDown | Scroll the focused pane; wheel follows pointer.             |
-| `/` in the fleet                                  | Search workers/tasks; Enter keeps the filter.               |
-| Tab in the fleet                                  | Show the next work status.                                  |
-| `h` in the fleet                                  | Select Finished; press again to restore the previous view.  |
-| `w` in the fleet                                  | Select Queued; press again to restore the previous view.    |
-| `a` in the fleet                                  | Show stop actions for an assignment, agent or entire fleet. |
-| `d` in the fleet                                  | Expand and focus details, or collapse them.                 |
-| `r` in the fleet                                  | Browse runs in the current project.                         |
-| Tab in a conversation                             | Switch composer/transcript focus.                           |
-| Ctrl+O in a conversation                          | Expand/collapse tool output.                                |
-| Ctrl+T in a conversation                          | Show/hide thinking output.                                  |
-| `d`, `m` with transcript focus                    | Expand details, load older pages.                           |
-| Ctrl+X                                            | Stop this agent's active/queued work, including children.   |
-| Ctrl+B                                            | Release a foreground wait; agents keep working.             |
-| Ctrl+R                                            | Recover the selected original assignment.                   |
-| Ctrl+L                                            | Refresh the selected source.                                |
-| `?`                                               | Show help for the current screen and focus.                 |
-
-Conversations follow the latest saved output. Scrolling away from the bottom holds
-history still; reaching the bottom resumes following. Visible live conversations
-refresh once per second while following. Reading mode, hidden views and saved
-sources do not poll. There is no separate follow toggle.
-
-Short conversations sit above the composer. Message controls stay at the bottom
-when output, send feedback or terminal size changes. "Message queued" means the
-runtime saved your message; it does not confirm the worker has read it. Receipt
-IDs remain in the expanded Subagent update card in the coordinator conversation.
-
-Each worker keeps its own message draft, separate from the coordinator draft.
-Tool and thinking toggles work from either focus and use Pi's configured shortcuts.
-They leave the message draft and assignment details unchanged. Standalone viewers
-use Ctrl+O and Ctrl+T; `ui.keys.expandTools` and `ui.keys.toggleThinking` override them.
-A control draft clears only after durable acceptance. The composer labels whether
-text will steer, follow up or continue. Question marks inside a draft remain text.
-Ctrl+arrow keys have no default Piñata actions. Ctrl+B and Ctrl+R retain editor
-behavior while composing; use Tab for transcript controls or the commands below.
-Help and back controls stay visible on narrow terminals; less common shortcuts
-remain in `?` help. Help and definition
-previews support arrow and page scrolling. Shortcut overrides must use a modifier
-or function key and preserve the reserved navigation and editing keys.
-
-Saved and disconnected views label their control limits. The actions menu explains
-unavailable controls and keeps inspection available. Message drafts remain editable
-for local commands; messages require a control connection. Earlier assignments
-identify when you need to select the latest assignment to send a message. Invalid
-navigation and replacement commands keep the draft and show usage or target errors.
-
-Type `/` in a worker's message box to see commands for that conversation.
-Use the arrow keys to choose, Tab to insert, and Enter to run the command you
-typed. `Esc` closes the list and keeps your draft.
-
-Inside a worker screen, `/worker <id> [assignment]`, `/assignment <number>`,
-`/fleet` and `/main` navigate. `/steer <text>`, `/follow-up <text>` and
-`/continue <text>` select the message action. `/stop`, `/stop-assignment` and
-`/stop-run` stop the selected agent, one assignment, or the entire fleet in the
-current run, respectively. To stop `scout`, open its conversation and type `/stop`.
-Typing `/stop scout` keeps the draft and shows which agent `/stop` would affect.
-Stops include child agents, interrupt active work and
-cancel queued work. The fleet action includes hidden and filtered agents and works
-without a selected row. Stop requests retain output and file edits; cleanup may take
-time. `/background` releases the
-coordinator's foreground wait while agents keep working. `Esc` closes the actions
-menu or leaves the view without stopping work.
-
-Other controls are `/inspect`, `/more`, `/refresh`,
-`/recover`, `/reconnect`, `/background`, `/queued`, `/scroll up|down|N`,
-`/palette [name]` and `/help`. A mistyped slash command stays in the draft.
-To send it literally, use `/steer`, `/follow-up` or `/continue` followed by the text.
-`/replace <new-worker-id> <task>` creates a worker
-with the selected assignment recorded as origin.
+</details>
 
 ### Agent mentions
 
-Only leading user input is routed. A worker ID is its handle; when no worker
-matches, an exact definition name starts one.
+Start a message in Pi with a worker's handle to address it. If no worker matches,
+an exact agent definition name starts one when you include a task. The selected
+run takes priority. To specify another visible run, use `@run-prefix:scout`.
+If the name is ambiguous, Pi shows the matches and keeps your draft.
 
-Type `@` at the start of the coordinator prompt to see Piñata workers and agents
-above Pi's file matches. Type part of a name to narrow the list. Press Tab to
-insert the address, then add your message or press Enter to open the agent.
-
-| Input                                                  | Behavior                                                                |
-| ------------------------------------------------------ | ----------------------------------------------------------------------- |
-| `@scout Trace the parser`                              | Start the definition, steer pending work or follow up after completion. |
-| `@scout`                                               | Navigate without launching work.                                        |
-| `@run-prefix:scout Inspect errors`                     | Select a visible run explicitly.                                        |
-| An ambiguous handle/prefix                             | Show candidates and retain the draft.                                   |
-| Embedded handles, quoted text, paths and file suffixes | Ordinary Pi input handling.                                             |
-
-The selected run wins when it contains that worker; otherwise Piñata looks for a
-unique visible match. Unknown definitions produce an error. Model output never
-becomes a mention command.
-
-Piñata records the routed envelope before dispatch. If its reply is uncertain,
-use the displayed `/pinata-retry run-prefix:input-token` in the original Pi session
-and run. It reuses the request, message and target. Repeated callbacks for one
-input deduplicate; submitting identical text again is a new request.
-See [recovery](#recovery) for session loss and retained envelopes.
+If delivery is uncertain, use the displayed `/pinata-retry` command in the
+original Pi session and run. Retyping the message sends a new request.
+See [Recovery](#recovery).
 
 ### Palettes and accessibility
 
-Type `/pinata palette` or `/pinata-palette` to open the picker. It marks the
-current palette. Type to filter, press Enter to apply a palette, or Escape to
-cancel. In a worker conversation, use `/palette`. To select a palette directly,
-use its name, as in `/pinata palette dracula`. Set `ui.palette` for a persistent
-default. The default `inherit` follows Pi's theme and has a standalone fallback.
+Type `/pinata palette` in Pi or `/palette` in a worker conversation to try a
+palette. The default follows Pi's theme. Set `ui.palette` to keep your choice,
+`ui.motion` to `reduced` or `off` for static activity markers, or
+`PINATA_ASCII=1` for ASCII glyphs. See [Configuration](#configuration).
 
-```text
-inherit             pinata              terminal-default
-catppuccin-mocha     catppuccin-latte
-gruvbox-dark        gruvbox-light       tokyo-night-night
-rose-pine-main      rose-pine-dawn      dracula
-nord                one-dark            one-light
-solarized-dark      solarized-light
-```
+### Controls reference
 
-Palette changes preserve worker state and drafts. `NO_COLOR`, `TERM=dumb` and
-`terminal-default` disable palette escapes. `PINATA_ASCII=1` or `TERM=dumb` selects
-ASCII glyphs. `ui.motion` accepts `full`, `reduced` or `off`; reduced/off use static
-activity markers. Worker text is sanitized for terminal escapes and bidirectional controls
-while preserving ordinary Unicode text.
+These are the default keys. Press `?` for help with the current screen and
+focus. In a worker's message box, type `/` to browse commands; `Tab` inserts
+the selection and `Escape` closes the list without losing your draft.
 
-`mode: "lean"` keeps activity compact; `observe` adds excerpts. Both retain
-conversations. Context utilization comes from a timed source observation or stays
-unknown. Cumulative tokens do not establish current context size. Elapsed values
-cover starts witnessed by that UI.
+| Where | Input | Action |
+| --- | --- | --- |
+| Navigation | Shift+Down | Open the fleet. |
+| Navigation | Shift+Up or Escape | Go back one screen or close the open menu. |
+| Navigation | Shift+Left / Shift+Right | Select the previous or next worker. |
+| Navigation | Alt+Left / Alt+Right | Select an earlier or later assignment for this worker. |
+| Fleet | Up / Down, Enter | Select a row, then open its conversation or toggle its group. |
+| Fleet | Left / Right | Move between branches, dependency links and details. Right on a link shows that assignment in the fleet. |
+| Fleet | Backspace | Retrace a jump to a linked assignment. |
+| Fleet | Click / double-click | Select or open an assignment, toggle a group or open a link. |
+| Fleet | `/`, then Enter / Escape / Ctrl+U | Search, then apply, cancel or clear the query. |
+| Fleet | Tab | Cycle through status filters. |
+| Fleet | `h` / `w` | Show Finished / Queued; press the same key again to restore the previous view. |
+| Fleet | `d` / `p` | Expand or collapse details / preview changes for a worktree assignment. |
+| Fleet | `a` / `r` | Choose what to stop / browse project runs. |
+| Fleet or transcript | PageUp / PageDown, Alt+PageUp / Alt+PageDown | Scroll the focused pane. The mouse wheel scrolls the pane under the pointer. |
+| Conversation | Enter in message box | Send a message or run the typed slash command. |
+| Conversation | Tab | Switch between the message box and transcript. |
+| Conversation | Ctrl+O / Ctrl+T | Toggle tool output / thinking. |
+| Transcript | `d` / `m` | Expand details / load older messages. |
+| Fleet or conversation | Ctrl+X | Stop this worker's active and queued work, including children. |
+| Fleet or transcript | Ctrl+B / Ctrl+R | Release a foreground wait / recover the original assignment. In the message box these are editing keys. |
+| Fleet or conversation | Ctrl+L | Refresh the selected source. |
+| Help | `?` | Show help for the current view. In the message box, use it with an empty draft. |
+| Message box | `/worker <id> [assignment]`, `/assignment <number>`, `/fleet`, `/main` | Jump to a worker, assignment, fleet or main conversation. |
+| Message box | `/steer <text>`, `/follow-up <text>`, `/continue <text>` | Choose how to send your message. |
+| Message box | `/stop-assignment`, `/stop`, `/stop-run` | Stop this assignment, this worker and its children, or the entire run. |
+| Message box | `/inspect`, `/more`, `/scroll up\|down\|N`, `/queued` | Inspect details, load history, scroll or see queued work. |
+| Message box | `/background`, `/refresh`, `/recover`, `/reconnect` | Release a wait, refresh the view, recover an assignment or reconnect. |
+| Message box | `/replace <new-worker-id> <task>` | Start a replacement worker linked to this assignment. |
+| Message box | `/palette [name]`, `/help` | Choose a palette or open help. |
 
 ## Workflows
 
