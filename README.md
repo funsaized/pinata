@@ -42,18 +42,15 @@ agent definitions. Compose your own roles around the work you actually do.
 
 ## Install
 
-Use Node 22.19 or later and an installed Pi host:
-
 ```sh
 pi install npm:pi-pinata
 ```
 
-Restart Pi to load the extension, the `subagents` skill and five prompt templates:
+Restart Pi to load the extension. Out of the box you get the `subagents` skill and five prompt templates:
 `/scout`, `/builder`, `/reviewer`, `/pinata-review` and `/pinata-fix`. Choose an
-available provider/model in Pi. Workers use it unless a definition, configuration
-or request selects another model.
+available provider/model in Pi.
 
-For the standalone `pinata` command, install the package and Pi host peer in the
+For the standalone `pinata` command (runnable outside of a pi session), install the package and Pi host peer in the
 same npm prefix:
 
 ```sh
@@ -61,64 +58,76 @@ npm install --global pi-pinata @earendil-works/pi-coding-agent@1.5.0
 pinata help
 ```
 
-Pi's managed extension install supplies host APIs inside Pi; it does not add the
-standalone CLI to your shell's `PATH`. From this checkout, use
-`node bin/pinata.mjs` instead of `pinata` after `npm ci --ignore-scripts`.
+`pi install` installs the extension without adding `pinata` to your shell's `PATH`.
+If you cloned the repository, you can skip the global install. From the repository
+root, run `npm ci --ignore-scripts`, then use `node bin/pinata.mjs` wherever this
+guide uses `pinata`.
 
 Piñata targets Linux, macOS and Windows. See [platform prerequisites](#platforms)
-for worker launchers and the Windows compiler requirement. Running workers uses
-provider tokens. Schema discovery, input validation and ordinary tests make no model
-calls.
+for worker launchers and the Windows compiler requirement.  
 
-Let active work settle or cancel it before removal, then use
-`pi remove npm:pi-pinata` (or the exact registered local path). For the global CLI,
-use `npm uninstall --global pi-pinata`. Project files and run evidence remain
-after package removal.
+To uninstall, use `pi remove npm:pi-pinata` (or the exact registered local path). For the global CLI,
+use `npm uninstall --global pi-pinata`. 
 
 ## Quick start
 
-To try the fleet offline, run `pinata demo` in a terminal. From a source checkout,
-use `node bin/pinata.mjs demo`. The selected reviewer is waiting for the scout.
-Press Right, then Enter to open the scout’s conversation. Ask the scout to trace
-the HTTP parser. Press Escape to return to the reviewer’s dependencies, then
-press Left and Enter to open the reviewer. Send a message to finish. Press `h`
-in the fleet to inspect both results.
-The demo uses a temporary workspace and a scripted backend with zero provider calls.
+### Try the demo
 
-Open a project in Pi and type:
+A reviewer is waiting for a scout to finish investigating an HTTP parser. The demo
+runs in a temporary workspace and makes no provider calls.
 
-```text
-@scout Map this project's entry points, data flow and tests.
-```
+1. Start the demo in your terminal. If you installed the CLI globally, run:
 
-Piñata starts the read-only scout and reports its assignment. Shift+Down opens the
-fleet; Enter opens the selected conversation. Shift+Left/Right changes workers;
-Shift+Up returns to the fleet and then to Pi.
+   ```sh
+   pinata demo
+   ```
 
-After the scout finishes, send:
+   Or, from the root of a source checkout, run:
 
-```text
-@scout Follow the parser's error path and identify missing tests.
-```
+   ```sh
+   node bin/pinata.mjs demo
+   ```
 
-This creates another assignment in the same conversation. The first result remains
-available. During active work, addressed input steers the current assignment instead.
+2. Press `Right`, then `Enter` to open the scout's conversation. Paste and send:
 
-For implementation, ask the coordinator for a concrete change:
+   ```text
+   Trace the HTTP parser and tell me what you find.
+   ```
 
-```text
-Use Piñata builders to implement the parser and command help in parallel.
-Agree on the parser interface first. Inspect the diff and run the project checks.
-```
+3. Press `Escape` to return to the reviewer's dependencies. Press `Left`, then
+   `Enter` to open the reviewer. Paste and send:
 
-The coordinator can add workers, request review, send follow-ups or finish directly.
-Shared edits are already in the checkout. Completion means execution ended; the
-coordinator decides whether the change is ready.
+   ```text
+   Review the scout's findings and summarize the result.
+   ```
 
-For programs that own a fleet, use [host API](#open-a-host). Submit the command
-in [examples/fleet.json](examples/fleet.json), wait for the receipt's exact
-assignments and query their results. Inspect retained work with
-`pinata status RUN_DIRECTORY --json`.
+4. Back in the fleet, press `h` to see both results.
+
+### Try it in your project
+
+1. Open your project in Pi. Paste this prompt to send a read-only scout through
+   the codebase:
+
+   ```text
+   @scout Where does this project start, where do its tests live, and how do I run them?
+   ```
+
+2. Press `Shift+Down` to open the fleet, then `Enter` to read the scout's
+   conversation. Press `Shift+Up` to return to the fleet and again to return to Pi.
+   Once the scout finishes, ask a follow-up in the same conversation:
+
+   ```text
+   @scout Find one important behavior the tests don't cover. Show me the relevant files and suggest a test case.
+   ```
+
+3. To try implementation, read the suggestion first. If you want that test added,
+   send this to the coordinator in Pi:
+
+   ```text
+   Ask a builder to add the test the scout suggested. Review the diff, run the relevant tests, and tell me what passed or failed.
+   ```
+
+To run pinata agents from your own app, see [Open a host](#open-a-host).
 
 ## Fleet and conversations
 
@@ -1042,13 +1051,17 @@ try {
       requestId: "api/map",
       command: {
         kind: "create",
-        workers: [{ id: "map", agent: "scout", task: "Trace public entry points." }],
+        workers: [
+          { id: "map", agent: "scout", task: "Trace public entry points." },
+        ],
       },
     },
     host.caller,
   );
   if (receipt.status === "rejected") throw new Error(receipt.error.message);
-  console.log(await host.runtime.wait({ targets: receipt.assignments }, host.caller));
+  console.log(
+    await host.runtime.wait({ targets: receipt.assignments }, host.caller),
+  );
 } finally {
   await host.close("Integration finished");
 }
