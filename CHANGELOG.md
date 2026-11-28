@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.1.0
+## 0.1.1
+
+This release packages the changes from the `v0.1.0` Git tag. npm had already
+reserved that version number for an earlier publication.
 
 - Herdr workers run interactive Pi sessions in their own workspaces. Press Enter
   on a running worker in Fleet to open its workspace. Piñata closes the worker
