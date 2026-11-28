@@ -294,6 +294,7 @@ export class ExecutionCoordinator {
     try {
       while (!this.closing && !this.halted) {
         const selected = await this.host.transaction(async (transaction) => {
+          if (this.closing || this.halted) return undefined;
           const state = transaction.state();
           const cancelled = queuedAssignments(state, true).find(
             (assignment) => !this.active.has(assignmentKey(assignment.ref)),
@@ -364,17 +365,72 @@ export class ExecutionCoordinator {
     }
   }
 
+  private async recoverReservation(transaction: ExecutionTransaction, ref: AssignmentRef) {
+    const state = transaction.state();
+    const key = assignmentKey(ref);
+    const assignment = state.assignments[key];
+    if (
+      assignment?.execution.phase !== "preparing" ||
+      this.active.has(key) ||
+      Object.hasOwn(state.contextUsage, key) ||
+      assignmentEffects(state, key).length
+    )
+      return;
+
+    // A journal prefix can reserve a slot without reaching the prepare intent.
+    // That intent must be durable before the first external workspace operation.
+    const attempts = assignmentAttempts(state, key);
+    if (attempts.length > 1) return;
+    const entry = attempts[0];
+    const attempt = entry?.attempt ?? {
+      id: `${key}/attempt/1`,
+      ref,
+      ordinal: 1,
+      backend: state.workers[ref.worker].backend,
+      ownerEpoch: this.host.ownerEpoch,
+    };
+    const cleanup = this.noActivity(attempt.ownerEpoch);
+    if (
+      entry &&
+      (entry.identity ||
+        entry.prepared ||
+        entry.outcome ||
+        entry.capture ||
+        entry.model ||
+        entry.enrollmentEvidence.length ||
+        entry.usageObservations.length ||
+        Object.keys(entry.responses).length ||
+        (entry.cleanup && digestValue(entry.cleanup) !== digestValue(cleanup)))
+    )
+      return;
+    const outcome = this.emptyOutcome(
+      Object.hasOwn(state.cancelled, key) ? "cancelled" : "failed",
+      "Interrupted before workspace preparation began",
+      attempt.id,
+    );
+    const artifact = await this.host.artifacts.put(Buffer.from(canonicalJson(outcome)));
+    const transitions: Transition[] = [];
+    if (!entry) transitions.push({ kind: "attempt_started", attempt });
+    // A crash after cleanup but before outcome can replay this same recovery.
+    if (!entry?.cleanup)
+      transitions.push({ kind: "cleanup_observed", attemptId: attempt.id, receipt: cleanup });
+    transitions.push({ kind: "attempt_outcome", attemptId: attempt.id, outcome, artifact });
+    await transaction.commitAll(transitions);
+  }
+
   async recover(targets?: AssignmentRef[]): Promise<RecoveryReceipt[]> {
     if (this.closing || this.halted)
       throw new DomainError("conflict", "Runtime execution is closing or halted");
     const selected = await this.host.transaction(async (transaction) => {
+      const refs =
+        targets ?? occupiedAssignments(transaction.state()).map((assignment) => assignment.ref);
+      if (refs.some((ref) => !Object.hasOwn(transaction.state().assignments, assignmentKey(ref))))
+        throw new DomainError("dependency_missing", "Recovery assignment does not exist");
+      for (const ref of refs) await this.recoverReservation(transaction, ref);
       const state = transaction.state();
-      const refs = targets ?? occupiedAssignments(state).map((assignment) => assignment.ref);
       return refs.map((ref) => {
         const key = assignmentKey(ref);
         const assignment = state.assignments[key];
-        if (!assignment)
-          throw new DomainError("dependency_missing", "Recovery assignment does not exist");
         const entry = assignmentAttempts(state, key).at(-1);
         if (this.active.has(key))
           return { receipt: { ref, attemptId: entry?.attempt.id, status: "active" as const } };
@@ -393,8 +449,13 @@ export class ExecutionCoordinator {
           };
         const preparation =
           !entry.identity && !Object.hasOwn(state.effects, `${entry.attempt.id}/launch`);
+        const recoverWorkspace =
+          preparation &&
+          (entry.cleanup?.status !== "stopped" ||
+            entry.prepared !== undefined ||
+            assignmentEffects(state, key).length > 0);
         if (
-          !(preparation && this.options.workspace.recover) &&
+          !(recoverWorkspace && this.options.workspace.recover) &&
           entry.cleanup?.status !== "stopped" &&
           !this.options.backends[entry.attempt.backend]?.reattach
         )
@@ -426,7 +487,7 @@ export class ExecutionCoordinator {
         if (Object.hasOwn(state.cancelled, key) || assignment.execution.phase === "ended")
           active.controller.abort(new Error("Recovering stopped or cancelled assignment"));
         this.active.set(key, active);
-        return { active, entry: immutable(entry), preparation };
+        return { active, entry: immutable(entry), recoverWorkspace };
       });
     });
     const receipts: RecoveryReceipt[] = [];
@@ -435,11 +496,11 @@ export class ExecutionCoordinator {
         receipts.push(selection.receipt);
         continue;
       }
-      const { active, entry, preparation } = selection;
+      const { active, entry, recoverWorkspace } = selection;
       const ref = active.assignment.ref;
       try {
         await this.host.assertOwner();
-        if (preparation && this.options.workspace.recover) {
+        if (recoverWorkspace && this.options.workspace.recover) {
           const recovered = await this.options.workspace.recover(
             {
               ref,
