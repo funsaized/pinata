@@ -85,8 +85,8 @@ async function run(directory: string) {
   const workerCommands: string[] = [];
   const workerRuntimes: Record<string, unknown> = {};
   const customReports: Record<string, unknown> = {};
-  const monitorCommands: string[] = [];
-  const monitorOutput: string[] = [];
+  const paneCommands: string[] = [];
+  const paneOutput: string[] = [];
   const herdrAvailable = insideHerdr();
   const host = await openHost({
     workspace,
@@ -110,7 +110,7 @@ async function run(directory: string) {
                   async request(args, signal) {
                     const result = await control.request(args, signal);
                     if (args[0] === "pane" && args[1] === "run") {
-                      monitorCommands.push(args[3]);
+                      paneCommands.push(args[3]);
                       let visible = "";
                       const deadline = performance.now() + 10_000;
                       do {
@@ -131,9 +131,9 @@ async function run(directory: string) {
                         if (visible.includes(completed)) break;
                         await delay(50);
                       } while (performance.now() < deadline);
-                      assert.match(visible, /Pinata worker monitor/);
+                      assert.match(args[3], /process-worker\.ts/);
                       assert(visible.includes(completed), visible);
-                      monitorOutput.push(visible);
+                      paneOutput.push(visible);
                     }
                     return result;
                   },
@@ -174,10 +174,7 @@ async function run(directory: string) {
     const ended = await host.runtime.wait({}, host.caller, AbortSignal.timeout(60_000));
     assert.equal(ended.status, "settled", JSON.stringify(ended));
     assert.equal(ended.results.length, backends.length);
-    assert.deepEqual(
-      workerCommands,
-      backends.map(() => expectedCommand),
-    );
+    assert.deepEqual(workerCommands, [expectedCommand]);
     for (const result of ended.results) {
       assert(
         result.execution.phase === "ended" && result.execution.reason === "completed",
@@ -201,10 +198,10 @@ async function run(directory: string) {
       workerRuntimes[result.ref.worker] = workerRuntime;
     }
     if (herdrAvailable) {
-      assert.equal(monitorCommands.length, 1);
-      if (isNative) assert.match(monitorCommands[0], /^'node' /);
-      else assert(monitorCommands[0].includes(process.execPath));
-      assert.equal(monitorOutput.length, 1);
+      assert.equal(paneCommands.length, 1);
+      if (isNative) assert.match(paneCommands[0], /^'node' /);
+      else assert(paneCommands[0].includes(process.execPath));
+      assert.equal(paneOutput.length, 1);
     }
     return {
       ok: true,
@@ -220,8 +217,8 @@ async function run(directory: string) {
       workerCommands,
       workerRuntimes,
       customReports,
-      monitorCommands,
-      monitorOutput,
+      paneCommands,
+      paneOutput,
       herdr: herdrAvailable ? "exercised" : "unavailable",
       results: ended.results,
     };

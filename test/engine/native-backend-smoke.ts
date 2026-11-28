@@ -1,4 +1,4 @@
-// Real native Pi -> default Node worker and available Herdr monitor; no paid calls.
+// Real native Pi -> default Node worker and available Herdr Pi session; no paid calls.
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

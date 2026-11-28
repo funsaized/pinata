@@ -882,12 +882,16 @@ allow. Use an external timer for recurring work.
 | ------------ | ------------------------------------------------------------------------------------------------------------- |
 | `in-process` | Pi sessions in the host. Default; avoids worker process startup and releases idle sessions after persistence. |
 | `process`    | The same Pi adapter in a supervised Node worker with durable transport and original-attempt reattachment.     |
-| `herdr-pi`   | The process protocol plus an owned Herdr monitor pane; requires an available Herdr session.                   |
+| `herdr-pi`   | An interactive Pi worker in the root pane of a new workspace in your running Herdr session.                   |
 
 Backends share the frozen contract for tools, context, skills, memory, continuation
 and workspaces. Unsupported capabilities fail before launch. Missing Herdr does not
-switch the request to another backend. Its monitor displays observations; steering
-uses Runtime controls. Pane and terminal identity checks preserve other panes on close.
+switch the request to another backend.
+
+Herdr workspaces open in the background. Open a worker’s workspace to see its
+conversation and type directly into Pi while it works. You can also steer the
+same session from the coordinator. After Piñata saves the result, it closes the
+worker pane and leaves any panes you added open.
 
 `lifetime: "attached"` stops with a lost owning host. `surviving` needs a supporting
 supervised backend and preserves the original attempt after unexpected host loss.

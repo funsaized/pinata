@@ -1,7 +1,7 @@
 import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { Paint } from "./palette.ts";
 import { fit } from "./text.ts";
-import { activityMouth, activityStepMs } from "./tree.ts";
+import { activityMouth } from "./tree.ts";
 
 type VisibleRow = { line: string; track: string; start: number; position: number; frame: number };
 type DepartingRow = VisibleRow & {
@@ -13,7 +13,7 @@ type DepartingRow = VisibleRow & {
   textEnd: number;
 };
 // Pellets can enter the text half a beat before the mouth advances.
-export const pelletStepMs = activityStepMs / 2;
+export const pelletStepMs = 40;
 
 // Keep only rows the user could see. A settlement can finish a row's animation
 // without keeping the assignment active or selectable.
@@ -94,7 +94,7 @@ export class CompletionRows {
     const steps = Math.floor(row.ticksShown / 2);
     const mouth = row.mouth + steps;
     if (mouth >= length) {
-      row.clearAt ??= now + 2 * activityStepMs;
+      row.clearAt ??= now + 4 * pelletStepMs;
       return gutter + paint("muted", "-".repeat(length));
     }
     row.clearAt = undefined;

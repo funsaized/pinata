@@ -9,11 +9,14 @@ import {
   DefaultResourceLoader,
   loadSkills,
   SettingsManager,
+  AgentSessionRuntime,
+  InteractiveMode,
   type AgentSession,
   type AgentSessionEvent,
   type BashOperations,
   type ModelRuntime,
   type ExtensionFactory,
+  type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
   BackendStartFailure,
@@ -37,6 +40,7 @@ import {
 } from "../contracts/index.ts";
 import { storeConversation } from "../storage/conversation.ts";
 import { checkpointConversation, openConversation } from "../agent/conversation.ts";
+import { guardToolCall } from "../agent/guard.ts";
 import { reportTool, workerExtension } from "../agent/extension.ts";
 import { memoryTools } from "../agent/memory.ts";
 import { childExtension, childTools } from "../agent/delegation.ts";
@@ -59,6 +63,7 @@ export type InProcessOptions = {
   modelRuntime(): Promise<ModelRuntime>;
   bootstrap?: TrustedBootstrap;
   agentDir: string;
+  interactive?: boolean;
   codemode?: boolean;
   extensions?: string[];
   memoryProject?: string;
@@ -132,6 +137,7 @@ export class InProcessBackend implements BackendPort {
     await observe({ kind: "enrolled", identity, evidence: [] });
     let session: AgentSession | undefined;
     let processes: SessionProcesses | undefined;
+    let ui: InteractiveMode | undefined;
     try {
       processes = this.options.createProcesses?.(launch);
       const manager = await openConversation(launch);
@@ -320,6 +326,33 @@ export class InProcessBackend implements BackendPort {
         compaction: { enabled: true },
       });
       const processExtension: ExtensionFactory = (pi) => {
+        if (this.options.interactive) {
+          // The coordinator checkpoints this specific conversation at settlement.
+          const keepAssignment = (_event: unknown, ctx: ExtensionContext) => {
+            ctx.ui.notify("This Pi session belongs to the active Piñata assignment.");
+            return { cancel: true };
+          };
+          pi.on("session_before_switch", keepAssignment);
+          pi.on("session_before_fork", keepAssignment);
+          pi.on("user_bash", async (event, context) => {
+            const reason = await guardToolCall({
+              worker: launch.worker,
+              root: launch.cwd,
+              cwd: context.cwd,
+              name: "bash",
+              input: event,
+            });
+            if (!reason && processes) return { operations: processes.bash };
+            return {
+              result: {
+                output: reason ?? "Worker shell supervision is unavailable.",
+                exitCode: 1,
+                cancelled: false,
+                truncated: false,
+              },
+            };
+          });
+        }
         if (processes) {
           if (launch.worker.tools.includes("bash"))
             pi.registerTool(
@@ -405,6 +438,24 @@ export class InProcessBackend implements BackendPort {
       });
       session = created.session;
       const activeSession = session;
+      if (this.options.interactive) {
+        const runtime = new AgentSessionRuntime(
+          session,
+          {
+            cwd: launch.cwd,
+            agentDir: this.options.agentDir,
+            resourceLoader: loader,
+            settingsManager: settings,
+            modelRuntime,
+            diagnostics: [],
+          },
+          async () => {
+            throw new Error("Cannot replace an active assignment session");
+          },
+        );
+        ui = new InteractiveMode(runtime);
+        await ui.init();
+      }
       let observedModel = "";
       const recordModel = async (): Promise<void> => {
         const model = activeSession.model;
@@ -742,6 +793,7 @@ export class InProcessBackend implements BackendPort {
             unsubscribe();
             signal.removeEventListener("abort", onAbort);
             try {
+              ui?.stop();
               activeSession.dispose();
               disposed = true;
             } catch (error) {
@@ -922,6 +974,7 @@ export class InProcessBackend implements BackendPort {
         try {
           await session.abort();
           await session.waitForIdle();
+          ui?.stop();
           session.dispose();
         } catch (error) {
           reasons.push(
