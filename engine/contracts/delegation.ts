@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { idSchema, identitySchema, revisionSchema, textSchema } from "./common.ts";
-import { workerRequestSchema, frozenWorkerSchema } from "./commands.ts";
+import { workerRequestInputSchema, withWorkerId, frozenWorkerSchema } from "./commands.ts";
 import { assignmentSchema, inboxMessageSchema, type CommandReceipt } from "./lifecycle.ts";
 import {
   assignmentQueryResultSchema,
@@ -13,10 +13,13 @@ export const childRefSchema = z.strictObject({
   worker: idSchema,
   assignment: revisionSchema.positive(),
 });
-const childWorkerSchema = workerRequestSchema.omit({ after: true, origin: true }).extend({
-  origin: childRefSchema.optional(),
-  after: z.array(z.union([idSchema, childRefSchema])).default([]),
-});
+const childWorkerSchema = workerRequestInputSchema
+  .omit({ after: true, origin: true })
+  .extend({
+    origin: childRefSchema.optional(),
+    after: z.array(z.union([idSchema, childRefSchema])).default([]),
+  })
+  .transform(withWorkerId);
 export const childCommandSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("add"), workers: z.array(childWorkerSchema).min(1) }),
   z.strictObject({

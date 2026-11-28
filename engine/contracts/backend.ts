@@ -224,6 +224,7 @@ export type BackendHandle = {
     reason: string,
   ): Promise<{ cleanup: CleanupReceipt; outcome?: BackendOutcome; checkpoint?: SessionCheckpoint }>;
   checkpoint(): Promise<SessionCheckpoint>;
+  focusWorkspace?(signal: AbortSignal): Promise<boolean>;
 };
 export type BackendReattach = {
   ref: AssignmentRef;

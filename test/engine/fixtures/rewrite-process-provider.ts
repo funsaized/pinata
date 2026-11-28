@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -27,6 +28,10 @@ export async function configureModelRuntime(
         join(manifest.options.agentDir, "turns.jsonl"),
         `${JSON.stringify(context)}\n`,
       );
+      if (brief.task === "herdr-pane-input" && state.callCount === 1) {
+        const release = join(manifest.options.agentDir, "release-turn");
+        while (!existsSync(release)) await delay(50, undefined, { signal: options?.signal });
+      }
       if (brief.task.includes("slow") && state.callCount === 1)
         await delay(800, undefined, { signal: options?.signal });
       if (brief.task.includes("cancel"))

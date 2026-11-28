@@ -29,19 +29,22 @@ import {
   type ProcessResponse,
   type ProcessManifest,
 } from "./process-transport.ts";
+import { attachPaneLifetime } from "./herdr-lifetime.ts";
 import { ProcessSignals } from "./process-signals.ts";
 
-async function runWorker(directory: string): Promise<void> {
+async function runWorker(directory: string, interactive: boolean): Promise<void> {
   const manifest = await readRecord(join(directory, "manifest.json"), processManifestSchema);
   if (!manifest) throw new Error("Worker launch manifest is missing");
   const enrollment = await readRecord(join(directory, "enrollment.json"), processEnrollmentSchema);
   if (!enrollment) throw new Error("Worker supervisor enrollment is missing");
   const signals = new ProcessSignals(enrollment.supervisor, "worker");
+  const release = interactive ? await attachPaneLifetime(directory) : undefined;
   try {
     await signals.connect();
-    await runSession(directory, manifest, signals);
+    await runSession(directory, manifest, signals, interactive);
   } finally {
     signals.close();
+    release?.();
   }
 }
 
@@ -49,6 +52,7 @@ async function runSession(
   directory: string,
   manifest: ProcessManifest,
   signals: ProcessSignals,
+  interactive: boolean,
 ): Promise<void> {
   const artifacts = processArtifacts(manifest.launch.storeDirectory);
   const initialMessages = z
@@ -114,6 +118,7 @@ async function runSession(
     const control = fileChildClient(directory, signals);
     const backend = new InProcessBackend({
       modelRuntime: async () => modelRuntime,
+      interactive,
       bootstrap,
       agentDir: manifest.options.agentDir,
       memoryProject: manifest.options.memoryProject,
@@ -244,7 +249,11 @@ async function runSession(
 
 const directory = process.argv[2];
 if (!directory) throw new Error("Worker transport directory is required");
-await runWorker(directory).catch((error: unknown) => {
+const interactive = process.argv[3] === "--herdr";
+if (interactive) process.title = "pi";
+await runWorker(directory, interactive).catch((error: unknown) => {
   process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`);
   process.exitCode = 1;
 });
+
+if (interactive) process.exit(process.exitCode ?? 0);

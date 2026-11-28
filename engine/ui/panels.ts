@@ -55,7 +55,7 @@ function fleetHelp(keys: UiKeys): Section[] {
         ["↑ / ↓", "Move through rows or scroll details"],
         ["→", "Open branches, links or details"],
         ["←", "Return to the list or fold a branch"],
-        ["Enter", "Open a conversation or toggle a group"],
+        ["Enter", "Open the worker’s Herdr workspace or conversation, or toggle a group"],
         ["d", "Expand and focus details, or collapse them"],
         ["PageUp / PageDown", "Page through the focused pane"],
         ["Backspace", "Retrace a link jump in the fleet"],

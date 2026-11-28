@@ -1,7 +1,7 @@
 {
   "requestId": "example/dynamic-shared",
   "command": {
-    "kind": "create",
+    "kind": "launch",
     "workers": [
       {
         "id": "parser",

@@ -10,7 +10,7 @@ import {
 } from "../../engine/contracts/index.ts";
 import { prepareCommand } from "../../engine/core/accept.ts";
 import { reduce } from "../../engine/core/state.ts";
-import { CompletionRows } from "../../engine/ui/completion.ts";
+import { CompletionRows, pelletStepMs } from "../../engine/ui/completion.ts";
 import { activityIndicator } from "../../engine/ui/tree.ts";
 import { fleetWidget, renderScreen } from "../../engine/ui/render.ts";
 import type { FleetRegions } from "../../engine/ui/fleet.ts";
@@ -51,33 +51,84 @@ test("the departing wave extends its last track and leaves dashes across the tex
   now += 2500;
   rows.expire();
   assert.equal(frame(), "  - -co12界56789");
-  now += 125;
+  now += pelletStepMs;
   assert.equal(frame(), "  - -co 2界56789");
-  now += 125;
+  now += pelletStepMs;
   assert.equal(frame(), "  - --C o界56789");
-  now += 125;
+  now += pelletStepMs;
   assert.equal(frame(), "  - --C o  56789", "half-eaten wide glyph keeps its remaining cell");
-  now += 125;
+  now += pelletStepMs;
   assert.equal(frame(), "  - ---co  56789");
   now += 2000;
   assert.equal(frame(), "  ------c o56789", "a late redraw eats only the next cell");
   assert.equal(frame(), "  ------c o56789", "repainting the same tick preserves the frame");
   for (let step = 0; step < 5; step++) {
-    now += 250;
+    now += 2 * pelletStepMs;
     assert(frame().endsWith("89"), "the mouth reaches the final letters before they disappear");
   }
-  now += 250;
+  now += 2 * pelletStepMs;
   assert.equal(frame(), "  " + "-".repeat(12) + "c9");
-  now += 250;
+  now += 2 * pelletStepMs;
   assert.equal(frame(), "  " + "-".repeat(13) + "C");
-  now += 250;
+  now += 2 * pelletStepMs;
   assert.equal(frame(), "  " + "-".repeat(14));
-  now += 250;
+  now += 2 * pelletStepMs;
   rows.expire();
   assert(rows.has("worker"));
-  now += 250;
+  now += 2 * pelletStepMs;
   rows.expire();
   assert(!rows.has("worker"));
+});
+
+test("Fleet Enter focuses the selected running Herdr workspace and falls back to its conversation", async (t) => {
+  const state = uiState(3);
+  const herdr = ref(2);
+  state.workers[herdr.worker].backend = "herdr-pi";
+  state.assignments[assignmentKey(herdr)].execution = { phase: "running" };
+  state.assignments[assignmentKey(ref())].after = [herdr];
+  const focused: AssignmentRef[] = [];
+  let available = true;
+  const source = Object.assign(new UiSource(state), {
+    async focusWorkspace(target: AssignmentRef) {
+      focused.push(target);
+      return available;
+    },
+  });
+  const router = new ScreenRouter(source);
+  const screen = new PinataScreen({
+    router,
+    tui: new TuiAltScreen(new MemoryTerminal()),
+    main() {},
+  });
+  t.after(() => {
+    screen.dispose();
+    router.dispose();
+  });
+  const enter = async () => {
+    screen.handleInput("\r");
+    await tick();
+  };
+  router.navigate("fleet", herdr);
+  assert.match(stripTerminalSequences(screen.render(180).join("\n")), /Enter Herdr workspace/);
+  await enter();
+  assert.equal(router.screen, "fleet");
+  assert.deepEqual(focused, [herdr]);
+
+  router.navigate("fleet", ref());
+  router.focusedDependency = assignmentKey(herdr);
+  await enter();
+  assert.deepEqual(focused, [herdr, herdr]);
+  available = false;
+  await enter();
+  assert.equal(router.screen, "conversation");
+  assert.deepEqual(router.selected, herdr);
+  assert.match(router.notice, /Herdr workspace unavailable/);
+
+  router.navigate("fleet", ref(3));
+  await enter();
+  assert.equal(router.screen, "conversation");
+  assert.deepEqual(router.selected, ref(3));
+  assert.equal(focused.length, 3);
 });
 
 test("scrolling away retires a departure that no longer receives frames", () => {

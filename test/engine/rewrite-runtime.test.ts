@@ -614,11 +614,33 @@ test("runtime freezes resolved config layers without turning omitted fields into
   const config = { models: { fixture: { provider: "fixture", id: "model", thinking: "off" } } };
   const request = {
     requestId: "layered",
-    command: { kind: "create", workers: [worker("base")], config },
+    command: { kind: "launch", workers: [{ agent: "fixture", task: "First worker" }], config },
   };
   const receipt = await f.runtime.execute(request, caller);
   accepted(receipt);
   assert.equal(receipt.resolved[0].workspace, "worktree");
+  assert.equal(receipt.assignments[0].worker, "fixture");
+  const collision = await f.runtime.execute(
+    {
+      requestId: "collision",
+      command: {
+        kind: "launch",
+        workers: [worker("unreserved"), { agent: "fixture", task: "Another instance" }],
+      },
+    },
+    caller,
+  );
+  assert(collision.status === "rejected");
+  assert.match(collision.error.message, /unique id/);
+  const laterConfig = await f.runtime.execute(
+    {
+      requestId: "later-config",
+      command: { ...request.command, workers: [worker("later")] },
+    },
+    caller,
+  );
+  assert(laterConfig.status === "rejected");
+  assert.equal(laterConfig.error.field, "config");
   const explicitDefault = await f.runtime.execute(
     { ...request, command: { ...request.command, config: { ...config, workspace: "shared" } } },
     caller,
@@ -630,17 +652,19 @@ test("runtime freezes resolved config layers without turning omitted fields into
       throw new Error("Accepted configuration must be reused");
     },
   });
+  assert.deepEqual(await f.runtime.execute(request, caller), receipt);
   accepted(
     await f.runtime.execute(
-      { requestId: "later", command: { kind: "add", workers: [worker("later")] } },
+      { requestId: "later", command: { kind: "launch", workers: [worker("later")] } },
       caller,
     ),
   );
-  assert.deepEqual(resolved[1], resolved[0]);
+  assert.deepEqual(resolved.at(-1), resolved[0]);
   const state = await f.runtime.query({ kind: "status" }, caller);
   if (state.kind !== "status") throw new Error("Expected status");
   assert.equal(state.state.maxConcurrent, 2);
   assert.equal(state.state.workers.later.workspace, "worktree");
+  assert.deepEqual(Object.keys(state.state.workers).sort(), ["fixture", "later"]);
 });
 
 test("reduced state checkpoints preserve replayed tails, exact receipts and semantic validation", async (t) => {

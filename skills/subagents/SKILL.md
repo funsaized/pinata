@@ -11,7 +11,7 @@ The coordinator chooses workflow, tests, review, acceptance and delivery. Piñat
 supplies execution, communication, workspaces and lifecycle. Discover definitions
 with `pinata_agents`. Tool input schemas are already available; ordinary startup
 does not require schema discovery. Start with `pinata_run` and
-`command: {kind: "create", workers: [{id: "worker", agent: "builder", task: "..."}]}`.
+`command: {kind: "launch", workers: [{agent: "builder", task: "..."}]}`.
 Omit `inheritContext` unless parent import is explicitly granted; put necessary
 context in the task. For additional schema details request only the relevant
 name, such as `pinata.command.v1` or `pinata_run`, rather than the entire registry. [reference.md](reference.md) explains the current tool vocabulary.
@@ -49,8 +49,9 @@ own subtasks, including requests to have
 subagents spawn others. Explain any disabled delegation scope before substituting
 coordinator-managed stages.
 
-Use `pinata_run` with a `create` or `add` command to start useful work. Continue your
-own work while workers run, or use `pinata_wait` to collect their results. In Pi,
+Use `launch` for each batch. A worker takes its agent name as its ID by default.
+Give a second instance its own `id`. Continue your own work while workers run,
+or use `pinata_wait` to collect their results. In Pi,
 coordinator launches default to `notify: "all"`: after all outstanding watched
 assignments settle, the coordinator resumes while idle or continues at its next
 settlement boundary. Results collected by a foreground wait do not cause an extra
@@ -68,10 +69,11 @@ their exact `decisionId` values, then wait again for the outstanding work.
 Workers ask with `pinata_message`: use `decision: "wait"` when blocked or
 `decision: "continue"` to keep working and receive steering on the same assignment.
 
-Steer active/queued work with `pinata_steer`. Use `pinata_run` with `follow_up` to
-append an assignment, or `continue` to explicitly continue stopped work with
-recoverable context. Keep message/request IDs stable after a lost reply. Durable
-acceptance, transport delivery and consumption are different facts. Inspect uncertain
+Use `pinata_run` with `send`, a worker ID and text. It steers queued or active work
+and starts a follow-up after successful completion. Use `continue` to resume
+stopped work with recoverable context. After a lost reply, retry with the same
+request ID and payload. Durable acceptance, transport delivery and consumption
+are different facts. Inspect uncertain
 effects before reconciliation or replacement; do not blindly replay them.
 
 Read results, blockers and negative findings. Ordinary final text is valid output;

@@ -799,6 +799,14 @@ test(
     assert.equal((await f.runtime.wait({}, f.caller, AbortSignal.timeout(5000))).status, "settled");
     await until(() => router.state.assignments[assignmentKey(first)].execution.phase === "ended");
     router.setDraft("continue stopped worker");
+    const stopped = await router.submit();
+    assert(
+      stopped.status === "ok" &&
+        stopped.response.method === "execute" &&
+        stopped.response.result.status === "rejected",
+    );
+    assert.match(stopped.response.result.error.message, /continue/);
+    assert.equal(router.draft, "continue stopped worker");
     const continued = await router.submit("continue");
     assertAccepted(continued);
     assert.equal(router.selected?.assignment, 2);
@@ -1749,7 +1757,7 @@ for (const text of ["More detail, please.", "/follow-up More detail, please."])
       if (call.method !== "execute")
         return conversationReply(ref(1, source.state.latest["worker-1"]), "Retained answer");
       const envelope = commandEnvelopeSchema.parse(call.input);
-      assert.equal(envelope.command.kind, "follow_up");
+      assert.equal(envelope.command.kind, text.startsWith("/") ? "follow_up" : "send");
       assert("text" in envelope.command);
       assert.equal(envelope.command.text, "More detail, please.");
       executed++;

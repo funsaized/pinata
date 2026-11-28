@@ -29,7 +29,7 @@ test("all published fleet commands, grants, definitions and generated API bounda
     if (file.endsWith("grants.json")) grantsSchema.parse(input);
     else if (input.command) {
       const { command } = commandEnvelopeSchema.parse(input);
-      if (command.kind !== "create" && command.kind !== "add") continue;
+      if (!("workers" in command)) continue;
       const ids = new Set(command.workers.map((worker) => worker.id));
       for (const worker of command.workers) {
         assert(names.has(worker.agent), `${file} names unknown definition ${worker.agent}`);

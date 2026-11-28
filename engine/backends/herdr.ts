@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   assignmentRefSchema,
@@ -43,7 +42,7 @@ const savedPaneSchema = z.strictObject({
   ref: assignmentRefSchema,
   attemptId: identitySchema,
   ownerEpoch: identitySchema,
-  mode: z.literal("monitor"),
+  mode: z.enum(["monitor", "interactive"]),
   pane: herdrPaneSchema,
 });
 type Observe = (observation: BackendObservation, source?: ObservationSource) => Promise<void>;
@@ -177,7 +176,7 @@ function combineCleanup(
 export class HerdrHandle implements BackendHandle {
   readonly identity: BackendIdentity;
   readonly done: BackendHandle["done"];
-  readonly mode = "monitor" as const;
+  readonly mode: "interactive" | "monitor";
   readonly pane: HerdrPane;
   private readonly process: WorkerProcessHandle;
   private readonly control: HerdrControl;
@@ -188,7 +187,9 @@ export class HerdrHandle implements BackendHandle {
     control: HerdrControl,
     pane: HerdrPane,
     paneEvidence: ArtifactRef,
+    mode: "interactive" | "monitor",
   ) {
+    this.mode = mode;
     this.process = process;
     this.control = control;
     this.pane = pane;
@@ -198,6 +199,18 @@ export class HerdrHandle implements BackendHandle {
   }
   input: BackendHandle["input"] = (message) => this.process.input(message);
   checkpoint: BackendHandle["checkpoint"] = () => this.process.checkpoint();
+  async focusWorkspace(signal: AbortSignal): Promise<boolean> {
+    if (this.stopping || (await paneState(this.control, this.pane, signal)) !== "owned")
+      return false;
+    if (this.stopping) return false;
+    try {
+      await this.control.request(["workspace", "focus", this.pane.workspaceId], signal);
+      return true;
+    } catch (error) {
+      if (error instanceof HerdrCommandError && error.code === "workspace_not_found") return false;
+      throw error;
+    }
+  }
   detach(): Promise<void> {
     return this.process.detach();
   }
@@ -234,7 +247,7 @@ export class HerdrHandle implements BackendHandle {
 
 export class HerdrBackend implements BackendPort {
   readonly kind = "herdr-pi" as const;
-  readonly mode = "monitor" as const;
+  readonly mode = "interactive" as const;
   readonly capabilities: BackendCapabilities;
   private readonly process: ProcessBackend;
   private readonly options: HerdrBackendOptions;
@@ -278,7 +291,7 @@ export class HerdrBackend implements BackendPort {
       ownerEpoch: launch.ownerEpoch,
       artifacts: launch.artifacts,
     });
-    const label = `pinata-${launch.ref.worker}-${randomUUID()}`;
+    const label = `pinata-${launch.ref.worker}-${randomUUID().slice(0, 8)}`;
     const intent = await launch.artifacts.put(
       Buffer.from(
         canonicalJson({
@@ -291,7 +304,6 @@ export class HerdrBackend implements BackendPort {
     );
     await writeRecord(join(directory, "herdr-intent.json"), { label, artifact: intent });
     let pane: HerdrPane | undefined;
-    let handle: WorkerProcessHandle | undefined;
     let paneEvidence: ArtifactRef | undefined;
     try {
       const created = z
@@ -319,35 +331,29 @@ export class HerdrBackend implements BackendPort {
         ref: launch.ref,
         attemptId: launch.attemptId,
         ownerEpoch: launch.ownerEpoch,
-        mode: "monitor",
+        mode: this.mode,
         pane,
       });
       await writeRecord(join(directory, "herdr.json"), saved);
       paneEvidence = await launch.artifacts.put(Buffer.from(canonicalJson(saved)));
-      const shell = await readyShell(control, pane, signal);
-      handle = await this.process.start(
+      const handle = await this.process.start(
         { ...launch, worker: { ...launch.worker, backend: "process" } },
         observations(observe, paneEvidence),
         signal,
+        async (argv) => {
+          const shell = await readyShell(control, saved.pane, signal);
+          if ((await paneState(control, saved.pane, signal)) !== "owned")
+            throw new Error("Herdr pane identity changed before Pi launch");
+          await control.request(
+            ["pane", "run", saved.pane.paneId, herdrCommandLine(argv, shell)],
+            signal,
+          );
+        },
       );
-      if ((await paneState(control, pane, signal)) !== "owned")
-        throw new Error("Herdr pane identity changed before monitor launch");
-      const command = herdrCommandLine(
-        [
-          this.options.nodeCommand ?? (process.versions.bun ? "node" : process.execPath),
-          "--import",
-          new URL("../typescript.mjs", import.meta.url).href,
-          fileURLToPath(new URL("./herdr-monitor.ts", import.meta.url)),
-          directory,
-        ],
-        shell,
-      );
-      await control.request(["pane", "run", pane.paneId, command], signal);
-      return new HerdrHandle(handle, control, pane, paneEvidence);
+      return new HerdrHandle(handle, control, pane, paneEvidence, saved.mode);
     } catch (error) {
-      const receipts: CleanupReceipt[] = [];
-      if (handle) receipts.push((await handle.stop("Herdr setup failed")).cleanup);
-      else if (error instanceof BackendStartFailure) receipts.push(error.cleanup);
+      const failure = error instanceof BackendStartFailure ? error : undefined;
+      const receipts = failure ? [failure.cleanup] : [];
       const reasons: string[] = [];
       if (pane) {
         try {
@@ -371,7 +377,7 @@ export class HerdrBackend implements BackendPort {
         {
           cleanup,
           artifacts: cleanup.evidence,
-          ...(handle ? { identity: { ...handle.identity, kind: "herdr-pi" } } : {}),
+          ...(failure?.identity ? { identity: { ...failure.identity, kind: "herdr-pi" } } : {}),
         },
         { cause: error },
       );
@@ -418,6 +424,6 @@ export class HerdrBackend implements BackendPort {
       observations(observe, paneEvidence),
       signal,
     );
-    return new HerdrHandle(handle, control, saved.pane, paneEvidence);
+    return new HerdrHandle(handle, control, saved.pane, paneEvidence, saved.mode);
   }
 }

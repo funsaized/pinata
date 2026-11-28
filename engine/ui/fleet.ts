@@ -162,12 +162,15 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
   let preview = message?.text;
   if (message?.truncated) preview += "…";
   if (!preview && assignment.execution.phase !== "queued") {
+    const enterHint = router.canFocusWorkspace(ref)
+      ? "Enter opens the Herdr workspace."
+      : "Enter opens the conversation.";
     if (view.loading && !view.result && !view.error) preview = "Loading last message…";
-    else if (view.error) preview = "Preview unavailable. Enter opens the conversation.";
+    else if (view.error) preview = `Preview unavailable. ${enterHint}`;
     else if (view.result?.source === "checkpoint")
       preview = "Only a whole-worker checkpoint is available.";
     else if (view.result?.source === "assignment" && !view.result.complete)
-      preview = "Preview incomplete. Enter opens the conversation.";
+      preview = `Preview incomplete. ${enterHint}`;
   }
   const sectionLimit = Math.max(1, Math.floor((height - 8) / 2));
   const markdown = (value: string) => conversationMarkdown(value, width, paint, presentation);

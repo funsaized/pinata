@@ -84,7 +84,12 @@ export class CoordinatorCompletion {
     if (reply.status !== "ok") return;
     if (name === "pinata_run" && reply.response.method === "execute") {
       const receipt = reply.response.result;
-      if (receipt.status !== "accepted" || !receipt.assignments.length) return;
+      if (
+        receipt.status !== "accepted" ||
+        receipt.messageAction === "steer" ||
+        !receipt.assignments.length
+      )
+        return;
       if (value && typeof value === "object" && "notify" in value && value.notify === "none")
         return;
       if (this.ledger().watches.has(receipt.requestId)) return;

@@ -14,12 +14,7 @@ import { assignmentUsage } from "../core/usage.ts";
 export function assignments(state: CoreState): Assignment[] {
   return Object.values(state.assignments).sort((left, right) => left.sequence - right.sequence);
 }
-export function steerTarget(state: CoreState, worker: string): AssignmentRef | undefined {
-  const pending = assignments(state).filter(
-    (assignment) => assignment.ref.worker === worker && assignment.execution.phase !== "ended",
-  );
-  return (pending.find((assignment) => assignment.execution.phase !== "queued") ?? pending[0])?.ref;
-}
+export { steerTarget } from "../core/accept.ts";
 export function executionLabel(assignment: Assignment): string {
   const execution = assignment.execution;
   return execution.phase === "ended" ? execution.reason : execution.phase;

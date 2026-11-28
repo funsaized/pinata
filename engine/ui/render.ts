@@ -516,7 +516,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
             ? "Steer"
             : assignment.execution.reason === "completed"
               ? "Follow up"
-              : "Continue";
+              : "Use /continue";
       footer.push(
         fit(
           paint("focus", router.transcriptFocus ? " TRANSCRIPT " : " AGENT MESSAGE ") +
@@ -595,7 +595,16 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
       ? [
           ...horizontal,
           ...(router.selected
-            ? [["Enter", focusedGroup ? "toggle group" : "conversation"] as Shortcut]
+            ? [
+                [
+                  "Enter",
+                  focusedGroup
+                    ? "toggle group"
+                    : router.canFocusWorkspace(router.fleetEnterRef)
+                      ? "Herdr workspace"
+                      : "conversation",
+                ] as Shortcut,
+              ]
             : []),
           ...(router.canReturnToDependencyOrigin ? [["Backspace", "previous"] as Shortcut] : []),
           ["d", router.details ? "less" : "details"],

@@ -107,16 +107,11 @@ export async function routeMention(
   if (!mention.text) return { kind: "navigate", source, ...(ref ? { ref } : {}) };
   const requestId = options.requestId ?? randomUUID();
   const messageId = `${requestId}/mention`;
-  const pending =
-    worker &&
-    Object.values(state.assignments).some(
-      (assignment) => assignment.ref.worker === worker.id && assignment.execution.phase !== "ended",
-    );
   const command = worker
-    ? { kind: pending ? "steer" : "follow_up", worker: worker.id, messageId, text: mention.text }
+    ? { kind: "send", worker: worker.id, messageId, text: mention.text }
     : {
-        kind: Object.keys(state.workers).length ? "add" : "create",
-        workers: [{ id: mention.handle, agent: mention.handle, task: mention.text, messageId }],
+        kind: "launch",
+        workers: [{ agent: mention.handle, task: mention.text, messageId }],
       };
   const envelope = commandEnvelopeSchema.parse({ requestId, command });
   await options.beforeSend?.(source, envelope);

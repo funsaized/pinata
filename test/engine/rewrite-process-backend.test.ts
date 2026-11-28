@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,7 +16,13 @@ import {
   insideHerdr,
   type HerdrControl,
 } from "../../engine/backends/herdr-control.ts";
-import { processArtifacts, readCommands } from "../../engine/backends/process-transport.ts";
+import { stopSupervisor } from "../../engine/backends/supervision/index.ts";
+import {
+  processArtifacts,
+  processEnrollmentSchema,
+  readRecord,
+  readCommands,
+} from "../../engine/backends/process-transport.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
 import {
   assignmentKey,
@@ -127,7 +134,7 @@ async function fixture(
   };
   t.after(async () => {
     for (const handle of handles.reverse()) await handle.stop("Fixture teardown");
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   return {
     directory,
@@ -619,6 +626,8 @@ test(
 function fakeHerdr(options: { failRun?: boolean } = {}) {
   const calls: string[][] = [];
   const state = { terminal: "owned-terminal", alive: true };
+  let exited: Promise<number | null> | undefined;
+  let cwd: string | undefined;
   const control: HerdrControl = {
     receipts: () => [],
     async request(args) {
@@ -628,8 +637,11 @@ function fakeHerdr(options: { failRun?: boolean } = {}) {
         pane_id: "owned-pane",
         terminal_id: state.terminal,
       };
-      if (args[0] === "workspace" && args[1] === "create")
+      if (args[0] === "workspace" && args[1] === "create") {
+        cwd = args[args.indexOf("--cwd") + 1];
         return { type: "workspace_created", root_pane: pane };
+      }
+      if (args[0] === "workspace" && args[1] === "focus") return {};
       if (args[1] === "get") {
         if (!state.alive) throw new HerdrCommandError("pane_not_found", "Test pane closed");
         return { pane };
@@ -644,7 +656,19 @@ function fakeHerdr(options: { failRun?: boolean } = {}) {
         };
       if (args[1] === "run") {
         if (options.failRun)
-          throw new HerdrCommandError("fixture_run_failed", "Monitor failed to start");
+          throw new HerdrCommandError("fixture_run_failed", "Pi failed to start");
+        // Exercise the exact worker entry point that would run in the pane.
+        const argv = [...args[3].matchAll(/'((?:[^']|'\\'')*)'/g)].map((match) =>
+          match[1].replaceAll("'\\''", "'"),
+        );
+        assert(argv.includes("--herdr"));
+        const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ["pipe", "ignore", "inherit"] });
+        exited = new Promise((resolve) =>
+          child.once("exit", (code) => {
+            child.stdin.destroy();
+            resolve(code);
+          }),
+        );
         return {};
       }
       if (args[1] === "close") {
@@ -654,7 +678,14 @@ function fakeHerdr(options: { failRun?: boolean } = {}) {
       throw new Error(`Unexpected fake Herdr command ${args.join(" ")}`);
     },
   };
-  return { calls, state, control };
+  return {
+    calls,
+    state,
+    control,
+    get exited() {
+      return exited;
+    },
+  };
 }
 
 function herdrFor(world: Awaited<ReturnType<typeof fixture>>, control?: HerdrControl) {
@@ -668,7 +699,7 @@ function herdrFor(world: Awaited<ReturnType<typeof fixture>>, control?: HerdrCon
 }
 
 test(
-  "replacement Herdr monitor retains pane identity across handoff and never closes a reused pane",
+  "replacement Herdr session retains pane identity across handoff and never closes a reused pane",
   { skip: !supported, timeout: 40_000 },
   async (t) => {
     const world = await fixture(t, { lifetime: "surviving", task: "slow-herdr" });
@@ -681,7 +712,8 @@ test(
     );
     world.handles.push(handle);
     assert.equal(handle.identity.kind, "herdr-pi");
-    assert.equal(handle.mode, "monitor");
+    assert.equal(handle.mode, "interactive");
+    assert.equal(await handle.focusWorkspace(new AbortController().signal), true);
     const newEpoch = randomUUID();
     await handle.handoff(newEpoch);
     assert.equal(fake.calls.filter((args) => args[1] === "close").length, 0);
@@ -700,10 +732,21 @@ test(
     );
     world.handles.push(recovered);
     assert.equal((await recovered.done).reason, "completed");
+    assert.equal(await recovered.focusWorkspace(new AbortController().signal), true);
     fake.state.terminal = "user-replacement-terminal";
+    assert.equal(await recovered.focusWorkspace(new AbortController().signal), false);
+    assert.deepEqual(
+      fake.calls.filter((args) => args[1] === "focus"),
+      [
+        ["workspace", "focus", "owned-workspace"],
+        ["workspace", "focus", "owned-workspace"],
+      ],
+    );
     const stopped = await recovered.stop("Herdr identity fixture complete");
     assert.equal(stopped.cleanup.status, "unconfirmed");
     assert.equal(fake.calls.filter((args) => args[1] === "close").length, 0);
+    // Windows holds the workspace directory open until the original pane process exits.
+    await fake.exited;
     assert(
       world.observed
         .filter(({ observation }) => observation.kind === "enrolled")
@@ -716,7 +759,7 @@ test(
 );
 
 test(
-  "replacement Herdr monitor setup failure stops its worker and closes only its owned pane",
+  "replacement Herdr session setup failure stops its worker and closes only its owned pane",
   { skip: !supported, timeout: 30_000 },
   async (t) => {
     const world = await fixture(t, { task: "slow-herdr", lifetime: "surviving" });
@@ -745,6 +788,37 @@ test(
   },
 );
 
+test(
+  "an interactive Pi worker exits when its supervised lifetime ends mid-turn",
+  {
+    skip: !supported,
+    timeout: 30_000,
+  },
+  async (t) => {
+    const world = await fixture(t, { task: "cancel" });
+    const pane = fakeHerdr();
+    const handle = await herdrFor(world, pane.control).start(
+      { ...world.launch, worker: { ...world.launch.worker, backend: "herdr-pi" } },
+      world.observe,
+      new AbortController().signal,
+    );
+    world.handles.push(handle);
+    const directory = join(world.storeDirectory, "workers", digestValue(world.launch.attemptId));
+    const enrollment = await readRecord(
+      join(directory, "enrollment.json"),
+      processEnrollmentSchema,
+    );
+    assert(enrollment);
+    const ended = assert.rejects(handle.done);
+    await stopSupervisor(enrollment.supervisor, { reason: "Simulate losing the worker lifetime" });
+    assert.equal(await pane.exited, 1);
+    await ended;
+    const stopped = await handle.stop("Confirm pane teardown");
+    assert.equal(stopped.cleanup.status, "unconfirmed");
+    assert.equal(pane.state.alive, false);
+  },
+);
+
 test("replacement Herdr command quoting treats shell metacharacters as argument data", () => {
   assert.equal(
     herdrCommandLine(["/a b/node", "literal'$()&"], "posix"),
@@ -756,10 +830,14 @@ test("replacement Herdr command quoting treats shell metacharacters as argument 
 });
 
 test(
-  "replacement Herdr local monitor uses the installed pane API and confirms its own closure",
+  "Herdr steers the live Pi session and closes its pane after handoff and completion",
   { skip: !supported || !insideHerdr(), timeout: 60_000 },
   async (t) => {
-    const world = await fixture(t, { task: "slow-herdr", lifetime: "surviving" });
+    const world = await fixture(t, {
+      task: "herdr-pane-input",
+      lifetime: "surviving",
+      shell: true,
+    });
     const backend = herdrFor(world);
     const handle = await backend.start(
       { ...world.launch, worker: { ...world.launch.worker, backend: "herdr-pi" } },
@@ -767,6 +845,31 @@ test(
       new AbortController().signal,
     );
     world.handles.push(handle);
+    const reader = createHerdrControl({
+      cwd: world.workspace,
+      directory: world.storeDirectory,
+      ownerEpoch: world.launch.ownerEpoch,
+      artifacts: world.launch.artifacts,
+    });
+    // Herdr discovers the Pi agent asynchronously after the worker enrolls.
+    const discovery = AbortSignal.timeout(10_000);
+    for (;;) {
+      try {
+        await reader.request(["agent", "get", handle.pane.paneId], discovery);
+        break;
+      } catch (error) {
+        if (!(error instanceof HerdrCommandError) || error.code !== "agent_not_found") throw error;
+        await delay(50, undefined, { signal: discovery });
+      }
+    }
+    await reader.request(
+      ["agent", "prompt", handle.pane.paneId, "!echo unexpected > pane-shell-marker"],
+      AbortSignal.timeout(5000),
+    );
+    await reader.request(
+      ["agent", "prompt", handle.pane.paneId, "Steering from the Herdr workspace"],
+      AbortSignal.timeout(5000),
+    );
     await handle.detach();
     const recovered = await backend.reattach(
       {
@@ -782,7 +885,12 @@ test(
       new AbortController().signal,
     );
     world.handles.push(recovered);
-    assert.equal((await recovered.done).reason, "completed");
+    await writeFile(join(world.agentDir, "release-turn"), "");
+    const outcome = await recovered.done;
+    assert.equal(outcome.reason, "completed");
+    const turns = await readFile(join(world.agentDir, "turns.jsonl"), "utf8");
+    assert.match(turns, /Steering from the Herdr workspace/);
+    await assert.rejects(readFile(join(world.workspace, "pane-shell-marker")), { code: "ENOENT" });
     const saved = JSON.parse(
       await readFile(
         join(world.storeDirectory, "workers", digestValue(world.launch.attemptId), "herdr.json"),
@@ -790,12 +898,6 @@ test(
       ),
     );
     assert.deepEqual(saved.payload.pane, handle.pane);
-    const reader = createHerdrControl({
-      cwd: world.workspace,
-      directory: world.storeDirectory,
-      ownerEpoch: world.launch.ownerEpoch,
-      artifacts: world.launch.artifacts,
-    });
     let visible = "";
     const deadline = performance.now() + 5000;
     while (!visible.includes("process-response")) {
@@ -808,10 +910,10 @@ test(
       if (performance.now() >= deadline) break;
       if (!visible.includes("process-response")) await delay(50);
     }
-    assert.match(visible, /Pinata worker monitor/);
+    assert.match(visible, /process-fixture|script/);
     assert.match(visible, /process-response/);
     assert(reader.receipts().every((receipt) => receipt.status === "stopped"));
-    const stopped = await recovered.stop("Local Herdr monitor fixture complete");
+    const stopped = await recovered.stop("Local Herdr session fixture complete");
     assert.equal(stopped.cleanup.status, "stopped", JSON.stringify(stopped.cleanup));
   },
 );

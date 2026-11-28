@@ -57,7 +57,7 @@ export const extensionRequestSchema = z.discriminatedUnion("operation", [
   z.strictObject({
     ...addressed,
     operation: z.literal("spawn"),
-    input: commands(["create", "add"]),
+    input: commands(["launch", "create", "add"]),
     notify: z.enum(["all", "none"]).default("none"),
   }),
   z.strictObject({ ...addressed, operation: z.literal("stop"), input: commands(["cancel"]) }),

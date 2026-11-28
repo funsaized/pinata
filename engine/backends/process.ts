@@ -495,6 +495,7 @@ export class ProcessBackend implements BackendPort {
     launch: BackendLaunch,
     observe: Observe,
     signal: AbortSignal,
+    startInPane?: (argv: string[]) => Promise<void>,
   ): Promise<ProcessHandle> {
     signal.throwIfAborted();
     if (!this.capabilities.available)
@@ -527,13 +528,15 @@ export class ProcessBackend implements BackendPort {
     let supervisor: SupervisedProcess | undefined;
     let handle: ProcessHandle | undefined;
     try {
+      const node = this.options.nodeCommand ?? (process.versions.bun ? "node" : process.execPath);
+      const loader = ["--import", new URL("../typescript.mjs", import.meta.url).href];
+      const worker = fileURLToPath(new URL("./process-worker.ts", import.meta.url));
       supervisor = await launchSupervised({
         directory: join(directory, "guardian"),
-        command: this.options.nodeCommand ?? (process.versions.bun ? "node" : process.execPath),
+        command: node,
         args: [
-          "--import",
-          new URL("../typescript.mjs", import.meta.url).href,
-          fileURLToPath(new URL("./process-worker.ts", import.meta.url)),
+          ...loader,
+          startInPane ? fileURLToPath(new URL("./herdr-lifetime.ts", import.meta.url)) : worker,
           directory,
         ],
         cwd: launch.cwd,
@@ -563,6 +566,10 @@ export class ProcessBackend implements BackendPort {
           signal.throwIfAborted();
         },
       });
+      if (startInPane) {
+        signal.throwIfAborted();
+        await startInPane([node, ...loader, worker, directory, "--herdr"]);
+      }
       handle = new ProcessHandle({
         directory,
         manifest,

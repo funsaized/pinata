@@ -114,6 +114,14 @@ export class ExecutionCoordinator {
     this.options = options;
   }
 
+  async focusWorkspace(ref: AssignmentRef, signal: AbortSignal): Promise<boolean> {
+    await this.host.assertOwner();
+    const active = this.active.get(assignmentKey(ref));
+    if (!active?.handle?.focusWorkspace || active.stop || active.controller.signal.aborted)
+      return false;
+    return active.handle.focusWorkspace(AbortSignal.any([signal, active.controller.signal]));
+  }
+
   async checkpoint(ref: AssignmentRef): Promise<SessionCheckpoint | undefined> {
     const checkpoint = await this.liveCheckpoint(ref);
     if (!checkpoint) return undefined;

@@ -137,7 +137,9 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
             capabilities?.reason ?? `Backend ${backend} is unavailable`,
             "backend",
           );
-        const lifetime = request.lifetime ?? "attached";
+        const lifetime =
+          request.lifetime ??
+          (backend !== "in-process" && capabilities.surviving ? "surviving" : "attached");
         if (lifetime === "surviving" && !capabilities.surviving)
           throw new DomainError(
             "unsupported",

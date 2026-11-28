@@ -153,10 +153,11 @@ is reading the Relay starter code. The reviewer will start when the scout finish
 
 ### 2. Talk to a worker
 
-Select an assignment and press `Enter` to open its conversation. Type in the
+For a running `herdr-pi` worker, select its Fleet row and press `Enter` to focus
+its Herdr workspace. For other assignments, `Enter` opens the conversation. Type in the
 message box and press `Enter` to send. While the worker is running, your message
-steers its current task. After it finishes, a message starts a follow-up in the
-same conversation. The box tells you which action you'll take. “Message queued”
+steers its current task. After it completes, a message starts a follow-up in the
+same conversation. For failed, cancelled or interrupted work, use `/continue <text>`. “Message queued”
 means Piñata saved the message; the worker may not have read it yet.
 
 ![The scout answers a follow-up about what to test. The message box below the answer now says Follow up.](media/relay/conversation.png)
@@ -271,7 +272,7 @@ the selection and `Escape` closes the list without losing your draft.
 | Navigation            | Shift+Up or Escape                                                     | Go back one screen or close the open menu.                                                               |
 | Navigation            | Shift+Left / Shift+Right                                               | Select the previous or next worker.                                                                      |
 | Navigation            | Alt+Left / Alt+Right                                                   | Select an earlier or later assignment for this worker.                                                   |
-| Fleet                 | Up / Down, Enter                                                       | Select a row, then open its conversation or toggle its group.                                            |
+| Fleet                 | Up / Down, Enter                                                       | Open the running Herdr worker’s workspace, open a conversation or toggle a group.                        |
 | Fleet                 | Left / Right                                                           | Move between branches, dependency links and details. Right on a link shows that assignment in the fleet. |
 | Fleet                 | Backspace                                                              | Retrace a jump to a linked assignment.                                                                   |
 | Fleet                 | Click / double-click                                                   | Select or open an assignment, toggle a group or open a link.                                             |
@@ -311,7 +312,7 @@ Send this batch to the coordinator's `pinata_run` tool:
 {
   "requestId": "parser-team/start",
   "command": {
-    "kind": "create",
+    "kind": "launch",
     "workers": [
       {
         "id": "parser",
@@ -324,7 +325,6 @@ Send this batch to the coordinator's `pinata_run` tool:
         "task": "Update src/help.ts for the agreed parser interface."
       },
       {
-        "id": "review",
         "agent": "reviewer",
         "after": ["parser", "help"],
         "task": "Review the parser and help changes. Report defects with source references."
@@ -334,7 +334,9 @@ Send this batch to the coordinator's `pinata_run` tool:
 }
 ```
 
-Use `kind: "add"` to extend a run. Acceptance validates the whole batch atomically,
+Use `launch` for the first batch and each later batch. The reviewer above gets the
+ID `reviewer` from its agent name. The two builders have distinct IDs so you can
+address each one. Piñata validates the whole batch atomically,
 including forward references and cycles. Rejected batches reserve no worker names.
 [dynamic-shared.json](examples/recipes/dynamic-shared.json) is a runnable starting point.
 
@@ -353,28 +355,32 @@ explicitly quoted report text. Share files through the checkout or ordinary Git 
 
 ### Control a worker
 
-| Action       | Use                                                             |
-| ------------ | --------------------------------------------------------------- |
-| `steer`      | Send instructions to active or queued work.                     |
-| `follow_up`  | Queue another assignment in the same conversation/workspace.    |
-| `continue`   | Explicitly resume stopped/failed work with recoverable context. |
-| `cancel`     | Stop an assignment, worker or run; descendants default on.      |
-| `background` | Release a foreground wait while work continues.                 |
-| `capacity`   | Change active assignment capacity, including descendants.       |
+| Action       | Use                                                                  |
+| ------------ | -------------------------------------------------------------------- |
+| `send`       | Steer pending work or start a follow-up after successful completion. |
+| `steer`      | Send instructions to active or queued work.                          |
+| `follow_up`  | Queue another assignment in the same conversation/workspace.         |
+| `continue`   | Explicitly resume stopped/failed work with recoverable context.      |
+| `cancel`     | Stop an assignment, worker or run; descendants default on.           |
+| `background` | Release a foreground wait while work continues.                      |
+| `capacity`   | Change active assignment capacity, including descendants.            |
 
-A follow-up queues FIFO and keeps earlier results immutable:
+To message the parser through `pinata_run`, supply its worker ID and your text.
 
 ```json
 {
   "requestId": "parser-team/error-cases",
   "command": {
-    "kind": "follow_up",
+    "kind": "send",
     "worker": "parser",
-    "messageId": "parser/error-cases",
     "text": "Add the agreed malformed-input case and report the checks you ran."
   }
 }
 ```
+
+A `send` receipt reports `messageAction` as `steer` or `follow_up` and names the exact
+assignment. Use `follow_up` explicitly to queue a separate task while the worker is busy
+or to supply dependencies with `after`. Follow-ups run in order and preserve earlier results.
 
 Capacity defaults to unbounded. Set `execution.maxConcurrent` to a positive integer
 to queue ready work; `null` removes the limit. Lowering it leaves active work running.
@@ -477,9 +483,9 @@ git -C WORKTREE_PATH diff BASE_COMMIT
 git -C WORKTREE_PATH status --short
 ```
 
-Send corrections with `pinata_run` using `follow_up`, wait for that receipt's exact
+Send corrections with `pinata_run` using `send`, wait for that receipt's exact
 assignments, and call `pinata_integrate` with the latest stopped `ref` and destination.
-Embedded hosts use the same `follow_up` and `apply` commands.
+Embedded hosts use the same `send` and `apply` commands.
 
 Apply selects the current files, including untracked files, using the worker's
 latest stopped assignment reference. It does not select that assignment's past
@@ -882,17 +888,22 @@ allow. Use an external timer for recurring work.
 | ------------ | ------------------------------------------------------------------------------------------------------------- |
 | `in-process` | Pi sessions in the host. Default; avoids worker process startup and releases idle sessions after persistence. |
 | `process`    | The same Pi adapter in a supervised Node worker with durable transport and original-attempt reattachment.     |
-| `herdr-pi`   | The process protocol plus an owned Herdr monitor pane; requires an available Herdr session.                   |
+| `herdr-pi`   | An interactive Pi worker in the root pane of a new workspace in your running Herdr session.                   |
 
 Backends share the frozen contract for tools, context, skills, memory, continuation
 and workspaces. Unsupported capabilities fail before launch. Missing Herdr does not
-switch the request to another backend. Its monitor displays observations; steering
-uses Runtime controls. Pane and terminal identity checks preserve other panes on close.
+switch the request to another backend.
 
-`lifetime: "attached"` stops with a lost owning host. `surviving` needs a supporting
-supervised backend and preserves the original attempt after unexpected host loss.
-Explicit shutdown stops both lifetimes. Waiting and lifetime are independent.
-Recovery inspects the retained attempt rather than creating an empty conversation.
+Herdr workspaces open in the background. Open a worker’s workspace to see its
+conversation and type directly into Pi while it works. You can also steer the
+same session from the coordinator. After Piñata saves the result, it closes the
+worker pane and leaves any panes you added open.
+
+New `process` and `herdr-pi` workers default to `surviving`. If the coordinator
+crashes, these workers can keep running and the next coordinator can reattach to
+the same attempt. Set `lifetime: "attached"` on a worker to stop it when its host
+exits. In-process workers always run attached. Explicit shutdown stops workers
+of either lifetime.
 
 Payload exit does not establish descendant cleanup or complete output. The POSIX
 supervisor controls its owned group through a live nonce-bound authenticated channel.
@@ -929,19 +940,19 @@ and effective capabilities. Inspect installed contracts with `pinata tools --jso
 or `pinata schema <name> --json`. For an offline reference, the [JSON catalog](docs/reference/catalog.json)
 collects schemas, tool inputs and outputs, command and event names, and CLI help in one file.
 
-| Coordinator tool   | Input/purpose                                                                        |
-| ------------------ | ------------------------------------------------------------------------------------ |
-| `pinata_run`       | `command`, optional `requestId`; create/add/follow-up/continue/capacity/background.  |
-| `pinata_steer`     | `worker`, `messageId`, `text`, optional `requestId`.                                 |
-| `pinata_cancel`    | `scope`, applicable `worker`/`assignment`, optional `descendants`, `requestId`.      |
-| `pinata_answer`    | `answers` with decision IDs and text, optional `requestId`.                          |
-| `pinata_wait`      | Optional `workers` or exact `targets`, `next` and `includeDecisions`.                |
-| `pinata_status`    | Canonical `query`, default status.                                                   |
-| `pinata_agents`    | Discover definitions, model defaults and effective grants.                           |
-| `pinata_integrate` | Exact `ref`, `destination`, optional `requestId`; observe its application operation. |
-| `pinata_rollback`  | `operation`, `destination`, optional `requestId`.                                    |
-| `pinata_recover`   | Optional exact `targets`; inspect/reattach original attempts.                        |
-| `pinata_page`      | `cursor` returned from a paged tool reply.                                           |
+| Coordinator tool   | Input/purpose                                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `pinata_run`       | `command`, optional `requestId`; launch, send, continue, capacity, background and explicit create/add/follow_up. |
+| `pinata_steer`     | `worker`, `messageId`, `text`, optional `requestId`.                                                             |
+| `pinata_cancel`    | `scope`, applicable `worker`/`assignment`, optional `descendants`, `requestId`.                                  |
+| `pinata_answer`    | `answers` with decision IDs and text, optional `requestId`.                                                      |
+| `pinata_wait`      | Optional `workers` or exact `targets`, `next` and `includeDecisions`.                                            |
+| `pinata_status`    | Canonical `query`, default status.                                                                               |
+| `pinata_agents`    | Discover definitions, model defaults and effective grants.                                                       |
+| `pinata_integrate` | Exact `ref`, `destination`, optional `requestId`; observe its application operation.                             |
+| `pinata_rollback`  | `operation`, `destination`, optional `requestId`.                                                                |
+| `pinata_recover`   | Optional exact `targets`; inspect/reattach original attempts.                                                    |
+| `pinata_page`      | `cursor` returned from a paged tool reply.                                                                       |
 
 | Worker tool                                 | Availability                                                                           |
 | ------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -969,18 +980,21 @@ receipts name the revision, exact assignments, messages and any application oper
 Stale expected revisions reject. Stable IDs make acceptance retries idempotent;
 they do not promise exactly-once arbitrary external tool effects.
 
-| Command                  | Behavior                                                                 |
-| ------------------------ | ------------------------------------------------------------------------ |
-| `create`, `add`          | Atomically accept worker batches; `create` can include config.           |
-| `follow_up`              | Queue with `worker`, `messageId`, `text`, optional `after`.              |
-| `steer`, `continue`      | Address a worker with message ID/text.                                   |
-| `answer_decisions`       | Answer one or more open requests on their original assignments.          |
-| `cancel`                 | Assignment/worker/run scope; descendants default on.                     |
-| `background`, `capacity` | Release a wait or select positive/null `maxConcurrent`.                  |
-| `apply`                  | Apply current worktree files after coordinator handoff; check conflicts. |
-| `rollback`, `reconcile`  | Recover a selected journaled application.                                |
+| Command                  | Behavior                                                                      |
+| ------------------------ | ----------------------------------------------------------------------------- |
+| `launch`                 | Start or extend a run with a worker batch. The first launch accepts `config`. |
+| `send`                   | Message a worker by ID with `text` and an optional `messageId`.               |
+| `create`, `add`          | Atomically accept worker batches; `create` can include config.                |
+| `follow_up`              | Queue with `worker`, `messageId`, `text`, optional `after`.                   |
+| `steer`, `continue`      | Address a worker with message ID/text.                                        |
+| `answer_decisions`       | Answer one or more open requests on their original assignments.               |
+| `cancel`                 | Assignment/worker/run scope; descendants default on.                          |
+| `background`, `capacity` | Release a wait or select positive/null `maxConcurrent`.                       |
+| `apply`                  | Apply current worktree files after coordinator handoff; check conflicts.      |
+| `rollback`, `reconcile`  | Recover a selected journaled application.                                     |
 
-Worker requests require `id`, `agent`, `task`. Optional fields: `origin`, `messageId`,
+Worker requests require `agent` and `task`. The optional `id` defaults to `agent`.
+Other options include `origin`, `messageId`,
 `after`, `workspace`, `model`, `backend`, `lifetime`, `context`, `inheritContext`,
 `memory`, `delegation`. `origin` identifies an earlier
 assignment in the same run. It copies no context or files and adds no dependency;
@@ -1094,8 +1108,8 @@ try {
     {
       requestId: "api/map",
       command: {
-        kind: "create",
-        workers: [{ id: "map", agent: "scout", task: "Trace public entry points." }],
+        kind: "launch",
+        workers: [{ agent: "scout", task: "Trace public entry points." }],
       },
     },
     host.caller,
@@ -1294,7 +1308,7 @@ look up the receipt as above, or resend the same command with the same
 | Operation       | What to send                                                                                    |
 | --------------- | ----------------------------------------------------------------------------------------------- |
 | `ping`          | Omit the address to discover hosts, or supply a target to check availability.                   |
-| `spawn`         | A `create` or `add` command envelope in `input`.                                                |
+| `spawn`         | A `launch`, `create` or `add` command envelope in `input`.                                      |
 | `stop`, `steer` | A `cancel` or `steer` command envelope, respectively.                                           |
 | `execute`       | Any command envelope the host is authorized to execute.                                         |
 | `wait`          | Exact assignment refs in `input.targets`, including assignments that already ended.             |
