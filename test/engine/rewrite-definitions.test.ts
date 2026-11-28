@@ -185,6 +185,22 @@ test("new worker requests reject removed observation and file-input options", as
     );
 });
 
+test("new workers derive lifetime from their resolved backend unless explicitly overridden", async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.resolve()).lifetime, "attached");
+  for (const backend of ["process", "herdr-pi"] as const) {
+    const options = {
+      config: { project: { backend } },
+      backends: { ...f.options.backends, [backend]: { ...capabilities, surviving: true } },
+    };
+    assert.equal((await f.resolve(options)).lifetime, "surviving");
+    assert.equal((await f.resolve(options, { lifetime: "attached" })).lifetime, "attached");
+    assert.equal((await f.resolve(options, { backend: "in-process" })).lifetime, "attached");
+    assert.equal((await f.resolve({}, { backend })).lifetime, "attached");
+    await assert.rejects(f.resolve({}, { backend, lifetime: "surviving" }), /cannot survive/);
+  }
+});
+
 test("worker resolution freezes precedence, fallbacks and backend capabilities before launch", async (t) => {
   const f = await fixture(t);
   await writeFile(

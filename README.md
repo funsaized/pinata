@@ -894,10 +894,11 @@ conversation and type directly into Pi while it works. You can also steer the
 same session from the coordinator. After Piñata saves the result, it closes the
 worker pane and leaves any panes you added open.
 
-`lifetime: "attached"` stops with a lost owning host. `surviving` needs a supporting
-supervised backend and preserves the original attempt after unexpected host loss.
-Explicit shutdown stops both lifetimes. Waiting and lifetime are independent.
-Recovery inspects the retained attempt rather than creating an empty conversation.
+New `process` and `herdr-pi` workers default to `surviving`. If the coordinator
+crashes, these workers can keep running and the next coordinator can reattach to
+the same attempt. Set `lifetime: "attached"` on a worker to stop it when its host
+exits. In-process workers always run attached. Explicit shutdown stops workers
+of either lifetime.
 
 Payload exit does not establish descendant cleanup or complete output. The POSIX
 supervisor controls its owned group through a live nonce-bound authenticated channel.
