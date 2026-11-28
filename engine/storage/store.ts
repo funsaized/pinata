@@ -197,6 +197,11 @@ export class DurableStore {
     return structuredClone(this.committed);
   }
 
+  framesSince(revision: number): readonly JournalFrame[] {
+    // Revisions are contiguous and start at one, so the cursor indexes the next frame.
+    return structuredClone(this.committed.slice(revision));
+  }
+
   async assertOwner(): Promise<void> {
     if (this.closed) throw new StorageError("owner_unconfirmed", "Store is closed");
     if (this.uncertain)

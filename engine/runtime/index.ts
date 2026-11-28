@@ -724,9 +724,7 @@ export class Runtime {
         case "events":
           return immutable({
             kind: "events",
-            events: this.store.frames
-              .filter((frame) => frame.record.revision > request.since)
-              .map((frame) => this.event(frame)),
+            events: this.store.framesSince(request.since).map((frame) => this.event(frame)),
             cursor: this.state.revision,
           });
         case "schemas": {
@@ -917,9 +915,8 @@ export class Runtime {
         ...(this.progress.size ? { progress: [...this.progress.values()] } : {}),
       });
     } else {
-      const frames = this.store.frames;
-      for (const frame of frames)
-        if (frame.record.revision > request.since) this.deliver(subscriber, this.event(frame));
+      for (const frame of this.store.framesSince(request.since))
+        this.deliver(subscriber, this.event(frame));
       for (const progress of this.progress.values())
         this.deliver(subscriber, {
           ...progress,
