@@ -2,7 +2,11 @@ import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { BackendLaunch } from "../contracts/backend.ts";
 import { assignmentKey, DomainError } from "../contracts/common.ts";
 import { canonicalJson } from "../contracts/digest.ts";
-import { dependencyQuerySchema, type DependencyPage } from "../contracts/dependencies.ts";
+import {
+  dependencyQuerySchema,
+  type DependencyPage,
+  type DependencyPreview,
+} from "../contracts/dependencies.ts";
 import { resultSchema } from "../contracts/lifecycle.ts";
 import { piParameters } from "../pi/schema.ts";
 import { digestBytes } from "../storage/io.ts";
@@ -19,8 +23,26 @@ function endOfPage(text: string, offset: number, length: number): number {
   return end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]) ? end - 1 : end;
 }
 
+type FullDependency = BackendLaunch["brief"]["dependencies"][number];
+export type SessionLaunch = Omit<BackendLaunch, "brief"> & {
+  brief: Omit<BackendLaunch["brief"], "dependencies"> & {
+    dependencies: Array<FullDependency | DependencyPreview>;
+  };
+};
+
+export function dependencyPreview({ ref, result, artifact }: FullDependency): DependencyPreview {
+  const end = endOfPage(result.summary, 0, summaryLength);
+  return {
+    ref,
+    execution: result.execution,
+    summary: result.summary.slice(0, end),
+    summaryComplete: end === result.summary.length,
+    artifact,
+  };
+}
+
 export function dependencyList(
-  dependencies: BackendLaunch["brief"]["dependencies"],
+  dependencies: SessionLaunch["brief"]["dependencies"],
   offset = 0,
 ): Extract<DependencyPage, { kind: "list" }> {
   if (offset > dependencies.length)
@@ -36,15 +58,8 @@ export function dependencyList(
       ...(next < dependencies.length ? { next } : {}),
     };
   };
-  for (const { ref, result, artifact } of dependencies.slice(offset, offset + entriesPerPage)) {
-    const end = endOfPage(result.summary, 0, summaryLength);
-    entries.push({
-      ref,
-      execution: result.execution,
-      summary: result.summary.slice(0, end),
-      summaryComplete: end === result.summary.length,
-      artifact,
-    });
+  for (const dependency of dependencies.slice(offset, offset + entriesPerPage)) {
+    entries.push("result" in dependency ? dependencyPreview(dependency) : dependency);
     if (Buffer.byteLength(canonicalJson(page())) > contentBytes) {
       entries.pop();
       if (!entries.length)
@@ -59,7 +74,7 @@ export function dependencyList(
 }
 
 export async function readDependency(
-  launch: Pick<BackendLaunch, "brief" | "artifacts">,
+  launch: Pick<SessionLaunch, "brief" | "artifacts">,
   input: unknown,
 ): Promise<DependencyPage> {
   const query = dependencyQuerySchema.parse(input);
@@ -114,7 +129,7 @@ export async function readDependency(
 
 // The closure exposes only references frozen into this launch. Model input cannot
 // select another run's artifact or widen filesystem/tool authority.
-export function dependencyExtension(launch: BackendLaunch): ExtensionFactory {
+export function dependencyExtension(launch: SessionLaunch): ExtensionFactory {
   return (pi) => {
     pi.registerTool({
       name: dependencyTool,

@@ -16,7 +16,7 @@ import { readEvidence } from "../backends/supervision/evidence.ts";
 import type { SessionProcesses } from "../backends/in-process.ts";
 
 export function supervisedSessionProcesses(
-  launch: BackendLaunch,
+  launch: Pick<BackendLaunch, "attemptId" | "ownerEpoch" | "artifacts" | "storeDirectory">,
   options: {
     nodeCommand?: string;
     bashCommand?: string;

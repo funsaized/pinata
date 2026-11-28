@@ -5,9 +5,9 @@ import {
   BackendStartFailure,
   inboxMessageSchema,
   type BackendHandle,
-  type BackendLaunch,
   type BackendObservation,
 } from "../contracts/index.ts";
+import type { SessionLaunch } from "../agent/dependencies.ts";
 import { supervisedSessionProcesses } from "../agent/processes.ts";
 import { InProcessBackend } from "./in-process.ts";
 import { loadBootstrap } from "../definitions/typed.ts";
@@ -65,7 +65,7 @@ async function runSession(
   const brief = processBriefSchema.parse(
     JSON.parse(Buffer.from(await artifacts.read(manifest.launch.brief)).toString("utf8")),
   );
-  const launch: BackendLaunch = {
+  const launch: SessionLaunch = {
     ...manifest.launch,
     initialMessages,
     brief,
@@ -116,7 +116,7 @@ async function runSession(
     await bootstrap?.configureModelRuntime?.(modelRuntime, manifest);
     await modelRuntime.refresh({ allowNetwork: false });
     const control = fileChildClient(directory, signals);
-    const backend = new InProcessBackend({
+    const backend = new InProcessBackend<SessionLaunch>({
       modelRuntime: async () => modelRuntime,
       interactive,
       bootstrap,

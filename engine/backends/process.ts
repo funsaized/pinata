@@ -53,6 +53,7 @@ import {
   type ProcessResponse,
   type WorkerProcessOptions,
 } from "./process-transport.ts";
+import { dependencyPreview } from "../agent/dependencies.ts";
 import type { ChildPort } from "../contracts/delegation.ts";
 import { serveFileChildren } from "./delegation-transport.ts";
 import type { MessagePort } from "../contracts/messages.ts";
@@ -68,6 +69,17 @@ export type WorkerProcessHandle = BackendHandle & {
   detach(): Promise<void>;
   handoff(runtimeOwnerEpoch: string): Promise<void>;
 };
+
+export function serializeProcessBrief(
+  brief: BackendLaunch["brief"],
+  options: Pick<WorkerProcessOptions, "bootstrapModule">,
+): Buffer {
+  // Trusted bootstrap hooks can read the original full brief through their manifest.
+  const wire = options.bootstrapModule
+    ? brief
+    : { ...brief, dependencies: brief.dependencies.map(dependencyPreview) };
+  return Buffer.from(canonicalJson(wire));
+}
 
 function processDirectory(storeDirectory: string, attemptId: string): string {
   return join(storeDirectory, "workers", digestValue(attemptId));
@@ -514,7 +526,7 @@ export class ProcessBackend implements BackendPort {
     const initialMessages = await launch.artifacts.put(
       Buffer.from(canonicalJson(launch.initialMessages)),
     );
-    const brief = await launch.artifacts.put(Buffer.from(canonicalJson(launch.brief)));
+    const brief = await launch.artifacts.put(serializeProcessBrief(launch.brief, this.options));
     const { artifacts: _artifacts, ...wire } = launch;
     const manifest = processManifestSchema.parse({
       schemaVersion: 1,
