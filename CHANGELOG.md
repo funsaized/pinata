@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.0
+
+- Herdr workers run interactive Pi sessions in their own workspaces. Press Enter
+  on a running worker in Fleet to open its workspace. Piñata closes the worker
+  pane after saving the result. Fleet's completion animation also finishes sooner.
+- Workers using `process` or `herdr-pi` survive an unexpected coordinator exit
+  by default. Set `lifetime` to `attached` to tie a worker to its coordinator.
+- Use `launch` for the first batch of workers and for later additions. Each worker
+  takes its agent name as its ID unless you supply one.
+- Use `send` to steer a queued or running worker or start a follow-up after
+  successful completion. Use `continue` to resume stopped work.
+
 ## 0.0.9
 
 - Preview palette choices on a sample worker row and warning in `/pinata palette`
