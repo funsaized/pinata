@@ -16,22 +16,21 @@ Start a worker:
 ```json
 {
   "command": {
-    "kind": "create",
-    "workers": [{ "id": "map", "agent": "scout", "task": "Trace the parser and its tests." }]
+    "kind": "launch",
+    "workers": [{ "agent": "scout", "task": "Trace the parser and its tests." }]
   }
 }
 ```
 
-Send to `pinata_run`. Use `kind: "add"` to add workers to the current run. A normal
-follow-up uses the same tool:
+Send this to `pinata_run`. Use `launch` again for later batches. This worker takes
+the ID `scout`. To message it, call the same tool with the following command.
 
 ```json
 {
   "requestId": "map-follow-up-1",
   "command": {
-    "kind": "follow_up",
-    "worker": "map",
-    "messageId": "map-message-2",
+    "kind": "send",
+    "worker": "scout",
     "text": "Inspect the error paths and missing checks."
   }
 }

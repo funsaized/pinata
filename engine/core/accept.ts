@@ -11,6 +11,7 @@ import {
   type FrozenWorker,
   type InboxMessage,
   type WorkerRequest,
+  type RuntimeCommand,
 } from "../contracts/index.ts";
 import type { CoreState } from "./state.ts";
 import type { Config } from "../contracts/config.ts";
@@ -29,6 +30,56 @@ function requireWorker(state: CoreState, id: string): FrozenWorker {
   if (!Object.hasOwn(state.workers, id))
     throw new DomainError("invalid_input", `Unknown worker ${id}`, "worker");
   return state.workers[id];
+}
+
+export function steerTarget(state: CoreState, worker: string): AssignmentRef | undefined {
+  const pending = Object.values(state.assignments)
+    .filter(
+      (assignment) => assignment.ref.worker === worker && assignment.execution.phase !== "ended",
+    )
+    .sort((a, b) => a.ref.assignment - b.ref.assignment);
+  return (pending.find((assignment) => assignment.execution.phase !== "queued") ?? pending[0])?.ref;
+}
+
+export function resolveCommand(state: CoreState, envelope: CommandEnvelope): RuntimeCommand {
+  const command = envelope.command;
+  if (command.kind === "launch") {
+    if (!Object.keys(state.workers).length) return { ...command, kind: "create" };
+    if (command.config !== undefined)
+      throw new DomainError(
+        "conflict",
+        "Run configuration can only be supplied on the first launch",
+        "config",
+      );
+    return { kind: "add", workers: command.workers };
+  }
+  if (command.kind !== "send") return command;
+  const { worker, text } = command;
+  requireWorker(state, worker);
+  const messageId = command.messageId ?? `${envelope.requestId}/send`;
+  const target = steerTarget(state, worker);
+  if (target) {
+    const key = assignmentKey(target);
+    const { phase } = state.assignments[key].execution;
+    if (phase === "stopping" || phase === "finalizing" || Object.hasOwn(state.cancelled, key))
+      throw new DomainError(
+        "conflict",
+        "Worker is finishing. Send again after it settles.",
+        "worker",
+      );
+    return { kind: "steer", worker, text, messageId };
+  }
+  const latest =
+    state.assignments[assignmentKey({ run: state.run, worker, assignment: state.latest[worker] })];
+  if (latest.execution.phase !== "ended" || latest.execution.cleanup !== "confirmed")
+    throw new DomainError(
+      "owner_unconfirmed",
+      "Reconcile worker cleanup before sending another assignment",
+      "worker",
+    );
+  if (latest.execution.reason !== "completed")
+    throw new DomainError("invalid_input", "Use continue to resume stopped work", "worker");
+  return { kind: "follow_up", worker, text, messageId, after: [] };
 }
 
 function resolveReferences(
@@ -218,7 +269,7 @@ export function prepareCommand(
   const revision = options.nextRevision ?? state.revision + 1;
   if (revision !== state.revision + 1)
     throw new DomainError("conflict", "Acceptance revision must follow the current state");
-  const command = envelope.command;
+  const command = resolveCommand(state, envelope);
   const assignments: Assignment[] = [];
   const workers: FrozenWorker[] = [];
   const messages: InboxMessage[] = [];
@@ -232,7 +283,11 @@ export function prepareCommand(
       const names = new Set<string>();
       for (const request of command.workers) {
         if (Object.hasOwn(state.workers, request.id) || names.has(request.id))
-          throw new DomainError("conflict", `Worker already exists: ${request.id}`, "id");
+          throw new DomainError(
+            "conflict",
+            `Worker already exists: ${request.id}. Supply a unique id for another instance.`,
+            "id",
+          );
         names.add(request.id);
       }
       for (const request of command.workers) {
@@ -322,21 +377,14 @@ export function prepareCommand(
     }
     case "steer": {
       requireWorker(state, command.worker);
-      const pending = Object.values(state.assignments)
-        .filter(
-          (assignment) =>
-            assignment.ref.worker === command.worker && assignment.execution.phase !== "ended",
-        )
-        .sort((a, b) => a.ref.assignment - b.ref.assignment);
-      const target =
-        pending.find((assignment) => assignment.execution.phase !== "queued") ?? pending[0];
+      const target = steerTarget(state, command.worker);
       if (!target)
         throw new DomainError(
           "invalid_input",
           "Worker is idle; use follow_up to accept a new assignment",
           "worker",
         );
-      messages.push(message(command.messageId, target.ref, caller, "steer", command.text));
+      messages.push(message(command.messageId, target, caller, "steer", command.text));
       break;
     }
     default:
@@ -365,6 +413,10 @@ export function prepareCommand(
       status: "accepted",
       requestId: envelope.requestId,
       revision,
+      ...(envelope.command.kind === "send" &&
+      (command.kind === "steer" || command.kind === "follow_up")
+        ? { messageAction: command.kind }
+        : {}),
       assignments: targets,
       resolved: targets.map((ref) => {
         const worker =

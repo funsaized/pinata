@@ -516,7 +516,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
             ? "Steer"
             : assignment.execution.reason === "completed"
               ? "Follow up"
-              : "Continue";
+              : "Use /continue";
       footer.push(
         fit(
           paint("focus", router.transcriptFocus ? " TRANSCRIPT " : " AGENT MESSAGE ") +

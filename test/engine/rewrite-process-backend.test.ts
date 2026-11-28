@@ -849,6 +849,17 @@ test(
       ownerEpoch: world.launch.ownerEpoch,
       artifacts: world.launch.artifacts,
     });
+    // Herdr discovers the Pi agent asynchronously after the worker enrolls.
+    const discovery = AbortSignal.timeout(10_000);
+    for (;;) {
+      try {
+        await reader.request(["agent", "get", handle.pane.paneId], discovery);
+        break;
+      } catch (error) {
+        if (!(error instanceof HerdrCommandError) || error.code !== "agent_not_found") throw error;
+        await delay(50, undefined, { signal: discovery });
+      }
+    }
     await reader.request(
       ["agent", "prompt", handle.pane.paneId, "!echo unexpected > pane-shell-marker"],
       AbortSignal.timeout(5000),

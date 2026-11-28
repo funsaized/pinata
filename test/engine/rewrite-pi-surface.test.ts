@@ -497,7 +497,7 @@ test(
       session: f.manager.getSessionId(),
     });
     assert.equal(first.entry, entries()[0].id);
-    assert.equal(first.envelope.command.kind, "create");
+    assert.equal(first.envelope.command.kind, "launch");
     await assert.rejects(
       readMentionIntent(host.directory, token, {
         run: host.caller.run,
@@ -996,8 +996,8 @@ test(
             fauxToolCall("pinata_run", {
               notify: "none",
               command: {
-                kind: "create",
-                workers: [{ id: "worker", agent: "scout", task: "Work" }],
+                kind: "launch",
+                workers: [{ agent: "scout", task: "Work" }],
               },
             }),
           ]);
@@ -1008,6 +1008,7 @@ test(
     const host = f.hosts[0];
     await host.runtime.wait({}, host.caller, t.signal);
     await host.runtime.deliverNotifications(host.caller);
+    assert.equal(host.source.snapshot().snapshot.latest.scout, 1);
     assert.equal(coordinatorRequests, 2);
     assert.equal(
       f.manager
@@ -1122,7 +1123,7 @@ test(
           notify: "all",
           input: commandEnvelopeSchema.parse({
             requestId: "recover-watch",
-            command: { kind: "create", workers: [{ id: "worker", agent: "scout", task: "Work" }] },
+            command: { kind: "launch", workers: [{ agent: "scout", task: "Work" }] },
           }),
         },
         t.signal,
@@ -1163,7 +1164,14 @@ test(
   "completion watches survive reconstruction, retain exact refs, and respect pause and shutdown",
   { timeout: 20_000 },
   async (t) => {
-    const f = await fixture(t);
+    const finish = deferred();
+    const f = await fixture(t, {
+      respond: async () => {
+        await finish.promise;
+        return fauxAssistantMessage("Work completed.");
+      },
+    });
+    t.after(() => finish.resolve());
     await f.session.prompt("@scout");
     const host = f.hosts[0];
     const context = f.session.extensionRunner.createContext();
@@ -1190,6 +1198,21 @@ test(
     const initial = new CoordinatorCompletion(options);
     initial.record("pinata_run", {}, reply);
     initial.record("pinata_run", {}, reply);
+    const steering = await host.source.request({
+      method: "execute",
+      input: {
+        requestId: "guide-worker",
+        command: { kind: "send", worker: "worker", text: "Include the parser" },
+      },
+    });
+    assert(
+      steering.status === "ok" &&
+        steering.response.method === "execute" &&
+        steering.response.result.status === "accepted",
+    );
+    assert.equal(steering.response.result.messageAction, "steer");
+    initial.record("pinata_run", {}, steering);
+    finish.resolve();
     await host.runtime.wait({}, host.caller, t.signal);
     const recovered = new CoordinatorCompletion(options);
     const message = recovered.ready();
@@ -1207,7 +1230,7 @@ test(
       method: "execute",
       input: {
         requestId: "later-work",
-        command: { kind: "follow_up", worker: "worker", messageId: "later", text: "Follow-up" },
+        command: { kind: "send", worker: "worker", text: "Follow-up" },
       },
     });
     assert.equal(later.status, "ok");
@@ -1230,6 +1253,12 @@ test(
       undefined,
       "A saved completion does not replay on reconstruction",
     );
+    recovered.record("pinata_run", {}, later);
+    await host.runtime.wait({}, host.caller, t.signal);
+    assert.deepEqual(recovered.ready()?.details, {
+      run: host.caller.run,
+      requests: ["later-work"],
+    });
     assert.deepEqual(f.errors, []);
   },
 );
@@ -1423,6 +1452,22 @@ test(
     const statusReply = surfaceReplySchema.parse(status.details);
     assert.equal(statusReply.status, "ok");
     await f.session.prompt("@scout second assignment");
+    assert.match(f.errors.pop() ?? "", /continue/);
+    assert.equal(f.draft(), "@scout second assignment");
+    assert.equal(host.source.snapshot().snapshot.latest.scout, 1);
+    const resumed = await host.runtime.execute(
+      {
+        requestId: "resume-scout",
+        command: {
+          kind: "continue",
+          worker: "scout",
+          messageId: "resume",
+          text: "second assignment",
+        },
+      },
+      host.caller,
+    );
+    assert.equal(resumed.status, "accepted");
     const second = await host.runtime.wait({}, host.caller, AbortSignal.timeout(15_000));
     assert.equal(second.results[0]?.ref.assignment, 2);
     await host.runtime.deliverNotifications(host.caller);

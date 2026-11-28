@@ -705,14 +705,7 @@ export class PinataScreen implements Component, Focusable {
         )
           this.router.clearDraft(ref.worker, text);
       } else {
-        const assignment = this.router.state.assignments[assignmentKey(ref)];
-        await this.router.submit(
-          assignment?.execution.phase === "ended"
-            ? assignment.execution.reason === "completed"
-              ? "follow_up"
-              : "continue"
-            : "steer",
-        );
+        await this.router.submit();
       }
     } finally {
       this.sending = false;

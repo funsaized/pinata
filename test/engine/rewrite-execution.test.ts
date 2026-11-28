@@ -460,6 +460,61 @@ test(
 );
 
 test(
+  "send steers pending work and follows up on completion, including after receipt replay",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = await world(t);
+    const launch = {
+      requestId: "start",
+      command: {
+        kind: "launch",
+        workers: [
+          { agent: "fixture", task: "First task" },
+          { ...worker("next"), after: ["fixture"] },
+        ],
+      },
+    };
+    accepted(await f.runtime.execute(launch, caller));
+    await f.backend.waitStarted(ref("fixture"));
+    const send = {
+      requestId: "live",
+      command: { kind: "send", worker: "fixture", text: "Check the parser" },
+    };
+    const active = await f.runtime.execute(send, caller);
+    accepted(active);
+    assert.equal(active.messageAction, "steer");
+    assert.deepEqual(active.assignments, [ref("fixture")]);
+    await f.backend.waitInput("live/send");
+    const queued = await f.runtime.execute(
+      {
+        requestId: "queued",
+        command: { ...send.command, worker: "next", messageId: "for-next" },
+      },
+      caller,
+    );
+    accepted(queued);
+    assert.equal(queued.messageAction, "steer");
+    await f.backend.complete(ref("fixture"));
+    const next = await f.backend.waitStarted(ref("next"));
+    assert(next.launch.initialMessages.some((message) => message.id === "for-next"));
+    await f.backend.complete(ref("next"));
+    await f.runtime.wait({}, caller);
+    await f.reopen();
+    assert.deepEqual(await f.runtime.execute(send, caller), active);
+    const follow = { ...send, requestId: "later" };
+    const followReceipt = await f.runtime.execute(follow, caller);
+    accepted(followReceipt);
+    assert.equal(followReceipt.messageAction, "follow_up");
+    assert.deepEqual(followReceipt.assignments, [ref("fixture", 2)]);
+    assert((await f.backend.waitStarted(ref("fixture", 2))).launch.continuation);
+    assert.deepEqual(await f.runtime.execute(follow, caller), followReceipt);
+    await f.backend.complete(ref("fixture", 2));
+    await f.runtime.wait({}, caller);
+    assert.equal((await f.status()).latest.fixture, 2);
+  },
+);
+
+test(
   "two exact predecessor assignments reach the downstream brief and continuation keeps prior messages",
   { timeout: 10_000 },
   async (t) => {
@@ -905,6 +960,15 @@ test(
     assert.equal(fixture.backend.launches.length, 1);
     assert.equal(fixture.workspace.resources.size, 1);
     assert.equal(fixture.workspace.released.length, 0);
+    const sent = await fixture.runtime.execute(
+      {
+        requestId: "send",
+        command: { kind: "send", worker: "base", text: "Try again" },
+      },
+      caller,
+    );
+    assert(sent.status === "rejected");
+    assert.equal(sent.error.code, "owner_unconfirmed");
     const continued = await fixture.runtime.execute(
       {
         requestId: "continue",

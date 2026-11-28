@@ -33,7 +33,7 @@ import { activityStepMs, assignmentTree } from "./tree.ts";
 import { CompletionRows, pelletStepMs } from "./completion.ts";
 
 export type ScreenName = "main" | "fleet" | "conversation";
-export type MessageAction = "steer" | "follow_up" | "continue";
+export type MessageAction = "send" | "steer" | "follow_up" | "continue";
 export type DependencyGroup = "prerequisites" | "dependents";
 type DependencyLink = {
   kind: "link";
@@ -1322,7 +1322,7 @@ export class ScreenRouter {
     this.changed();
     return { status: "error", error: { code: "conflict", message } };
   }
-  async submit(action: MessageAction = "steer", text = this.draft): Promise<SurfaceReply> {
+  async submit(action: MessageAction = "send", text = this.draft): Promise<SurfaceReply> {
     const ref = this.selected;
     const submittedDraft = this.draft;
     if (!ref || !text.trim()) return this.unavailable("Select an assignment and enter a message");
@@ -1339,10 +1339,11 @@ export class ScreenRouter {
         "A previous message has an uncertain receipt. Restore its draft and retry before sending a different message",
       );
     if (!pending) {
+      const latest = { ...ref, assignment: this.state.latest[ref.worker] };
       const target =
-        action === "steer"
-          ? steerTarget(this.state, ref.worker)
-          : { ...ref, assignment: this.state.latest[ref.worker] };
+        action === "steer" || action === "send"
+          ? (steerTarget(this.state, ref.worker) ?? (action === "send" ? latest : undefined))
+          : latest;
       if (!target || assignmentKey(target) !== assignmentKey(ref))
         return this.unavailable(
           "The visible assignment is not the current control target. Select its active or latest assignment; your draft is retained",
@@ -1381,7 +1382,7 @@ export class ScreenRouter {
       this.options.accepted?.(receipt, messageId);
       if (
         target &&
-        action !== "steer" &&
+        target.assignment !== ref.assignment &&
         this.selected &&
         assignmentKey(this.selected) === assignmentKey(ref)
       )

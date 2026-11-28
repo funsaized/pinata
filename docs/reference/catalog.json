@@ -68,7 +68,10 @@
                       "$ref": "#/definitions/__schema4"
                     },
                     {
-                      "$ref": "#/definitions/__schema12"
+                      "$ref": "#/definitions/__schema14"
+                    },
+                    {
+                      "$ref": "#/definitions/__schema15"
                     }
                   ]
                 }
@@ -116,7 +119,7 @@
                 "command": {
                   "anyOf": [
                     {
-                      "$ref": "#/definitions/__schema13"
+                      "$ref": "#/definitions/__schema16"
                     }
                   ]
                 }
@@ -159,7 +162,7 @@
                 "command": {
                   "anyOf": [
                     {
-                      "$ref": "#/definitions/__schema14"
+                      "$ref": "#/definitions/__schema17"
                     }
                   ]
                 }
@@ -205,7 +208,10 @@
                       "$ref": "#/definitions/__schema4"
                     },
                     {
-                      "$ref": "#/definitions/__schema12"
+                      "$ref": "#/definitions/__schema14"
+                    },
+                    {
+                      "$ref": "#/definitions/__schema15"
                     },
                     {
                       "type": "object",
@@ -215,7 +221,7 @@
                           "const": "follow_up"
                         },
                         "worker": {
-                          "$ref": "#/definitions/__schema6"
+                          "$ref": "#/definitions/__schema7"
                         },
                         "messageId": {
                           "$ref": "#/definitions/__schema1"
@@ -229,10 +235,10 @@
                           "items": {
                             "anyOf": [
                               {
-                                "$ref": "#/definitions/__schema6"
+                                "$ref": "#/definitions/__schema7"
                               },
                               {
-                                "$ref": "#/definitions/__schema7"
+                                "$ref": "#/definitions/__schema8"
                               }
                             ]
                           }
@@ -242,10 +248,34 @@
                       "additionalProperties": false
                     },
                     {
-                      "$ref": "#/definitions/__schema14"
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "send"
+                        },
+                        "worker": {
+                          "$ref": "#/definitions/__schema7"
+                        },
+                        "text": {
+                          "$ref": "#/definitions/__schema1"
+                        },
+                        "messageId": {
+                          "allOf": [
+                            {
+                              "$ref": "#/definitions/__schema1"
+                            }
+                          ]
+                        }
+                      },
+                      "required": ["kind", "worker", "text"],
+                      "additionalProperties": false
                     },
                     {
-                      "$ref": "#/definitions/__schema13"
+                      "$ref": "#/definitions/__schema17"
+                    },
+                    {
+                      "$ref": "#/definitions/__schema16"
                     },
                     {
                       "type": "object",
@@ -266,7 +296,7 @@
                           "const": "continue"
                         },
                         "worker": {
-                          "$ref": "#/definitions/__schema6"
+                          "$ref": "#/definitions/__schema7"
                         },
                         "messageId": {
                           "$ref": "#/definitions/__schema1"
@@ -315,7 +345,7 @@
                           "minItems": 1,
                           "type": "array",
                           "items": {
-                            "$ref": "#/definitions/__schema15"
+                            "$ref": "#/definitions/__schema18"
                           }
                         }
                       },
@@ -330,7 +360,7 @@
                           "const": "apply"
                         },
                         "ref": {
-                          "$ref": "#/definitions/__schema7"
+                          "$ref": "#/definitions/__schema8"
                         },
                         "destination": {
                           "$ref": "#/definitions/__schema1"
@@ -408,10 +438,10 @@
               "const": "wait"
             },
             "input": {
-              "$ref": "#/definitions/__schema16"
+              "$ref": "#/definitions/__schema19"
             },
             "timeoutMs": {
-              "$ref": "#/definitions/__schema21"
+              "$ref": "#/definitions/__schema24"
             }
           },
           "required": ["protocolVersion", "id", "sessionId", "run", "operation", "input"],
@@ -446,7 +476,7 @@
                       "const": "wait"
                     },
                     "wait": {
-                      "$ref": "#/definitions/__schema16"
+                      "$ref": "#/definitions/__schema19"
                     }
                   },
                   "required": ["kind", "wait"],
@@ -481,7 +511,7 @@
                     "worker": {
                       "allOf": [
                         {
-                          "$ref": "#/definitions/__schema6"
+                          "$ref": "#/definitions/__schema7"
                         }
                       ]
                     }
@@ -522,7 +552,7 @@
                       "const": "result"
                     },
                     "ref": {
-                      "$ref": "#/definitions/__schema7"
+                      "$ref": "#/definitions/__schema8"
                     }
                   },
                   "required": ["kind", "ref"],
@@ -584,7 +614,7 @@
                       "const": "conversation"
                     },
                     "ref": {
-                      "$ref": "#/definitions/__schema7"
+                      "$ref": "#/definitions/__schema8"
                     },
                     "cursor": {
                       "allOf": [
@@ -605,7 +635,7 @@
                       "const": "conversation_preview"
                     },
                     "ref": {
-                      "$ref": "#/definitions/__schema7"
+                      "$ref": "#/definitions/__schema8"
                     }
                   },
                   "required": ["kind", "ref"],
@@ -619,7 +649,7 @@
                       "const": "changes"
                     },
                     "ref": {
-                      "$ref": "#/definitions/__schema7"
+                      "$ref": "#/definitions/__schema8"
                     }
                   },
                   "required": ["kind", "ref"],
@@ -642,7 +672,7 @@
               ]
             },
             "timeoutMs": {
-              "$ref": "#/definitions/__schema21"
+              "$ref": "#/definitions/__schema24"
             }
           },
           "required": ["protocolVersion", "id", "sessionId", "run", "operation", "input"],
@@ -673,7 +703,7 @@
                 "targets": {
                   "type": "array",
                   "items": {
-                    "$ref": "#/definitions/__schema7"
+                    "$ref": "#/definitions/__schema8"
                   }
                 }
               },
@@ -709,7 +739,7 @@
                   "$ref": "#/definitions/__schema1"
                 },
                 "ref": {
-                  "$ref": "#/definitions/__schema7"
+                  "$ref": "#/definitions/__schema8"
                 },
                 "recipient": {
                   "$ref": "#/definitions/__schema1"
@@ -775,202 +805,38 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "create"
+              "const": "launch"
             },
             "workers": {
-              "minItems": 1,
-              "type": "array",
-              "items": {
-                "$ref": "#/definitions/__schema5"
-              }
+              "$ref": "#/definitions/__schema5"
             },
             "config": {
-              "type": "object",
-              "properties": {
-                "schemaVersion": {
-                  "type": "number",
-                  "const": 1
-                },
-                "workspace": {
-                  "allOf": [
-                    {
-                      "$ref": "#/definitions/__schema8"
-                    }
-                  ]
-                },
-                "models": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {
-                    "$ref": "#/definitions/__schema9"
-                  }
-                },
-                "fallbacks": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {
-                    "maxItems": 5,
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/definitions/__schema9"
-                    }
-                  }
-                },
-                "toolProviders": {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {
-                    "type": "object",
-                    "properties": {
-                      "extension": {
-                        "$ref": "#/definitions/__schema1"
-                      },
-                      "tools": {
-                        "type": "array",
-                        "items": {
-                          "$ref": "#/definitions/__schema1"
-                        }
-                      }
-                    },
-                    "required": ["extension", "tools"],
-                    "additionalProperties": false
-                  }
-                },
-                "passEnv": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "pattern": "^[A-Z][A-Z0-9_]*$"
-                  }
-                },
-                "webExtension": {
-                  "allOf": [
-                    {
-                      "$ref": "#/definitions/__schema1"
-                    }
-                  ]
-                },
-                "setup": {
-                  "anyOf": [
-                    {
-                      "type": "boolean",
-                      "const": false
-                    },
-                    {
-                      "$ref": "#/definitions/__schema1"
-                    }
-                  ]
-                },
-                "worktreeRoot": {
-                  "allOf": [
-                    {
-                      "$ref": "#/definitions/__schema1"
-                    }
-                  ]
-                },
-                "codemode": {
-                  "type": "boolean"
-                },
-                "includeUncommitted": {
-                  "type": "boolean"
-                },
-                "mode": {
-                  "type": "string",
-                  "enum": ["lean", "observe"]
-                },
-                "backend": {
-                  "allOf": [
-                    {
-                      "$ref": "#/definitions/__schema10"
-                    }
-                  ]
-                },
-                "execution": {
-                  "type": "object",
-                  "properties": {
-                    "maxConcurrent": {
-                      "default": null,
-                      "anyOf": [
-                        {
-                          "exclusiveMinimum": 0,
-                          "allOf": [
-                            {
-                              "$ref": "#/definitions/__schema3"
-                            }
-                          ]
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                "ui": {
-                  "type": "object",
-                  "properties": {
-                    "palette": {
-                      "default": "inherit",
-                      "type": "string",
-                      "enum": [
-                        "inherit",
-                        "pinata",
-                        "catppuccin-mocha",
-                        "catppuccin-latte",
-                        "gruvbox-dark",
-                        "gruvbox-light",
-                        "tokyo-night-night",
-                        "rose-pine-main",
-                        "rose-pine-dawn",
-                        "dracula",
-                        "nord",
-                        "one-dark",
-                        "one-light",
-                        "solarized-dark",
-                        "solarized-light",
-                        "terminal-default"
-                      ]
-                    },
-                    "motion": {
-                      "default": "full",
-                      "type": "string",
-                      "enum": ["full", "reduced", "off"]
-                    },
-                    "keys": {
-                      "default": {},
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {
-                        "$ref": "#/definitions/__schema1"
-                      }
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              },
-              "additionalProperties": false
+              "$ref": "#/definitions/__schema13"
             }
           },
           "required": ["kind", "workers"],
           "additionalProperties": false
         },
         "__schema5": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/__schema6"
+          }
+        },
+        "__schema6": {
           "type": "object",
           "properties": {
             "id": {
-              "$ref": "#/definitions/__schema6"
+              "description": "Defaults to the agent name. Set a unique ID for another instance.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema7"
+                }
+              ]
             },
             "agent": {
-              "$ref": "#/definitions/__schema6"
+              "$ref": "#/definitions/__schema7"
             },
             "task": {
               "$ref": "#/definitions/__schema1"
@@ -978,7 +844,7 @@
             "origin": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema7"
+                  "$ref": "#/definitions/__schema8"
                 }
               ]
             },
@@ -995,10 +861,10 @@
               "items": {
                 "anyOf": [
                   {
-                    "$ref": "#/definitions/__schema6"
+                    "$ref": "#/definitions/__schema7"
                   },
                   {
-                    "$ref": "#/definitions/__schema7"
+                    "$ref": "#/definitions/__schema8"
                   }
                 ]
               }
@@ -1006,21 +872,21 @@
             "workspace": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema8"
+                  "$ref": "#/definitions/__schema9"
                 }
               ]
             },
             "model": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema9"
+                  "$ref": "#/definitions/__schema10"
                 }
               ]
             },
             "backend": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema10"
+                  "$ref": "#/definitions/__schema11"
                 }
               ]
             },
@@ -1033,7 +899,7 @@
               "description": "Quoted context text, such as upstream report contents. Use after for ordering and query result/conversation to read predecessor reports.",
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema11"
+                  "$ref": "#/definitions/__schema12"
                 }
               ]
             },
@@ -1067,21 +933,21 @@
               "additionalProperties": false
             }
           },
-          "required": ["id", "agent", "task"],
+          "required": ["agent", "task"],
           "additionalProperties": false
         },
-        "__schema6": {
+        "__schema7": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9-]{0,31}$"
         },
-        "__schema7": {
+        "__schema8": {
           "type": "object",
           "properties": {
             "run": {
               "$ref": "#/definitions/__schema1"
             },
             "worker": {
-              "$ref": "#/definitions/__schema6"
+              "$ref": "#/definitions/__schema7"
             },
             "assignment": {
               "exclusiveMinimum": 0,
@@ -1095,11 +961,11 @@
           "required": ["run", "worker", "assignment"],
           "additionalProperties": false
         },
-        "__schema8": {
+        "__schema9": {
           "type": "string",
           "enum": ["shared", "worktree"]
         },
-        "__schema9": {
+        "__schema10": {
           "type": "object",
           "properties": {
             "provider": {
@@ -1116,17 +982,209 @@
           "required": ["provider", "id", "thinking"],
           "additionalProperties": false
         },
-        "__schema10": {
+        "__schema11": {
           "type": "string",
           "enum": ["in-process", "process", "herdr-pi"]
         },
-        "__schema11": {
+        "__schema12": {
           "type": "array",
           "items": {
             "type": "string"
           }
         },
-        "__schema12": {
+        "__schema13": {
+          "type": "object",
+          "properties": {
+            "schemaVersion": {
+              "type": "number",
+              "const": 1
+            },
+            "workspace": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema9"
+                }
+              ]
+            },
+            "models": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "$ref": "#/definitions/__schema10"
+              }
+            },
+            "fallbacks": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "maxItems": 5,
+                "type": "array",
+                "items": {
+                  "$ref": "#/definitions/__schema10"
+                }
+              }
+            },
+            "toolProviders": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "extension": {
+                    "$ref": "#/definitions/__schema1"
+                  },
+                  "tools": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/__schema1"
+                    }
+                  }
+                },
+                "required": ["extension", "tools"],
+                "additionalProperties": false
+              }
+            },
+            "passEnv": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z][A-Z0-9_]*$"
+              }
+            },
+            "webExtension": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema1"
+                }
+              ]
+            },
+            "setup": {
+              "anyOf": [
+                {
+                  "type": "boolean",
+                  "const": false
+                },
+                {
+                  "$ref": "#/definitions/__schema1"
+                }
+              ]
+            },
+            "worktreeRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema1"
+                }
+              ]
+            },
+            "codemode": {
+              "type": "boolean"
+            },
+            "includeUncommitted": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": ["lean", "observe"]
+            },
+            "backend": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema11"
+                }
+              ]
+            },
+            "execution": {
+              "type": "object",
+              "properties": {
+                "maxConcurrent": {
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "allOf": [
+                        {
+                          "$ref": "#/definitions/__schema3"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "ui": {
+              "type": "object",
+              "properties": {
+                "palette": {
+                  "default": "inherit",
+                  "type": "string",
+                  "enum": [
+                    "inherit",
+                    "pinata",
+                    "catppuccin-mocha",
+                    "catppuccin-latte",
+                    "gruvbox-dark",
+                    "gruvbox-light",
+                    "tokyo-night-night",
+                    "rose-pine-main",
+                    "rose-pine-dawn",
+                    "dracula",
+                    "nord",
+                    "one-dark",
+                    "one-light",
+                    "solarized-dark",
+                    "solarized-light",
+                    "terminal-default"
+                  ]
+                },
+                "motion": {
+                  "default": "full",
+                  "type": "string",
+                  "enum": ["full", "reduced", "off"]
+                },
+                "keys": {
+                  "default": {},
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "$ref": "#/definitions/__schema1"
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "__schema14": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "create"
+            },
+            "workers": {
+              "$ref": "#/definitions/__schema5"
+            },
+            "config": {
+              "$ref": "#/definitions/__schema13"
+            }
+          },
+          "required": ["kind", "workers"],
+          "additionalProperties": false
+        },
+        "__schema15": {
           "type": "object",
           "properties": {
             "kind": {
@@ -1137,14 +1195,14 @@
               "minItems": 1,
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema5"
+                "$ref": "#/definitions/__schema6"
               }
             }
           },
           "required": ["kind", "workers"],
           "additionalProperties": false
         },
-        "__schema13": {
+        "__schema16": {
           "type": "object",
           "properties": {
             "kind": {
@@ -1158,7 +1216,7 @@
             "worker": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema6"
+                  "$ref": "#/definitions/__schema7"
                 }
               ]
             },
@@ -1178,7 +1236,7 @@
           "required": ["kind", "scope"],
           "additionalProperties": false
         },
-        "__schema14": {
+        "__schema17": {
           "type": "object",
           "properties": {
             "kind": {
@@ -1186,7 +1244,7 @@
               "const": "steer"
             },
             "worker": {
-              "$ref": "#/definitions/__schema6"
+              "$ref": "#/definitions/__schema7"
             },
             "messageId": {
               "$ref": "#/definitions/__schema1"
@@ -1198,7 +1256,7 @@
           "required": ["kind", "worker", "messageId", "text"],
           "additionalProperties": false
         },
-        "__schema15": {
+        "__schema18": {
           "type": "object",
           "properties": {
             "decisionId": {
@@ -1211,44 +1269,44 @@
           "required": ["decisionId", "text"],
           "additionalProperties": false
         },
-        "__schema16": {
+        "__schema19": {
           "type": "object",
           "properties": {
             "workers": {
-              "$ref": "#/definitions/__schema17"
+              "$ref": "#/definitions/__schema20"
             },
             "targets": {
-              "$ref": "#/definitions/__schema18"
+              "$ref": "#/definitions/__schema21"
             },
             "next": {
-              "$ref": "#/definitions/__schema19"
+              "$ref": "#/definitions/__schema22"
             },
             "includeDecisions": {
-              "$ref": "#/definitions/__schema20"
+              "$ref": "#/definitions/__schema23"
             }
           },
           "additionalProperties": false
         },
-        "__schema17": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/__schema6"
-          }
-        },
-        "__schema18": {
+        "__schema20": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/__schema7"
           }
         },
-        "__schema19": {
+        "__schema21": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/__schema8"
+          }
+        },
+        "__schema22": {
           "default": false,
           "type": "boolean"
         },
-        "__schema20": {
+        "__schema23": {
           "type": "boolean"
         },
-        "__schema21": {
+        "__schema24": {
           "type": "integer",
           "exclusiveMinimum": 0,
           "maximum": 2147483647,
@@ -3492,6 +3550,10 @@
                   "$ref": "#/definitions/__schema0"
                 }
               ]
+            },
+            "messageAction": {
+              "type": "string",
+              "enum": ["steer", "follow_up"]
             },
             "schedules": {
               "type": "array",
@@ -7878,7 +7940,12 @@
           "type": "object",
           "properties": {
             "id": {
-              "$ref": "#/definitions/__schema2"
+              "description": "Defaults to the agent name. Set a unique ID for another instance.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema2"
+                }
+              ]
             },
             "agent": {
               "$ref": "#/definitions/__schema2"
@@ -7982,7 +8049,7 @@
               }
             }
           },
-          "required": ["id", "agent", "task"],
+          "required": ["agent", "task"],
           "additionalProperties": false
         },
         "__schema2": {
@@ -12369,6 +12436,10 @@
                 }
               ]
             },
+            "messageAction": {
+              "type": "string",
+              "enum": ["steer", "follow_up"]
+            },
             "schedules": {
               "type": "array",
               "items": {
@@ -16651,189 +16722,30 @@
               "properties": {
                 "kind": {
                   "type": "string",
+                  "const": "launch"
+                },
+                "workers": {
+                  "$ref": "#/definitions/__schema2"
+                },
+                "config": {
+                  "$ref": "#/definitions/__schema10"
+                }
+              },
+              "required": ["kind", "workers"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
                   "const": "create"
                 },
                 "workers": {
-                  "minItems": 1,
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/definitions/__schema2"
-                  }
+                  "$ref": "#/definitions/__schema2"
                 },
                 "config": {
-                  "type": "object",
-                  "properties": {
-                    "schemaVersion": {
-                      "type": "number",
-                      "const": 1
-                    },
-                    "workspace": {
-                      "allOf": [
-                        {
-                          "$ref": "#/definitions/__schema5"
-                        }
-                      ]
-                    },
-                    "models": {
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {
-                        "$ref": "#/definitions/__schema6"
-                      }
-                    },
-                    "fallbacks": {
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {
-                        "maxItems": 5,
-                        "type": "array",
-                        "items": {
-                          "$ref": "#/definitions/__schema6"
-                        }
-                      }
-                    },
-                    "toolProviders": {
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {
-                        "type": "object",
-                        "properties": {
-                          "extension": {
-                            "$ref": "#/definitions/__schema0"
-                          },
-                          "tools": {
-                            "type": "array",
-                            "items": {
-                              "$ref": "#/definitions/__schema0"
-                            }
-                          }
-                        },
-                        "required": ["extension", "tools"],
-                        "additionalProperties": false
-                      }
-                    },
-                    "passEnv": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "pattern": "^[A-Z][A-Z0-9_]*$"
-                      }
-                    },
-                    "webExtension": {
-                      "allOf": [
-                        {
-                          "$ref": "#/definitions/__schema0"
-                        }
-                      ]
-                    },
-                    "setup": {
-                      "anyOf": [
-                        {
-                          "type": "boolean",
-                          "const": false
-                        },
-                        {
-                          "$ref": "#/definitions/__schema0"
-                        }
-                      ]
-                    },
-                    "worktreeRoot": {
-                      "allOf": [
-                        {
-                          "$ref": "#/definitions/__schema0"
-                        }
-                      ]
-                    },
-                    "codemode": {
-                      "type": "boolean"
-                    },
-                    "includeUncommitted": {
-                      "type": "boolean"
-                    },
-                    "mode": {
-                      "type": "string",
-                      "enum": ["lean", "observe"]
-                    },
-                    "backend": {
-                      "allOf": [
-                        {
-                          "$ref": "#/definitions/__schema7"
-                        }
-                      ]
-                    },
-                    "execution": {
-                      "type": "object",
-                      "properties": {
-                        "maxConcurrent": {
-                          "default": null,
-                          "anyOf": [
-                            {
-                              "exclusiveMinimum": 0,
-                              "allOf": [
-                                {
-                                  "$ref": "#/definitions/__schema1"
-                                }
-                              ]
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        }
-                      },
-                      "additionalProperties": false
-                    },
-                    "ui": {
-                      "type": "object",
-                      "properties": {
-                        "palette": {
-                          "default": "inherit",
-                          "type": "string",
-                          "enum": [
-                            "inherit",
-                            "pinata",
-                            "catppuccin-mocha",
-                            "catppuccin-latte",
-                            "gruvbox-dark",
-                            "gruvbox-light",
-                            "tokyo-night-night",
-                            "rose-pine-main",
-                            "rose-pine-dawn",
-                            "dracula",
-                            "nord",
-                            "one-dark",
-                            "one-light",
-                            "solarized-dark",
-                            "solarized-light",
-                            "terminal-default"
-                          ]
-                        },
-                        "motion": {
-                          "default": "full",
-                          "type": "string",
-                          "enum": ["full", "reduced", "off"]
-                        },
-                        "keys": {
-                          "default": {},
-                          "type": "object",
-                          "propertyNames": {
-                            "type": "string"
-                          },
-                          "additionalProperties": {
-                            "$ref": "#/definitions/__schema0"
-                          }
-                        }
-                      },
-                      "additionalProperties": false
-                    }
-                  },
-                  "additionalProperties": false
+                  "$ref": "#/definitions/__schema10"
                 }
               },
               "required": ["kind", "workers"],
@@ -16850,7 +16762,7 @@
                   "minItems": 1,
                   "type": "array",
                   "items": {
-                    "$ref": "#/definitions/__schema2"
+                    "$ref": "#/definitions/__schema3"
                   }
                 }
               },
@@ -16865,7 +16777,7 @@
                   "const": "follow_up"
                 },
                 "worker": {
-                  "$ref": "#/definitions/__schema3"
+                  "$ref": "#/definitions/__schema4"
                 },
                 "messageId": {
                   "$ref": "#/definitions/__schema0"
@@ -16879,10 +16791,10 @@
                   "items": {
                     "anyOf": [
                       {
-                        "$ref": "#/definitions/__schema3"
+                        "$ref": "#/definitions/__schema4"
                       },
                       {
-                        "$ref": "#/definitions/__schema4"
+                        "$ref": "#/definitions/__schema5"
                       }
                     ]
                   }
@@ -16896,10 +16808,34 @@
               "properties": {
                 "kind": {
                   "type": "string",
+                  "const": "send"
+                },
+                "worker": {
+                  "$ref": "#/definitions/__schema4"
+                },
+                "text": {
+                  "$ref": "#/definitions/__schema0"
+                },
+                "messageId": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                }
+              },
+              "required": ["kind", "worker", "text"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
                   "const": "steer"
                 },
                 "worker": {
-                  "$ref": "#/definitions/__schema3"
+                  "$ref": "#/definitions/__schema4"
                 },
                 "messageId": {
                   "$ref": "#/definitions/__schema0"
@@ -16925,7 +16861,7 @@
                 "worker": {
                   "allOf": [
                     {
-                      "$ref": "#/definitions/__schema3"
+                      "$ref": "#/definitions/__schema4"
                     }
                   ]
                 },
@@ -16964,7 +16900,7 @@
                   "const": "continue"
                 },
                 "worker": {
-                  "$ref": "#/definitions/__schema3"
+                  "$ref": "#/definitions/__schema4"
                 },
                 "messageId": {
                   "$ref": "#/definitions/__schema0"
@@ -17013,7 +16949,7 @@
                   "minItems": 1,
                   "type": "array",
                   "items": {
-                    "$ref": "#/definitions/__schema9"
+                    "$ref": "#/definitions/__schema11"
                   }
                 }
               },
@@ -17028,7 +16964,7 @@
                   "const": "apply"
                 },
                 "ref": {
-                  "$ref": "#/definitions/__schema4"
+                  "$ref": "#/definitions/__schema5"
                 },
                 "destination": {
                   "$ref": "#/definitions/__schema0"
@@ -17087,13 +17023,25 @@
           "maximum": 9007199254740991
         },
         "__schema2": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/__schema3"
+          }
+        },
+        "__schema3": {
           "type": "object",
           "properties": {
             "id": {
-              "$ref": "#/definitions/__schema3"
+              "description": "Defaults to the agent name. Set a unique ID for another instance.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema4"
+                }
+              ]
             },
             "agent": {
-              "$ref": "#/definitions/__schema3"
+              "$ref": "#/definitions/__schema4"
             },
             "task": {
               "$ref": "#/definitions/__schema0"
@@ -17101,7 +17049,7 @@
             "origin": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema4"
+                  "$ref": "#/definitions/__schema5"
                 }
               ]
             },
@@ -17118,10 +17066,10 @@
               "items": {
                 "anyOf": [
                   {
-                    "$ref": "#/definitions/__schema3"
+                    "$ref": "#/definitions/__schema4"
                   },
                   {
-                    "$ref": "#/definitions/__schema4"
+                    "$ref": "#/definitions/__schema5"
                   }
                 ]
               }
@@ -17129,21 +17077,21 @@
             "workspace": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema5"
+                  "$ref": "#/definitions/__schema6"
                 }
               ]
             },
             "model": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema6"
+                  "$ref": "#/definitions/__schema7"
                 }
               ]
             },
             "backend": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema7"
+                  "$ref": "#/definitions/__schema8"
                 }
               ]
             },
@@ -17156,7 +17104,7 @@
               "description": "Quoted context text, such as upstream report contents. Use after for ordering and query result/conversation to read predecessor reports.",
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema8"
+                  "$ref": "#/definitions/__schema9"
                 }
               ]
             },
@@ -17190,21 +17138,21 @@
               "additionalProperties": false
             }
           },
-          "required": ["id", "agent", "task"],
+          "required": ["agent", "task"],
           "additionalProperties": false
         },
-        "__schema3": {
+        "__schema4": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9-]{0,31}$"
         },
-        "__schema4": {
+        "__schema5": {
           "type": "object",
           "properties": {
             "run": {
               "$ref": "#/definitions/__schema0"
             },
             "worker": {
-              "$ref": "#/definitions/__schema3"
+              "$ref": "#/definitions/__schema4"
             },
             "assignment": {
               "exclusiveMinimum": 0,
@@ -17218,11 +17166,11 @@
           "required": ["run", "worker", "assignment"],
           "additionalProperties": false
         },
-        "__schema5": {
+        "__schema6": {
           "type": "string",
           "enum": ["shared", "worktree"]
         },
-        "__schema6": {
+        "__schema7": {
           "type": "object",
           "properties": {
             "provider": {
@@ -17239,17 +17187,192 @@
           "required": ["provider", "id", "thinking"],
           "additionalProperties": false
         },
-        "__schema7": {
+        "__schema8": {
           "type": "string",
           "enum": ["in-process", "process", "herdr-pi"]
         },
-        "__schema8": {
+        "__schema9": {
           "type": "array",
           "items": {
             "type": "string"
           }
         },
-        "__schema9": {
+        "__schema10": {
+          "type": "object",
+          "properties": {
+            "schemaVersion": {
+              "type": "number",
+              "const": 1
+            },
+            "workspace": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema6"
+                }
+              ]
+            },
+            "models": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "$ref": "#/definitions/__schema7"
+              }
+            },
+            "fallbacks": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "maxItems": 5,
+                "type": "array",
+                "items": {
+                  "$ref": "#/definitions/__schema7"
+                }
+              }
+            },
+            "toolProviders": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "extension": {
+                    "$ref": "#/definitions/__schema0"
+                  },
+                  "tools": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  }
+                },
+                "required": ["extension", "tools"],
+                "additionalProperties": false
+              }
+            },
+            "passEnv": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z][A-Z0-9_]*$"
+              }
+            },
+            "webExtension": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema0"
+                }
+              ]
+            },
+            "setup": {
+              "anyOf": [
+                {
+                  "type": "boolean",
+                  "const": false
+                },
+                {
+                  "$ref": "#/definitions/__schema0"
+                }
+              ]
+            },
+            "worktreeRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema0"
+                }
+              ]
+            },
+            "codemode": {
+              "type": "boolean"
+            },
+            "includeUncommitted": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "string",
+              "enum": ["lean", "observe"]
+            },
+            "backend": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema8"
+                }
+              ]
+            },
+            "execution": {
+              "type": "object",
+              "properties": {
+                "maxConcurrent": {
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "allOf": [
+                        {
+                          "$ref": "#/definitions/__schema1"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "ui": {
+              "type": "object",
+              "properties": {
+                "palette": {
+                  "default": "inherit",
+                  "type": "string",
+                  "enum": [
+                    "inherit",
+                    "pinata",
+                    "catppuccin-mocha",
+                    "catppuccin-latte",
+                    "gruvbox-dark",
+                    "gruvbox-light",
+                    "tokyo-night-night",
+                    "rose-pine-main",
+                    "rose-pine-dawn",
+                    "dracula",
+                    "nord",
+                    "one-dark",
+                    "one-light",
+                    "solarized-dark",
+                    "solarized-light",
+                    "terminal-default"
+                  ]
+                },
+                "motion": {
+                  "default": "full",
+                  "type": "string",
+                  "enum": ["full", "reduced", "off"]
+                },
+                "keys": {
+                  "default": {},
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "$ref": "#/definitions/__schema0"
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "__schema11": {
           "type": "object",
           "properties": {
             "decisionId": {
@@ -17291,6 +17414,10 @@
                   "$ref": "#/definitions/__schema0"
                 }
               ]
+            },
+            "messageAction": {
+              "type": "string",
+              "enum": ["steer", "follow_up"]
             },
             "schedules": {
               "type": "array",
@@ -18576,7 +18703,12 @@
       "type": "object",
       "properties": {
         "id": {
-          "$ref": "#/definitions/__schema0"
+          "description": "Defaults to the agent name. Set a unique ID for another instance.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema0"
+            }
+          ]
         },
         "agent": {
           "$ref": "#/definitions/__schema0"
@@ -18680,7 +18812,7 @@
           "additionalProperties": false
         }
       },
-      "required": ["id", "agent", "task"],
+      "required": ["agent", "task"],
       "additionalProperties": false,
       "definitions": {
         "__schema0": {
@@ -20670,6 +20802,10 @@
                 }
               ]
             },
+            "messageAction": {
+              "type": "string",
+              "enum": ["steer", "follow_up"]
+            },
             "schedules": {
               "type": "array",
               "items": {
@@ -22067,6 +22203,10 @@
                         "$ref": "#/definitions/__schema0"
                       }
                     ]
+                  },
+                  "messageAction": {
+                    "type": "string",
+                    "enum": ["steer", "follow_up"]
                   },
                   "schedules": {
                     "type": "array",
@@ -25393,6 +25533,10 @@
                   "$ref": "#/definitions/__schema0"
                 }
               ]
+            },
+            "messageAction": {
+              "type": "string",
+              "enum": ["steer", "follow_up"]
             },
             "schedules": {
               "type": "array",
@@ -30779,6 +30923,10 @@
                 }
               ]
             },
+            "messageAction": {
+              "type": "string",
+              "enum": ["steer", "follow_up"]
+            },
             "schedules": {
               "type": "array",
               "items": {
@@ -33396,6 +33544,10 @@
                 }
               ]
             },
+            "messageAction": {
+              "type": "string",
+              "enum": ["steer", "follow_up"]
+            },
             "schedules": {
               "type": "array",
               "items": {
@@ -34862,6 +35014,10 @@
                             "$ref": "#/definitions/__schema3"
                           }
                         ]
+                      },
+                      "messageAction": {
+                        "type": "string",
+                        "enum": ["steer", "follow_up"]
                       },
                       "schedules": {
                         "type": "array",
@@ -38091,7 +38247,7 @@
       "output": "pinata.tool-page-reply.v1"
     },
     "pinata_run": {
-      "description": "Create or extend a run, queue a follow-up, explicitly continue stopped work, change optional capacity, or release a foreground wait. Start with command: {kind: \"create\", workers: [{id: \"worker\", agent: \"builder\", task: \"Your assignment\"}]}. Worker entries can override workspace, backend and lifetime or supply context. Lifetime defaults to surviving for process and herdr-pi. Run configuration belongs in command.config. Omit inheritContext unless parent conversation import is explicitly granted; include needed context in task. Workers use frozen definitions and grants; the coordinator decides testing and acceptance.",
+      "description": "Start workers with {kind: \"launch\", workers: [{agent: \"builder\", task: \"Your assignment\"}]}. Use launch again to add workers. The agent name is the default worker ID. Give another instance a unique id. Use {kind: \"send\", worker: \"builder\", text: \"...\"} to steer pending work or start a follow-up after completion. Use continue explicitly for stopped work. Only the first launch accepts run config. Workers can override workspace, backend and lifetime or supply context. Lifetime defaults to surviving for process and herdr-pi. Omit inheritContext unless parent import is explicitly granted. The coordinator decides testing and acceptance.",
       "input": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -38110,189 +38266,30 @@
                 "properties": {
                   "kind": {
                     "type": "string",
+                    "const": "launch"
+                  },
+                  "workers": {
+                    "$ref": "#/definitions/__schema1"
+                  },
+                  "config": {
+                    "$ref": "#/definitions/__schema10"
+                  }
+                },
+                "required": ["kind", "workers"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
                     "const": "create"
                   },
                   "workers": {
-                    "minItems": 1,
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/definitions/__schema1"
-                    }
+                    "$ref": "#/definitions/__schema1"
                   },
                   "config": {
-                    "type": "object",
-                    "properties": {
-                      "schemaVersion": {
-                        "type": "number",
-                        "const": 1
-                      },
-                      "workspace": {
-                        "allOf": [
-                          {
-                            "$ref": "#/definitions/__schema5"
-                          }
-                        ]
-                      },
-                      "models": {
-                        "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {
-                          "$ref": "#/definitions/__schema6"
-                        }
-                      },
-                      "fallbacks": {
-                        "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {
-                          "maxItems": 5,
-                          "type": "array",
-                          "items": {
-                            "$ref": "#/definitions/__schema6"
-                          }
-                        }
-                      },
-                      "toolProviders": {
-                        "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {
-                          "type": "object",
-                          "properties": {
-                            "extension": {
-                              "$ref": "#/definitions/__schema0"
-                            },
-                            "tools": {
-                              "type": "array",
-                              "items": {
-                                "$ref": "#/definitions/__schema0"
-                              }
-                            }
-                          },
-                          "required": ["extension", "tools"],
-                          "additionalProperties": false
-                        }
-                      },
-                      "passEnv": {
-                        "type": "array",
-                        "items": {
-                          "type": "string",
-                          "pattern": "^[A-Z][A-Z0-9_]*$"
-                        }
-                      },
-                      "webExtension": {
-                        "allOf": [
-                          {
-                            "$ref": "#/definitions/__schema0"
-                          }
-                        ]
-                      },
-                      "setup": {
-                        "anyOf": [
-                          {
-                            "type": "boolean",
-                            "const": false
-                          },
-                          {
-                            "$ref": "#/definitions/__schema0"
-                          }
-                        ]
-                      },
-                      "worktreeRoot": {
-                        "allOf": [
-                          {
-                            "$ref": "#/definitions/__schema0"
-                          }
-                        ]
-                      },
-                      "codemode": {
-                        "type": "boolean"
-                      },
-                      "includeUncommitted": {
-                        "type": "boolean"
-                      },
-                      "mode": {
-                        "type": "string",
-                        "enum": ["lean", "observe"]
-                      },
-                      "backend": {
-                        "allOf": [
-                          {
-                            "$ref": "#/definitions/__schema7"
-                          }
-                        ]
-                      },
-                      "execution": {
-                        "type": "object",
-                        "properties": {
-                          "maxConcurrent": {
-                            "default": null,
-                            "anyOf": [
-                              {
-                                "exclusiveMinimum": 0,
-                                "allOf": [
-                                  {
-                                    "$ref": "#/definitions/__schema4"
-                                  }
-                                ]
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          }
-                        },
-                        "additionalProperties": false
-                      },
-                      "ui": {
-                        "type": "object",
-                        "properties": {
-                          "palette": {
-                            "default": "inherit",
-                            "type": "string",
-                            "enum": [
-                              "inherit",
-                              "pinata",
-                              "catppuccin-mocha",
-                              "catppuccin-latte",
-                              "gruvbox-dark",
-                              "gruvbox-light",
-                              "tokyo-night-night",
-                              "rose-pine-main",
-                              "rose-pine-dawn",
-                              "dracula",
-                              "nord",
-                              "one-dark",
-                              "one-light",
-                              "solarized-dark",
-                              "solarized-light",
-                              "terminal-default"
-                            ]
-                          },
-                          "motion": {
-                            "default": "full",
-                            "type": "string",
-                            "enum": ["full", "reduced", "off"]
-                          },
-                          "keys": {
-                            "default": {},
-                            "type": "object",
-                            "propertyNames": {
-                              "type": "string"
-                            },
-                            "additionalProperties": {
-                              "$ref": "#/definitions/__schema0"
-                            }
-                          }
-                        },
-                        "additionalProperties": false
-                      }
-                    },
-                    "additionalProperties": false
+                    "$ref": "#/definitions/__schema10"
                   }
                 },
                 "required": ["kind", "workers"],
@@ -38309,7 +38306,7 @@
                     "minItems": 1,
                     "type": "array",
                     "items": {
-                      "$ref": "#/definitions/__schema1"
+                      "$ref": "#/definitions/__schema2"
                     }
                   }
                 },
@@ -38324,7 +38321,7 @@
                     "const": "follow_up"
                   },
                   "worker": {
-                    "$ref": "#/definitions/__schema2"
+                    "$ref": "#/definitions/__schema3"
                   },
                   "messageId": {
                     "$ref": "#/definitions/__schema0"
@@ -38338,16 +38335,40 @@
                     "items": {
                       "anyOf": [
                         {
-                          "$ref": "#/definitions/__schema2"
+                          "$ref": "#/definitions/__schema3"
                         },
                         {
-                          "$ref": "#/definitions/__schema3"
+                          "$ref": "#/definitions/__schema4"
                         }
                       ]
                     }
                   }
                 },
                 "required": ["kind", "worker", "messageId", "text"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "send"
+                  },
+                  "worker": {
+                    "$ref": "#/definitions/__schema3"
+                  },
+                  "text": {
+                    "$ref": "#/definitions/__schema0"
+                  },
+                  "messageId": {
+                    "allOf": [
+                      {
+                        "$ref": "#/definitions/__schema0"
+                      }
+                    ]
+                  }
+                },
+                "required": ["kind", "worker", "text"],
                 "additionalProperties": false
               },
               {
@@ -38369,7 +38390,7 @@
                     "const": "continue"
                   },
                   "worker": {
-                    "$ref": "#/definitions/__schema2"
+                    "$ref": "#/definitions/__schema3"
                   },
                   "messageId": {
                     "$ref": "#/definitions/__schema0"
@@ -38394,7 +38415,7 @@
                         "exclusiveMinimum": 0,
                         "allOf": [
                           {
-                            "$ref": "#/definitions/__schema4"
+                            "$ref": "#/definitions/__schema5"
                           }
                         ]
                       },
@@ -38413,7 +38434,7 @@
             "description": "In Pi, report back once all assignments launched by the coordinator have settled. Defaults to all; none leaves results available without an automatic coordinator turn.",
             "allOf": [
               {
-                "$ref": "#/definitions/__schema9"
+                "$ref": "#/definitions/__schema11"
               }
             ]
           }
@@ -38426,13 +38447,25 @@
             "minLength": 1
           },
           "__schema1": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/__schema2"
+            }
+          },
+          "__schema2": {
             "type": "object",
             "properties": {
               "id": {
-                "$ref": "#/definitions/__schema2"
+                "description": "Defaults to the agent name. Set a unique ID for another instance.",
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/__schema3"
+                  }
+                ]
               },
               "agent": {
-                "$ref": "#/definitions/__schema2"
+                "$ref": "#/definitions/__schema3"
               },
               "task": {
                 "$ref": "#/definitions/__schema0"
@@ -38440,7 +38473,7 @@
               "origin": {
                 "allOf": [
                   {
-                    "$ref": "#/definitions/__schema3"
+                    "$ref": "#/definitions/__schema4"
                   }
                 ]
               },
@@ -38457,10 +38490,10 @@
                 "items": {
                   "anyOf": [
                     {
-                      "$ref": "#/definitions/__schema2"
+                      "$ref": "#/definitions/__schema3"
                     },
                     {
-                      "$ref": "#/definitions/__schema3"
+                      "$ref": "#/definitions/__schema4"
                     }
                   ]
                 }
@@ -38468,21 +38501,21 @@
               "workspace": {
                 "allOf": [
                   {
-                    "$ref": "#/definitions/__schema5"
+                    "$ref": "#/definitions/__schema6"
                   }
                 ]
               },
               "model": {
                 "allOf": [
                   {
-                    "$ref": "#/definitions/__schema6"
+                    "$ref": "#/definitions/__schema7"
                   }
                 ]
               },
               "backend": {
                 "allOf": [
                   {
-                    "$ref": "#/definitions/__schema7"
+                    "$ref": "#/definitions/__schema8"
                   }
                 ]
               },
@@ -38495,7 +38528,7 @@
                 "description": "Quoted context text, such as upstream report contents. Use after for ordering and query result/conversation to read predecessor reports.",
                 "allOf": [
                   {
-                    "$ref": "#/definitions/__schema8"
+                    "$ref": "#/definitions/__schema9"
                   }
                 ]
               },
@@ -38522,34 +38555,34 @@
                 "type": "object",
                 "properties": {
                   "maxDepth": {
-                    "$ref": "#/definitions/__schema4"
+                    "$ref": "#/definitions/__schema5"
                   }
                 },
                 "required": ["maxDepth"],
                 "additionalProperties": false
               }
             },
-            "required": ["id", "agent", "task"],
+            "required": ["agent", "task"],
             "additionalProperties": false
           },
-          "__schema2": {
+          "__schema3": {
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{0,31}$"
           },
-          "__schema3": {
+          "__schema4": {
             "type": "object",
             "properties": {
               "run": {
                 "$ref": "#/definitions/__schema0"
               },
               "worker": {
-                "$ref": "#/definitions/__schema2"
+                "$ref": "#/definitions/__schema3"
               },
               "assignment": {
                 "exclusiveMinimum": 0,
                 "allOf": [
                   {
-                    "$ref": "#/definitions/__schema4"
+                    "$ref": "#/definitions/__schema5"
                   }
                 ]
               }
@@ -38557,16 +38590,16 @@
             "required": ["run", "worker", "assignment"],
             "additionalProperties": false
           },
-          "__schema4": {
+          "__schema5": {
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
           },
-          "__schema5": {
+          "__schema6": {
             "type": "string",
             "enum": ["shared", "worktree"]
           },
-          "__schema6": {
+          "__schema7": {
             "type": "object",
             "properties": {
               "provider": {
@@ -38583,17 +38616,192 @@
             "required": ["provider", "id", "thinking"],
             "additionalProperties": false
           },
-          "__schema7": {
+          "__schema8": {
             "type": "string",
             "enum": ["in-process", "process", "herdr-pi"]
           },
-          "__schema8": {
+          "__schema9": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "__schema9": {
+          "__schema10": {
+            "type": "object",
+            "properties": {
+              "schemaVersion": {
+                "type": "number",
+                "const": 1
+              },
+              "workspace": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/__schema6"
+                  }
+                ]
+              },
+              "models": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "$ref": "#/definitions/__schema7"
+                }
+              },
+              "fallbacks": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "maxItems": 5,
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/__schema7"
+                  }
+                }
+              },
+              "toolProviders": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "extension": {
+                      "$ref": "#/definitions/__schema0"
+                    },
+                    "tools": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/definitions/__schema0"
+                      }
+                    }
+                  },
+                  "required": ["extension", "tools"],
+                  "additionalProperties": false
+                }
+              },
+              "passEnv": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Z][A-Z0-9_]*$"
+                }
+              },
+              "webExtension": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/__schema0"
+                  }
+                ]
+              },
+              "setup": {
+                "anyOf": [
+                  {
+                    "type": "boolean",
+                    "const": false
+                  },
+                  {
+                    "$ref": "#/definitions/__schema0"
+                  }
+                ]
+              },
+              "worktreeRoot": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/__schema0"
+                  }
+                ]
+              },
+              "codemode": {
+                "type": "boolean"
+              },
+              "includeUncommitted": {
+                "type": "boolean"
+              },
+              "mode": {
+                "type": "string",
+                "enum": ["lean", "observe"]
+              },
+              "backend": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/__schema8"
+                  }
+                ]
+              },
+              "execution": {
+                "type": "object",
+                "properties": {
+                  "maxConcurrent": {
+                    "default": null,
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "allOf": [
+                          {
+                            "$ref": "#/definitions/__schema5"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "ui": {
+                "type": "object",
+                "properties": {
+                  "palette": {
+                    "default": "inherit",
+                    "type": "string",
+                    "enum": [
+                      "inherit",
+                      "pinata",
+                      "catppuccin-mocha",
+                      "catppuccin-latte",
+                      "gruvbox-dark",
+                      "gruvbox-light",
+                      "tokyo-night-night",
+                      "rose-pine-main",
+                      "rose-pine-dawn",
+                      "dracula",
+                      "nord",
+                      "one-dark",
+                      "one-light",
+                      "solarized-dark",
+                      "solarized-light",
+                      "terminal-default"
+                    ]
+                  },
+                  "motion": {
+                    "default": "full",
+                    "type": "string",
+                    "enum": ["full", "reduced", "off"]
+                  },
+                  "keys": {
+                    "default": {},
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "additionalProperties": {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          },
+          "__schema11": {
             "type": "string",
             "enum": ["all", "none"]
           }
@@ -39543,7 +39751,12 @@
             "type": "object",
             "properties": {
               "id": {
-                "$ref": "#/definitions/__schema2"
+                "description": "Defaults to the agent name. Set a unique ID for another instance.",
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/__schema2"
+                  }
+                ]
               },
               "agent": {
                 "$ref": "#/definitions/__schema2"
@@ -39647,7 +39860,7 @@
                 }
               }
             },
-            "required": ["id", "agent", "task"],
+            "required": ["agent", "task"],
             "additionalProperties": false
           },
           "__schema2": {
@@ -39892,9 +40105,11 @@
     "extension": 1
   },
   "commands": [
+    "launch",
     "create",
     "add",
     "follow_up",
+    "send",
     "steer",
     "cancel",
     "background",

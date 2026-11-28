@@ -19,8 +19,10 @@ import { configLayerSchema } from "./config.ts";
 import { decisionAnswersSchema } from "./messages.ts";
 import { applicationCommandSchema } from "./application.ts";
 
-export const workerRequestSchema = z.strictObject({
-  id: idSchema,
+export const workerRequestInputSchema = z.strictObject({
+  id: idSchema
+    .optional()
+    .describe("Defaults to the agent name. Set a unique ID for another instance."),
   agent: idSchema,
   task: textSchema,
   origin: assignmentRefSchema.optional(),
@@ -40,6 +42,12 @@ export const workerRequestSchema = z.strictObject({
   memory: memorySchema.optional(),
   delegation: z.strictObject({ maxDepth: revisionSchema }).optional(),
 });
+export function withWorkerId<T extends { agent: string; id?: string }>(
+  worker: T,
+): T & { id: string } {
+  return { ...worker, id: worker.id ?? worker.agent };
+}
+export const workerRequestSchema = workerRequestInputSchema.transform(withWorkerId);
 export type WorkerRequest = z.infer<typeof workerRequestSchema>;
 export const frozenWorkerSchema = z.strictObject({
   id: idSchema,
@@ -64,12 +72,13 @@ export const frozenWorkerSchema = z.strictObject({
   workspacePlan: artifactRefSchema.optional(),
 });
 export type FrozenWorker = z.infer<typeof frozenWorkerSchema>;
+const launchFields = {
+  workers: z.array(workerRequestSchema).min(1),
+  config: configLayerSchema.optional(),
+};
 export const runtimeCommandSchema = z.discriminatedUnion("kind", [
-  z.strictObject({
-    kind: z.literal("create"),
-    workers: z.array(workerRequestSchema).min(1),
-    config: configLayerSchema.optional(),
-  }),
+  z.strictObject({ kind: z.literal("launch"), ...launchFields }),
+  z.strictObject({ kind: z.literal("create"), ...launchFields }),
   z.strictObject({ kind: z.literal("add"), workers: z.array(workerRequestSchema).min(1) }),
   z.strictObject({
     kind: z.literal("follow_up"),
@@ -77,6 +86,12 @@ export const runtimeCommandSchema = z.discriminatedUnion("kind", [
     messageId: identitySchema,
     text: textSchema,
     after: z.array(z.union([idSchema, assignmentRefSchema])).default([]),
+  }),
+  z.strictObject({
+    kind: z.literal("send"),
+    worker: idSchema,
+    text: textSchema,
+    messageId: identitySchema.optional(),
   }),
   z.strictObject({
     kind: z.literal("steer"),

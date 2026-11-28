@@ -6,7 +6,7 @@ import {
   revisionSchema,
   textSchema,
 } from "./common.ts";
-import { frozenWorkerSchema, workerRequestSchema } from "./commands.ts";
+import { frozenWorkerSchema, workerRequestInputSchema } from "./commands.ts";
 
 // Retained-data schemas only. No runtime command can create or activate schedules.
 export const triggerSchema = z.discriminatedUnion("kind", [
@@ -34,7 +34,8 @@ export const scheduleStateSchema = z.strictObject({
   task: textSchema,
   template: z
     .strictObject({
-      request: workerRequestSchema.extend({
+      request: workerRequestInputSchema.extend({
+        id: idSchema,
         // Existing schedule records remain readable; these fields are no longer
         // accepted by new worker requests.
         inputs: z.array(assignmentRefSchema).optional(),

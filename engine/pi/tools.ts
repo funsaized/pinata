@@ -67,7 +67,7 @@ function queryTool(name: string, kind: string, description: string): ToolOperati
 }
 
 const runCommands = runtimeCommandSchema.options.filter((option) =>
-  ["create", "add", "follow_up", "continue", "background", "capacity"].includes(
+  ["launch", "send", "create", "add", "follow_up", "continue", "background", "capacity"].includes(
     option.shape.kind.value,
   ),
 );
@@ -85,7 +85,7 @@ export const coordinatorTools: readonly ToolOperation[] = [
   {
     name: "pinata_run",
     description:
-      'Create or extend a run, queue a follow-up, explicitly continue stopped work, change optional capacity, or release a foreground wait. Start with command: {kind: "create", workers: [{id: "worker", agent: "builder", task: "Your assignment"}]}. Worker entries can override workspace, backend and lifetime or supply context. Lifetime defaults to surviving for process and herdr-pi. Run configuration belongs in command.config. Omit inheritContext unless parent conversation import is explicitly granted; include needed context in task. Workers use frozen definitions and grants; the coordinator decides testing and acceptance.',
+      'Start workers with {kind: "launch", workers: [{agent: "builder", task: "Your assignment"}]}. Use launch again to add workers. The agent name is the default worker ID. Give another instance a unique id. Use {kind: "send", worker: "builder", text: "..."} to steer pending work or start a follow-up after completion. Use continue explicitly for stopped work. Only the first launch accepts run config. Workers can override workspace, backend and lifetime or supply context. Lifetime defaults to surviving for process and herdr-pi. Omit inheritContext unless parent import is explicitly granted. The coordinator decides testing and acceptance.',
     schema: z.strictObject({
       requestId: identitySchema.optional(),
       command: z.union(runCommands),

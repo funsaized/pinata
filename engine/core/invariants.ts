@@ -94,6 +94,11 @@ export function validateAcceptance(
     )
       throw new DomainError("conflict", "Assignment and initial inbox message disagree");
   }
+  if (
+    receipt.messageAction &&
+    (transition.messages.length !== 1 || transition.messages[0].kind !== receipt.messageAction)
+  )
+    throw new DomainError("conflict", "Send receipt disagrees with its inbox message");
   const decisions = transition.decisions;
   const batch = decisions && prepareDecisionAnswers(state, decisions.answers, decisions.sender);
   if (

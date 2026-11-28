@@ -24,7 +24,7 @@ Launch the enabled parent through `pinata_run` with a concrete task. Include the
 allowed child definitions, useful file boundaries, expected synthesis and any
 capacity constraints. The parent owns decisions about decomposition; the root
 coordinator owns overall checks and acceptance. Batch independent parents in one
-create/add command; each parent should batch its ready children in one add command.
+`launch` command. Each parent should batch its ready children in one `add` command.
 
 Inside the parent, use the already-supplied child tools:
 

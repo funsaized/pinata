@@ -100,6 +100,7 @@ export const acceptedReceiptSchema = z.strictObject({
   requestId: identitySchema,
   revision: revisionSchema.positive(),
   operationId: identitySchema.optional(),
+  messageAction: z.enum(["steer", "follow_up"]).optional(),
   schedules: z.array(scheduleStateSchema).optional(),
   assignments: z.array(assignmentRefSchema),
   resolved: z.array(resolvedAssignmentSchema),

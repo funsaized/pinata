@@ -43,7 +43,7 @@ import {
 import { exportSchemas } from "../contracts/schemas.ts";
 import type { JournalFrame, Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
-import { prepareCommand } from "../core/accept.ts";
+import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
 import { initialState, reduce } from "../core/state.ts";
 import { DurableStore } from "../storage/index.ts";
@@ -315,7 +315,6 @@ export class Runtime {
             );
           return immutable(previous.receipt);
         }
-        await this.execution?.validateCommand(request.command, this.state);
         const prepared = await this.prepare(request, caller, parentCheckpoint);
         await this.commit({
           requestId: request.requestId,
@@ -334,7 +333,8 @@ export class Runtime {
     caller: CallerAuthority,
     parentCheckpoint?: SessionCheckpoint,
   ) {
-    const command = request.command;
+    const command = resolveCommand(this.state, request);
+    await this.execution?.validateCommand(command, this.state);
     if (command.kind === "cancel" || command.kind === "background" || command.kind === "capacity")
       return prepareControl(this.state, request, caller);
     if (command.kind !== "create" && command.kind !== "add")
