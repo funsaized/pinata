@@ -641,6 +641,7 @@ function fakeHerdr(options: { failRun?: boolean } = {}) {
         cwd = args[args.indexOf("--cwd") + 1];
         return { type: "workspace_created", root_pane: pane };
       }
+      if (args[0] === "workspace" && args[1] === "focus") return {};
       if (args[1] === "get") {
         if (!state.alive) throw new HerdrCommandError("pane_not_found", "Test pane closed");
         return { pane };
@@ -712,6 +713,7 @@ test(
     world.handles.push(handle);
     assert.equal(handle.identity.kind, "herdr-pi");
     assert.equal(handle.mode, "interactive");
+    assert.equal(await handle.focusWorkspace(new AbortController().signal), true);
     const newEpoch = randomUUID();
     await handle.handoff(newEpoch);
     assert.equal(fake.calls.filter((args) => args[1] === "close").length, 0);
@@ -730,7 +732,16 @@ test(
     );
     world.handles.push(recovered);
     assert.equal((await recovered.done).reason, "completed");
+    assert.equal(await recovered.focusWorkspace(new AbortController().signal), true);
     fake.state.terminal = "user-replacement-terminal";
+    assert.equal(await recovered.focusWorkspace(new AbortController().signal), false);
+    assert.deepEqual(
+      fake.calls.filter((args) => args[1] === "focus"),
+      [
+        ["workspace", "focus", "owned-workspace"],
+        ["workspace", "focus", "owned-workspace"],
+      ],
+    );
     const stopped = await recovered.stop("Herdr identity fixture complete");
     assert.equal(stopped.cleanup.status, "unconfirmed");
     assert.equal(fake.calls.filter((args) => args[1] === "close").length, 0);

@@ -80,6 +80,57 @@ test("the departing wave extends its last track and leaves dashes across the tex
   assert(!rows.has("worker"));
 });
 
+test("Fleet Enter focuses the selected running Herdr workspace and falls back to its conversation", async (t) => {
+  const state = uiState(3);
+  const herdr = ref(2);
+  state.workers[herdr.worker].backend = "herdr-pi";
+  state.assignments[assignmentKey(herdr)].execution = { phase: "running" };
+  state.assignments[assignmentKey(ref())].after = [herdr];
+  const focused: AssignmentRef[] = [];
+  let available = true;
+  const source = Object.assign(new UiSource(state), {
+    async focusWorkspace(target: AssignmentRef) {
+      focused.push(target);
+      return available;
+    },
+  });
+  const router = new ScreenRouter(source);
+  const screen = new PinataScreen({
+    router,
+    tui: new TuiAltScreen(new MemoryTerminal()),
+    main() {},
+  });
+  t.after(() => {
+    screen.dispose();
+    router.dispose();
+  });
+  const enter = async () => {
+    screen.handleInput("\r");
+    await tick();
+  };
+  router.navigate("fleet", herdr);
+  assert.match(stripTerminalSequences(screen.render(180).join("\n")), /Enter Herdr workspace/);
+  await enter();
+  assert.equal(router.screen, "fleet");
+  assert.deepEqual(focused, [herdr]);
+
+  router.navigate("fleet", ref());
+  router.focusedDependency = assignmentKey(herdr);
+  await enter();
+  assert.deepEqual(focused, [herdr, herdr]);
+  available = false;
+  await enter();
+  assert.equal(router.screen, "conversation");
+  assert.deepEqual(router.selected, herdr);
+  assert.match(router.notice, /Herdr workspace unavailable/);
+
+  router.navigate("fleet", ref(3));
+  await enter();
+  assert.equal(router.screen, "conversation");
+  assert.deepEqual(router.selected, ref(3));
+  assert.equal(focused.length, 3);
+});
+
 test("scrolling away retires a departure that no longer receives frames", () => {
   const rows = new CompletionRows();
   rows.begin("fleet");

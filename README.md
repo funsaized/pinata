@@ -153,7 +153,8 @@ is reading the Relay starter code. The reviewer will start when the scout finish
 
 ### 2. Talk to a worker
 
-Select an assignment and press `Enter` to open its conversation. Type in the
+For a running `herdr-pi` worker, select its Fleet row and press `Enter` to focus
+its Herdr workspace. For other assignments, `Enter` opens the conversation. Type in the
 message box and press `Enter` to send. While the worker is running, your message
 steers its current task. After it finishes, a message starts a follow-up in the
 same conversation. The box tells you which action you'll take. “Message queued”
@@ -271,7 +272,7 @@ the selection and `Escape` closes the list without losing your draft.
 | Navigation            | Shift+Up or Escape                                                     | Go back one screen or close the open menu.                                                               |
 | Navigation            | Shift+Left / Shift+Right                                               | Select the previous or next worker.                                                                      |
 | Navigation            | Alt+Left / Alt+Right                                                   | Select an earlier or later assignment for this worker.                                                   |
-| Fleet                 | Up / Down, Enter                                                       | Select a row, then open its conversation or toggle its group.                                            |
+| Fleet                 | Up / Down, Enter                                                       | Open the running Herdr worker’s workspace, open a conversation or toggle a group.                        |
 | Fleet                 | Left / Right                                                           | Move between branches, dependency links and details. Right on a link shows that assignment in the fleet. |
 | Fleet                 | Backspace                                                              | Retrace a jump to a linked assignment.                                                                   |
 | Fleet                 | Click / double-click                                                   | Select or open an assignment, toggle a group or open a link.                                             |

@@ -178,6 +178,7 @@ export class ScreenRouter {
   private lastConversationRead = -Infinity;
   private lastPreviewRead = -Infinity;
   private previewTimer?: NodeJS.Timeout;
+  private focusRequest?: AbortController;
   private patchRequest?: AbortController;
   private previewRequest?: AbortController;
   private previewGeneration = 0;
@@ -214,6 +215,7 @@ export class ScreenRouter {
     this.disconnect = this.source.onConnectionChange?.((connected) => {
       this.connectionAvailable = connected;
       if (!connected) {
+        this.cancelWorkspaceFocus();
         this.clearTiming();
         this.progress.clear();
       }
@@ -363,6 +365,7 @@ export class ScreenRouter {
       )
         this.selected = this.preferredSelection(rows);
       if (previousSelection !== (this.selected && assignmentKey(this.selected))) {
+        this.cancelWorkspaceFocus();
         this.cancelPreview();
         this.inspectorScroll = 0;
         this.focusedDependency = undefined;
@@ -462,9 +465,60 @@ export class ScreenRouter {
     );
     this.focusDependency(group);
   }
+  private cancelWorkspaceFocus(): void {
+    this.focusRequest?.abort();
+    this.focusRequest = undefined;
+  }
   private focusDependency(key?: string): void {
+    this.cancelWorkspaceFocus();
     this.focusedDependency = key;
     this.changed();
+  }
+  get fleetEnterRef(): AssignmentRef | undefined {
+    if (!this.focusedDependency) return this.selected;
+    return this.state.assignments[this.focusedDependency]?.ref;
+  }
+  canFocusWorkspace(ref: AssignmentRef | undefined): boolean {
+    return Boolean(
+      ref &&
+      this.connectionAvailable &&
+      this.source.capabilities.live &&
+      this.source.focusWorkspace &&
+      this.state.workers[ref.worker]?.backend === "herdr-pi" &&
+      this.state.assignments[assignmentKey(ref)]?.execution.phase === "running",
+    );
+  }
+  async openFleetSelection(): Promise<void> {
+    const ref = this.fleetEnterRef;
+    if (!ref) {
+      if (this.focusedDependency) this.activateDependency();
+      return;
+    }
+    if (!this.canFocusWorkspace(ref) || !this.source.focusWorkspace) {
+      this.navigate("conversation", ref);
+      return;
+    }
+    if (this.focusRequest) return;
+    const request = new AbortController();
+    this.focusRequest = request;
+    try {
+      if (
+        await this.source.focusWorkspace(
+          ref,
+          AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]),
+        )
+      )
+        return;
+    } catch {
+      // A worker may close its workspace while Enter is being handled.
+    } finally {
+      if (this.focusRequest === request) this.focusRequest = undefined;
+    }
+    if (!request.signal.aborted) {
+      this.navigate("conversation", ref);
+      this.notice = "Herdr workspace unavailable. Opened the assignment conversation.";
+      this.changed();
+    }
   }
   activateDependency(key = this.focusedDependency): void {
     const row = this.dependencyRows().find((row) => row.key === key);
@@ -577,6 +631,7 @@ export class ScreenRouter {
     if (origin) this.navigate("fleet", undefined, origin);
   }
   clearDependencyNavigation(): void {
+    this.cancelWorkspaceFocus();
     this.focusedDependency = undefined;
     this.revealedAssignment = undefined;
     this.dependencyHistory.length = 0;
@@ -615,6 +670,7 @@ export class ScreenRouter {
       this.changed();
       return false;
     }
+    this.cancelWorkspaceFocus();
     this.patchRequest?.abort();
     if (screen === "conversation" && this.screen === "fleet")
       this.conversationFleetLocation = this.captureFleetLocation();
@@ -1491,6 +1547,7 @@ Run git diff ${worktree.base} and git status --short to inspect current files.`;
     return reply;
   }
   dispose(): void {
+    this.cancelWorkspaceFocus();
     this.patchRequest?.abort();
     if (!this.alive) return;
     this.alive = false;

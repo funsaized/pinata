@@ -199,6 +199,18 @@ export class HerdrHandle implements BackendHandle {
   }
   input: BackendHandle["input"] = (message) => this.process.input(message);
   checkpoint: BackendHandle["checkpoint"] = () => this.process.checkpoint();
+  async focusWorkspace(signal: AbortSignal): Promise<boolean> {
+    if (this.stopping || (await paneState(this.control, this.pane, signal)) !== "owned")
+      return false;
+    if (this.stopping) return false;
+    try {
+      await this.control.request(["workspace", "focus", this.pane.workspaceId], signal);
+      return true;
+    } catch (error) {
+      if (error instanceof HerdrCommandError && error.code === "workspace_not_found") return false;
+      throw error;
+    }
+  }
   detach(): Promise<void> {
     return this.process.detach();
   }

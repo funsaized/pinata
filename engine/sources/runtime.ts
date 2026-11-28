@@ -35,6 +35,7 @@ export type RuntimeSource = {
   snapshot(): SnapshotEvent;
   subscribe(consume: (event: RuntimeEvent) => void | Promise<void>): Promise<() => void>;
   onConnectionChange?(consume: (connected: boolean) => void): () => void;
+  focusWorkspace?(ref: AssignmentRef, signal: AbortSignal): Promise<boolean>;
   inspectWorktree?(ref: AssignmentRef, signal: AbortSignal): Promise<string>;
   reconnect?(): Promise<void>;
 };

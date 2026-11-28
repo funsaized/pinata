@@ -384,6 +384,20 @@ export class Runtime {
     return prepareCommand(this.state, request, caller, { workers, config, resolvedConfig });
   }
 
+  async focusWorkspace(
+    ref: AssignmentRef,
+    caller: CallerAuthority,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    this.authorize(caller, true);
+    if (caller.kind !== "coordinator" || ref.run !== caller.run)
+      throw new DomainError(
+        "capability_denied",
+        "Workspace navigation requires the owning coordinator",
+      );
+    return this.execution?.focusWorkspace(ref, signal) ?? false;
+  }
+
   bindChild(parentAssignment: AssignmentRef): ChildPort {
     return this.children.bind(parentAssignment);
   }

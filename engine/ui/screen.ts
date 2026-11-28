@@ -438,10 +438,8 @@ export class PinataScreen implements Component, Focusable {
       if (matchesKey(data, "right")) return this.router.moveFleetBranch("right");
       if (matchesKey(data, "up")) this.router.moveFleetSelection(-1);
       else if (matchesKey(data, "down")) this.router.moveFleetSelection(1);
-      else if (matchesKey(data, "enter") && this.router.selected) {
-        if (this.router.focusedDependency) this.router.activateDependency();
-        else this.router.navigate("conversation");
-      }
+      else if (matchesKey(data, "enter") && this.router.selected)
+        this.run(() => this.router.openFleetSelection());
       return;
     }
     if (this.router.screen === "conversation" && this.router.definition && !this.router.selected) {

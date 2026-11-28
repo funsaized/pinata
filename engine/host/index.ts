@@ -328,7 +328,12 @@ export async function openHost(options: HostOptions): Promise<Host> {
     directory,
     workspace,
     config,
-    source: { ...source, inspectWorktree: previews.inspect, location: { workspace, directory } },
+    source: {
+      ...source,
+      focusWorkspace: (ref, signal) => runtime.focusWorkspace(ref, caller, signal),
+      inspectWorktree: previews.inspect,
+      location: { workspace, directory },
+    },
     async close(reason = "Host closed") {
       await previews.close();
       return runtime.close({ reason });
