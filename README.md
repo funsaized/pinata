@@ -64,10 +64,10 @@ root, run `npm ci --ignore-scripts`, then use `node bin/pinata.mjs` wherever thi
 guide uses `pinata`.
 
 Piñata targets Linux, macOS and Windows. See [platform prerequisites](#platforms)
-for worker launchers and the Windows compiler requirement.  
+for worker launchers and the Windows compiler requirement.
 
 To uninstall, use `pi remove npm:pi-pinata` (or the exact registered local path). For the global CLI,
-use `npm uninstall --global pi-pinata`. 
+use `npm uninstall --global pi-pinata`.
 
 ## Quick start
 
@@ -177,7 +177,7 @@ Check the status and report before accepting the work.
 - **Stop work.** Press `a` in the fleet and choose what to stop: one assignment,
   a worker and its children, or the whole run. Stopping a run includes workers
   hidden by filters. Output and file edits remain. To leave a foreground wait
-  *without* stopping workers, use `/background`.
+  _without_ stopping workers, use `/background`.
 - **Revisit an earlier run.** Press `r` and choose a run from this project.
   Saved runs are read-only: you can inspect results without restarting workers.
 
@@ -221,37 +221,37 @@ These are the default keys. Press `?` for help with the current screen and
 focus. In a worker's message box, type `/` to browse commands; `Tab` inserts
 the selection and `Escape` closes the list without losing your draft.
 
-| Where | Input | Action |
-| --- | --- | --- |
-| Navigation | Shift+Down | Open the fleet. |
-| Navigation | Shift+Up or Escape | Go back one screen or close the open menu. |
-| Navigation | Shift+Left / Shift+Right | Select the previous or next worker. |
-| Navigation | Alt+Left / Alt+Right | Select an earlier or later assignment for this worker. |
-| Fleet | Up / Down, Enter | Select a row, then open its conversation or toggle its group. |
-| Fleet | Left / Right | Move between branches, dependency links and details. Right on a link shows that assignment in the fleet. |
-| Fleet | Backspace | Retrace a jump to a linked assignment. |
-| Fleet | Click / double-click | Select or open an assignment, toggle a group or open a link. |
-| Fleet | `/`, then Enter / Escape / Ctrl+U | Search, then apply, cancel or clear the query. |
-| Fleet | Tab | Cycle through status filters. |
-| Fleet | `h` / `w` | Show Finished / Queued; press the same key again to restore the previous view. |
-| Fleet | `d` / `p` | Expand or collapse details / preview changes for a worktree assignment. |
-| Fleet | `a` / `r` | Choose what to stop / browse project runs. |
-| Fleet or transcript | PageUp / PageDown, Alt+PageUp / Alt+PageDown | Scroll the focused pane. The mouse wheel scrolls the pane under the pointer. |
-| Conversation | Enter in message box | Send a message or run the typed slash command. |
-| Conversation | Tab | Switch between the message box and transcript. |
-| Conversation | Ctrl+O / Ctrl+T | Toggle tool output / thinking. |
-| Transcript | `d` / `m` | Expand details / load older messages. |
-| Fleet or conversation | Ctrl+X | Stop this worker's active and queued work, including children. |
-| Fleet or transcript | Ctrl+B / Ctrl+R | Release a foreground wait / recover the original assignment. In the message box these are editing keys. |
-| Fleet or conversation | Ctrl+L | Refresh the selected source. |
-| Help | `?` | Show help for the current view. In the message box, use it with an empty draft. |
-| Message box | `/worker <id> [assignment]`, `/assignment <number>`, `/fleet`, `/main` | Jump to a worker, assignment, fleet or main conversation. |
-| Message box | `/steer <text>`, `/follow-up <text>`, `/continue <text>` | Choose how to send your message. |
-| Message box | `/stop-assignment`, `/stop`, `/stop-run` | Stop this assignment, this worker and its children, or the entire run. |
-| Message box | `/inspect`, `/more`, `/scroll up\|down\|N`, `/queued` | Inspect details, load history, scroll or see queued work. |
-| Message box | `/background`, `/refresh`, `/recover`, `/reconnect` | Release a wait, refresh the view, recover an assignment or reconnect. |
-| Message box | `/replace <new-worker-id> <task>` | Start a replacement worker linked to this assignment. |
-| Message box | `/palette [name]`, `/help` | Choose a palette or open help. |
+| Where                 | Input                                                                  | Action                                                                                                   |
+| --------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Navigation            | Shift+Down                                                             | Open the fleet.                                                                                          |
+| Navigation            | Shift+Up or Escape                                                     | Go back one screen or close the open menu.                                                               |
+| Navigation            | Shift+Left / Shift+Right                                               | Select the previous or next worker.                                                                      |
+| Navigation            | Alt+Left / Alt+Right                                                   | Select an earlier or later assignment for this worker.                                                   |
+| Fleet                 | Up / Down, Enter                                                       | Select a row, then open its conversation or toggle its group.                                            |
+| Fleet                 | Left / Right                                                           | Move between branches, dependency links and details. Right on a link shows that assignment in the fleet. |
+| Fleet                 | Backspace                                                              | Retrace a jump to a linked assignment.                                                                   |
+| Fleet                 | Click / double-click                                                   | Select or open an assignment, toggle a group or open a link.                                             |
+| Fleet                 | `/`, then Enter / Escape / Ctrl+U                                      | Search, then apply, cancel or clear the query.                                                           |
+| Fleet                 | Tab                                                                    | Cycle through status filters.                                                                            |
+| Fleet                 | `h` / `w`                                                              | Show Finished / Queued; press the same key again to restore the previous view.                           |
+| Fleet                 | `d` / `p`                                                              | Expand or collapse details / preview changes for a worktree assignment.                                  |
+| Fleet                 | `a` / `r`                                                              | Choose what to stop / browse project runs.                                                               |
+| Fleet or transcript   | PageUp / PageDown, Alt+PageUp / Alt+PageDown                           | Scroll the focused pane. The mouse wheel scrolls the pane under the pointer.                             |
+| Conversation          | Enter in message box                                                   | Send a message or run the typed slash command.                                                           |
+| Conversation          | Tab                                                                    | Switch between the message box and transcript.                                                           |
+| Conversation          | Ctrl+O / Ctrl+T                                                        | Toggle tool output / thinking.                                                                           |
+| Transcript            | `d` / `m`                                                              | Expand details / load older messages.                                                                    |
+| Fleet or conversation | Ctrl+X                                                                 | Stop this worker's active and queued work, including children.                                           |
+| Fleet or transcript   | Ctrl+B / Ctrl+R                                                        | Release a foreground wait / recover the original assignment. In the message box these are editing keys.  |
+| Fleet or conversation | Ctrl+L                                                                 | Refresh the selected source.                                                                             |
+| Help                  | `?`                                                                    | Show help for the current view. In the message box, use it with an empty draft.                          |
+| Message box           | `/worker <id> [assignment]`, `/assignment <number>`, `/fleet`, `/main` | Jump to a worker, assignment, fleet or main conversation.                                                |
+| Message box           | `/steer <text>`, `/follow-up <text>`, `/continue <text>`               | Choose how to send your message.                                                                         |
+| Message box           | `/stop-assignment`, `/stop`, `/stop-run`                               | Stop this assignment, this worker and its children, or the entire run.                                   |
+| Message box           | `/inspect`, `/more`, `/scroll up\|down\|N`, `/queued`                  | Inspect details, load history, scroll or see queued work.                                                |
+| Message box           | `/background`, `/refresh`, `/recover`, `/reconnect`                    | Release a wait, refresh the view, recover an assignment or reconnect.                                    |
+| Message box           | `/replace <new-worker-id> <task>`                                      | Start a replacement worker linked to this assignment.                                                    |
+| Message box           | `/palette [name]`, `/help`                                             | Choose a palette or open help.                                                                           |
 
 ## Workflows
 
@@ -1051,17 +1051,13 @@ try {
       requestId: "api/map",
       command: {
         kind: "create",
-        workers: [
-          { id: "map", agent: "scout", task: "Trace public entry points." },
-        ],
+        workers: [{ id: "map", agent: "scout", task: "Trace public entry points." }],
       },
     },
     host.caller,
   );
   if (receipt.status === "rejected") throw new Error(receipt.error.message);
-  console.log(
-    await host.runtime.wait({ targets: receipt.assignments }, host.caller),
-  );
+  console.log(await host.runtime.wait({ targets: receipt.assignments }, host.caller));
 } finally {
   await host.close("Integration finished");
 }
