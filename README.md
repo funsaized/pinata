@@ -1,7 +1,7 @@
 # Piñata
 
-Give independent tasks to agents in [Pi](https://pi.dev/), watch their work in
-one fleet view, and follow up with any worker without starting its conversation over.
+A subagent implementation that prioritizes a pleasant developer experience. Give independent tasks to agents in [Pi](https://pi.dev/), watch their work in
+one fleet view, and run in shared or isolated sessions.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="media/pinata-fleet.gif">
@@ -1175,17 +1175,13 @@ try {
       requestId: "api/map",
       command: {
         kind: "create",
-        workers: [
-          { id: "map", agent: "scout", task: "Trace public entry points." },
-        ],
+        workers: [{ id: "map", agent: "scout", task: "Trace public entry points." }],
       },
     },
     host.caller,
   );
   if (receipt.status === "rejected") throw new Error(receipt.error.message);
-  console.log(
-    await host.runtime.wait({ targets: receipt.assignments }, host.caller),
-  );
+  console.log(await host.runtime.wait({ targets: receipt.assignments }, host.caller));
 } finally {
   await host.close("Integration finished");
 }
@@ -1296,12 +1292,12 @@ The [runtime event contract](engine/contracts/runtime.ts) (`pinata.event.v1`)
 has four event kinds. The [Pi bus contract](engine/contracts/extension.ts)
 (`pinata.extension-event.v1`) publishes three of them on `pinata:event`:
 
-| Kind | What it tells you | How to use it |
-| --- | --- | --- |
-| `committed` | The runtime wrote a change to the journal. The runtime event contains the transition; the bus event gives its name and selected fields. | Order changes by `revision`. On the bus, use `run` and the stable event `id` to recognize duplicates. |
-| `snapshot` | The runtime supplies the run state at a revision. A live snapshot can include the latest progress for active assignments. | The Pi adapter uses it to look up worker identities. It does **not** broadcast a snapshot event. Query `status` for a current view. |
-| `activity` | A worker produced text. The bus sends up to 4,096 characters and sets `truncated` if it cut any text. | Identify updates by source and ordinal for that assignment. A gap in the text does not mean a journal entry is missing. |
-| `progress` | `current` describes work in progress; `last` describes the last finished action, its duration and whether it failed. Either field can be absent. | Use the ordinal to order updates for that assignment. A finished action does not mean the whole assignment finished. |
+| Kind        | What it tells you                                                                                                                                | How to use it                                                                                                                       |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `committed` | The runtime wrote a change to the journal. The runtime event contains the transition; the bus event gives its name and selected fields.          | Order changes by `revision`. On the bus, use `run` and the stable event `id` to recognize duplicates.                               |
+| `snapshot`  | The runtime supplies the run state at a revision. A live snapshot can include the latest progress for active assignments.                        | The Pi adapter uses it to look up worker identities. It does **not** broadcast a snapshot event. Query `status` for a current view. |
+| `activity`  | A worker produced text. The bus sends up to 4,096 characters and sets `truncated` if it cut any text.                                            | Identify updates by source and ordinal for that assignment. A gap in the text does not mean a journal entry is missing.             |
+| `progress`  | `current` describes work in progress; `last` describes the last finished action, its duration and whether it failed. Either field can be absent. | Use the ordinal to order updates for that assignment. A finished action does not mean the whole assignment finished.                |
 
 Each bus event carries `protocolVersion: 1`, `sessionId`, `run`, `ownerEpoch`
 (which generation of the host owns the run) and `revision` (the run's position
@@ -1375,17 +1371,17 @@ second call with the same ID while the first is in flight. The command's
 look up the receipt as above, or resend the same command with the same
 `requestId` and a fresh RPC `id`. Losing a reply does not cancel the command.
 
-| Operation | What to send |
-| --- | --- |
-| `ping` | Omit the address to discover hosts, or supply a target to check availability. |
-| `spawn` | A `create` or `add` command envelope in `input`. |
-| `stop`, `steer` | A `cancel` or `steer` command envelope, respectively. |
-| `execute` | Any command envelope the host is authorized to execute. |
-| `wait` | Exact assignment refs in `input.targets`, including assignments that already ended. |
-| `query` | A [query](#commands-and-queries) in `input`, such as `status`, `receipt`, `events` or `result`. |
-| `recover` | A [recovery](#recovery) request in `input`. |
-| `consume` | The notice's `id`, exact assignment `ref` and your integration's `recipient` label in `input`. |
-| `cancel_wait` | A top-level `waitId`: the RPC ID of the wait to release. |
+| Operation       | What to send                                                                                    |
+| --------------- | ----------------------------------------------------------------------------------------------- |
+| `ping`          | Omit the address to discover hosts, or supply a target to check availability.                   |
+| `spawn`         | A `create` or `add` command envelope in `input`.                                                |
+| `stop`, `steer` | A `cancel` or `steer` command envelope, respectively.                                           |
+| `execute`       | Any command envelope the host is authorized to execute.                                         |
+| `wait`          | Exact assignment refs in `input.targets`, including assignments that already ended.             |
+| `query`         | A [query](#commands-and-queries) in `input`, such as `status`, `receipt`, `events` or `result`. |
+| `recover`       | A [recovery](#recovery) request in `input`.                                                     |
+| `consume`       | The notice's `id`, exact assignment `ref` and your integration's `recipient` label in `input`.  |
+| `cancel_wait`   | A top-level `waitId`: the RPC ID of the wait to release.                                        |
 
 For `wait` or a `query` of kind `wait`, you can set a top-level `timeoutMs`
 from 1 to 2,147,483,647. A timeout or `cancel_wait` releases the caller without
