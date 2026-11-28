@@ -20,7 +20,15 @@ pi install npm:pi-pinata
 [Tools](#tools) · [CLI](#cli-reference) · [API](#package-api) ·
 [Implementation](#architecture-and-implementation-index) · [Development](#development)
 
-## Why Piñata
+## YAPSI (Yet Another Pi Subagent Implementation)
+
+I'm one of those black-box-averse folks. In all things software, I like to understand how it works and see what's going on inside. I built Piñata because I wanted a subagent setup that could be wheels on or wheels off, depending on the task and how I configured it. I wanted to see what my agents were doing, jump into a conversation, and keep the workflow as simple or structured as I needed.
+
+I also wanted it to feel good to use. We may not hand-write as much code these days, but I still remember the rush of typing out an elegant solution, compiling it, and watching it run to perfection. Working with agents should leave room for that same sense of craft: trying an idea and watching the results iterate in realtime.
+
+Piñata is open source because I believe the best way to learn is by building things together. If you use it, have an idea, or see a way to improve or extend it, please open an issue or a pull request. I'd love to hear from your experience.
+
+# Why Piñata
 
 - Delegate independent work in parallel and add workers as the task develops.
   Dependency graphs stage investigation, implementation and synthesis in one request.
@@ -36,9 +44,9 @@ pi install npm:pi-pinata
   or [embed Piñata in your own app](#open-a-host).
   All three use the same commands and report the same kinds of events.
 
-Piñata handles orchestration. Your coordinator owns the workflow, including testing,
-review and acceptance. The shipped scout, builder and reviewer are editable
-agent definitions. Compose your own roles around the work you actually do.
+Piñata handles orchestration and gives your coordinating thread the tools to own the workflow, including testing,
+review and acceptance. The shipped scout, builder and reviewer are intentionally lean, editable
+agent definitions. Compose your own agents around the work you actually do!
 
 ## Install
 
