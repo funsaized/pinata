@@ -395,7 +395,7 @@ function renderDependencyRow(
     );
     text =
       prefix +
-      paint(color, options.track ?? "") +
+      paint("marker." + color, options.track ?? "") +
       "  " +
       paint("border", branch) +
       (selected ? paint("strong", name) : name) +
@@ -533,7 +533,7 @@ function list(
       disclosure = router.collapsed.has(key) ? (ascii ? "+ " : "▸ ") : ascii ? "- " : "▾ ";
     const identity =
       cursor(paint, selected && focusedRow < 0, ascii) +
-      paint(statusColor(assignment), marker) +
+      paint("marker." + statusColor(assignment), marker) +
       "  " +
       paint("border", branch + disclosure);
     const nameWidth = Math.max(1, identityWidth - visibleWidth(identity));
@@ -602,7 +602,8 @@ export function renderFleet(router: ScreenRouter, options: FleetOptions): string
   const scope = `${connection}${router.source.capabilities.control ? "" : " · read-only"} · Run ${displayText(run)}`;
   const output = [
     fit(
-      paint("strong", ellipsis(title, width)) + paint("muted", " · " + ellipsis(scope, width)),
+      paint("strong", paint("accent.pink", ellipsis(title, width))) +
+        paint("muted", " · " + ellipsis(scope, width)),
       width,
     ),
   ];

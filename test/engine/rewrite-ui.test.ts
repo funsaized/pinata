@@ -5,11 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { TuiAltScreen, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  TuiAltScreen,
+  colorToHex,
+  indexedColor,
+  stripTerminalSequences,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
 import {
   assignmentKey,
   commandEnvelopeSchema,
   paletteSchema,
+  semanticColorSchema,
   surfaceCallSchema,
   type AssignmentRef,
   type BackendPort,
@@ -18,7 +25,7 @@ import {
 } from "../../engine/contracts/index.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { PinataScreen, resolveKeys } from "../../engine/ui/screen.ts";
-import { createPaint, modelAccent, palettes } from "../../engine/ui/palette.ts";
+import { createPaint, modelAccent } from "../../engine/ui/palette.ts";
 import { displayText, lines } from "../../engine/ui/text.ts";
 import { invokeCoordinatorTool } from "../../engine/pi/tools.ts";
 import { activityIndicator } from "../../engine/ui/tree.ts";
@@ -224,29 +231,47 @@ function luminance(hex: string): number {
 }
 
 test("every palette has readable text, semantic accents and explicit terminal fallbacks", () => {
-  assert.deepEqual(Object.keys(palettes).sort(), [...paletteSchema.options].sort());
-  for (const palette of Object.values(palettes)) {
-    const backgrounds = [palette.colors.background, palette.colors.selection].map(luminance);
-    for (const [token, color] of Object.entries(palette.colors)) {
-      if (token === "background" || token === "selection") continue;
-      const foreground = luminance(color);
-      const contrast = Math.min(
-        ...backgrounds.map(
-          (background) =>
-            (Math.max(background, foreground) + 0.05) / (Math.min(background, foreground) + 0.05),
-        ),
-      );
-      assert(
-        contrast >= (token === "text" || token === "muted" || token === "border" ? 4.5 : 3),
-        `${palette.name}/${token}: ${contrast}`,
-      );
-    }
+  for (const name of paletteSchema.options) {
     for (const options of [{ noColor: true }, { terminal: "dumb" }, { enabled: false }])
-      assert.equal(createPaint(palette.name, options)("error", "plain"), "plain");
-    assert.equal(
-      stripTerminalSequences(createPaint(palette.name, { mode: "256color" })("accent", "worker")),
-      "worker",
-    );
+      assert.equal(createPaint(name, options)("error", "plain"), "plain");
+    if (name === "inherit" || name === "terminal-default") continue;
+    for (const mode of ["truecolor", "256color"] as const) {
+      const paint = createPaint(name, { mode });
+      const ink = (ansi: string, channel: 38 | 48) => {
+        const prefix = "\u001b[" + channel + ";";
+        const start = ansi.indexOf(prefix);
+        assert(start >= 0, name + "/" + channel);
+        const match = /^(2|5);([\d;]+)m/.exec(ansi.slice(start + prefix.length));
+        assert(match, name + "/" + channel);
+        assert.equal(match[1], mode === "truecolor" ? "2" : "5");
+        const channels = match[2].split(";").map(Number);
+        return luminance(
+          mode === "256color"
+            ? colorToHex(indexedColor(channels[0]))
+            : "#" + channels.map((channel) => channel.toString(16).padStart(2, "0")).join(""),
+        );
+      };
+      for (const token of [
+        "text",
+        "muted",
+        "border",
+        "accent",
+        "success",
+        "warning",
+        "error",
+        ...semanticColorSchema.options,
+      ]) {
+        const label = paint(token, "sample");
+        for (const surface of ["background", "selection"]) {
+          const bg = ink(paint(surface, ""), 48);
+          const fg = ink(surface === "selection" ? paint(surface, label) : label, 38);
+          assert(
+            (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05) >= 4.5,
+            `${name}/${mode}/${surface}/${token}`,
+          );
+        }
+      }
+    }
   }
   assert.equal(createPaint("terminal-default")("accent.pink", "plain"), "plain");
   assert.equal(

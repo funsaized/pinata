@@ -10,10 +10,9 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { paletteSchema } from "../contracts/config.ts";
 import { assignmentKey, type AssignmentRef, type SurfaceReply } from "../contracts/index.ts";
-import { createPaint, readPalette, type Paint } from "./palette.ts";
-import { namePicker } from "./name-picker.ts";
+import { createPaint, readPalette, type Paint, type PaletteName } from "./palette.ts";
+import { palettePicker } from "./name-picker.ts";
 import { renderScreen } from "./render.ts";
 import { ScreenRouter } from "./router.ts";
 import { conversationAutocomplete, parseConversationCommand } from "./conversation-commands.ts";
@@ -32,7 +31,7 @@ export type ScreenOptions = {
   tui: TUI;
   router: ScreenRouter;
   main(): void;
-  paint?(): Paint;
+  paint?(name: PaletteName): Paint;
   presentation?(): ConversationPresentation | undefined;
   keybindings?: Pick<KeybindingsManager, "getKeys">;
   ascii?: boolean;
@@ -94,8 +93,8 @@ export class PinataScreen implements Component, Focusable {
     this.editor.focused =
       value && this.router.screen === "conversation" && !this.router.transcriptFocus;
   }
-  private paint(): Paint {
-    return this.options.paint?.() ?? createPaint(this.router.palette);
+  private paint(name = this.router.palette): Paint {
+    return this.options.paint?.(name) ?? createPaint(name);
   }
   private requestRender(): void {
     if (!this.alive || this.pendingRender) return;
@@ -675,14 +674,13 @@ export class PinataScreen implements Component, Focusable {
           case "palette":
             if (argument.trim()) this.router.setPalette(readPalette(argument.trim(), "/palette"));
             else
-              this.palettePicker = namePicker({
-                title: "Piñata palette",
-                names: paletteSchema.options,
+              this.palettePicker = palettePicker({
+                paint: (name) => this.paint(name),
                 current: this.router.palette,
                 height: () => this.options.tui.terminal.rows,
                 done: (name) => {
                   this.palettePicker = undefined;
-                  if (name) this.router.setPalette(readPalette(name, "/palette"));
+                  if (name) this.router.setPalette(name);
                   this.requestRender();
                 },
               });

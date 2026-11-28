@@ -167,7 +167,7 @@ function treeLines(
       options.paint("muted", ` ${worker.id}/${assignment.ref.assignment}`) +
       modelLabel;
     const prefix =
-      options.paint(active ? "accent.cyan" : statusToken(status), `${marker} `) +
+      options.paint("marker." + (active ? "accent.cyan" : statusToken(status)), `${marker} `) +
       options.paint(
         "border",
         node.hasChildren

@@ -15,10 +15,12 @@ import {
   createPaint,
   rainbowText,
   readPalette,
+  terminalColorMode,
+  type PaletteName,
   type Paint,
   type SemanticToken,
 } from "./palette.ts";
-import { namePicker } from "./name-picker.ts";
+import { palettePicker } from "./name-picker.ts";
 import { fleetWidget } from "./render.ts";
 import { projectRuns, type ProjectRunCatalog } from "../sources/project.ts";
 
@@ -83,12 +85,10 @@ function inherit(theme: Theme, token: SemanticToken, text: string): string {
       return theme.fg("accent", text);
   }
 }
-function paint(binding: UiBinding): Paint {
-  const theme = binding.context.ui.theme;
-  return createPaint(binding.router.palette, {
-    noColor: Object.hasOwn(process.env, "NO_COLOR"),
-    terminal: process.env.TERM,
-    mode: theme?.getColorMode(),
+function paint(context: ExtensionContext, name: PaletteName): Paint {
+  const theme = context.ui.theme;
+  return createPaint(name, {
+    mode: terminalColorMode(theme?.getColorMode()),
     inherit: theme ? (token, text) => inherit(theme, token, text) : undefined,
   });
 }
@@ -127,9 +127,8 @@ async function choosePalette(
     }
     name = await context.ui.custom<string | undefined>(
       (tui, _theme, _keys, done) =>
-        namePicker({
-          title: "Piñata palette",
-          names: paletteSchema.options,
+        palettePicker({
+          paint: (name) => paint(context, name),
           current: router.palette,
           height: () => tui.terminal.rows,
           done,
@@ -161,11 +160,7 @@ export function installCoordinatorUi(
     visible: boolean,
     keys: Record<string, string> = {},
   ): void => {
-    const shortcutPaint = createPaint("pinata", {
-      noColor: Object.hasOwn(process.env, "NO_COLOR"),
-      terminal: process.env.TERM,
-      mode: context.ui.theme?.getColorMode(),
-    });
+    const shortcutPaint = paint(context, selected?.router.palette ?? "inherit");
     const shortcut = resolveKeys(keys)
       .openFleet.split("+")
       .map((key) => (key === "down" ? "↓" : key.charAt(0).toUpperCase() + key.slice(1)))
@@ -195,7 +190,7 @@ export function installCoordinatorUi(
         render: (width) =>
           fleetWidget(binding.router.state, {
             width,
-            paint: paint(binding),
+            paint: paint(binding.context, binding.router.palette),
             mode: binding.router.mode,
             motion: binding.router.motion,
             completions: binding.router.source.capabilities.live
@@ -315,13 +310,13 @@ export function installCoordinatorUi(
                 router,
                 keybindings: keys,
                 main: () => done(),
-                paint: () => paint(binding),
+                paint: (name) => paint(binding.context, name),
                 presentation: () => {
                   if (
                     !binding.context.ui.theme ||
                     router.palette === "terminal-default" ||
-                    process.env.TERM === "dumb" ||
-                    Object.hasOwn(process.env, "NO_COLOR")
+                    terminalColorMode(binding.context.ui.theme.getColorMode()) !==
+                      binding.context.ui.theme.getColorMode()
                   )
                     return undefined;
                   return piConversationPresentation(binding.context.ui.theme, {
@@ -422,6 +417,7 @@ export function installCoordinatorUi(
       const router = await api.bind(context);
       if (action === "palette" || action === "pallete") {
         await choosePalette(context, router, argument);
+        if (!opening) hint(context, true, router.keys);
         return;
       }
       if (!["fleet", "conversation"].includes(action))

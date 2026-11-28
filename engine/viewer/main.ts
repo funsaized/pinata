@@ -4,7 +4,7 @@ import type { RuntimeSource } from "../sources/runtime.ts";
 import { projectRuns } from "../sources/project.ts";
 import { ScreenRouter } from "../ui/router.ts";
 import { PinataScreen } from "../ui/screen.ts";
-import { createPaint } from "../ui/palette.ts";
+import { createPaint, terminalColorMode } from "../ui/palette.ts";
 
 export async function openViewer(options: {
   source: RuntimeSource;
@@ -14,6 +14,7 @@ export async function openViewer(options: {
 }): Promise<void> {
   const terminal = options.terminal ?? new ProcessTerminal();
   const tui = new TuiAltScreen(terminal);
+  const mode = terminalColorMode();
   const routers = new Map<string, ScreenRouter>();
   const runs = options.source.location
     ? projectRuns(options.source.location.workspace, () =>
@@ -51,11 +52,7 @@ export async function openViewer(options: {
       main: finish,
       runs,
       openRun: show,
-      paint: () =>
-        createPaint(active.palette, {
-          noColor: Object.hasOwn(process.env, "NO_COLOR"),
-          terminal: process.env.TERM,
-        }),
+      paint: (name) => createPaint(name, { mode }),
       ascii: process.env.TERM === "dumb" || process.env.PINATA_ASCII === "1",
     });
     active.navigate("fleet");

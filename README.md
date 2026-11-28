@@ -210,9 +210,17 @@ See [Recovery](#recovery).
 
 ### Palettes and accessibility
 
-Type `/pinata palette` in Pi or `/palette` in a worker conversation to try a
-palette. The default follows Pi's theme. Set `ui.palette` to keep your choice,
-`ui.motion` to `reduced` or `off` for static activity markers, or
+Open `/pinata palette` in Pi or `/palette` in a worker conversation. Filter by
+name or use the arrow keys to preview a worker row and warning. Enter applies
+the palette. Escape keeps your current choice. Set `ui.palette` to use a
+favorite across sessions.
+
+Pi defaults to `inherit`, which follows the host theme. In the standalone
+viewer, `inherit` uses the terminal's own colors. Try `pinata demo` for the
+Piñata palette, or `pinata demo --palette rose-pine-dawn` for a light palette.
+Named palettes support 24-bit RGB and 256-color terminals. Basic terminals,
+`TERM=dumb`, `NO_COLOR`, and `terminal-default` use plain labels and selection
+markers. Set `ui.motion` to `reduced` or `off` for static activity markers, or
 `PINATA_ASCII=1` for ASCII glyphs. See [Configuration](#configuration).
 
 ### Controls reference
