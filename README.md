@@ -3,10 +3,7 @@
 A subagent implementation that prioritizes a pleasant developer experience. Give independent tasks to agents in [Pi](https://pi.dev/), watch their work in
 one fleet view, and run in shared or isolated sessions.
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="media/pinata-fleet.gif">
-  <img src="media/pinata-navigation.gif" alt="In Pi, @relay-lead delegates to event-parser and incident-stats. The fleet opens into the parser’s conversation as it writes and tests the code. Back in the main thread, both workers finish and Relay prints the verified report: 4 events, 1 failure.">
-</picture>
+![In Pi, @relay-lead delegates to event-parser and incident-stats. The fleet opens into the parser’s conversation as it writes and tests the code. Back in the main thread, both workers finish and Relay prints the verified report: 4 events, 1 failure.](media/pinata-navigation.gif)
 
 ```sh
 pi install npm:pi-pinata
