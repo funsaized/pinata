@@ -1,8 +1,7 @@
-<a id="piñata"></a>
+# Piñata
 
-# @funsaized/pinata
-
-A subagent implementation for [pi](https://pi.dev/) that exists to make orchestrating subagents a pleasant developer experience.
+Give independent tasks to agents in [Pi](https://pi.dev/), watch their work in
+one fleet view, and follow up with any worker without starting its conversation over.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="media/pinata-fleet.png">
@@ -33,8 +32,7 @@ pi install npm:pi-pinata
 - Keep a worker's conversation and workspace across follow-ups. Each assignment
   retains its own result, so later answers preserve the original evidence.
 - Browse the agent fleet and message subagents directly from Pi.
-- Supports shared workspaces for immediate collaboration or worktrees for explicit patch
-  selection. Dirty starting content, manual commits and partial work stay inspectable.
+- Work in the same checkout, or give a worker its own Git worktree and review its changes before applying them.
 - Define agents in Markdown or TypeScript. Models, tools, skills
   and output schemas are all tunable.
 - Inspect failed and cancelled work, recover an original supervised attempt, and
@@ -46,27 +44,6 @@ pi install npm:pi-pinata
 Piñata handles orchestration. Your coordinator owns the workflow, including testing,
 review and acceptance. The shipped scout, builder and reviewer are editable
 agent definitions. Compose your own roles around the work you actually do.
-
-## Capability index
-
-| Capability                                                | Guide and reference                                                                                                  |
-| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Parallel workers, staged graphs and dynamic additions     | [Workflows](#workflows)                                                                                              |
-| Steering, follow-ups, continuation and cancellation       | [Control a worker](#control-a-worker)                                                                                |
-| Fleet tree, transcripts, drafts, search and controls      | [Fleet and conversations](#fleet-and-conversations)                                                                  |
-| Direct addressed input and explicit retry                 | [Agent mentions](#agent-mentions)                                                                                    |
-| Shared files, worktrees and explicit integration          | [Workspaces](#workspaces)                                                                                            |
-| Worktree handoff, conflict checks and rollback            | [Apply isolated work](#apply-isolated-work)                                                                          |
-| Markdown agents, typed reports and frozen skills          | [Custom agents](#custom-agents)                                                                                      |
-| Models, reasoning, fallback candidates and tool providers | [Configuration](#configuration)                                                                                      |
-| Filtered parent context and memory revision checks        | [Context and memory](#context-and-memory)                                                                            |
-| Scoped child delegation                                   | [Nesting](#nested-delegation)                                                                                        |
-| In-process sessions, supervised processes and Herdr       | [Backends and lifetimes](#backends-and-lifetimes)                                                                    |
-| Embedded hosts and saved-run inspection                   | [Headless operation](#headless-operation)                                                                            |
-| Tools, schemas, commands and exports                      | [Tools](#tools), [CLI](#cli-reference), [API](#package-api)                                                          |
-| Extension RPC, durable events and usage                   | [Events and extension RPC](#events-and-extension-rpc)                                                                |
-| Recovery and trust                                        | [Recovery](#recovery), [trust](#trust-boundaries)                                                                    |
-| Source map, platforms and verification                    | [Implementation index](#architecture-and-implementation-index), [platforms](#platforms), [development](#development) |
 
 ## Install
 
@@ -551,13 +528,6 @@ The worktree remains available after failure or cancellation. Its files are muta
 an old assignment reference does not preserve an old version. Use Git commits or
 patches when a workflow needs named versions or transfers between worktrees.
 
-New requests no longer accept `observeWorkspace` or snapshot `inputs`.
-`pinata.checkpoint` in old definitions is ignored for new workspaces. Saved snapshots,
-input operations and checkpoint intents remain readable and recoverable; previously
-captured snapshots can still be applied. The legacy `changes` query reads that evidence
-and returns `source: "unavailable"` for new assignments, which says nothing about
-whether files changed. `pinata_changes` is no longer registered as a tool.
-
 ### Dependencies and setup
 
 Use `after` for assignment ordering and the dependency tool or quoted `context` for
@@ -986,8 +956,7 @@ Completion notices do not automatically start another parent turn. The
 Coordinators and integrations decide when to submit work. An external timer can
 call an embedded host or an extension adapter using canonical commands and durable
 request IDs. Piñata dispatches accepted assignments as dependencies and capacity
-allow; it does not own calendar schedules. See [migration](#simplification-migration)
-for retained schedule history.
+allow. Use an external timer for recurring work.
 
 ## Backends and lifetimes
 
@@ -1038,8 +1007,9 @@ workers. Recovery and patch application require Pi or an embedded owning host.
 ## Tools
 
 Pi supplies tool schemas automatically. Start with `pinata_agents` for definitions
-and effective capabilities. Inspect installed contracts with `pinata tools --json`,
-`pinata schema <name> --json` or the [generated JSON catalog](docs/reference/catalog.json).
+and effective capabilities. Inspect installed contracts with `pinata tools --json`
+or `pinata schema <name> --json`. For an offline reference, the [JSON catalog](docs/reference/catalog.json)
+collects schemas, tool inputs and outputs, command and event names, and CLI help in one file.
 
 | Coordinator tool   | Input/purpose                                                                        |
 | ------------------ | ------------------------------------------------------------------------------------ |
@@ -1128,18 +1098,8 @@ their complete evidence checks.
 Surface errors also include `internal_error`, `protocol_version`, `unauthenticated`,
 `transport_closed`, `transport_limit`, with an optional field where useful.
 
-| Contract                          | Version/schema                                     |
-| --------------------------------- | -------------------------------------------------- |
-| Config                            | `1`: `pinata.config.v1`, `pinata.config-layer.v1`. |
-| Definition                        | `1`: `pinata.definition.v1`.                       |
-| Manifest                          | `1`: `pinata.manifest.v1`.                         |
-| Journal                           | `1`: `pinata.journal.v1`.                          |
-| Event                             | `1`: `pinata.event.v1`.                            |
-| Extension RPC                     | `1`: `pinata.extension-*.v1`.                      |
-| Application journal               | `1`: `pinata.application-journal.v1`.              |
-| Commands/workers/results/surfaces | All named schemas use `v1`.                        |
-
-Package and data versions are independent; unknown versions fail explicitly.
+Named schemas use `v1`. Package releases and data versions are independent;
+the runtime rejects unknown data versions.
 JSON Schema describes shape. Canonical validation also checks grants, graph
 references, resource identity and journal consistency. Pi may coerce scalar tool
 input before validation; CLI and extension RPC do not.
@@ -1447,32 +1407,11 @@ and does not claim that the coordinator model read the result.
 
 For working examples, see the [event observer](examples/integrations/event-observer.ts)
 and the [RPC client](examples/integrations/rpc-client.ts). Import
-`extensionChannels`, `extensionProtocolVersion` and the request, reply, ready
-and event schemas from `pi-pinata/contracts` to validate strict version 1
-messages. The address routes a request; it does not authenticate the caller or
+`extensionChannels` and `extensionProtocolVersion` from `pi-pinata/contracts`.
+Validate bus messages with `extensionRequestSchema`, `extensionReplySchema`,
+`extensionReadySchema` or `extensionEventSchema`. The address routes a request; it does not authenticate the caller or
 isolate processes. The runtime checks the host's grants, regardless of what a
 caller sends.
-
-### Simplification migration
-
-Job documents, `pinata run`, `pinata serve`, attached controller/viewer transport,
-remote CLI controls and active schedules have been removed. The root exports
-`AttachedSource` and `startIpcServer`, job/IPC schema families and scheduling tools
-are gone. Move `{workers, config}` from a job into a canonical `create` command
-with a durable request ID. Submit it through Pi tools, extension RPC or an embedded
-host. All schema families, including commands, envelopes and extension RPC, use
-`v1`. Stored manifest, journal and runtime event versions also use `v1`.
-
-Replace `attach` with `view`; saved inspection no longer needs `--saved`. Replace
-CLI mutation commands with canonical commands on the owning runtime. Integrations
-own external timers and service transports. Herdr and worker supervision remain
-supported independently of these removals.
-
-Historical schedule transitions remain readable through an inert compatibility
-reducer. They restore accepted assignments, receipts, artifacts and recovery evidence.
-Reopening a run never evaluates a calendar or generates occurrences. Unfinished
-accepted work still follows normal recovery and cleanup rules. Inspect legacy
-records with status/events queries; do not delete their journals.
 
 ## Recovery
 
@@ -1526,14 +1465,8 @@ explicit `isolateTornTail: true` after inspection. An interrupted reconciliation
 keeps its fence for manual inspection. Once reconciliation succeeds, reopen the
 run and inspect recovery results through the owning runtime.
 
-### Upgrading from checkout gates
-
-Stop older Piñata runs before using this version in the same checkout. Finish any
-pending application or uncertain helper cleanup with the version that created it.
-A retained `.pinata/checkout-gate/exclusive.json` blocks new application until that
-recovery finishes. Completed application journals and legacy workspace records
-remain readable. Old writer records are ignored and left intact; new workers do
-not create them. The `bind-checkout` command has been removed.
+If `.pinata/checkout-gate/exclusive.json` blocks an application, finish the
+pending application or helper cleanup with the version that created it.
 
 The application lock retains an interrupted operation until explicit reconciliation.
 Unconfirmed application helper cleanup blocks further handoffs, while ordinary
@@ -1671,11 +1604,6 @@ npm test
 
 `check` runs Oxfmt, Oxlint and TypeScript. Format changed files with
 `npm exec -- oxfmt --write <paths>`. The scripted test suite makes no paid model calls.
-It runs ordinary files with at most two concurrent files, then exhaustive apply and
-rollback fault matrices separately. Each matrix reports named fault cases with
-30-second timeouts and allows 15 minutes for the complete file. A timed-out case
-reports its phase and last write boundary and aborts its fixture Git command.
-These limits supervise tests; production workers have no such deadlines.
 
 Focused and integration checks:
 
@@ -1724,11 +1652,6 @@ With token-spend authorization and the key already set, run
 </details>
 
 ### Writing and Vale
-
-This README is the maintained guide and reference. Tools consume the separate JSON
-catalog. Agent definitions, prompts, skills, repository instructions and executable
-example fixtures remain separate functional inputs. The checked-in code, contracts,
-tests and evaluation harness define the release behavior.
 
 ```sh
 npm run docs:setup
