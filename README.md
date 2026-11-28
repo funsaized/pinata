@@ -223,6 +223,34 @@ Named palettes support 24-bit RGB and 256-color terminals. Basic terminals,
 markers. Set `ui.motion` to `reduced` or `off` for static activity markers, or
 `PINATA_ASCII=1` for ASCII glyphs. See [Configuration](#configuration).
 
+<details>
+<summary>Compare all 16 palettes</summary>
+
+Each screenshot shows the same fleet with the scout selected. For `inherit`,
+Pi uses its dark theme here. For `terminal-default`, the terminal supplies
+the light text and charcoal background.
+
+| Palette             | Fleet screenshot                                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `inherit`           | ![Pi’s dark theme with a blue selection and teal worker names](media/palettes/inherit.png)                             |
+| `pinata`            | ![Ink-plum background with a berry selection and raspberry and turquoise worker names](media/palettes/pinata.png)      |
+| `catppuccin-mocha`  | ![Dark charcoal background with pastel pink, teal and mauve worker names](media/palettes/catppuccin-mocha.png)         |
+| `catppuccin-latte`  | ![Pale gray background with a cool gray selection and violet reviewer](media/palettes/catppuccin-latte.png)            |
+| `gruvbox-dark`      | ![Warm charcoal background with a brown-gray selection and olive activity text](media/palettes/gruvbox-dark.png)       |
+| `gruvbox-light`     | ![Cream background with a tan selection and plum worker names](media/palettes/gruvbox-light.png)                       |
+| `tokyo-night-night` | ![Midnight blue background with coral, cyan and lavender worker names](media/palettes/tokyo-night-night.png)           |
+| `rose-pine-main`    | ![Dark plum background with a violet-gray selection and soft pink and blue accents](media/palettes/rose-pine-main.png) |
+| `rose-pine-dawn`    | ![Warm ivory background with a pale rose selection and blue activity markers](media/palettes/rose-pine-dawn.png)       |
+| `dracula`           | ![Dark gray-violet background with a slate selection and vivid pink and green accents](media/palettes/dracula.png)     |
+| `nord`              | ![Blue-gray background with a slate selection and frost-blue worker text](media/palettes/nord.png)                     |
+| `one-dark`          | ![Charcoal background with a gray-blue selection and cyan and lilac worker names](media/palettes/one-dark.png)         |
+| `one-light`         | ![Near-white background with a pale gray selection and magenta worker names](media/palettes/one-light.png)             |
+| `solarized-dark`    | ![Deep teal background with a lighter teal selection and muted blue-green text](media/palettes/solarized-dark.png)     |
+| `solarized-light`   | ![Cream background with a sand-colored selection and dark teal text](media/palettes/solarized-light.png)               |
+| `terminal-default`  | ![Plain light text on charcoal with a chevron beside the selected scout](media/palettes/terminal-default.png)          |
+
+</details>
+
 ### Controls reference
 
 These are the default keys. Press `?` for help with the current screen and
