@@ -1,8 +1,8 @@
 <a id="piñata"></a>
 
-# Define your own subagents. Watch them work together in Pi.
+# @funsaized/pinata
 
-Give a lead agent a task, follow the specialists it brings in, and open any branch to see the work behind the result.
+A subagent implementation for [pi](https://pi.dev/) that exists to make orchestrating subagents a pleasant developer experience.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="media/pinata-fleet.png">
@@ -32,15 +32,16 @@ pi install npm:pi-pinata
   Dependency graphs stage investigation, implementation and synthesis in one request.
 - Keep a worker's conversation and workspace across follow-ups. Each assignment
   retains its own result, so later answers preserve the original evidence.
-- Browse the fleet and message workers directly from Pi. Navigation and direct
-  controls do not need a coordinator model turn.
-- Choose shared work for immediate collaboration or worktrees for explicit patch
+- Browse the agent fleet and message subagents directly from Pi.
+- Supports shared workspaces for immediate collaboration or worktrees for explicit patch
   selection. Dirty starting content, manual commits and partial work stay inspectable.
-- Define specialists in Markdown or TypeScript. Select their models, tools, skills
-  and output schemas through the same launch contract.
+- Define agents in Markdown or TypeScript. Models, tools, skills
+  and output schemas are all tunable.
 - Inspect failed and cancelled work, recover an original supervised attempt, and
   reconcile interrupted patch application with its journal intact.
-- Use one command and event model from Pi tools, extension RPC or your own host.
+- Control workers with [Pi tools](#tools), [call the extension over RPC](#events-and-extension-rpc),
+  or [embed Piñata in your own app](#open-a-host).
+  All three use the same commands and report the same kinds of events.
 
 Piñata handles orchestration. Your coordinator owns the workflow, including testing,
 review and acceptance. The shipped scout, builder and reviewer are editable
@@ -799,7 +800,11 @@ When a worker needs a decision, it calls `pinata_message` with a stable message 
 and a question. A decision goes to the main coordinator, including from nested workers.
 
 ```json
-{ "messageId": "parser-policy", "decision": "wait", "text": "Should malformed lines be skipped?" }
+{
+  "messageId": "parser-policy",
+  "decision": "wait",
+  "text": "Should malformed lines be skipped?"
+}
 ```
 
 With `"wait"`, the worker keeps its assignment and capacity slot. The tool returns
@@ -820,7 +825,10 @@ Pass one or more returned `decisionId` values to `pinata_answer`, then wait agai
 {
   "requestId": "answer-parser-policy",
   "answers": [
-    { "decisionId": "<returned decisionId>", "text": "Skip malformed lines and count them." }
+    {
+      "decisionId": "<returned decisionId>",
+      "text": "Skip malformed lines and count them."
+    }
   ]
 }
 ```
@@ -1209,13 +1217,17 @@ try {
       requestId: "api/map",
       command: {
         kind: "create",
-        workers: [{ id: "map", agent: "scout", task: "Trace public entry points." }],
+        workers: [
+          { id: "map", agent: "scout", task: "Trace public entry points." },
+        ],
       },
     },
     host.caller,
   );
   if (receipt.status === "rejected") throw new Error(receipt.error.message);
-  console.log(await host.runtime.wait({ targets: receipt.assignments }, host.caller));
+  console.log(
+    await host.runtime.wait({ targets: receipt.assignments }, host.caller),
+  );
 } finally {
   await host.close("Integration finished");
 }
@@ -1300,80 +1312,146 @@ and preserve cancellation, context and recovery through these ports.
 
 ## Events and extension RPC
 
-`pinata.event.v1` distinguishes durable `committed` transitions, replay `snapshot`
-projections, transient `activity` text and `progress` updates. Progress carries
-the current action and the last finished action, ordered by assignment ordinal.
-Live snapshots include the latest progress for active assignments. Revisions order
-history. `ownerEpoch` identifies ownership generations. Activity source and ordinal
-support deduplication. Activity
-gaps do not imply missing commits.
+A Pi extension can listen to Piñata. For example, a
+dashboard can show what a worker is doing, then look up its result when it
+finishes. Use events for live updates. Use RPC (remote procedure calls over
+Pi's event bus) to ask the host a question or send it a command. The host keeps
+the run journal even if your dashboard disconnects.
 
-The Pi adapter emits `pinata:ready`, `pinata:event` and `pinata:closed`. It binds only
-after session startup establishes a run and authority, and detaches on shutdown or
-rebinding. Events cover tool calls, RPC and every delegation depth visible to that
-host. Durable events carry stable IDs, revision, transition, session/run identity,
-exact assignment references, parent assignment and depth where applicable. Batched
-acceptance emits one event per assignment. Activity text is bounded to 4,096 characters.
-Outcome and cleanup are separate observations; a settled result does not imply
-confirmed process cleanup.
+### Find the run
 
-Events are best effort. Queries and retained journals are authoritative. A late
-listener uses `ping`, then queries status, receipts or exact results. Listener
-failure cannot roll back acceptance or block worker cleanup. See the
-[event observer](examples/integrations/event-observer.ts) and
-[RPC caller](examples/integrations/rpc-client.ts).
+1. Listen on `pinata:event` for updates and `pinata:ready` for the host's address.
+   Piñata announces itself once the Pi session has a run and permission to serve it.
+2. If your extension starts later, listen on `pinata:rpc:reply`, then send
+   `{ protocolVersion: 1, id: "discover-1", operation: "ping" }` on
+   `pinata:rpc:request`. Every bound host can answer an unaddressed ping.
+3. Choose the `sessionId` and `run` you want from the ready announcement or ping
+   result. Use both on subsequent requests and filter incoming events by both.
+   The host also lists its capabilities, supported operations and schema names.
+4. Listen for `pinata:closed`. On shutdown or rebinding, the old host stops
+   accepting calls, releases its waits and drains calls it already accepted.
+   Discover the active host again before sending more requests.
 
-Send requests on `pinata:rpc:request`; receive replies on `pinata:rpc:reply`.
-`extensionChannels`, `extensionProtocolVersion`, `extensionRequestSchema`,
-`extensionReplySchema`, `extensionReadySchema` and `extensionEventSchema` are
-available from `pi-pinata/contracts`. Generated `pinata.extension-*.v1` schemas
-specify strict envelopes. Each request has `protocolVersion: 1`, correlation `id`
-and `operation`. All operations except discovery ping require `sessionId` and
-`run` from ready/ping. Unaddressed ping discovers all bound hosts; targeted requests
-are answered only by the matching binding.
+### Read a worker's events
 
-| Operation       | Input and semantics                                                       |
-| --------------- | ------------------------------------------------------------------------- |
-| `ping`          | Availability, capabilities, operations and schema names; optional target. |
-| `spawn`         | Canonical `create`/`add` envelope in `input`.                             |
-| `stop`, `steer` | Canonical `cancel` or `steer` envelope in `input`.                        |
-| `execute`       | Any authorized canonical command envelope.                                |
-| `wait`          | Exact `targets` in `input`, including completed assignments.              |
-| `query`         | Canonical query in `input`, including receipt/result/events.              |
-| `recover`       | Canonical recovery request in `input`.                                    |
-| `consume`       | Exact notice `id`, `ref` and integration `recipient` label in `input`.    |
-| `cancel_wait`   | Correlation `waitId`; aborts that wait only.                              |
+The [runtime event contract](engine/contracts/runtime.ts) (`pinata.event.v1`)
+has four event kinds. The [Pi bus contract](engine/contracts/extension.ts)
+(`pinata.extension-event.v1`) publishes three of them on `pinata:event`:
 
-Replies retain `id`, `operation`, `sessionId`, `run` and the standard `reply`
-success/error envelope. Concurrent reuse of a correlation ID is rejected. Durable
-`input.requestId` is independent: after losing a reply, query that receipt or retry
-the same command with the same request ID and a fresh correlation ID.
+| Kind | What it tells you | How to use it |
+| --- | --- | --- |
+| `committed` | The runtime wrote a change to the journal. The runtime event contains the transition; the bus event gives its name and selected fields. | Order changes by `revision`. On the bus, use `run` and the stable event `id` to recognize duplicates. |
+| `snapshot` | The runtime supplies the run state at a revision. A live snapshot can include the latest progress for active assignments. | The Pi adapter uses it to look up worker identities. It does **not** broadcast a snapshot event. Query `status` for a current view. |
+| `activity` | A worker produced text. The bus sends up to 4,096 characters and sets `truncated` if it cut any text. | Identify updates by source and ordinal for that assignment. A gap in the text does not mean a journal entry is missing. |
+| `progress` | `current` describes work in progress; `last` describes the last finished action, its duration and whether it failed. Either field can be absent. | Use the ordinal to order updates for that assignment. A finished action does not mean the whole assignment finished. |
 
-`wait` and query-waits accept optional `timeoutMs` (1 through 2,147,483,647).
-Timeout, `cancel_wait` and binding shutdown release the wait without cancelling
-workers. Shutdown stops accepting requests and drains accepted calls. A new binding
-requires a fresh target. Bus routing is cooperative and is not authentication or
-process isolation. Input cannot supply authority; the runtime checks its bound grants.
+Each bus event carries `protocolVersion: 1`, `sessionId`, `run`, `ownerEpoch`
+(which generation of the host owns the run) and `revision` (the run's position
+in the journal). Where the host can tie a change to an assignment, `ref` names
+the exact `{ run, worker, assignment }`. Keep that reference: the same worker can
+take another assignment. Events cover work started through tools or RPC,
+including nested workers. Use `parentAssignment` and `depth` to follow delegation
+when those fields are present. Run-wide changes need no assignment reference.
 
-RPC `spawn`/`execute` default to `notify: "none"`; `notify: "all"` adds Pi completion
-watches. Reading a result does not acknowledge it. `consume` durably acknowledges
-responsibility for presenting one exact notice under an integration-supplied recipient label.
-It suppresses a still-pending delivery, preserves delivery already in flight and
-never records that the coordinator model consumed a result. Existing delivery and
-consumption evidence stays intact. Acknowledgment cannot retract a previously saved
-Pi message; automatic completion watches exclude acknowledged notices.
+For example, if one command starts two workers, follow either worker like this:
 
-Process workers retain authenticated supervisor transport, including nested calls,
-lifecycle observations and coalesced activity. On reconnection, the supervisor
-replays the latest progress and activity text. Durable records provide outcomes,
-usage and cleanup evidence.
+1. **Find its acceptance.** The bus emits one `accepted` event per new assignment.
+   The two events share a journal revision but have different IDs and refs.
+   `resolved` tells you the backend, workspace, lifetime and, when available,
+   model chosen at acceptance. Acceptance means the host recorded the work;
+   the worker may still be queued.
+2. **Follow the attempt.** `attempt_started` identifies the attempt. Use
+   `assignment_state` for execution phases such as preparing or running, and
+   activity and progress for the live display. If Pi reports its effective
+   model and thinking level, `model_observed` carries them in `observedModel`.
+3. **Check how it ended.** `attempt_outcome` records what happened to the work.
+   `cleanup_observed` separately reports whether the process stopped or cleanup
+   remains unconfirmed. On `settled`, the host has stored the assignment result.
+   Query `{ kind: "result", ref }` to read it. Settlement alone does not prove
+   cleanup succeeded.
+4. **Read usage in context.** `usage_observed` records usage by attempt;
+   response IDs distinguish repeated observations. The settled event summarizes
+   the assignment's own usage, not its descendants'. If coverage is incomplete,
+   `observedTotal` can still show the known portion. An unknown total is not
+   zero. Usage, estimated cost, invoiced cost and context utilization answer
+   different questions.
 
-Usage is per assignment and attempt, with response identities for deduplication.
-Own usage is separate from descendant totals. Incomplete coverage leaves totals
-unknown and preserves observed partial usage. Accepted events expose frozen resolved
-model/backend/workspace/lifetime; `model_observed` reports the effective Pi session
-model and thinking level separately. Price estimates, invoices and context
-utilization are separate concepts.
+This is a typical path, not a sequence every listener will see. The
+[transition definitions](engine/contracts/lifecycle.ts) also cover messages,
+delivery, workspace changes, recovery and host controls. A listener failure
+cannot undo a command or block cleanup. Supervised process workers can replay
+their latest progress and activity after reconnecting; they do not promise a
+transcript of every live update.
+
+### Catch up after a gap
+
+If you need the current state, query `{ kind: "status" }`. If you need the
+history, query `{ kind: "events", since: 0 }` or start from the last journal
+cursor you processed. The reply contains runtime events for revisions **after**
+`since` and a new `cursor`. Save that cursor after processing the reply.
+This recovers committed changes, not missed activity text. Do not advance a
+journal cursor on the strength of a single bus event: a batch can produce
+several bus events at the same revision.
+
+### Send a request and match its reply
+
+Subscribe to `pinata:rpc:reply` before sending on `pinata:rpc:request`. For
+example, to check whether a command reached the host, send this request with the
+address you discovered and the original command's request ID:
+
+```js
+bus.emit(extensionChannels.request, {
+  protocolVersion: 1,
+  sessionId: host.sessionId,
+  run: host.run,
+  id: "lookup-1",
+  operation: "query",
+  input: { kind: "receipt", requestId: "start-review" },
+});
+```
+
+The outer `id` identifies **one RPC call**. Match the reply by address, `id` and
+`operation`, then check `reply.status` for `ok` or `error`. The host rejects a
+second call with the same ID while the first is in flight. The command's
+`input.requestId` identifies **one durable command**. If you lose its reply,
+look up the receipt as above, or resend the same command with the same
+`requestId` and a fresh RPC `id`. Losing a reply does not cancel the command.
+
+| Operation | What to send |
+| --- | --- |
+| `ping` | Omit the address to discover hosts, or supply a target to check availability. |
+| `spawn` | A `create` or `add` command envelope in `input`. |
+| `stop`, `steer` | A `cancel` or `steer` command envelope, respectively. |
+| `execute` | Any command envelope the host is authorized to execute. |
+| `wait` | Exact assignment refs in `input.targets`, including assignments that already ended. |
+| `query` | A [query](#commands-and-queries) in `input`, such as `status`, `receipt`, `events` or `result`. |
+| `recover` | A [recovery](#recovery) request in `input`. |
+| `consume` | The notice's `id`, exact assignment `ref` and your integration's `recipient` label in `input`. |
+| `cancel_wait` | A top-level `waitId`: the RPC ID of the wait to release. |
+
+For `wait` or a `query` of kind `wait`, you can set a top-level `timeoutMs`
+from 1 to 2,147,483,647. A timeout or `cancel_wait` releases the caller without
+stopping workers. To stop the work itself, send `stop`.
+
+### Decide who presents completion notices
+
+RPC `spawn` and `execute` default to `notify: "none"`. Set `notify: "all"` if
+you want Pi to watch the assignments and announce completion. Reading a result
+leaves its notice alone. If your integration takes responsibility for presenting
+a particular notice, use `consume` to record that decision under its recipient
+label. Pi skips acknowledged notices in automatic completion watches.
+
+Acknowledgment can suppress a pending delivery. It cannot recall a delivery in
+flight or remove a message Pi already saved. It preserves the delivery record
+and does not claim that the coordinator model read the result.
+
+For working examples, see the [event observer](examples/integrations/event-observer.ts)
+and the [RPC client](examples/integrations/rpc-client.ts). Import
+`extensionChannels`, `extensionProtocolVersion` and the request, reply, ready
+and event schemas from `pi-pinata/contracts` to validate strict version 1
+messages. The address routes a request; it does not authenticate the caller or
+isolate processes. The runtime checks the host's grants, regardless of what a
+caller sends.
 
 ### Simplification migration
 
