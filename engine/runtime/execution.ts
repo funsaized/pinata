@@ -716,7 +716,7 @@ export class ExecutionCoordinator {
             );
           }
         }
-        const initialMessages = await this.claimInputs(active, transaction);
+        const initialMessages = this.pendingInputs(active, state);
         const brief = {
           task: active.assignment.task,
           context: active.assignment.context,
@@ -735,16 +735,21 @@ export class ExecutionCoordinator {
             }),
           ),
         );
-        await transaction.commit({
-          kind: "effect_intent",
-          effect: { id: `${active.attemptId}/launch`, ref, kind: "launch", input },
-        });
+        // Freeze the initial inbox and the launch it belongs to at the same barrier.
+        await transaction.commitAll([
+          ...initialMessages.map((message) => inputState(active, message, "dispatch_intent")),
+          {
+            kind: "effect_intent",
+            effect: { id: `${active.attemptId}/launch`, ref, kind: "launch", input },
+          },
+        ]);
+        for (const message of initialMessages) active.sending.add(message.id);
         return {
           ref,
           attemptId: active.attemptId,
           worker: active.worker,
           cwd: active.prepared?.cwd ?? "",
-          initialMessages,
+          initialMessages: immutable(initialMessages),
           brief,
           continuation,
           storeDirectory: this.host.directory,
@@ -785,21 +790,22 @@ export class ExecutionCoordinator {
           },
           (cause: unknown) => ({ kind: "error" as const, error: cause }),
         );
-        await this.record({
-          kind: "effect_observed",
-          effectId: `${active.attemptId}/launch`,
-          status: "completed",
-        });
         await this.host.transaction(async (transaction) => {
-          const current = transaction.state().assignments[assignmentKey(ref)];
-          if (current.execution.phase !== "stopping")
-            await transaction.commit({
-              kind: "assignment_state",
-              ref,
-              execution: { phase: "running" },
-            });
-          for (const message of launch.initialMessages)
-            await this.transportObservation(message, active, "transport_queued", transaction);
+          const state = transaction.state();
+          const transitions: Transition[] = [
+            {
+              kind: "effect_observed",
+              effectId: `${active.attemptId}/launch`,
+              status: "completed",
+            },
+          ];
+          if (state.assignments[assignmentKey(ref)].execution.phase !== "stopping")
+            transitions.push({ kind: "assignment_state", ref, execution: { phase: "running" } });
+          for (const message of launch.initialMessages) {
+            if (state.inbox[message.id].state !== "consumed")
+              transitions.push(inputState(active, message, "transport_queued"));
+          }
+          await transaction.commitAll(transitions);
         });
         if (active.controller.signal.aborted)
           this.track(this.stop(active, "cancelled").then(() => undefined));
@@ -879,7 +885,7 @@ export class ExecutionCoordinator {
             assignmentKey(message.target) === assignmentKey(ref) &&
             message.state === "dispatch_intent"
           )
-            await this.transportObservation(message, active, "uncertain", transaction);
+            await transaction.commit(inputState(active, message, "uncertain"));
         }
       });
     }
@@ -1137,33 +1143,26 @@ export class ExecutionCoordinator {
     });
   }
 
-  private async claimInputs(
-    active: ActiveAssignment,
-    transaction: ExecutionTransaction,
-  ): Promise<InboxMessage[]> {
-    const messages = Object.values(transaction.state().inbox).filter(
+  private pendingInputs(active: ActiveAssignment, state: CoreState): InboxMessage[] {
+    const target = assignmentKey(active.assignment.ref);
+    return Object.values(state.inbox).filter(
       (message) =>
-        assignmentKey(message.target) === assignmentKey(active.assignment.ref) &&
+        assignmentKey(message.target) === target &&
         message.state === "recorded" &&
         !active.sending.has(message.id),
     );
-    await transaction.commitAll(
-      messages.map((message) => ({
-        kind: "inbox_state",
-        messageId: message.id,
-        state: "dispatch_intent",
-        attemptId: `${active.attemptId}/input/${message.id}`,
-      })),
-    );
-    for (const message of messages) active.sending.add(message.id);
-    return immutable(messages);
   }
 
   private async deliverInputs(active: ActiveAssignment): Promise<void> {
     if (!active.handle || active.controller.signal.aborted) return;
-    const messages = await this.host.transaction((transaction) =>
-      this.claimInputs(active, transaction),
-    );
+    const messages = await this.host.transaction(async (transaction) => {
+      const pending = this.pendingInputs(active, transaction.state());
+      await transaction.commitAll(
+        pending.map((message) => inputState(active, message, "dispatch_intent")),
+      );
+      for (const message of pending) active.sending.add(message.id);
+      return immutable(pending);
+    });
     for (const message of messages) {
       let state: "transport_queued" | "transport_handled" | "uncertain" = "uncertain";
       try {
@@ -1184,26 +1183,11 @@ export class ExecutionCoordinator {
       } catch (error) {
         this.host.diagnostic(`Input ${message.id} transport is uncertain: ${errorMessage(error)}`);
       }
-      await this.host.transaction((transaction) =>
-        this.transportObservation(message, active, state, transaction),
-      );
+      await this.host.transaction(async (transaction) => {
+        if (transaction.state().inbox[message.id].state !== "consumed")
+          await transaction.commit(inputState(active, message, state));
+      });
     }
-  }
-
-  private async transportObservation(
-    message: InboxMessage,
-    active: ActiveAssignment,
-    state: "transport_queued" | "transport_handled" | "uncertain",
-    transaction: ExecutionTransaction,
-  ): Promise<void> {
-    const current = transaction.state().inbox[message.id];
-    if (current.state === "consumed") return;
-    await transaction.commit({
-      kind: "inbox_state",
-      messageId: message.id,
-      state,
-      attemptId: `${active.attemptId}/input/${message.id}`,
-    });
   }
 
   private async observe(
@@ -1459,6 +1443,19 @@ export class ExecutionCoordinator {
       return !this.halted && occupiedCount(state) === 0;
     });
   }
+}
+
+function inputState(
+  active: ActiveAssignment,
+  message: InboxMessage,
+  state: "dispatch_intent" | "transport_queued" | "transport_handled" | "uncertain",
+): Transition {
+  return {
+    kind: "inbox_state",
+    messageId: message.id,
+    state,
+    attemptId: `${active.attemptId}/input/${message.id}`,
+  };
 }
 
 function errorMessage(error: unknown): string {
