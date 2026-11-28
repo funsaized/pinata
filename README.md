@@ -4,17 +4,15 @@ Give independent tasks to agents in [Pi](https://pi.dev/), watch their work in
 one fleet view, and follow up with any worker without starting its conversation over.
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="media/pinata-fleet.png">
-  <img src="media/pinata-navigation.gif" alt="Pi in a Foot terminal. In the fleet tree, relay-lead branches into event-parser and incident-stats. The parser keeps valid events around a malformed line. The report shows 4 events and 1 failure.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="media/pinata-fleet.gif">
+  <img src="media/pinata-navigation.gif" alt="In Pi, @relay-lead delegates to event-parser and incident-stats. The fleet opens into the parser’s conversation as it writes and tests the code. Back in the main thread, both workers finish and Relay prints the verified report: 4 events, 1 failure.">
 </picture>
-
-[Watch the full build (MP4)](media/pinata-demo.mp4)
 
 ```sh
 pi install npm:pi-pinata
 ```
 
-[Define your first agent](#define-your-first-agent) · [Recording and text walkthrough](media/README.md)
+[Define your first agent](#define-your-first-agent) · [Build Relay](#build-relay)
 
 [![npm](https://img.shields.io/npm/v/pi-pinata)](https://www.npmjs.com/package/pi-pinata)
 [![CI](https://github.com/funsaized/pinata/actions/workflows/ci.yml/badge.svg)](https://github.com/funsaized/pinata/actions/workflows/ci.yml)
