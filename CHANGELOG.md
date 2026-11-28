@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.9
+
+- Preview palette choices on a sample worker row and warning in `/pinata palette`
+  and `/palette`. Refresh named palette colors and adapt them to truecolor,
+  256-color and plain terminals.
+- Update the installation and quick-start guidance, and add a collapsible gallery
+  showing every palette.
+
 ## 0.0.8
 
 - Workers can ask the coordinator for a decision and either wait for an answer
