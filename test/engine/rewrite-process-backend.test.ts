@@ -134,7 +134,7 @@ async function fixture(
   };
   t.after(async () => {
     for (const handle of handles.reverse()) await handle.stop("Fixture teardown");
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   return {
     directory,
@@ -745,6 +745,8 @@ test(
     const stopped = await recovered.stop("Herdr identity fixture complete");
     assert.equal(stopped.cleanup.status, "unconfirmed");
     assert.equal(fake.calls.filter((args) => args[1] === "close").length, 0);
+    // Windows holds the workspace directory open until the original pane process exits.
+    await fake.exited;
     assert(
       world.observed
         .filter(({ observation }) => observation.kind === "enrolled")
