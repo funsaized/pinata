@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2
+
+- Group journal writes during worker launch to reduce disk syncs. Event replay
+  copies only the frames after the requested cursor.
+- Send dependency previews to process and Herdr workers by default. Workers can
+  still retrieve full results on demand. Custom bootstrap hooks keep full briefs.
+- Recover worker slots left occupied by a crash before workspace preparation began.
+
 ## 0.1.1
 
 This release packages the changes from the `v0.1.0` Git tag. npm had already
