@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,13 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { openHost } from "../../engine/host/index.ts";
 import { dependencyList, readDependency } from "../../engine/agent/dependencies.ts";
+import {
+  processArtifacts,
+  processBriefSchema,
+  processManifestSchema,
+  readRecord,
+} from "../../engine/backends/process-transport.ts";
+import { serializeProcessBrief } from "../../engine/backends/process.ts";
 import { canonicalJson } from "../../engine/contracts/digest.ts";
 import { dependencyPageSchema } from "../../engine/contracts/dependencies.ts";
 import type { AssignmentResult } from "../../engine/contracts/lifecycle.ts";
@@ -61,10 +68,21 @@ test("dependency fan-in previews stay bounded while every exact result remains r
       read: async () => bytes,
     },
   };
+  assert.deepEqual(processBriefSchema.parse(launch.brief), launch.brief);
+  const wire = serializeProcessBrief(launch.brief, {});
+  assert(wire.length < 4000);
+  const compactLaunch = {
+    ...launch,
+    brief: processBriefSchema.parse(JSON.parse(wire.toString("utf8"))),
+  };
+  assert.deepEqual(
+    dependencyList(compactLaunch.brief.dependencies),
+    dependencyList(launch.brief.dependencies),
+  );
   let text = "";
   offset = 0;
   while (true) {
-    const page = await readDependency(launch, { kind: "result", ref: result.ref, offset });
+    const page = await readDependency(compactLaunch, { kind: "result", ref: result.ref, offset });
     assert.equal(page.kind, "result");
     if (page.kind !== "result") throw new Error("Expected result page");
     assert(Buffer.byteLength(canonicalJson(page)) <= 32_768);
@@ -281,6 +299,22 @@ test(
       ),
       JSON.stringify(ended),
     );
+    const workers = join(directory, "run", "workers");
+    const manifests = await Promise.all(
+      (await readdir(workers)).map((id) =>
+        readRecord(join(workers, id, "manifest.json"), processManifestSchema),
+      ),
+    );
+    const consumer = manifests.find((manifest) => manifest?.launch.ref.worker === "consumer");
+    assert(consumer);
+    const artifacts = processArtifacts(consumer.launch.storeDirectory);
+    const wireBytes = await artifacts.read(consumer.launch.brief);
+    const wire = processBriefSchema.parse(JSON.parse(Buffer.from(wireBytes).toString("utf8")));
+    assert.equal(wire.dependencies.length, 1);
+    const [dependency] = wire.dependencies;
+    assert("result" in dependency);
+    assert.equal(dependency.result.summary, dependencyAnswer);
+
     const observation = JSON.parse(
       await readFile(join(agentDir, "dependency-observed.json"), "utf8"),
     );

@@ -11,20 +11,20 @@ export const dependencyQuerySchema = z.discriminatedUnion("kind", [
     offset: offsetSchema.default(0),
   }),
 ]);
+export const dependencyPreviewSchema = z.strictObject({
+  ref: assignmentRefSchema,
+  execution: resultSchema.shape.execution,
+  summary: z.string(),
+  summaryComplete: z.boolean(),
+  artifact: artifactRefSchema,
+});
+export type DependencyPreview = z.infer<typeof dependencyPreviewSchema>;
 export const dependencyPageSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("list"),
     offset: offsetSchema,
     total: offsetSchema,
-    entries: z.array(
-      z.strictObject({
-        ref: assignmentRefSchema,
-        execution: resultSchema.shape.execution,
-        summary: z.string(),
-        summaryComplete: z.boolean(),
-        artifact: artifactRefSchema,
-      }),
-    ),
+    entries: z.array(dependencyPreviewSchema),
     next: offsetSchema.optional(),
   }),
   z.strictObject({

@@ -7,6 +7,7 @@ import {
   backendObservationSchema,
   backendOutcomeSchema,
   artifactRefSchema,
+  dependencyPreviewSchema,
   assignmentRefSchema,
   canonicalJson,
   digestSchema,
@@ -46,11 +47,15 @@ export const processBriefSchema = z.strictObject({
   task: z.string(),
   context: z.array(z.string()),
   dependencies: z.array(
-    z.strictObject({
-      ref: assignmentRefSchema,
-      result: resultSchema,
-      artifact: artifactRefSchema,
-    }),
+    z.union([
+      dependencyPreviewSchema,
+      // Workers can resume launches written with full dependency results.
+      z.strictObject({
+        ref: assignmentRefSchema,
+        result: resultSchema,
+        artifact: artifactRefSchema,
+      }),
+    ]),
   ),
 });
 export const processOutcomeSchema = z.strictObject({

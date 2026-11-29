@@ -1,14 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { SessionLaunch } from "./dependencies.ts";
 import { CURRENT_SESSION_VERSION, SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
-import {
-  DomainError,
-  type ArtifactPort,
-  type BackendLaunch,
-  type SessionCheckpoint,
-} from "../contracts/index.ts";
+import { DomainError, type ArtifactPort, type SessionCheckpoint } from "../contracts/index.ts";
 import { materializeConversation, storeConversation } from "../storage/conversation.ts";
 import { syncDirectory, writeSynced } from "../storage/io.ts";
 
@@ -70,7 +66,7 @@ export function validateConversation(bytes: Uint8Array): { id: string; entries: 
   }
 }
 
-export async function openConversation(launch: BackendLaunch): Promise<SessionManager> {
+export async function openConversation(launch: SessionLaunch): Promise<SessionManager> {
   const directory = join(launch.storeDirectory, "sessions", launch.worker.id);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   if (!launch.continuation) {

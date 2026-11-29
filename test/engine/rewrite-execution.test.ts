@@ -1232,6 +1232,93 @@ test(
   },
 );
 
+for (const prefix of ["reservation", "attempt", "recovery cleanup"] as const) {
+  test(
+    `recovery releases capacity after a durable ${prefix} without a prepare intent`,
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await world(t, { execution: false });
+      accepted(
+        await fixture.runtime.execute(
+          {
+            requestId: "create",
+            command: {
+              kind: "create",
+              workers: [worker("base"), worker("other")],
+              config: { execution: { maxConcurrent: 1 } },
+            },
+          },
+          caller,
+        ),
+      );
+      await fixture.runtime.close();
+      const store = await DurableStore.open({ directory: fixture.directory });
+      const base = ref("base");
+      const attemptId = `${assignmentKey(base)}/attempt/1`;
+      const ownerEpoch = store.owner.epoch;
+      const transitions: Transition[] = [
+        { kind: "assignment_state", ref: base, execution: { phase: "preparing" } },
+      ];
+      if (prefix !== "reservation")
+        transitions.push({
+          kind: "attempt_started",
+          attempt: { id: attemptId, ref: base, ordinal: 1, backend: "in-process", ownerEpoch },
+        });
+      if (prefix === "recovery cleanup")
+        transitions.push({
+          kind: "cleanup_observed",
+          attemptId,
+          receipt: { status: "stopped", ownerEpoch, identities: [], evidence: [] },
+        });
+      for (const [index, transition] of transitions.entries())
+        await store.append({
+          requestId: `prefix-${index}`,
+          payloadDigest: digestValue(transition),
+          transition,
+        });
+      await store.close();
+      await fixture.reopen();
+      fixture.workspace.recover = async () => {
+        throw new Error("Unexpected workspace recovery");
+      };
+      if (prefix === "attempt")
+        accepted(
+          await fixture.runtime.execute(
+            { requestId: "cancel", command: { kind: "cancel", scope: "worker", worker: "base" } },
+            caller,
+          ),
+        );
+      assert.equal((await fixture.runtime.recover({}, caller))[0]?.status, "finalizing");
+      const [result] = (await fixture.runtime.wait({ targets: [base] }, caller)).results;
+      assert.deepEqual(result.execution, {
+        phase: "ended",
+        reason: prefix === "attempt" ? "cancelled" : "failed",
+        cleanup: "confirmed",
+      });
+      assert.equal(result.usage.complete, true);
+      assert.equal(result.usage.total?.input, 0);
+      await fixture.backend.waitStarted(ref("other"));
+      assert.deepEqual(fixture.workspace.prepared, [assignmentKey(ref("other"))]);
+      assert.deepEqual(
+        fixture.backend.launches.map((launch) => launch.ref),
+        [ref("other")],
+      );
+      const entry = (await fixture.status()).attempts[attemptId];
+      assert.deepEqual(entry.cleanup, {
+        status: "stopped",
+        ownerEpoch: entry.attempt.ownerEpoch,
+        identities: [],
+        evidence: [],
+      });
+      if (prefix !== "reservation") assert.equal(entry.attempt.ownerEpoch, ownerEpoch);
+      await fixture.backend.complete(ref("other"));
+      await fixture.runtime.wait({}, caller);
+      await fixture.reopen();
+      assert.deepEqual(await fixture.runtime.recover({}, caller), []);
+    },
+  );
+}
+
 test(
   "recovered in-flight intent is not relaunched and conservatively occupies capacity",
   { timeout: 10_000 },

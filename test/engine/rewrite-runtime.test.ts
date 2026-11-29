@@ -311,6 +311,28 @@ test("subscriptions replay committed IDs, isolate failing hooks and preserve imm
     replay.events.map((event) => ("id" in event ? event.id : "")),
     oldEvents,
   );
+  const suffix: string[] = [];
+  const stopReplay = world.runtime.subscribe({ since: 1 }, caller, (event) => {
+    if (event.kind === "committed") suffix.push(event.id);
+  });
+  assert.deepEqual(suffix, oldEvents.slice(1));
+  const queried = await world.runtime.query({ kind: "events", since: 1 }, caller);
+  assert.deepEqual(queried, { kind: "events", events: replay.events.slice(1), cursor: 2 });
+  for (const since of [2, 3]) {
+    assert.deepEqual(await world.runtime.query({ kind: "events", since }, caller), {
+      kind: "events",
+      events: [],
+      cursor: 2,
+    });
+  }
+  accepted(
+    await world.runtime.execute(
+      { requestId: "capacity", command: { kind: "capacity", maxConcurrent: 1 } },
+      caller,
+    ),
+  );
+  assert.equal(suffix.length, 2);
+  stopReplay();
 });
 
 test("a committed effect intent is never automatically replayed or repeated by the inert dispatcher", async (t) => {

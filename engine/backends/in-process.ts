@@ -31,7 +31,6 @@ import {
   type BackendLaunch,
   type BackendObservation,
   type BackendOutcome,
-  type BackendPort,
   type CleanupReceipt,
   type InboxMessage,
   type SessionCheckpoint,
@@ -46,7 +45,12 @@ import { memoryTools } from "../agent/memory.ts";
 import { childExtension, childTools } from "../agent/delegation.ts";
 import { messageExtension, messageTool } from "../agent/messages.ts";
 import type { MessagePort } from "../contracts/messages.ts";
-import { dependencyExtension, dependencyList, dependencyTool } from "../agent/dependencies.ts";
+import {
+  dependencyExtension,
+  dependencyList,
+  dependencyTool,
+  type SessionLaunch,
+} from "../agent/dependencies.ts";
 import { ToolPages } from "../sources/pages.ts";
 import type { ChildPort } from "../contracts/delegation.ts";
 import { materializeSkills, readLoadout, verifyProviders } from "../definitions/resources.ts";
@@ -59,7 +63,7 @@ export type SessionProcesses = {
   powershell?: BashOperations;
   stop(): Promise<CleanupReceipt>;
 };
-export type InProcessOptions = {
+export type InProcessOptions<Launch extends SessionLaunch = BackendLaunch> = {
   modelRuntime(): Promise<ModelRuntime>;
   bootstrap?: TrustedBootstrap;
   agentDir: string;
@@ -67,14 +71,14 @@ export type InProcessOptions = {
   codemode?: boolean;
   extensions?: string[];
   memoryProject?: string;
-  children?(launch: BackendLaunch): ChildPort;
-  messages?(launch: BackendLaunch): MessagePort;
-  createProcesses?(launch: BackendLaunch): SessionProcesses;
+  children?(launch: Launch): ChildPort;
+  messages?(launch: Launch): MessagePort;
+  createProcesses?(launch: Launch): SessionProcesses;
 };
 
 const zeroUsage = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
 
-export class InProcessBackend implements BackendPort {
+export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
   readonly kind = "in-process" as const;
   readonly capabilities: BackendCapabilities = {
     available: true,
@@ -87,16 +91,16 @@ export class InProcessBackend implements BackendPort {
     surviving: false,
     cleanup: "confirmed",
   };
-  private readonly options: InProcessOptions;
+  private readonly options: InProcessOptions<Launch>;
 
-  constructor(options: InProcessOptions) {
+  constructor(options: InProcessOptions<Launch>) {
     this.options = options;
     this.capabilities.delegation = Boolean(options.children);
     this.capabilities.messaging = Boolean(options.messages);
   }
 
   async start(
-    launch: BackendLaunch,
+    launch: Launch,
     observe: (event: BackendObservation) => Promise<void>,
     signal: AbortSignal,
   ): Promise<BackendHandle> {

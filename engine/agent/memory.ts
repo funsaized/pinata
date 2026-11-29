@@ -5,7 +5,7 @@ import { piParameters } from "../pi/schema.ts";
 import { workerToolSchemas } from "./tool-schemas.ts";
 
 export async function memoryTools(
-  launch: BackendLaunch,
+  launch: Pick<BackendLaunch, "ref" | "worker">,
   project: string,
 ): Promise<{
   names: string[];

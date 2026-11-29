@@ -294,6 +294,7 @@ export class ExecutionCoordinator {
     try {
       while (!this.closing && !this.halted) {
         const selected = await this.host.transaction(async (transaction) => {
+          if (this.closing || this.halted) return undefined;
           const state = transaction.state();
           const cancelled = queuedAssignments(state, true).find(
             (assignment) => !this.active.has(assignmentKey(assignment.ref)),
@@ -364,17 +365,72 @@ export class ExecutionCoordinator {
     }
   }
 
+  private async recoverReservation(transaction: ExecutionTransaction, ref: AssignmentRef) {
+    const state = transaction.state();
+    const key = assignmentKey(ref);
+    const assignment = state.assignments[key];
+    if (
+      assignment?.execution.phase !== "preparing" ||
+      this.active.has(key) ||
+      Object.hasOwn(state.contextUsage, key) ||
+      assignmentEffects(state, key).length
+    )
+      return;
+
+    // A journal prefix can reserve a slot without reaching the prepare intent.
+    // That intent must be durable before the first external workspace operation.
+    const attempts = assignmentAttempts(state, key);
+    if (attempts.length > 1) return;
+    const entry = attempts[0];
+    const attempt = entry?.attempt ?? {
+      id: `${key}/attempt/1`,
+      ref,
+      ordinal: 1,
+      backend: state.workers[ref.worker].backend,
+      ownerEpoch: this.host.ownerEpoch,
+    };
+    const cleanup = this.noActivity(attempt.ownerEpoch);
+    if (
+      entry &&
+      (entry.identity ||
+        entry.prepared ||
+        entry.outcome ||
+        entry.capture ||
+        entry.model ||
+        entry.enrollmentEvidence.length ||
+        entry.usageObservations.length ||
+        Object.keys(entry.responses).length ||
+        (entry.cleanup && digestValue(entry.cleanup) !== digestValue(cleanup)))
+    )
+      return;
+    const outcome = this.emptyOutcome(
+      Object.hasOwn(state.cancelled, key) ? "cancelled" : "failed",
+      "Interrupted before workspace preparation began",
+      attempt.id,
+    );
+    const artifact = await this.host.artifacts.put(Buffer.from(canonicalJson(outcome)));
+    const transitions: Transition[] = [];
+    if (!entry) transitions.push({ kind: "attempt_started", attempt });
+    // A crash after cleanup but before outcome can replay this same recovery.
+    if (!entry?.cleanup)
+      transitions.push({ kind: "cleanup_observed", attemptId: attempt.id, receipt: cleanup });
+    transitions.push({ kind: "attempt_outcome", attemptId: attempt.id, outcome, artifact });
+    await transaction.commitAll(transitions);
+  }
+
   async recover(targets?: AssignmentRef[]): Promise<RecoveryReceipt[]> {
     if (this.closing || this.halted)
       throw new DomainError("conflict", "Runtime execution is closing or halted");
     const selected = await this.host.transaction(async (transaction) => {
+      const refs =
+        targets ?? occupiedAssignments(transaction.state()).map((assignment) => assignment.ref);
+      if (refs.some((ref) => !Object.hasOwn(transaction.state().assignments, assignmentKey(ref))))
+        throw new DomainError("dependency_missing", "Recovery assignment does not exist");
+      for (const ref of refs) await this.recoverReservation(transaction, ref);
       const state = transaction.state();
-      const refs = targets ?? occupiedAssignments(state).map((assignment) => assignment.ref);
       return refs.map((ref) => {
         const key = assignmentKey(ref);
         const assignment = state.assignments[key];
-        if (!assignment)
-          throw new DomainError("dependency_missing", "Recovery assignment does not exist");
         const entry = assignmentAttempts(state, key).at(-1);
         if (this.active.has(key))
           return { receipt: { ref, attemptId: entry?.attempt.id, status: "active" as const } };
@@ -393,8 +449,13 @@ export class ExecutionCoordinator {
           };
         const preparation =
           !entry.identity && !Object.hasOwn(state.effects, `${entry.attempt.id}/launch`);
+        const recoverWorkspace =
+          preparation &&
+          (entry.cleanup?.status !== "stopped" ||
+            entry.prepared !== undefined ||
+            assignmentEffects(state, key).length > 0);
         if (
-          !(preparation && this.options.workspace.recover) &&
+          !(recoverWorkspace && this.options.workspace.recover) &&
           entry.cleanup?.status !== "stopped" &&
           !this.options.backends[entry.attempt.backend]?.reattach
         )
@@ -426,7 +487,7 @@ export class ExecutionCoordinator {
         if (Object.hasOwn(state.cancelled, key) || assignment.execution.phase === "ended")
           active.controller.abort(new Error("Recovering stopped or cancelled assignment"));
         this.active.set(key, active);
-        return { active, entry: immutable(entry), preparation };
+        return { active, entry: immutable(entry), recoverWorkspace };
       });
     });
     const receipts: RecoveryReceipt[] = [];
@@ -435,11 +496,11 @@ export class ExecutionCoordinator {
         receipts.push(selection.receipt);
         continue;
       }
-      const { active, entry, preparation } = selection;
+      const { active, entry, recoverWorkspace } = selection;
       const ref = active.assignment.ref;
       try {
         await this.host.assertOwner();
-        if (preparation && this.options.workspace.recover) {
+        if (recoverWorkspace && this.options.workspace.recover) {
           const recovered = await this.options.workspace.recover(
             {
               ref,
@@ -655,7 +716,7 @@ export class ExecutionCoordinator {
             );
           }
         }
-        const initialMessages = await this.claimInputs(active, transaction);
+        const initialMessages = this.pendingInputs(active, state);
         const brief = {
           task: active.assignment.task,
           context: active.assignment.context,
@@ -674,16 +735,21 @@ export class ExecutionCoordinator {
             }),
           ),
         );
-        await transaction.commit({
-          kind: "effect_intent",
-          effect: { id: `${active.attemptId}/launch`, ref, kind: "launch", input },
-        });
+        // Freeze the initial inbox and the launch it belongs to at the same barrier.
+        await transaction.commitAll([
+          ...initialMessages.map((message) => inputState(active, message, "dispatch_intent")),
+          {
+            kind: "effect_intent",
+            effect: { id: `${active.attemptId}/launch`, ref, kind: "launch", input },
+          },
+        ]);
+        for (const message of initialMessages) active.sending.add(message.id);
         return {
           ref,
           attemptId: active.attemptId,
           worker: active.worker,
           cwd: active.prepared?.cwd ?? "",
-          initialMessages,
+          initialMessages: immutable(initialMessages),
           brief,
           continuation,
           storeDirectory: this.host.directory,
@@ -724,21 +790,22 @@ export class ExecutionCoordinator {
           },
           (cause: unknown) => ({ kind: "error" as const, error: cause }),
         );
-        await this.record({
-          kind: "effect_observed",
-          effectId: `${active.attemptId}/launch`,
-          status: "completed",
-        });
         await this.host.transaction(async (transaction) => {
-          const current = transaction.state().assignments[assignmentKey(ref)];
-          if (current.execution.phase !== "stopping")
-            await transaction.commit({
-              kind: "assignment_state",
-              ref,
-              execution: { phase: "running" },
-            });
-          for (const message of launch.initialMessages)
-            await this.transportObservation(message, active, "transport_queued", transaction);
+          const state = transaction.state();
+          const transitions: Transition[] = [
+            {
+              kind: "effect_observed",
+              effectId: `${active.attemptId}/launch`,
+              status: "completed",
+            },
+          ];
+          if (state.assignments[assignmentKey(ref)].execution.phase !== "stopping")
+            transitions.push({ kind: "assignment_state", ref, execution: { phase: "running" } });
+          for (const message of launch.initialMessages) {
+            if (state.inbox[message.id].state !== "consumed")
+              transitions.push(inputState(active, message, "transport_queued"));
+          }
+          await transaction.commitAll(transitions);
         });
         if (active.controller.signal.aborted)
           this.track(this.stop(active, "cancelled").then(() => undefined));
@@ -818,7 +885,7 @@ export class ExecutionCoordinator {
             assignmentKey(message.target) === assignmentKey(ref) &&
             message.state === "dispatch_intent"
           )
-            await this.transportObservation(message, active, "uncertain", transaction);
+            await transaction.commit(inputState(active, message, "uncertain"));
         }
       });
     }
@@ -1076,33 +1143,26 @@ export class ExecutionCoordinator {
     });
   }
 
-  private async claimInputs(
-    active: ActiveAssignment,
-    transaction: ExecutionTransaction,
-  ): Promise<InboxMessage[]> {
-    const messages = Object.values(transaction.state().inbox).filter(
+  private pendingInputs(active: ActiveAssignment, state: CoreState): InboxMessage[] {
+    const target = assignmentKey(active.assignment.ref);
+    return Object.values(state.inbox).filter(
       (message) =>
-        assignmentKey(message.target) === assignmentKey(active.assignment.ref) &&
+        assignmentKey(message.target) === target &&
         message.state === "recorded" &&
         !active.sending.has(message.id),
     );
-    await transaction.commitAll(
-      messages.map((message) => ({
-        kind: "inbox_state",
-        messageId: message.id,
-        state: "dispatch_intent",
-        attemptId: `${active.attemptId}/input/${message.id}`,
-      })),
-    );
-    for (const message of messages) active.sending.add(message.id);
-    return immutable(messages);
   }
 
   private async deliverInputs(active: ActiveAssignment): Promise<void> {
     if (!active.handle || active.controller.signal.aborted) return;
-    const messages = await this.host.transaction((transaction) =>
-      this.claimInputs(active, transaction),
-    );
+    const messages = await this.host.transaction(async (transaction) => {
+      const pending = this.pendingInputs(active, transaction.state());
+      await transaction.commitAll(
+        pending.map((message) => inputState(active, message, "dispatch_intent")),
+      );
+      for (const message of pending) active.sending.add(message.id);
+      return immutable(pending);
+    });
     for (const message of messages) {
       let state: "transport_queued" | "transport_handled" | "uncertain" = "uncertain";
       try {
@@ -1123,26 +1183,11 @@ export class ExecutionCoordinator {
       } catch (error) {
         this.host.diagnostic(`Input ${message.id} transport is uncertain: ${errorMessage(error)}`);
       }
-      await this.host.transaction((transaction) =>
-        this.transportObservation(message, active, state, transaction),
-      );
+      await this.host.transaction(async (transaction) => {
+        if (transaction.state().inbox[message.id].state !== "consumed")
+          await transaction.commit(inputState(active, message, state));
+      });
     }
-  }
-
-  private async transportObservation(
-    message: InboxMessage,
-    active: ActiveAssignment,
-    state: "transport_queued" | "transport_handled" | "uncertain",
-    transaction: ExecutionTransaction,
-  ): Promise<void> {
-    const current = transaction.state().inbox[message.id];
-    if (current.state === "consumed") return;
-    await transaction.commit({
-      kind: "inbox_state",
-      messageId: message.id,
-      state,
-      attemptId: `${active.attemptId}/input/${message.id}`,
-    });
   }
 
   private async observe(
@@ -1398,6 +1443,19 @@ export class ExecutionCoordinator {
       return !this.halted && occupiedCount(state) === 0;
     });
   }
+}
+
+function inputState(
+  active: ActiveAssignment,
+  message: InboxMessage,
+  state: "dispatch_intent" | "transport_queued" | "transport_handled" | "uncertain",
+): Transition {
+  return {
+    kind: "inbox_state",
+    messageId: message.id,
+    state,
+    attemptId: `${active.attemptId}/input/${message.id}`,
+  };
 }
 
 function errorMessage(error: unknown): string {
