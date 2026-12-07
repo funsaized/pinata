@@ -39,26 +39,26 @@ const previewReply = (target: AssignmentRef, text: string): SurfaceReply => ({
 });
 
 test("the departing wave extends its last track and leaves dashes across the text", (t) => {
-  let now = 750;
+  let now = 800;
   t.mock.method(performance, "now", () => now);
   const rows = new CompletionRows();
   const paint = createPaint("gruvbox-dark");
   const track = activityIndicator("full", now);
   const line = "  " + paint("accent.cyan", track) + paint("strong", "12界56789");
-  rows.remember("worker", { line, track, start: 2, position: 0, frame: 3 });
+  rows.remember("worker", { line, track, start: 2, position: 0, frame: 10 });
   rows.finish("worker");
   const frame = () => stripTerminalSequences(rows.render("worker", 20, paint) ?? "");
   now += 2500;
   rows.expire();
-  assert.equal(frame(), "  - -co12界56789");
+  assert.equal(frame(), "  ---co12界56789");
   now += pelletStepMs;
-  assert.equal(frame(), "  - -co 2界56789");
+  assert.equal(frame(), "  ---co 2界56789");
   now += pelletStepMs;
-  assert.equal(frame(), "  - --C o界56789");
+  assert.equal(frame(), "  ----C o界56789");
   now += pelletStepMs;
-  assert.equal(frame(), "  - --C o  56789", "half-eaten wide glyph keeps its remaining cell");
+  assert.equal(frame(), "  ----C o  56789", "half-eaten wide glyph keeps its remaining cell");
   now += pelletStepMs;
-  assert.equal(frame(), "  - ---co  56789");
+  assert.equal(frame(), "  -----Co  56789");
   now += 2000;
   assert.equal(frame(), "  ------c o56789", "a late redraw eats only the next cell");
   assert.equal(frame(), "  ------c o56789", "repainting the same tick preserves the frame");

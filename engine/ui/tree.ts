@@ -23,10 +23,10 @@ export function restingMarker(assignment: Assignment, ascii: boolean): string {
   }
 }
 
-export const activityStepMs = 250;
+export const activityStepMs = 80;
 
 export function activityMouth(frame: number): string {
-  return frame % 3 === 1 ? "C" : "c";
+  return frame % 3 === 1 ? "c" : "C";
 }
 
 export function activityIndicator(
@@ -41,16 +41,14 @@ export function activityIndicator(
   const branch = prefix.replace(/[-─] $/, rail + rail) + rail.repeat(5);
   if (motion !== "full") return branch;
   const frame = Math.floor(now / activityStepMs);
-  const position = (frame % cycle) - row;
+  const position = (Math.floor(frame / 3) % cycle) - row;
   return Array.from(branch, (character, column) => {
     if (character === " ") return character;
     // Indentation does not add empty travel frames before a connected branch.
-    const distance = Math.max(0, column - Math.max(0, prefix.length - 3));
+    const distance = column - Math.max(0, prefix.length - 3);
+    if (distance < 0) return character;
     if (position === distance) return activityMouth(frame);
     if (position < distance) return column % 2 === 0 ? "o" : " ";
-    if (character === "─" || character === "-") return column % 2 === 0 ? "-" : " ";
-    if (character === "│" || character === "├") return "┆";
-    if (character === "|") return ":";
     return character;
   }).join("");
 }
