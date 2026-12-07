@@ -5,6 +5,7 @@ import {
   type CoreState,
 } from "../contracts/index.ts";
 import { assignments, isFinished, needsAttention } from "./projection.ts";
+import type { Paint } from "./palette.ts";
 import type { CompletionRows } from "./completion.ts";
 
 export function restingMarker(assignment: Assignment, ascii: boolean): string {
@@ -29,6 +30,16 @@ export function activityMouth(frame: number): string {
   return frame % 3 === 1 ? "c" : "C";
 }
 
+export function paintActivity(track: string, paint: Paint): string {
+  const head = track.search(/[cC]/);
+  if (head < 0) return paint("marker.muted", track);
+  return (
+    paint("marker.muted", track.slice(0, head)) +
+    paint("marker.accent.cyan", track[head]) +
+    paint("marker.muted", track.slice(head + 1))
+  );
+}
+
 export function activityIndicator(
   motion: "full" | "reduced" | "off",
   now: number,
@@ -37,6 +48,7 @@ export function activityIndicator(
   cycle = row + Math.min(prefix.length, 3) + 5,
   ascii = true,
 ): string {
+  const pellet = ascii ? "o" : "·";
   const rail = ascii ? "-" : "─";
   const branch = prefix.replace(/[-─] $/, rail + rail) + rail.repeat(5);
   if (motion !== "full") return branch;
@@ -48,7 +60,7 @@ export function activityIndicator(
     const distance = column - Math.max(0, prefix.length - 3);
     if (distance < 0) return character;
     if (position === distance) return activityMouth(frame);
-    if (position < distance) return column % 2 === 0 ? "o" : " ";
+    if (position < distance) return column % 2 === 0 ? pellet : " ";
     if (character !== rail) return character;
     if (ascii) return distance % 2 === 0 ? "-" : " ";
     return "╌";

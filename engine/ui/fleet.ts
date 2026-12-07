@@ -19,7 +19,7 @@ import {
 import { agentAccent, type Paint } from "./palette.ts";
 import type { DependencyRow, ScreenRouter } from "./router.ts";
 import { detailRows, displayText, fit, lines, padded } from "./text.ts";
-import { activityIndicator, activityStepMs, restingMarker } from "./tree.ts";
+import { paintActivity, activityIndicator, activityStepMs, restingMarker } from "./tree.ts";
 import { conversationMarkdown, type ConversationPresentation } from "./conversation.ts";
 
 export type Pane = { x: number; y: number; width: number; height: number };
@@ -398,7 +398,7 @@ function renderDependencyRow(
     );
     text =
       prefix +
-      paint("marker." + color, options.track ?? "") +
+      (options.track ?? "") +
       "  " +
       paint("border", branch) +
       (selected ? paint("strong", name) : name) +
@@ -486,6 +486,11 @@ function list(
       ? `  ${restingMarker(assignment, Boolean(ascii))}  `
       : activityIndicator(router.motion, now, "", index, active.size + 4, Boolean(ascii));
   }
+  function paintTrack(assignment: Assignment, marker: string): string {
+    return router.motion === "full" && active.has(assignmentKey(assignment.ref))
+      ? paintActivity(marker, paint)
+      : paint("marker." + statusColor(assignment), marker);
+  }
   const positioned = router.completions.positionRows(
     visible,
     ({ node }) => node && assignmentKey(node.assignment.ref),
@@ -509,7 +514,10 @@ function list(
           paint,
           ascii,
           selected: dependencyIndex === focusedRow,
-          track: dependency.kind === "link" ? track(dependency.assignment) : undefined,
+          track:
+            dependency.kind === "link"
+              ? paintTrack(dependency.assignment, track(dependency.assignment))
+              : undefined,
         }),
       );
       continue;
@@ -536,7 +544,7 @@ function list(
       disclosure = router.collapsed.has(key) ? (ascii ? "+ " : "▸ ") : ascii ? "- " : "▾ ";
     const identity =
       cursor(paint, selected && focusedRow < 0, ascii) +
-      paint("marker." + statusColor(assignment), marker) +
+      paintTrack(assignment, marker) +
       "  " +
       paint("border", branch + disclosure);
     const nameWidth = Math.max(1, identityWidth - visibleWidth(identity));
@@ -559,6 +567,7 @@ function list(
       router.completions.remember(key, {
         line,
         track: marker,
+        ascii: Boolean(ascii),
         start: 2,
         position: output.length - 1,
         frame: Math.floor(now / activityStepMs),

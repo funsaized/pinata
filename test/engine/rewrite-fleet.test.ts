@@ -45,7 +45,7 @@ test("the departing wave extends its last track and leaves dashes across the tex
   const paint = createPaint("gruvbox-dark");
   const track = activityIndicator("full", now);
   const line = "  " + paint("accent.cyan", track) + paint("strong", "12界56789");
-  rows.remember("worker", { line, track, start: 2, position: 0, frame: 10 });
+  rows.remember("worker", { line, track, ascii: true, start: 2, position: 0, frame: 10 });
   rows.finish("worker");
   const frame = () => stripTerminalSequences(rows.render("worker", 20, paint) ?? "");
   now += 2500;
@@ -137,6 +137,7 @@ test("scrolling away retires a departure that no longer receives frames", () => 
   rows.remember("worker", {
     line: "c o o worker",
     track: "c o o",
+    ascii: true,
     start: 0,
     position: 0,
     frame: 0,

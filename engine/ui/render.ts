@@ -20,6 +20,7 @@ import { agentAccent, modelAccent, type Paint } from "./palette.ts";
 import { detailRows, displayText, fit, lines, padded } from "./text.ts";
 import type { ConversationView, ScreenRouter } from "./router.ts";
 import {
+  paintActivity,
   activityIndicator,
   activityStepMs,
   assignmentTree,
@@ -150,7 +151,11 @@ function treeLines(
           options.ascii ?? false,
         )
       : node.prefix + `  ${restingMarker(assignment, Boolean(options.ascii))}  `;
-    const marker = `${activity} ${isSelected ? ">" : " "}`;
+    const markerColor = "marker." + (active ? "accent.cyan" : statusToken(status));
+    const marker =
+      active && options.motion === "full"
+        ? paintActivity(activity, options.paint)
+        : options.paint(markerColor, activity);
     let modelLabel = "";
     if (options.showModels)
       modelLabel = worker.model
@@ -167,7 +172,8 @@ function treeLines(
       options.paint("muted", ` ${worker.id}/${assignment.ref.assignment}`) +
       modelLabel;
     const prefix =
-      options.paint("marker." + (active ? "accent.cyan" : statusToken(status)), `${marker} `) +
+      marker +
+      options.paint(markerColor, ` ${isSelected ? ">" : " "} `) +
       options.paint(
         "border",
         node.hasChildren
@@ -273,6 +279,7 @@ export function fleetWidget(state: CoreState, options: TreeOptions): string[] {
       completing?.remember(assignmentKey(row.ref), {
         line: row.text,
         track: row.track,
+        ascii: Boolean(options.ascii),
         start: 0,
         position,
         frame: Math.floor(now / activityStepMs),

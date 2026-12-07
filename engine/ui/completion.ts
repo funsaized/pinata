@@ -1,9 +1,16 @@
 import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { Paint } from "./palette.ts";
 import { fit } from "./text.ts";
-import { activityMouth } from "./tree.ts";
+import { paintActivity, activityMouth } from "./tree.ts";
 
-type VisibleRow = { line: string; track: string; start: number; position: number; frame: number };
+type VisibleRow = {
+  ascii: boolean;
+  line: string;
+  track: string;
+  start: number;
+  position: number;
+  frame: number;
+};
 type DepartingRow = VisibleRow & {
   lastTick?: number;
   ticksShown: number;
@@ -66,7 +73,8 @@ export class CompletionRows {
     const textEnd = visibleWidth(text.trimEnd());
     const head = Math.max(row.track.lastIndexOf("c"), row.track.lastIndexOf("C"));
     // A staggered wave can settle between passes, with only pellets or dashes on screen.
-    const mouth = head >= 0 ? head : row.track.includes("o") ? -1 : row.track.length - 1;
+    const mouth =
+      head >= 0 ? head : row.track.includes(row.ascii ? "o" : "·") ? -1 : row.track.length - 1;
     this.departing.set(key, {
       ...row,
       mouth,
@@ -109,15 +117,16 @@ export class CompletionRows {
       const keep = Math.max(0, row.mouth - steps + 1);
       lane = row.track.slice(0, keep) + "-".repeat(mouth - keep) + activityMouth(row.frame + steps);
     }
+    const pellet = row.ascii ? "o" : "·";
     while (lane.length < front) {
       const column = lane.length;
-      lane += row.track[column] ?? (column % 2 === 0 ? "o" : " ");
+      lane += row.track[column] ?? (column % 2 === 0 ? pellet : " ");
     }
     const cut = row.start + front;
     // Keep the original colors and columns ahead of the pellets. A wide glyph
     // straddling the front leaves its remaining cell blank.
     const tail = sliceByColumn(row.line, cut, Infinity, true);
     const gap = Math.max(0, row.cells - cut - visibleWidth(tail));
-    return fit(gutter + paint("accent.cyan", lane) + " ".repeat(gap) + tail, width);
+    return fit(gutter + paintActivity(lane, paint) + " ".repeat(gap) + tail, width);
   }
 }

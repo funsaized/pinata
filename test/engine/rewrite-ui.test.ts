@@ -28,7 +28,7 @@ import { PinataScreen, resolveKeys } from "../../engine/ui/screen.ts";
 import { createPaint, modelAccent } from "../../engine/ui/palette.ts";
 import { displayText, lines } from "../../engine/ui/text.ts";
 import { invokeCoordinatorTool } from "../../engine/pi/tools.ts";
-import { activityIndicator } from "../../engine/ui/tree.ts";
+import { activityIndicator, paintActivity } from "../../engine/ui/tree.ts";
 import { fleetWidget, renderScreen } from "../../engine/ui/render.ts";
 import { openViewer } from "../../engine/viewer/main.ts";
 import { installCoordinatorUi } from "../../engine/ui/pi.ts";
@@ -2075,11 +2075,15 @@ test("activity chomps in place before advancing along a dashed rail", () => {
     [0, 80, 160, 240, 320, 480, 960, 1200].map((now) => activityIndicator("full", now)),
     ["C o o", "c o o", "C o o", "-Co o", "-co o", "- C o", "- - C", "C o o"],
   );
+  assert.equal(
+    paintActivity("╌╌c ·", (token, text) => `[${token} ${text}]`),
+    "[marker.muted ╌╌][marker.accent.cyan c][marker.muted  ·]",
+  );
   for (const motion of ["reduced", "off"] as const)
     assert.equal(activityIndicator(motion, 900), activityIndicator(motion, 0));
-  assert.equal(activityIndicator("full", 240, "├─ ", 0, 8, false), "├Co o o ");
+  assert.equal(activityIndicator("full", 240, "├─ ", 0, 8, false), "├C· · · ");
   assert.equal(activityIndicator("full", 1680, "│  ├─ ", 0, 8, false), "│  ├╌╌╌╌╌╌C");
-  assert.equal(activityIndicator("full", 240, "└─ ", 1, 15, false), "C o o o ");
+  assert.equal(activityIndicator("full", 240, "└─ ", 1, 15, false), "C · · · ");
   assert.equal(activityIndicator("off", 250, "└─ ", 1, 15, false), "└───────");
 });
 
