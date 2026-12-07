@@ -49,7 +49,9 @@ export function activityIndicator(
     if (distance < 0) return character;
     if (position === distance) return activityMouth(frame);
     if (position < distance) return column % 2 === 0 ? "o" : " ";
-    return character;
+    if (character !== rail) return character;
+    if (ascii) return distance % 2 === 0 ? "-" : " ";
+    return "╌";
   }).join("");
 }
 

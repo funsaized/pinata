@@ -2070,15 +2070,15 @@ test("selected task details wrap without hiding fleet controls", async () => {
   router.dispose();
 });
 
-test("activity chomps in place before advancing along a connected rail", () => {
+test("activity chomps in place before advancing along a dashed rail", () => {
   assert.deepEqual(
     [0, 80, 160, 240, 320, 480, 960, 1200].map((now) => activityIndicator("full", now)),
-    ["C o o", "c o o", "C o o", "-Co o", "-co o", "--C o", "----C", "C o o"],
+    ["C o o", "c o o", "C o o", "-Co o", "-co o", "- C o", "- - C", "C o o"],
   );
   for (const motion of ["reduced", "off"] as const)
     assert.equal(activityIndicator(motion, 900), activityIndicator(motion, 0));
   assert.equal(activityIndicator("full", 240, "├─ ", 0, 8, false), "├Co o o ");
-  assert.equal(activityIndicator("full", 1680, "│  ├─ ", 0, 8, false), "│  ├──────C");
+  assert.equal(activityIndicator("full", 1680, "│  ├─ ", 0, 8, false), "│  ├╌╌╌╌╌╌C");
   assert.equal(activityIndicator("full", 240, "└─ ", 1, 15, false), "C o o o ");
   assert.equal(activityIndicator("off", 250, "└─ ", 1, 15, false), "└───────");
 });
