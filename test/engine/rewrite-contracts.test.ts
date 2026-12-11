@@ -639,3 +639,57 @@ test("named schema export preserves the full catalog and isolates cached output 
   assert.throws(() => exportSchemas("constructor"), /Unknown schema/);
   assert.throws(() => exportSchemas("pinata.missing.v1"), /Unknown schema/);
 });
+
+test("the compact coordinator schema preserves every run command and distinct add validation", async () => {
+  const { coordinatorTools } = await import("../../engine/pi/tools.ts");
+  const { piParameters } = await import("../../engine/pi/schema.ts");
+  const { z } = await import("zod");
+  const run = coordinatorTools.find((tool) => tool.name === "pinata_run");
+  assert(run);
+  const canonical = piParameters(run.schema);
+  const wire = piParameters(run.schema, run.name);
+  assert(JSON.stringify(wire).length < JSON.stringify(canonical).length);
+  assert.deepEqual(piParameters(run.schema), canonical);
+  const parse = (parameters: TSchema, command: JsonObject) =>
+    run.schema.parse(
+      validateToolArguments(
+        { name: run.name, description: run.description, parameters },
+        {
+          type: "toolCall",
+          id: "loopback",
+          name: run.name,
+          arguments: { command: structuredClone(command) },
+        },
+      ),
+    );
+  const workers = [{ agent: "scout", task: "List tests" }];
+  const message = { worker: "scout", text: "More detail", messageId: "keep-going" };
+  const config = { execution: { maxConcurrent: 2 } };
+  const valid: JsonObject[] = [
+    { kind: "launch", workers, config },
+    { kind: "create", workers, config },
+    { kind: "add", workers },
+    { kind: "send", ...message },
+    { kind: "follow_up", ...message },
+    { kind: "continue", ...message },
+    { kind: "background" },
+    { kind: "capacity", maxConcurrent: "2" },
+  ];
+  for (const command of valid) assert.deepEqual(parse(wire, command), parse(canonical, command));
+  const invalid: JsonObject[] = [
+    { kind: "add", workers, config },
+    { kind: "create", workers: [] },
+    { kind: "launch", workers, config: { passEnv: ["NODE_OPTIONS"] } },
+    { kind: "launch", workers: [{ ...workers[0], authority: "root" }] },
+    { kind: "removed", workers },
+  ];
+  for (const command of invalid)
+    for (const schema of [wire, canonical]) assert.throws(() => parse(schema, command));
+  const changed = z.strictObject({
+    command: z.union([
+      z.strictObject({ kind: z.literal("launch") }),
+      z.strictObject({ kind: z.literal("create"), extra: z.string() }),
+    ]),
+  });
+  assert.deepEqual(piParameters(changed, run.name), piParameters(changed));
+});

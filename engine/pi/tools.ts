@@ -205,7 +205,7 @@ export function registerCoordinatorTools(
       name: tool.name,
       label: tool.name.replace(/^pinata_/, "Pinata "),
       description: tool.description,
-      parameters: piParameters(tool.schema),
+      parameters: piParameters(tool.schema, tool.name),
       renderCall(args, theme, context) {
         const parsed = z.record(z.string(), z.unknown()).safeParse(args);
         const command = parsed.success ? parsed.data.command : undefined;
