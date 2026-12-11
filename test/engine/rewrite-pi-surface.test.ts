@@ -32,6 +32,7 @@ import {
   stripTerminalSequences,
   type Component,
 } from "@earendil-works/pi-tui";
+import { PinataScreen } from "../../engine/ui/screen.ts";
 import { MemoryTerminal } from "./rewrite-ui-fixture.ts";
 import { mentionAutocomplete } from "../../engine/pi/mention-autocomplete.ts";
 import { createPinataExtension } from "../../engine/pi/extension.ts";
@@ -320,11 +321,143 @@ test("schema browsing and palette picking leave the draft, session and next mode
   assert(reply?.role === "assistant" && reply.stopReason === "stop");
 });
 
+test(
+  "Pi demo is isolated from the selected run, draft, palette and provider",
+  { timeout: 15000 },
+  async (t) => {
+    const f = await fixture(t);
+    const ui = f.session.extensionRunner.getUIContext();
+    ui.setEditorText("unfinished parent draft");
+    await f.session.prompt("/pinata palette nord");
+    const host = f.hosts[0];
+    const before = host.source.snapshot().snapshot;
+    const entries = structuredClone(f.manager.getEntries());
+    const tui = new TuiAltScreen(new MemoryTerminal());
+    tui.requestRender = () => {};
+    const keys = getKeybindings() as KeybindingsManager;
+    let mode: "demo" | "cancel" | "parent" = "demo";
+    const drive = async (view: Component) => {
+      assert(view instanceof PinataScreen);
+      const router = view.router;
+      const render = () => stripTerminalSequences(view.render(80).join("\n"));
+      const send = async (text: string) => {
+        while (
+          Object.values(router.state.assignments).some(
+            (a) =>
+              a.ref.worker === router.selected?.worker &&
+              ["preparing", "queued"].includes(a.execution.phase),
+          )
+        ) {
+          t.signal.throwIfAborted();
+          await nextTurn();
+        }
+        router.setDraft(text);
+        const reply = await router.submit();
+        assert(
+          reply.status === "ok" &&
+            reply.response.method === "execute" &&
+            reply.response.result.status === "accepted",
+          JSON.stringify(reply),
+        );
+      };
+      const waitFor = async (worker: string, assignment: number) => {
+        const reply = await router.source.request(
+          { method: "wait", input: { targets: [{ worker, assignment, run: router.state.run }] } },
+          t.signal,
+        );
+        assert(
+          reply.status === "ok" &&
+            reply.response.method === "wait" &&
+            reply.response.result.status === "settled",
+        );
+        return reply.response.result.results[0];
+      };
+      if (mode === "parent") {
+        assert.equal(router.source.run, host.source.run);
+        assert.equal(router.palette, "nord");
+        assert.deepEqual(router.state.workers, {});
+      } else {
+        assert.equal(router.source.run, "offline-demo");
+        assert.equal(router.palette, "pinata");
+        assert.match(render(), /Demo 1\/4/);
+        const narrow = () => stripTerminalSequences(view.render(30).join(" ")).replace(/\s+/g, " ");
+        router.setFilter("attention");
+        assert.match(narrow(), /Tab to Unfinished to find the workers\./);
+        router.setFilter("unfinished");
+        router.navigate("fleet", { run: router.source.run, worker: "review", assignment: 1 });
+        view.handleInput("\x1b[D");
+        assert.match(narrow(), /Right expands this branch\./);
+        view.handleInput("\x1b[C");
+        assert.match(narrow(), /Right then Enter opens scout\./);
+        assert.doesNotMatch(
+          Object.values(router.state.assignments)
+            .map((a) => a.task)
+            .join(" "),
+          /Enter|Press|Demo/,
+        );
+        view.handleInput("\x1b[C");
+        view.handleInput("\r");
+        assert.match(render(), /Trace the HTTP parser/);
+        router.setPalette("rose-pine-dawn");
+        if (mode === "cancel") {
+          await router.control("cancel");
+          assert.match(render(), /Demo stopped/);
+          const review = await waitFor("review", 1);
+          assert.doesNotMatch(review.summary, /found|Review complete/);
+          assert.match(review.summary, /prerequisite stopped/);
+        } else {
+          await send("Trace the HTTP parser");
+          const scout = await waitFor("scout", 1);
+          assert.match(scout.summary, /server\/parser/);
+          assert.doesNotMatch(scout.summary, /Esc|Press/);
+          assert.match(render(), /released review/);
+          view.handleInput("\x1b");
+          view.handleInput("\x1b[D");
+          view.handleInput("\r");
+          assert.equal(router.selected?.worker, "review");
+          await send("Review the findings");
+          assert.match((await waitFor("review", 1)).summary, /Review complete/);
+          await send("Suggest a test");
+          assert.match((await waitFor("review", 2)).summary, /empty HTTP request/);
+          assert.equal(router.state.latest.review, 2);
+        }
+        view.handleInput("\x1b");
+      }
+      view.handleInput("\x1b");
+      view.dispose();
+    };
+    ui.custom = (factory) =>
+      new Promise((resolve, reject) => {
+        Promise.resolve(factory(tui, ui.theme, keys, resolve))
+          .then(drive)
+          .catch(reject);
+      });
+    await f.session.prompt("/pinata demo");
+    assert.deepEqual(f.errors, []);
+    mode = "cancel";
+    await f.session.prompt("/pinata demo");
+    assert.deepEqual(f.errors, []);
+    mode = "parent";
+    await f.session.prompt("/pinata");
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(host.source.snapshot().snapshot, before);
+    assert.deepEqual(f.manager.getEntries(), entries);
+    assert.equal(ui.getEditorText(), "unfinished parent draft");
+    assert.equal(f.faux.state.callCount, 0);
+  },
+);
+
 test("argumentless Pi commands reject trailing text without switching runs or overwriting drafts", async (t) => {
   const f = await fixture(t);
   const initialRuns = f.hosts.map((host) => host.caller.run);
   const ui = f.session.extensionRunner.getUIContext();
-  for (const command of ["/pinata main", "/pinata-main", "/pinata help", "/pinata-new"]) {
+  for (const command of [
+    "/pinata main",
+    "/pinata-main",
+    "/pinata help",
+    "/pinata-new",
+    "/pinata demo",
+  ]) {
     ui.setEditorText("");
     await f.session.prompt(`${command} later`);
     assert.equal(f.errors.at(-1), `${command} takes no arguments.`);
@@ -365,8 +498,13 @@ test("typing a space after /pinata opens its subcommands in the Pi editor", asyn
     await nextTurn();
   }
   const menu = stripTerminalSequences(editor.render(90).join("\n"));
-  for (const word of ["fleet", "conversation", "main", "palette", "help"])
+  // Pi's default menu has five visible rows. Scroll to the sixth.
+  for (const word of ["fleet", "demo", "conversation", "main", "palette"])
     assert(menu.includes(word), menu);
+  editor.handleInput("\x1b[A");
+  await nextTurn();
+  assert.match(stripTerminalSequences(editor.render(90).join("\n")), /help/);
+  editor.handleInput("\x1b[B");
   assert.match(menu, /palette\s+Choose a color palette/);
   editor.handleInput("p");
   await nextTurn();

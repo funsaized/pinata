@@ -246,6 +246,8 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           projectRuns(source.location?.workspace ?? context.cwd, () =>
             visibleBindings(context).map((binding) => binding.host.source),
           ),
+        demoSettings: (context) =>
+          bindings.get(context.sessionManager.getSessionId())?.host.config.ui,
         settings: (_context, source) =>
           [...bindings.values()].find((binding) => binding.host.source === source)?.host.config.ui,
         mode: (_context, source) =>

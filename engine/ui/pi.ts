@@ -46,6 +46,7 @@ export type CoordinatorUi = {
 };
 export type CoordinatorUiOptions = {
   settings?(context: ExtensionContext, source: RuntimeSource): Partial<Config["ui"]> | undefined;
+  demoSettings?(context: ExtensionContext): Partial<Config["ui"]> | undefined;
   mode?(context: ExtensionContext, source: RuntimeSource): Config["mode"] | undefined;
   runs?(context: ExtensionContext, source: RuntimeSource): ProjectRunCatalog | undefined;
 };
@@ -225,6 +226,110 @@ export function installCoordinatorUi(
       };
     });
   };
+  async function mount(
+    context: ExtensionContext,
+    router: ScreenRouter,
+    runs?: ProjectRunCatalog,
+    tutorial?: (router: ScreenRouter) => string,
+  ): Promise<void> {
+    await context.ui.custom<void>(
+      (tui, _theme, keys, done) => {
+        closeScreen = () => done();
+        const settings = tutorial
+          ? SettingsManager.inMemory()
+          : SettingsManager.create(context.cwd, undefined, {
+              projectTrusted: context.isProjectTrusted?.() ?? false,
+            });
+        router.expandedTools = context.ui.getToolsExpanded?.() ?? false;
+        router.showThinking = !settings.getHideThinkingBlock();
+        return new PinataScreen({
+          tui,
+          router,
+          keybindings: keys,
+          main: () => done(),
+          paint: (name) => paint(context, name),
+          presentation: () => {
+            if (
+              !context.ui.theme ||
+              router.palette === "terminal-default" ||
+              terminalColorMode(context.ui.theme.getColorMode()) !== context.ui.theme.getColorMode()
+            )
+              return undefined;
+            return piConversationPresentation(context.ui.theme, {
+              outputPad: settings.getOutputPad(),
+              codeBlockIndent: settings.getCodeBlockIndent(),
+            });
+          },
+          ascii: asciiMode(),
+          error: (error) => errors(context, error),
+          runs,
+          tutorial,
+          openRun: runs ? (source) => api.open(context, "fleet", undefined, source) : undefined,
+        });
+      },
+      {
+        overlay: true,
+        overlayOptions: {
+          width: "100%",
+          maxHeight: "100%",
+          anchor: "top-left",
+          row: 0,
+          col: 0,
+          margin: 0,
+        },
+      },
+    );
+  }
+
+  // A demo never joins the project catalog or installs an accepted-receipt
+  // callback. Only the overlay and keyboard handling are shared with live runs.
+  async function demo(context: ExtensionContext): Promise<void> {
+    if (opening) return;
+    if (context.mode !== "tui") {
+      context.ui.notify("Open a terminal and run pinata demo for the offline walkthrough.", "info");
+      return;
+    }
+    const parent = selected;
+    const draft = context.ui.getEditorText();
+    const settings = options.demoSettings?.(context);
+    const controller = new AbortController();
+    closeScreen = () => controller.abort();
+    context.ui.setWidget("pinata.fleet.v1", undefined);
+    hint(context, false);
+    opening = (async () => {
+      const { demoHint, withDemoFleet } = await import("../viewer/demo.ts");
+      await withDemoFleet(async (source) => {
+        const router = new ScreenRouter(source, {
+          ui: {
+            ...settings,
+            palette: "pinata",
+            motion: parent?.router.motion ?? settings?.motion ?? "full",
+          },
+        });
+        try {
+          await router.start();
+          if (controller.signal.aborted) return;
+          router.navigate("fleet");
+          openedRouter = router;
+          await mount(context, router, undefined, demoHint);
+        } finally {
+          router.dispose();
+        }
+      });
+    })();
+    try {
+      await opening;
+    } finally {
+      closeScreen = undefined;
+      opening = undefined;
+      openedRouter = undefined;
+      if (terminalInput && parent === selected) {
+        if (parent) widget(parent);
+        else hint(context, true, settings?.keys);
+        if (!context.ui.getEditorText() && draft) context.ui.setEditorText(draft);
+      }
+    }
+  }
   const api: CoordinatorUi = {
     animateReveal: () => animateReveal?.() ?? false,
     async bind(context, source) {
@@ -313,51 +418,7 @@ export function installCoordinatorUi(
       openedRouter = router;
       opening = (async () => {
         try {
-          await context.ui.custom<void>(
-            (tui, _theme, keys, done) => {
-              closeScreen = () => done();
-              const settings = SettingsManager.create(context.cwd, undefined, {
-                projectTrusted: context.isProjectTrusted?.() ?? false,
-              });
-              router.expandedTools = context.ui.getToolsExpanded?.() ?? false;
-              router.showThinking = !settings.getHideThinkingBlock();
-              return new PinataScreen({
-                tui,
-                router,
-                keybindings: keys,
-                main: () => done(),
-                paint: (name) => paint(binding.context, name),
-                presentation: () => {
-                  if (
-                    !binding.context.ui.theme ||
-                    router.palette === "terminal-default" ||
-                    terminalColorMode(binding.context.ui.theme.getColorMode()) !==
-                      binding.context.ui.theme.getColorMode()
-                  )
-                    return undefined;
-                  return piConversationPresentation(binding.context.ui.theme, {
-                    outputPad: settings.getOutputPad(),
-                    codeBlockIndent: settings.getCodeBlockIndent(),
-                  });
-                },
-                ascii: process.env.TERM === "dumb" || process.env.PINATA_ASCII === "1",
-                error: (error) => errors(context, error),
-                runs: binding.runs,
-                openRun: (source) => api.open(context, "fleet", undefined, source),
-              });
-            },
-            {
-              overlay: true,
-              overlayOptions: {
-                width: "100%",
-                maxHeight: "100%",
-                anchor: "top-left",
-                row: 0,
-                col: 0,
-                margin: 0,
-              },
-            },
-          );
+          await mount(context, router, binding.runs);
         } finally {
           closeScreen = undefined;
           opening = undefined;
@@ -406,14 +467,19 @@ export function installCoordinatorUi(
       const action = input.split(/\s+/, 1)[0] || "fleet";
       const argument = input.slice(action.length).trimStart();
       if (
-        (action === "help" || action === "main") &&
+        (action === "help" || action === "main" || action === "demo") &&
         rejectExtraArguments(context, alias ?? `/pinata ${action}`, argument)
       )
         return;
+      if (action === "demo") {
+        await demo(context);
+        return;
+      }
       if (action === "help") {
         context.ui.notify(
           [
-            "/pinata fleet · /pinata main — open the fleet or return to the coordinator",
+            "/pinata demo — practice offline without model calls",
+            "/pinata fleet · /pinata main — open Fleet or return to the coordinator",
             "/pinata conversation <worker> [assignment] [--run <id>] — open a conversation",
             "/pinata palette [name] — browse or select a palette",
             "/pinata-schema [name] — browse data formats",
@@ -421,7 +487,9 @@ export function installCoordinatorUi(
             "/pinata-grants <json> — set grants for the next run",
             "/pinata-memory inspect|edit|clear — manage worker memory",
             "/pinata-retry <run>:<input-token> — retry an uncertain addressed input",
-          ].join("\n"),
+          ]
+            .map((line) => uiText(line))
+            .join("\n"),
           "info",
         );
         return;
@@ -484,11 +552,12 @@ export function installCoordinatorUi(
       const match = /^palette\s+(\S+)$/.exec(prefix);
       if (match) return paletteNames(match[1], "palette ");
       return [
-        { value: "fleet", description: "Open the fleet" },
+        { value: "fleet", description: "Open Fleet" },
+        { value: "demo", description: "Practice offline with scripted workers" },
         { value: "conversation", description: "Open a worker conversation" },
         { value: "main", description: "Return to the coordinator" },
         { value: "palette", description: "Choose a color palette" },
-        { value: "help", description: "Show Piñata commands" },
+        { value: "help", description: uiText("Show Piñata commands") },
       ]
         .filter(({ value }) => value.startsWith(prefix) && value !== prefix)
         .map((item) => ({ ...item, label: item.value }));
@@ -516,8 +585,9 @@ export function installCoordinatorUi(
       return { consume: true };
     });
   });
-  pi.on("session_shutdown", (_event, context) => {
+  pi.on("session_shutdown", async (_event, context) => {
     api.dispose(context);
+    await opening;
   });
   return api;
 }

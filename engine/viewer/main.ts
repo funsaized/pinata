@@ -11,6 +11,7 @@ export async function openViewer(options: {
   terminal?: Terminal;
   ui?: Partial<Config["ui"]>;
   signal?: AbortSignal;
+  tutorial?(router: ScreenRouter): string;
 }): Promise<void> {
   const terminal = options.terminal ?? new ProcessTerminal();
   const tui = new TuiAltScreen(terminal);
@@ -50,6 +51,7 @@ export async function openViewer(options: {
       tui,
       router: active,
       main: finish,
+      tutorial: options.tutorial,
       runs,
       openRun: show,
       paint: (name) => createPaint(name, { mode }),

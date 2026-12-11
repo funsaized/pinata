@@ -246,10 +246,16 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         if (!(io.terminal || (process.stdin.isTTY && process.stdout.isTTY)))
           throw new DomainError("invalid_input", "The demo needs an interactive terminal");
         const palette = paletteSchema.parse(args.options.get("palette") ?? "pinata");
-        const { withDemoFleet } = await import("../viewer/demo.ts");
+        const { withDemoFleet, demoHint } = await import("../viewer/demo.ts");
         const { openViewer } = await import("../viewer/main.ts");
         await withDemoFleet((source) =>
-          openViewer({ source, terminal: io.terminal, signal: io.signal, ui: { palette } }),
+          openViewer({
+            source,
+            tutorial: demoHint,
+            terminal: io.terminal,
+            signal: io.signal,
+            ui: { palette },
+          }),
         );
         return 0;
       }
