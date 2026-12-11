@@ -59,6 +59,9 @@ async function main() {
     ])
       assert(files.includes(path), `Missing ${path}`);
     assert(!files.some((path) => /^(rewrite|test|bench|node_modules)\//.test(path)));
+    const guide = await readFile(join(root, "README.md"), "utf8");
+    for (const [, target] of guide.matchAll(/\]\((?!https?:|#)([^)#]+)(?:#[^)]*)?\)/g))
+      assert(files.includes(target), `README target missing from package: ${target}`);
     const prefix = join(directory, "prefix");
     await mkdir(prefix);
     const installManifest = {

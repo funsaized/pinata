@@ -1,65 +1,33 @@
 # Piñata
 
-A subagent implementation that prioritizes a pleasant developer experience. Give independent tasks to agents in [Pi](https://pi.dev/), watch their work in
-one fleet view, and run in shared or isolated sessions.
-
-![In Pi, @relay-lead delegates to event-parser and incident-stats. The fleet opens into the parser’s conversation as it writes and tests the code. Back in the main thread, both workers finish and Relay prints the verified report: 4 events, 1 failure.](media/pinata-navigation.gif)
-
-```sh
-pi install npm:pi-pinata
-```
-
-[Define your first agent](#define-your-first-agent) · [Build Relay](#build-relay)
+Give an agent a task in [Pi](https://pi.dev/), watch it work and jump into
+the conversation when it needs a steer. Piñata keeps each assignment’s
+transcript and result so you can pick up where you left off.
 
 [![npm](https://img.shields.io/npm/v/pi-pinata)](https://www.npmjs.com/package/pi-pinata)
 [![CI](https://github.com/funsaized/pinata/actions/workflows/ci.yml/badge.svg)](https://github.com/funsaized/pinata/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Install](#install) · [Quick start](#quick-start) · [Fleet](#fleet-and-conversations) ·
-[Workflows](#workflows) · [Agents](#custom-agents) · [Configuration](#configuration) ·
-[Tools](#tools) · [CLI](#cli-reference) · [API](#package-api) ·
-[Implementation](#architecture-and-implementation-index) · [Development](#development)
-
-## YAPSI (Yet Another Pi Subagent Implementation)
-
-I'm one of those black-box-averse folks. In all things software, I like to understand how it works and see what's going on inside. I built Piñata because I wanted a subagent setup that could be wheels on or wheels off, depending on the task and how I configured it. I wanted to see what my agents were doing, jump into a conversation, and keep the workflow as simple or structured as I needed.
-
-I also wanted it to feel good to use. We may not hand-write as much code these days, but I still remember the rush of typing out an elegant solution, compiling it, and watching it run to perfection. Working with agents should leave room for that same sense of craft: trying an idea and watching the results iterate in realtime.
-
-Piñata is open source because I believe the best way to learn is by building things together. If you use it, have an idea, or see a way to improve or extend it, please open an issue or a pull request. I'd love to hear from your experience.
-
-# Why Piñata
-
-- Delegate independent work in parallel and add workers as the task develops.
-  Dependency graphs stage investigation, implementation and synthesis in one request.
-- Keep a worker's conversation and workspace across follow-ups. Each assignment
-  retains its own result, so later answers preserve the original evidence.
-- Browse the agent fleet and message subagents directly from Pi.
-- Work in the same checkout, or give a worker its own Git worktree and review its changes before applying them.
-- Define agents in Markdown or TypeScript. Models, tools, skills
-  and output schemas are all tunable.
-- Inspect failed and cancelled work, recover an original supervised attempt, and
-  reconcile interrupted patch application with its journal intact.
-- Control workers with [Pi tools](#tools), [call the extension over RPC](#events-and-extension-rpc),
-  or [embed Piñata in your own app](#open-a-host).
-  All three use the same commands and report the same kinds of events.
-
-Piñata handles orchestration and gives your coordinating thread the tools to own the workflow, including testing,
-review and acceptance. The shipped scout, builder and reviewer are intentionally lean, editable
-agent definitions. Compose your own agents around the work you actually do!
+- **Get started** · [Install](#install) · [First delegation](#quick-start) · [Offline demo](#try-the-demo)
+- **Use Fleet** · [Find and steer workers](#fleet-and-conversations) · [Mentions](#agent-mentions) · [Questions](#ask-the-coordinator-for-a-decision) · [Saved runs](#revisit-a-run) · [Controls](#controls-reference) · [Palettes and motion](#palettes-and-accessibility)
+- **Plan work** · [Workflows](#workflows) · [Build Relay](#build-relay) · [Workspaces](#workspaces) · [Apply changes](#apply-isolated-work) · [Recovery](#recovery) · [Trust](#trust-boundaries)
+- **Customize** · [Define an agent](#define-your-first-agent) · [Typed reports](#typed-definitions-and-reports) · [Configuration](#configuration) · [Grants](#host-grants) · [Context and memory](#context-and-memory) · [Delegation](#nested-delegation) · [Backends](#backends-and-lifetimes)
+- **Integrate** · [Headless operation](#headless-operation) · [Tools](#tools) · [CLI](#cli-reference) · [Package API](#package-api) · [RPC](#events-and-extension-rpc)
+- **Contribute** · [Why Piñata](#why-piñata) · [Platforms](#platforms) · [Architecture](#architecture-and-implementation-index) · [Development](#development) · [Writing](#writing-and-vale) · [Performance](#performance) · [Publication](#publication)
 
 ## Install
+
+Use Node 22.19 or later. For the Pi extension, run
 
 ```sh
 pi install npm:pi-pinata
 ```
 
-Restart Pi to load the extension. Out of the box you get the `subagents` skill and five prompt templates:
+Restart Pi to load the extension. It includes the `subagents` skill and five prompt templates,
 `/scout`, `/builder`, `/reviewer`, `/pinata-review` and `/pinata-fix`. Choose an
 available provider/model in Pi.
 
-For the standalone `pinata` command (runnable outside of a pi session), install the package and Pi host peer in the
-same npm prefix:
+For the **standalone CLI**, install Piñata and the Pi host peer in the same npm prefix.
 
 ```sh
 npm install --global pi-pinata @earendil-works/pi-coding-agent@1.5.0
@@ -79,50 +47,18 @@ use `npm uninstall --global pi-pinata`.
 
 ## Quick start
 
-### Try the demo
-
-A reviewer is waiting for a scout to finish investigating an HTTP parser. The demo
-runs in a temporary workspace and makes no provider calls.
-
-1. Start the demo in your terminal. If you installed the CLI globally, run:
-
-   ```sh
-   pinata demo
-   ```
-
-   Or, from the root of a source checkout, run:
-
-   ```sh
-   node bin/pinata.mjs demo
-   ```
-
-2. Press `Right`, then `Enter` to open the scout's conversation. Paste and send:
-
-   ```text
-   Trace the HTTP parser and tell me what you find.
-   ```
-
-3. Press `Escape` to return to the reviewer's dependencies. Press `Left`, then
-   `Enter` to open the reviewer. Paste and send:
-
-   ```text
-   Review the scout's findings and summarize the result.
-   ```
-
-4. Back in the fleet, press `h` to see both results.
-
 ### Try it in your project
 
-1. Open your project in Pi. Paste this prompt to send a read-only scout through
-   the codebase:
+1. In Pi, send `@scout` alone to preview the agent. Add a task to launch a
+   read-only worker. This uses your configured model and spends tokens.
 
    ```text
    @scout Where does this project start, where do its tests live, and how do I run them?
    ```
 
-2. Press `Shift+Down` to open the fleet, then `Enter` to read the scout's
-   conversation. Press `Shift+Up` to return to the fleet and again to return to Pi.
-   Once the scout finishes, ask a follow-up in the same conversation:
+2. Watch for `scout/1`, the first assignment. Press `Shift+Down` to open Fleet,
+   then `Enter` to read the conversation. Press `Shift+Up` twice to return to Pi.
+   Once the scout finishes, send a follow-up. Look for `scout/2` and a separate result.
 
    ```text
    @scout Find one important behavior the tests don't cover. Show me the relevant files and suggest a test case.
@@ -135,60 +71,93 @@ runs in a temporary workspace and makes no provider calls.
    Ask a builder to add the test the scout suggested. Review the diff, run the relevant tests, and tell me what passed or failed.
    ```
 
-To run pinata agents from your own app, see [Open a host](#open-a-host).
+To run Piñata from your own app, see [Open a host](#open-a-host).
+
+### Try the demo
+
+Run `/pinata demo` in Pi or `pinata demo` in your terminal. From a checkout,
+use `node bin/pinata.mjs demo`. A reviewer is waiting for a scout to trace an
+HTTP parser. Everything runs in a temporary directory without model calls.
+
+1. Press `Right`, then `Enter` to open the linked scout. It’s following the
+   wrong parser. Type `Trace the HTTP parser` and press `Enter`.
+2. The scout finds `server/parser.ts`. Press `Escape` to see the reviewer start.
+   Press `Left`, then `Enter` to open the reviewer. Send `Review the finding`.
+3. When the message box says **Follow up**, send `Suggest a test`. The answer
+   about an empty request body belongs to `review/2`.
+4. Press `Escape`, then `h` to see all three results. Press `Escape` from Fleet
+   to return to Pi with your draft intact or to close the standalone viewer.
+   If you cancel a worker, exit and reopen the demo for a fresh start.
+
+![In the offline demo a scout switches to the HTTP parser. The reviewer starts, answers a follow-up and appears twice in Finished.](docs/media/pinata-navigation.gif)
 
 ## Fleet and conversations
 
 ### 1. See who's working
 
-Press `Shift+Down` in Pi (or type `/pinata`) to open the fleet. Each row is an
-assignment. Use the arrow keys to select one. The details beside or below the
-list show what you asked the worker to do and what it's doing now.
+Press `Shift+Down` in Pi or type `/pinata`. An **agent** is a definition, a
+**worker** is an instance and an **assignment** is one task. The number after
+the slash identifies the assignment. Use the arrow keys to select a row.
+At 80 columns the inspector sits below the list. At 120 it moves alongside
+when there’s room. Press `d` for details even in a short window.
 
-If a worker is queued, look under **Depends on** to see what it's waiting for.
-**Needed by** shows the same relationship from the other end. Here, the scout
-is reading the Relay starter code. The reviewer will start when the scout finishes.
+**Depends on** lists prerequisites. **Needed by** points the other way.
+Those indented links refer to exact assignments. Follow the highlighted link
+with `Enter` or use `Right` to find its row and `Backspace` to retrace the jump.
+A prerequisite can finish, fail or be cancelled. Confirmed cleanup releases
+the dependency in each case. Read the outcome before using the result.
 
-![Live fleet with scout/1 running and review/1 queued. Under the scout, Needed by lists the reviewer.](media/relay/fleet.png)
+![Live fleet with scout/1 running and review/1 queued. Under the scout, Needed by lists the reviewer.](docs/media/relay/fleet.png)
 
 ### 2. Talk to a worker
 
-For a running `herdr-pi` worker, select its Fleet row and press `Enter` to focus
-its Herdr workspace. For other assignments, `Enter` opens the conversation. Type in the
-message box and press `Enter` to send. While the worker is running, your message
-steers its current task. After it completes, a message starts a follow-up in the
-same conversation. For failed, cancelled or interrupted work, use `/continue <text>`. “Message queued”
-means Piñata saved the message; the worker may not have read it yet.
+Press `Enter` to open a transcript. For a running `herdr-pi` worker with a
+connected workspace, `Enter` focuses Herdr. In a conversation, the message box
+shows what sending will do. **Steer** guides queued or active work. **Follow up**
+starts another assignment after success. From history, type `/latest` first.
 
-![The scout answers a follow-up about what to test. The message box below the answer now says Follow up.](media/relay/conversation.png)
+**Message saved** confirms durable storage. Queue and transport updates describe
+delivery. Only **Message consumed** confirms the worker took the input.
+If a receipt is uncertain, keep the draft and follow the retry hint.
+See [Recovery](#recovery) for stopped work and missing replies.
 
-Scroll up to read earlier messages; scroll back to the bottom to follow new
-output. Press `Escape` to return to the fleet. Leaving the conversation doesn't
+![The scout answers a follow-up about what to test. The message box below the answer now says Follow up.](docs/media/relay/conversation.png)
+
+Scroll up for earlier messages and back to the bottom to follow new output.
+Press `Escape` to return to Fleet. Leaving the conversation doesn't
 stop the worker, and its unsent draft stays there for you.
 
 ### 3. Check the result
 
-In the fleet, press `h` to see finished assignments. Select one to read its
+In Fleet, press `h` to see finished assignments. Select one to read its
 result, or press `Enter` for the transcript. Press `h` again to return to your
 previous view. **Finished** means execution ended and cleanup was confirmed.
 Check the status and report before accepting the work.
 
-![Finished fleet with the scout selected. Its result cites the requirement and the unimplemented parser.](media/relay/finished.png)
+![Finished fleet with the scout selected. Its result cites the requirement and the unimplemented parser.](docs/media/relay/finished.png)
 
 ### When you need something else
 
-- **Find a worker.** Press `/` in the fleet to search workers and tasks. From
+- **Find a worker.** Press `/` in Fleet to search workers and tasks. From
   Pi's main prompt, type `@` to pick a worker. Send `@scout` on its own to
   open the scout, or add a message to give it work.
-- **Find out who needs help.** Select **Attention**. A `?` marks a worker with
-  a question. Press `d` to read it and any answers. To weigh in, message the
-  coordinator in the main Pi conversation.
-- **Stop work.** Press `a` in the fleet and choose what to stop: one assignment,
-  a worker and its children, or the whole run. Stopping a run includes workers
-  hidden by filters. Output and file edits remain. To leave a foreground wait
-  _without_ stopping workers, use `/background`.
-- **Revisit an earlier run.** Press `r` and choose a run from this project.
-  Saved runs are read-only: you can inspect results without restarting workers.
+- **Answer a question.** Select **Attention**, then press `d` for the question
+  and any answer. A waiting worker needs a decision to proceed. A worker
+  marked as continuing can keep working. Tell the coordinator in Pi how to
+  [answer the decision](#ask-the-coordinator-for-a-decision).
+- **Stop work.** Press `a` in Fleet. Check the scope before pressing `Enter`.
+  A run stop includes child workers, queued assignments and workers hidden by
+  filters. Output and edits remain. Use `/background` to leave a foreground
+  wait while the workers keep going.
+
+### Revisit a run
+
+Press `r` in Fleet to browse this project’s live and saved runs. Check the
+short ID, workspace, creation time when available and control status.
+A settled run opens on **Finished**. An older Pi result card includes a
+conversation command with the original run ID, even if a newer run reused
+the worker name. Saved views support inspection only. From a terminal,
+use [`pinata runs` or `pinata view --latest`](#cli-reference).
 
 <details>
 <summary>When Pi notifies the coordinator</summary>
@@ -208,6 +177,11 @@ their own notification policy.
 
 ### Agent mentions
 
+Type `@` in Pi to compare agent purposes, requested access and shell tools.
+The shipped reviewer requests write access and Bash. Check the worker’s
+actual grants after launch. A bare handle opens an existing worker or previews
+a definition without launching it.
+
 Start a message in Pi with a worker's handle to address it. If no worker matches,
 an exact agent definition name starts one when you include a task. The selected
 run takes priority. To specify another visible run, use `@run-prefix:scout`.
@@ -220,7 +194,7 @@ See [Recovery](#recovery).
 ### Palettes and accessibility
 
 Open `/pinata palette` in Pi or `/palette` in a worker conversation. Filter by
-name or use the arrow keys to preview a worker row and warning. Enter applies
+name or use the arrow keys to preview selection, activity, completion and a warning. Enter applies
 the palette. Escape keeps your current choice. Set `ui.palette` to use a
 favorite across sessions.
 
@@ -229,8 +203,14 @@ viewer, `inherit` uses the terminal's own colors. Try `pinata demo` for the
 Piñata palette, or `pinata demo --palette rose-pine-dawn` for a light palette.
 Named palettes support 24-bit RGB and 256-color terminals. Basic terminals,
 `TERM=dumb`, `NO_COLOR`, and `terminal-default` use plain labels and selection
-markers. Set `ui.motion` to `reduced` or `off` for static activity markers, or
-`PINATA_ASCII=1` for ASCII glyphs. See [Configuration](#configuration).
+markers. `PINATA_ASCII=1` and `TERM=dumb` select ASCII decorations while
+preserving your text.
+
+With `ui.motion: "full"`, the candy character moves on a fixed track.
+A diamond traces dependency release. A check marks completion and a short
+burst marks a clean live batch. The status changes immediately. The effects
+say nothing about code quality. Choose `"reduced"` for static markers and
+brief emphasis, or `"off"` to skip decorative transitions. See [Configuration](#configuration).
 
 <details>
 <summary>Compare all 16 palettes</summary>
@@ -239,24 +219,24 @@ Each screenshot shows the same fleet with the scout selected. For `inherit`,
 Pi uses its dark theme here. For `terminal-default`, the terminal supplies
 the light text and charcoal background.
 
-| Palette             | Fleet screenshot                                                                                                       |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `inherit`           | ![Pi’s dark theme with a blue selection and teal worker names](media/palettes/inherit.png)                             |
-| `pinata`            | ![Ink-plum background with a berry selection and raspberry and turquoise worker names](media/palettes/pinata.png)      |
-| `catppuccin-mocha`  | ![Dark charcoal background with pastel pink, teal and mauve worker names](media/palettes/catppuccin-mocha.png)         |
-| `catppuccin-latte`  | ![Pale gray background with a cool gray selection and violet reviewer](media/palettes/catppuccin-latte.png)            |
-| `gruvbox-dark`      | ![Warm charcoal background with a brown-gray selection and olive activity text](media/palettes/gruvbox-dark.png)       |
-| `gruvbox-light`     | ![Cream background with a tan selection and plum worker names](media/palettes/gruvbox-light.png)                       |
-| `tokyo-night-night` | ![Midnight blue background with coral, cyan and lavender worker names](media/palettes/tokyo-night-night.png)           |
-| `rose-pine-main`    | ![Dark plum background with a violet-gray selection and soft pink and blue accents](media/palettes/rose-pine-main.png) |
-| `rose-pine-dawn`    | ![Warm ivory background with a pale rose selection and blue activity markers](media/palettes/rose-pine-dawn.png)       |
-| `dracula`           | ![Dark gray-violet background with a slate selection and vivid pink and green accents](media/palettes/dracula.png)     |
-| `nord`              | ![Blue-gray background with a slate selection and frost-blue worker text](media/palettes/nord.png)                     |
-| `one-dark`          | ![Charcoal background with a gray-blue selection and cyan and lilac worker names](media/palettes/one-dark.png)         |
-| `one-light`         | ![Near-white background with a pale gray selection and magenta worker names](media/palettes/one-light.png)             |
-| `solarized-dark`    | ![Deep teal background with a lighter teal selection and muted blue-green text](media/palettes/solarized-dark.png)     |
-| `solarized-light`   | ![Cream background with a sand-colored selection and dark teal text](media/palettes/solarized-light.png)               |
-| `terminal-default`  | ![Plain light text on charcoal with a chevron beside the selected scout](media/palettes/terminal-default.png)          |
+| Palette             | Fleet screenshot                                                                                                            |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `inherit`           | ![Pi’s dark theme with a blue selection and teal worker names](docs/media/palettes/inherit.png)                             |
+| `pinata`            | ![Ink-plum background with a berry selection and raspberry and turquoise worker names](docs/media/palettes/pinata.png)      |
+| `catppuccin-mocha`  | ![Dark charcoal background with pastel pink, teal and mauve worker names](docs/media/palettes/catppuccin-mocha.png)         |
+| `catppuccin-latte`  | ![Pale gray background with a cool gray selection and violet reviewer](docs/media/palettes/catppuccin-latte.png)            |
+| `gruvbox-dark`      | ![Warm charcoal background with a brown-gray selection and olive activity text](docs/media/palettes/gruvbox-dark.png)       |
+| `gruvbox-light`     | ![Cream background with a tan selection and plum worker names](docs/media/palettes/gruvbox-light.png)                       |
+| `tokyo-night-night` | ![Midnight blue background with coral, cyan and lavender worker names](docs/media/palettes/tokyo-night-night.png)           |
+| `rose-pine-main`    | ![Dark plum background with a violet-gray selection and soft pink and blue accents](docs/media/palettes/rose-pine-main.png) |
+| `rose-pine-dawn`    | ![Warm ivory background with a pale rose selection and blue activity markers](docs/media/palettes/rose-pine-dawn.png)       |
+| `dracula`           | ![Dark gray-violet background with a slate selection and vivid pink and green accents](docs/media/palettes/dracula.png)     |
+| `nord`              | ![Blue-gray background with a slate selection and frost-blue worker text](docs/media/palettes/nord.png)                     |
+| `one-dark`          | ![Charcoal background with a gray-blue selection and cyan and lilac worker names](docs/media/palettes/one-dark.png)         |
+| `one-light`         | ![Near-white background with a pale gray selection and magenta worker names](docs/media/palettes/one-light.png)             |
+| `solarized-dark`    | ![Deep teal background with a lighter teal selection and muted blue-green text](docs/media/palettes/solarized-dark.png)     |
+| `solarized-light`   | ![Cream background with a sand-colored selection and dark teal text](docs/media/palettes/solarized-light.png)               |
+| `terminal-default`  | ![Plain light text on charcoal with a chevron beside the selected scout](docs/media/palettes/terminal-default.png)          |
 
 </details>
 
@@ -266,37 +246,37 @@ These are the default keys. Press `?` for help with the current screen and
 focus. In a worker's message box, type `/` to browse commands; `Tab` inserts
 the selection and `Escape` closes the list without losing your draft.
 
-| Where                 | Input                                                                  | Action                                                                                                   |
-| --------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Navigation            | Shift+Down                                                             | Open the fleet.                                                                                          |
-| Navigation            | Shift+Up or Escape                                                     | Go back one screen or close the open menu.                                                               |
-| Navigation            | Shift+Left / Shift+Right                                               | Select the previous or next worker.                                                                      |
-| Navigation            | Alt+Left / Alt+Right                                                   | Select an earlier or later assignment for this worker.                                                   |
-| Fleet                 | Up / Down, Enter                                                       | Open the running Herdr worker’s workspace, open a conversation or toggle a group.                        |
-| Fleet                 | Left / Right                                                           | Move between branches, dependency links and details. Right on a link shows that assignment in the fleet. |
-| Fleet                 | Backspace                                                              | Retrace a jump to a linked assignment.                                                                   |
-| Fleet                 | Click / double-click                                                   | Select or open an assignment, toggle a group or open a link.                                             |
-| Fleet                 | `/`, then Enter / Escape / Ctrl+U                                      | Search, then apply, cancel or clear the query.                                                           |
-| Fleet                 | Tab                                                                    | Cycle through status filters.                                                                            |
-| Fleet                 | `h` / `w`                                                              | Show Finished / Queued; press the same key again to restore the previous view.                           |
-| Fleet                 | `d` / `p`                                                              | Expand or collapse details / preview changes for a worktree assignment.                                  |
-| Fleet                 | `a` / `r`                                                              | Choose what to stop / browse project runs.                                                               |
-| Fleet or transcript   | PageUp / PageDown, Alt+PageUp / Alt+PageDown                           | Scroll the focused pane. The mouse wheel scrolls the pane under the pointer.                             |
-| Conversation          | Enter in message box                                                   | Send a message or run the typed slash command.                                                           |
-| Conversation          | Tab                                                                    | Switch between the message box and transcript.                                                           |
-| Conversation          | Ctrl+O / Ctrl+T                                                        | Toggle tool output / thinking.                                                                           |
-| Transcript            | `d` / `m`                                                              | Expand details / load older messages.                                                                    |
-| Fleet or conversation | Ctrl+X                                                                 | Stop this worker's active and queued work, including children.                                           |
-| Fleet or transcript   | Ctrl+B / Ctrl+R                                                        | Release a foreground wait / recover the original assignment. In the message box these are editing keys.  |
-| Fleet or conversation | Ctrl+L                                                                 | Refresh the selected source.                                                                             |
-| Help                  | `?`                                                                    | Show help for the current view. In the message box, use it with an empty draft.                          |
-| Message box           | `/worker <id> [assignment]`, `/assignment <number>`, `/fleet`, `/main` | Jump to a worker, assignment, fleet or main conversation.                                                |
-| Message box           | `/steer <text>`, `/follow-up <text>`, `/continue <text>`               | Choose how to send your message.                                                                         |
-| Message box           | `/stop-assignment`, `/stop`, `/stop-run`                               | Stop this assignment, this worker and its children, or the entire run.                                   |
-| Message box           | `/inspect`, `/more`, `/scroll up\|down\|N`, `/queued`                  | Inspect details, load history, scroll or see queued work.                                                |
-| Message box           | `/background`, `/refresh`, `/recover`, `/reconnect`                    | Release a wait, refresh the view, recover an assignment or reconnect.                                    |
-| Message box           | `/replace <new-worker-id> <task>`                                      | Start a replacement worker linked to this assignment.                                                    |
-| Message box           | `/palette [name]`, `/help`                                             | Choose a palette or open help.                                                                           |
+| Where                 | Input                                                                             | Action                                                                                                  |
+| --------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Navigation            | Shift+Down                                                                        | Open Fleet.                                                                                             |
+| Navigation            | Shift+Up or Escape                                                                | Go back one screen or close the open menu.                                                              |
+| Navigation            | Shift+Left / Shift+Right                                                          | Select the previous or next worker.                                                                     |
+| Navigation            | Alt+Left / Alt+Right                                                              | Select an earlier or later assignment for this worker.                                                  |
+| Fleet                 | Up / Down, Enter                                                                  | Open the running Herdr worker’s workspace, open a conversation or toggle a group.                       |
+| Fleet                 | Left / Right                                                                      | Move between branches, dependency links and details. Right on a link shows that assignment in Fleet.    |
+| Fleet                 | Backspace                                                                         | Retrace a jump to a linked assignment.                                                                  |
+| Fleet                 | Click / double-click                                                              | Select or open an assignment, toggle a group or open a link.                                            |
+| Fleet                 | `/`, then Enter / Escape / Ctrl+U                                                 | Search, then apply, cancel or clear the query.                                                          |
+| Fleet                 | Tab                                                                               | Cycle through status filters.                                                                           |
+| Fleet                 | `h` / `w`                                                                         | Show Finished / Queued; press the same key again to restore the previous view.                          |
+| Fleet                 | `d` / `p`                                                                         | Expand or collapse details / preview changes for a worktree assignment.                                 |
+| Fleet                 | `a` / `r`                                                                         | Open actions / browse project runs.                                                                     |
+| Fleet or transcript   | PageUp / PageDown, Alt+PageUp / Alt+PageDown                                      | Scroll the focused pane. The mouse wheel scrolls the pane under the pointer.                            |
+| Conversation          | Enter in message box                                                              | Send a message or run the typed slash command.                                                          |
+| Conversation          | Tab                                                                               | Switch between the message box and transcript.                                                          |
+| Conversation          | Ctrl+O / Ctrl+T                                                                   | Toggle tool output / thinking.                                                                          |
+| Transcript            | `d` / `m`                                                                         | Expand details / load older messages.                                                                   |
+| Fleet or conversation | Ctrl+X                                                                            | Stop this worker's active and queued work, including children.                                          |
+| Fleet or transcript   | Ctrl+B / Ctrl+R                                                                   | Release a foreground wait / recover the original assignment. In the message box these are editing keys. |
+| Fleet or conversation | Ctrl+L                                                                            | Refresh the selected source.                                                                            |
+| Help                  | `?`                                                                               | Show help for the current view. In the message box, use it with an empty draft.                         |
+| Message box           | `/worker <id> [assignment]`, `/assignment <number>`, `/latest`, `/fleet`, `/main` | Jump to a worker, assignment, Fleet or Pi.                                                              |
+| Message box           | `/steer <text>`, `/follow-up <text>`, `/continue <text>`                          | Choose how to send your message.                                                                        |
+| Message box           | `/stop-assignment`, `/stop`, `/stop-run`                                          | Stop the assignment or worker with descendants, or review the run stop before confirming.               |
+| Message box           | `/inspect`, `/more`, `/scroll up\|down\|N`, `/queued`                             | Inspect details, load history, scroll or see queued work.                                               |
+| Message box           | `/background`, `/refresh`, `/recover`, `/reconnect`                               | Release a wait, refresh the view, recover an assignment or reconnect.                                   |
+| Message box           | `/replace <new-worker-id> <task>`                                                 | Start a replacement worker linked to this assignment.                                                   |
+| Message box           | `/palette [name]`, `/help`                                                        | Choose a palette or open help.                                                                          |
 
 ## Workflows
 
@@ -409,10 +389,14 @@ node examples/relay/setup.mjs /tmp/relay-exercise
 cd /tmp/relay-exercise
 ```
 
-Read `REQUIREMENTS.md` and select available models in `fleet.json`. In Pi, ask the
-coordinator to submit its command with `pinata_run`, inspect exact results and
-correct failures through follow-ups. The starter has unfinished stubs, so its
-verifier initially fails. Check the completed work:
+Read `REQUIREMENTS.md` and open the new directory in Pi. Setup runs offline.
+Submitting `fleet.json` spends tokens. It uses your selected Pi model by default.
+To split work across models, edit the copied [multi-model example](examples/relay/multi-model.example.json)
+and use its contents as `command.config` in `fleet.json`.
+
+Ask the coordinator to submit the request with `pinata_run`, inspect the
+results and correct failures through follow-ups. The starter stubs fail the
+independent verifier until the implementation is ready. Check the work with
 
 ```sh
 node --test
@@ -427,6 +411,13 @@ report and verifier while repairing implementation. Shared work needs no apply s
 Piñata does not automatically commit it.
 
 ## Workspaces
+
+In Fleet, press `p` on a worktree result to see the file list and highlighted
+diff against its frozen base. Check for a truncation notice. Inspect the
+complete changes in Git before applying. Later edits can change this preview.
+An application receipt describes the operation at the time it ran. A legacy
+snapshot lists retained changes. Use `PageUp` and `PageDown` to read the
+evidence and `Escape` to go back.
 
 | Mode       | Behavior                                                                                    |
 | ---------- | ------------------------------------------------------------------------------------------- |
@@ -513,6 +504,97 @@ recover earlier operations. Older journals copy missing blobs from the attached
 run when read. Reopen the originating run first if a legacy blob is unavailable;
 do not delete its artifacts. Preserve journals, worktrees and artifacts until the
 outcome is understood. See [recovery](#recovery).
+
+## Recovery
+
+In Fleet or the transcript, press `Ctrl+R` to check the **original attempt**.
+In the message box use `/recover`. Read the status and reason, then scroll
+for the attempt ID and evidence. Follow active or reattached work in Fleet.
+Wait for finalization and cleanup. If recovery is unavailable, inspect the
+saved result. If it’s uncertain, establish ownership and cleanup first.
+
+After confirmed cleanup, `/continue <text>` starts a **new assignment** with
+recoverable context. Without a usable checkpoint, `/replace <new-id> <task>`
+creates a **new worker** linked to the original assignment.
+
+Start with `pinata status RUN_DIRECTORY --json`, then inspect exact assignments with
+`pinata result RUN_DIRECTORY WORKER ASSIGNMENT` and
+`pinata conversation RUN_DIRECTORY WORKER ASSIGNMENT`. These commands read saved
+data without an owning runtime. Inspect current worktree files with Git; use
+`pinata changes` for legacy snapshots. Shared files, worktrees and previously
+captured snapshots remain inspectable after failure or cancellation.
+
+Large conversations use immutable chunks and flat manifests that share unchanged
+prefixes. Restoration preserves exact Pi JSONL bytes and branch identities. Native
+session files and old artifacts remain available. Fresh first pages validate the whole
+conversation; continuation pages verify the chunks they read, including after cache
+eviction. Engine state checkpoints remain optional projections: recovery verifies
+journal evidence and recomputes their prefix state before using them.
+
+| Situation                   | Action                                                                                                                         |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Lost integration connection | Rediscover the Pi session/run through RPC `ping`, then query retained state.                                                   |
+| Uncertain mutation reply    | Query original `requestId`, then retry the same payload/ID if appropriate.                                                     |
+| Uncertain mentioned input   | Use displayed `/pinata-retry` in original session/run.                                                                         |
+| Host died                   | Reconcile any retained run owner as described below, then resume the Pi session or use `openHost({directory: RUN_DIRECTORY})`. |
+| Stopped work has context    | Submit canonical `continue` through `pinata_run`, RPC or the host; otherwise create a replacement with origin/context.         |
+| Interrupted application     | Query the operation and reconcile journal/owner first.                                                                         |
+| Rollback conflicts          | Preserve later edits and resolve explicitly.                                                                                   |
+
+On the owning runtime, use `pinata_recover`, RPC `recover`, or
+`host.runtime.recover({targets}, host.caller)` with exact assignment references.
+Recovery returns `reattached`, `finalizing`, `active`, `unavailable` or `uncertain`.
+It never automatically launches a replacement. Missing sessions remain explicit errors.
+
+Checksum-verified mention envelopes sync to `RUN_DIRECTORY/mention-inputs/` before
+dispatch, even if Pi never saved its first custom-only session. Direct Pi retry
+still requires the original session binding. If lost, inspect the retained envelope
+and use explicit canonical request recovery; do not infer a new action from text.
+
+Owner claims have exact identities and epochs and never expire by age. Reconciliation
+needs current proof the selected owner is inactive. Live, remote or uncertain owners
+stay blocked for their matching host. Preserve before and after blobs, journals, worktrees
+and cleanup receipts. Deleting ownership files or resetting the checkout discards
+recovery evidence.
+
+For an abandoned run claim, use the [storage recovery API](engine/storage/index.ts)
+from a matching source checkout; it is not a package export or CLI command. Read
+the claim with `readOwner(directory)` and inspect its host, PID and token. Call
+`reconcileStore({directory, expectedOwnerToken: owner.token, reason})` with that
+inspected identity and a reason describing the recovery. It checks owner liveness
+and retains evidence before releasing the claim. A torn journal tail requires
+explicit `isolateTornTail: true` after inspection. An interrupted reconciliation
+keeps its fence for manual inspection. Once reconciliation succeeds, reopen the
+run and inspect recovery results through the owning runtime.
+
+If `.pinata/checkout-gate/exclusive.json` blocks an application, finish the
+pending application or helper cleanup with the version that created it.
+
+The application lock retains an interrupted operation until explicit reconciliation.
+Unconfirmed application helper cleanup blocks further handoffs, while ordinary
+workers remain available. On Linux, an owner from a different recorded boot is
+inactive even if its PID has been reused; a live PID from the same boot stays blocked.
+
+## Trust boundaries
+
+The host binds caller identity, workspace roots, tools and grants. Model requests,
+definitions, skills, memory and output are data validated within those bindings.
+They cannot replace their caller, select a root token or broaden authority.
+
+Worktrees isolate patches. Shell tools and custom extensions execute with the host account's
+operating-system permissions. Use an external sandbox for untrusted code. Run claims
+and application locks coordinate cooperating processes; they do not stop other tools
+from editing files. Shared edits and worktree handoff are the coordinator's responsibility.
+
+Durable recording, transport delivery, consumption, execution, worker assessments,
+reported checks, coordinator acceptance, application and oracle correctness remain
+distinct. Piñata imposes no automatic reviewer, mandatory ownership allocation,
+production token or time budget, or verification-dependent access to completed work.
+
+Durability assumes local atomic create and link operations and file fsync. POSIX
+directory fsync is exercised; equivalent Windows directory durability, machine
+power loss and network filesystems are outside demonstrated coverage. Torn or corrupt
+records and ambiguous effects require explicit inspection and reconciliation.
 
 ## Custom agents
 
@@ -734,6 +816,9 @@ The `messages` query includes the recorded answer. Its `since` cursor returns a
 question again when the coordinator answers it.
 
 ## Configuration
+
+Use `pinata config explain` to see which local file supplied each setting.
+Use `pinata doctor` to check prerequisites before launching a worker.
 
 Layers resolve from personal `<Pi agent directory>/pinata.json`, project
 `.pi/pinata.json`, then run config. Omitted fields preserve lower layers. `models`,
@@ -1038,33 +1123,89 @@ input before validation; CLI and extension RPC do not.
 
 ## CLI reference
 
-`pinata help` prints installed grammar; `--json` emits one JSON value per line.
-Use `-` for stdin where a file argument is accepted.
+Run `pinata help` for installed syntax. To inspect another project, add
+`--workspace PATH` to `runs`, `status --latest` or `view --latest`.
+Use the directory printed by `runs` wherever you see `RUN_DIR`.
 
-| Command                                                | Purpose                                                       |
-| ------------------------------------------------------ | ------------------------------------------------------------- |
-| `view <directory>`                                     | Saved viewer; optional `--palette`.                           |
-| `query <directory> <file>`                             | Read-only canonical query; `-` reads stdin.                   |
-| `status`, `logs`                                       | Inspect a directory; logs accept `--since <revision>`.        |
-| `result`, `conversation`, `changes`                    | `<directory> <worker> [assignment]`; omission selects latest. |
-| `schema [name]`, `tools`                               | Discover canonical schemas and tool contracts.                |
-| `agents list`, `agents show <name>`, `agents validate` | Discover/validate definitions.                                |
+```sh
+pinata demo --palette rose-pine-dawn
+pinata runs --workspace .
+pinata status --latest --human
+pinata view --latest --workspace .
+pinata view RUN_DIR --palette pinata
+pinata status RUN_DIR --json
+pinata logs RUN_DIR --since 5 --human
+pinata result RUN_DIR scout 1 --human
+pinata conversation RUN_DIR scout 1 --human
+pinata changes RUN_DIR builder --human
+pinata query RUN_DIR query.json --json
+```
 
-Discovery accepts `--workspace`, `--agent-dir`, repeatable `--definitions` and a
-trusted `--bootstrap <module>`. Inspection accepts `--cursor`, `--since`,
-`--palette` and `--json` where applicable.
+`runs` checks each manifest. A saved manifest needs a creation time.
+`--latest` also reads the journal and chooses the newest readable project
+run by creation time. Ties sort by run ID and then directory. The CLI reports
+the selected run and skipped directories on stderr. Inspection never takes
+ownership. Specify a directory or `--latest`, not both.
 
-Exit codes: `0` observed, `1` failed/uncertain application evidence, `2` invalid or
-rejected request. Execution completion does not certify correctness.
+Omit the assignment number to read that worker’s latest assignment.
+`conversation` accepts `--cursor`, but cursors belong to the source that
+issued them. Use `pinata view RUN_DIR` to page through a long transcript
+in one session. Use `changes` for retained snapshots and
+Git for current files. `query` accepts a [canonical query](#commands-and-queries)
+from a file or `-` for stdin.
 
-Pi commands: `/pinata`, `/pinata help`, `/pinata-main`, `/pinata-fleet`,
-`/pinata-conversation <worker> [assignment] [--run <id>]`, `/pinata-palette [name]`,
-`/pinata-schema [name]`, `/pinata-grants <json>`, `/pinata-new`,
-`/pinata-retry <run>:<input-token>`, `/pinata-memory inspect|edit|clear ...`.
+### Diagnose a setup
 
-Result cards include the run ID in their conversation command. An older card
-opens its recorded assignment, even if the selected run has reused the worker
-name. Saved runs open read-only.
+```sh
+pinata doctor --workspace .
+pinata config explain --agent-dir ~/.pi/agent
+pinata agents list --human
+pinata agents show reviewer --human
+pinata agents validate --definitions ./agents --human
+pinata tools --json
+pinata schema --json
+```
+
+`doctor` checks the local host, peers, model settings, backend, tools and
+workspace. Warnings include next steps. Neither diagnostic contacts a provider,
+launches a worker or runs a bootstrap. Both accept `--workspace` and
+`--agent-dir`. The `agents` commands also accept repeated `--definitions`
+directories and an explicit trusted `--bootstrap <module>`. A missing explicit
+directory is an error. An empty directory contains no definitions.
+
+<details>
+<summary>Output formats, diagnostic fields and exit codes</summary>
+
+Existing inspection and agent commands default to formatted JSON, including
+when redirected. Use `--human` for compact terminal summaries and `--json`
+for canonical output, one JSON value per line. The two flags conflict.
+Summaries shorten long text and hide common credential patterns. Review
+output before sharing it. Arbitrary secrets can still appear in text or in
+the underlying data.
+
+The following commands default to human output and support `--json`.
+
+| Command          | JSON fields                                                                                                                                                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runs`           | `runs` lists project entries with run IDs, paths and available timestamps. `skipped` counts unreadable folders.                                                     |
+| `doctor`         | `checks` contains `name`, `status` (`ok`, `info` or `warning`) and `detail` for each check.                                                                         |
+| `config explain` | `settings` contains `field`, `value` and `source` (`default`, `personal` or `project`). Merged entries have individual sources. `host` and `run` are `unavailable`. |
+
+Exit code `0` means observed, `1` indicates failed or uncertain application
+evidence and `2` indicates an invalid or rejected request. Execution completion
+does not certify correctness.
+
+</details>
+
+### Commands inside Pi
+
+- Navigate with `/pinata`, `/pinata help`, `/pinata demo`, `/pinata-main`,
+  `/pinata-fleet`, `/pinata-conversation <worker> [assignment] [--run <id>]`
+  and `/pinata-palette [name]`.
+- Inspect or configure with `/pinata-schema [name]`, `/pinata-grants <json>`,
+  `/pinata-new` and `/pinata-memory inspect|edit|clear ...`.
+- Retry uncertain addressed input with the exact `/pinata-retry <run>:<input-token>`
+  Pi displayed in the original session.
 
 A schema describes a data format, including its fields and allowed values.
 `/pinata-schema` lets you search by name and page through one format at a time.
@@ -1341,86 +1482,33 @@ Validate bus messages with `extensionRequestSchema`, `extensionReplySchema`,
 isolate processes. The runtime checks the host's grants, regardless of what a
 caller sends.
 
-## Recovery
+## YAPSI (Yet Another Pi Subagent Implementation)
 
-Start with `pinata status RUN_DIRECTORY --json`, then inspect exact assignments with
-`pinata result RUN_DIRECTORY WORKER ASSIGNMENT` and
-`pinata conversation RUN_DIRECTORY WORKER ASSIGNMENT`. These commands read saved
-data without an owning runtime. Inspect current worktree files with Git; use
-`pinata changes` for legacy snapshots. Shared files, worktrees and previously
-captured snapshots remain inspectable after failure or cancellation.
+I'm one of those black-box-averse folks. In all things software, I like to understand how it works and see what's going on inside. I built Piñata because I wanted a subagent setup that could be wheels on or wheels off, depending on the task and how I configured it. I wanted to see what my agents were doing, jump into a conversation, and keep the workflow as simple or structured as I needed.
 
-Large conversations use immutable chunks and flat manifests that share unchanged
-prefixes. Restoration preserves exact Pi JSONL bytes and branch identities. Native
-session files and old artifacts remain available. Fresh first pages validate the whole
-conversation; continuation pages verify the chunks they read, including after cache
-eviction. Engine state checkpoints remain optional projections: recovery verifies
-journal evidence and recomputes their prefix state before using them.
+I also wanted it to feel good to use. We may not hand-write as much code these days, but I still remember the rush of typing out an elegant solution, compiling it, and watching it run to perfection. Working with agents should leave room for that same sense of craft. I want to try an idea and see it take shape in real time.
 
-| Situation                   | Action                                                                                                                         |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Lost integration connection | Rediscover the Pi session/run through RPC `ping`, then query retained state.                                                   |
-| Uncertain mutation reply    | Query original `requestId`, then retry the same payload/ID if appropriate.                                                     |
-| Uncertain mentioned input   | Use displayed `/pinata-retry` in original session/run.                                                                         |
-| Host died                   | Reconcile any retained run owner as described below, then resume the Pi session or use `openHost({directory: RUN_DIRECTORY})`. |
-| Stopped work has context    | Submit canonical `continue` through `pinata_run`, RPC or the host; otherwise create a replacement with origin/context.         |
-| Interrupted application     | Query the operation and reconcile journal/owner first.                                                                         |
-| Rollback conflicts          | Preserve later edits and resolve explicitly.                                                                                   |
+Piñata is open source because I believe the best way to learn is by building things together. If you use it, have an idea, or see a way to improve or extend it, please open an issue or a pull request. I'd love to hear how you use it.
 
-On the owning runtime, use `pinata_recover`, RPC `recover`, or
-`host.runtime.recover({targets}, host.caller)` with exact assignment references.
-Recovery returns `reattached`, `finalizing`, `active`, `unavailable` or `uncertain`.
-It never automatically launches a replacement. Missing sessions remain explicit errors.
+## Why Piñata
 
-Checksum-verified mention envelopes sync to `RUN_DIRECTORY/mention-inputs/` before
-dispatch, even if Pi never saved its first custom-only session. Direct Pi retry
-still requires the original session binding. If lost, inspect the retained envelope
-and use explicit canonical request recovery; do not infer a new action from text.
+- Delegate independent work in parallel and add workers as the task develops.
+  Dependency graphs stage investigation, implementation and synthesis in one request.
+- Keep a worker's conversation and workspace across follow-ups. Each assignment
+  retains its own result, so later answers preserve the original evidence.
+- Browse the agent fleet and message subagents directly from Pi.
+- Work in the same checkout, or give a worker its own Git worktree and review its changes before applying them.
+- Define agents in Markdown or TypeScript. Models, tools, skills
+  and output schemas are all tunable.
+- Inspect failed and cancelled work, recover an original supervised attempt, and
+  reconcile interrupted patch application with its journal intact.
+- Control workers with [Pi tools](#tools), [call the extension over RPC](#events-and-extension-rpc),
+  or [embed Piñata in your own app](#open-a-host).
+  All three use the same commands and report the same kinds of events.
 
-Owner claims have exact identities and epochs and never expire by age. Reconciliation
-needs current proof the selected owner is inactive. Live, remote or uncertain owners
-stay blocked for their matching host. Preserve before and after blobs, journals, worktrees
-and cleanup receipts. Deleting ownership files or resetting the checkout discards
-recovery evidence.
-
-For an abandoned run claim, use the [storage recovery API](engine/storage/index.ts)
-from a matching source checkout; it is not a package export or CLI command. Read
-the claim with `readOwner(directory)` and inspect its host, PID and token. Call
-`reconcileStore({directory, expectedOwnerToken: owner.token, reason})` with that
-inspected identity and a reason describing the recovery. It checks owner liveness
-and retains evidence before releasing the claim. A torn journal tail requires
-explicit `isolateTornTail: true` after inspection. An interrupted reconciliation
-keeps its fence for manual inspection. Once reconciliation succeeds, reopen the
-run and inspect recovery results through the owning runtime.
-
-If `.pinata/checkout-gate/exclusive.json` blocks an application, finish the
-pending application or helper cleanup with the version that created it.
-
-The application lock retains an interrupted operation until explicit reconciliation.
-Unconfirmed application helper cleanup blocks further handoffs, while ordinary
-workers remain available. On Linux, an owner from a different recorded boot is
-inactive even if its PID has been reused; a live PID from the same boot stays blocked.
-
-## Trust boundaries
-
-The host binds caller identity, workspace roots, tools and grants. Model requests,
-definitions, skills, memory and output are data validated within those bindings.
-They cannot replace their caller, select a root token or broaden authority.
-
-Worktrees isolate patches. Shell tools and custom extensions execute with the host account's
-operating-system permissions. Use an external sandbox for untrusted code. Run claims
-and application locks coordinate cooperating processes; they do not stop other tools
-from editing files. Shared edits and worktree handoff are the coordinator's responsibility.
-
-Durable recording, transport delivery, consumption, execution, worker assessments,
-reported checks, coordinator acceptance, application and oracle correctness remain
-distinct. Piñata imposes no automatic reviewer, mandatory ownership allocation,
-production token or time budget, or verification-dependent access to completed work.
-
-Durability assumes local atomic create and link operations and file fsync. POSIX
-directory fsync is exercised; equivalent Windows directory durability, machine
-power loss and network filesystems are outside demonstrated coverage. Torn or corrupt
-records and ambiguous effects require explicit inspection and reconciliation.
+Piñata handles orchestration and gives your coordinating thread the tools to own the workflow, including testing,
+review and acceptance. The shipped scout, builder and reviewer are intentionally lean, editable
+agent definitions. Compose your own agents around the work you actually do!
 
 ## Platforms
 
@@ -1517,7 +1605,7 @@ pinata/
 ## Development
 
 Use Node 22.19+ and retain the lockfile. Pin direct development dependencies;
-Pi stays an optional host peer. Read [STYLE.md](STYLE.md) and [AGENTS.md](AGENTS.md)
+Pi stays an optional host peer. Read [STYLE.md](https://github.com/funsaized/pinata/blob/master/STYLE.md) and [AGENTS.md](https://github.com/funsaized/pinata/blob/master/AGENTS.md)
 before editing source.
 
 The Node loader enables the compile cache when available and shares it with owned
@@ -1616,7 +1704,16 @@ npm run bench:process -- --repeat 5 --scenario fanout-1 --scenario fanout-8
 PINATA_PI=/path/to/pi npm run bench -- --host tui --scenario ux-8
 node --expose-gc bench/viewer.ts --repeat 3
 node bench/fleet-navigation.ts
+node bench/coordinator-tools.ts
 ```
+
+The coordinator probe captures matching local HTTP requests with and without
+the extension. On Pi 1.5.0, sharing the identical `launch` and `create` fields
+in the provider schema reduced a request with all 11 tools from 27,113 to
+22,305 UTF-8 bytes. The no-extension request used 1,867 bytes. The canonical
+schemas remain separate for validation and discovery. The probe reports
+discovery content and structured details separately. It measures bytes only.
+Provider token counts and cache behavior depend on the provider.
 
 The navigation probe times arrow-key input through the render request and composed
 viewport with 8 running workers, 8 queued workers, and 1 or 1,024 older assignments.
@@ -1678,7 +1775,7 @@ measurement profile with each result.
 ### Publication
 
 The npm package is `pi-pinata`, published by `funsaized` under MIT. Zod
-are pinned runtime dependencies; Pi SDK packages are optional host peers. Releases
+is a pinned runtime dependency. Pi SDK packages are optional host peers. Releases
 require authorization for the target commit and version, pushes, tags and publication.
 Inspect registry state before choosing a version and keep credentials out of logs.
 
@@ -1707,7 +1804,7 @@ git push origin "origin/master:refs/tags/v${RELEASE_VERSION}"
 <details>
 <summary>Registry verification, retries and GitHub mirror</summary>
 
-The [release workflow](.github/workflows/release.yml) checks tests and style, tag,
+The [release workflow](https://github.com/funsaized/pinata/blob/master/.github/workflows/release.yml) checks tests and style, tag,
 lockfile, package identity and packed paths, then publishes the exact tarball with
 provenance through `NPM_TOKEN`. Stable tags use npm `latest`; `vX.Y.Z-next.N` uses
 `next` and a GitHub prerelease. The token must belong to `funsaized` and permit
@@ -1730,7 +1827,7 @@ master -f tag="v${RELEASE_VERSION}"`. Never move published tags or overwrite pac
 versions. Corrective releases, deprecation, unpublishing and dist-tag changes need
 their own authorization.
 
-The [mirror workflow](.github/workflows/sync-github-package.yml) downloads npm
+The [mirror workflow](https://github.com/funsaized/pinata/blob/master/.github/workflows/sync-github-package.yml) downloads npm
 artifacts and changes only package name/manifest formatting to `@funsaized/pi-pinata`.
 It verifies contents, executable bits and other metadata before/after publication
 with `GITHUB_TOKEN` package-write access. It neither rebuilds nor publishes to npm.
