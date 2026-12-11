@@ -1,0 +1,22 @@
+{
+  "workspace": "shared",
+  "setup": false,
+  "mode": "observe",
+  "models": {
+    "scout": {
+      "provider": "APPROVED_PROVIDER",
+      "id": "AVAILABLE_SCOUT_MODEL",
+      "thinking": "medium"
+    },
+    "builder": {
+      "provider": "APPROVED_PROVIDER",
+      "id": "AVAILABLE_BUILDER_MODEL",
+      "thinking": "medium"
+    },
+    "reviewer": {
+      "provider": "APPROVED_PROVIDER",
+      "id": "AVAILABLE_REVIEWER_MODEL",
+      "thinking": "medium"
+    }
+  }
+}

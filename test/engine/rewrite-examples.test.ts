@@ -118,6 +118,7 @@ async function relay(t: TestContext, wrong = false) {
     directory: join(directory, "run"),
     modelRuntime,
     definitionDirectories: [join(root, "agents")],
+    config: { run: { codemode: false } },
     parentModel: { provider: "relay-fixture", id: "script", thinking: "off" },
     onDiagnostic: (diagnostic) => t.diagnostic(JSON.stringify(diagnostic)),
   });
@@ -129,17 +130,17 @@ async function relay(t: TestContext, wrong = false) {
     JSON.parse(await readFile(join(workspace, "fleet.json"), "utf8")),
   );
   assert(command.kind === "create");
-  const result = await host.runtime.execute(
-    {
-      requestId: "relay/create",
-      command: {
-        kind: "create",
-        workers: command.workers,
-        config: { setup: false, codemode: false, mode: "observe" },
-      },
-    },
-    host.caller,
+  assert.equal(command.config?.models, undefined);
+  const alternative = configSchema.parse(
+    JSON.parse(await readFile(join(workspace, "multi-model.example.json"), "utf8")),
   );
+  assert.deepEqual(Object.keys(alternative.models), ["scout", "builder", "reviewer"]);
+  assert.notEqual(
+    (await runNode(workspace, ["verify.mjs"])).code,
+    0,
+    "starter verifier must fail on unfinished stubs",
+  );
+  const result = await host.runtime.execute({ requestId: "relay/create", command }, host.caller);
   assert.equal(result.status, "accepted", JSON.stringify(result));
   const completed = await host.runtime.wait({}, host.caller, AbortSignal.timeout(60_000));
   assert.equal(
