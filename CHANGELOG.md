@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.0
+
+- Try `/pinata demo` in Pi or `pinata demo` in a terminal. Practice steering a
+  worker and following a handoff offline, without spending tokens. The Relay
+  starter uses your selected Pi model by default.
+- Follow active workers on animated candy trails. Fleet shows outcomes as soon
+  as they arrive, stops animating hidden rows and opens settled runs on Finished.
+  Compact layouts keep questions, dependencies and cleanup visible.
+- Read grouped results in Pi and reopen the exact assignment from its receipt.
+  Inspect current worktree changes alongside earlier application and recovery
+  receipts.
+- Find saved runs with `pinata runs`. Use `pinata status --latest --human`
+  for a readable summary or `pinata view --latest` to browse the run.
+  Check the local setup with `pinata doctor` and `pinata config explain`.
+- Reduce the coordinator's request size by sharing identical fields in the
+  `launch` and `create` tool schemas. Both commands keep their existing validation.
+
 ## 0.1.2
 
 - Group journal writes during worker launch to reduce disk syncs. Event replay
