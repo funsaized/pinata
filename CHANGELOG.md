@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.2.0
+## 0.2.1
+
+This release packages the changes from the `v0.2.0` Git tag. An earlier npm
+publication on October 5, 2026 had already used version 0.2.0.
 
 - Try `/pinata demo` in Pi or `pinata demo` in a terminal. Practice steering a
   worker and following a handoff offline, without spending tokens. The Relay
