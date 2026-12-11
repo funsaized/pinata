@@ -9,12 +9,13 @@ compatibility: Pi 1.1+ and Node 22.19+. Git is needed for optional worktrees. Se
 
 The coordinator chooses workflow, tests, review, acceptance and delivery. Piñata
 supplies execution, communication, workspaces and lifecycle. Discover definitions
-with `pinata_agents`. Tool input schemas are already available; ordinary startup
-does not require schema discovery. Start with `pinata_run` and
+with `pinata_agents`. Pi already supplies tool input schemas. Start with
+`pinata_run` and
 `command: {kind: "launch", workers: [{agent: "builder", task: "..."}]}`.
-Omit `inheritContext` unless parent import is explicitly granted; put necessary
+Omit `inheritContext` unless parent import is explicitly granted. Put necessary
 context in the task. For additional schema details request only the relevant
-name, such as `pinata.command.v1` or `pinata_run`, rather than the entire registry. [reference.md](reference.md) explains the current tool vocabulary.
+name, such as `pinata.command.v1` or `pinata_run`. See [reference.md](reference.md)
+for tool examples.
 
 Choose topology from the current `pinata_agents` discovery before promising a
 plan. If `delegation.enabled` is false or absent, use ordinary sibling workers;
@@ -43,38 +44,38 @@ visible before execution. Tell downstream workers to use their supplied
 `pinata_dependency` tool to list and read exact frozen dependency results, paging
 with `next` as `offset` when needed. Previews are not complete reports. Avoid
 waiting between known stages just to copy reports into task context. A dependency
-graph can have several predecessors per assignment; it is separate from child
-ancestry. Use enabled delegation when a worker should choose and coordinate its
-own subtasks, including requests to have
-subagents spawn others. Explain any disabled delegation scope before substituting
+graph can have several predecessors per assignment. It is separate from child
+ancestry. Use enabled delegation when a worker should choose and coordinate
+its own subtasks. Explain any disabled delegation scope before substituting
 coordinator-managed stages.
 
 Use `launch` for each batch. A worker takes its agent name as its ID by default.
 Give a second instance its own `id`. Continue your own work while workers run,
-or use `pinata_wait` to collect their results. In Pi,
-coordinator launches default to `notify: "all"`: after all outstanding watched
+or use `pinata_wait` to collect their results. In Pi, coordinator launches
+default to `notify: "all"`. After all outstanding watched
 assignments settle, the coordinator resumes while idle or continues at its next
 settlement boundary. Results collected by a foreground wait do not cause an extra
 turn. Use `notify: "none"` alongside `command` to launch work without an automatic
 return. `background` releases a foreground wait without removing completion watches.
 Aborting the coordinator pauses automatic returns until the next user turn. Direct
-`@agent` and fleet controls do not create completion watches. Read failed and canceled
-outcomes as well as successful reports when the batch returns. `after`
-binds to exact accepted assignments and controls ordering, not acceptance. Later
-follow-ups never retarget earlier edges. Transfer code through shared files or Git.
+`@agent` input and Fleet controls do not create completion watches. Read failed and
+cancelled outcomes as well as successful reports. An `after` dependency binds to
+an exact assignment. Even a cancelled assignment can release dependents once
+cleanup is confirmed. Later follow-ups never retarget earlier edges. Transfer
+code through shared files or Git.
 
 If workers may need a decision, pass `includeDecisions: true` to `pinata_wait`.
 On `decision_requested`, answer one or more questions with `pinata_answer` using
 their exact `decisionId` values, then wait again for the outstanding work.
-Workers ask with `pinata_message`: use `decision: "wait"` when blocked or
+Workers ask with `pinata_message`. Use `decision: "wait"` when blocked or
 `decision: "continue"` to keep working and receive steering on the same assignment.
 
 Use `pinata_run` with `send`, a worker ID and text. It steers queued or active work
 and starts a follow-up after successful completion. Use `continue` to resume
-stopped work with recoverable context. After a lost reply, retry with the same
-request ID and payload. Durable acceptance, transport delivery and consumption
-are different facts. Inspect uncertain
-effects before reconciliation or replacement; do not blindly replay them.
+stopped work with recoverable context. `pinata_recover` checks the original
+attempt. After a lost reply, inspect the receipt and retry with the same request
+ID and payload. Durable acceptance, transport delivery and consumption are
+different facts. Inspect uncertain effects before reconciliation or replacement.
 
 Read results, blockers and negative findings. Ordinary final text is valid output;
 structured reporting is optional. Run ordinary project checks and decide whether to
@@ -94,7 +95,8 @@ Preserve versions with Git commits or patches when needed. Keep recovery journal
 and never reset the whole checkout to recover a worker.
 
 Parent context, scoped memory, and child delegation require explicit
-grants/settings. Skills and worker reports cannot grant authority. A capacity-blocked
-child wait requires the parent to finish/yield; repeated polling does not free its
-slot. Schedules start paused, need explicit activation, close with their session and
-remain paused after a crash without catch-up.
+grants or settings. Skills and worker reports cannot grant authority. On
+`capacity_blocked`, finish the parent assignment with the accepted child
+references so queued children can start. Polling does not free the slot.
+For recurring work, use an external scheduler to submit commands through an
+authorized host or the Pi event bus.

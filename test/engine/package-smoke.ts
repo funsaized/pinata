@@ -59,6 +59,15 @@ async function main() {
     ])
       assert(files.includes(path), `Missing ${path}`);
     assert(!files.some((path) => /^(rewrite|test|bench|node_modules)\//.test(path)));
+    const guide = await readFile(join(root, "README.md"), "utf8");
+    for (const [, target] of guide.matchAll(/\]\((?!https?:|#)([^)#]+)(?:#[^)]*)?\)/g))
+      assert(files.includes(target), `README target missing from package: ${target}`);
+    const install = guide.match(/^npm install --global pi-pinata .+$/m)?.[0].split(/\s+/);
+    for (const peer of Object.keys(candidate.peerDependencies))
+      assert(
+        install?.includes(`${peer}@${candidate.devDependencies[peer]}`),
+        `Missing global peer: ${peer}`,
+      );
     const prefix = join(directory, "prefix");
     await mkdir(prefix);
     const installManifest = {
@@ -133,6 +142,46 @@ async function main() {
       { cwd: prefix, encoding: "utf8", timeout: 30_000 },
     );
     assert.equal(pureImports.status, 0, pureImports.stderr || pureImports.stdout);
+    const installed = join(prefix, "node_modules", "pi-pinata");
+    const command = (args: string[]) => {
+      const outcome = spawnSync(process.execPath, [join(installed, "bin", "pinata.mjs"), ...args], {
+        cwd: directory,
+        env: {
+          ...process.env,
+          PI_OFFLINE: "1",
+          PI_CODING_AGENT_DIR: join(directory, "scratch-agent"),
+        },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(outcome.status, 0, outcome.stderr || outcome.stdout);
+      return outcome.stdout;
+    };
+    const { checks } = JSON.parse(command(["doctor", "--json"]));
+    for (const name of ["pi-coding-agent", "pi-ai", "pi-tui"]) {
+      const check = checks.find((entry: { name: string }) => entry.name === name);
+      assert.equal(check?.status, "warning");
+      assert.match(check.detail, /Missing/);
+      assert(check.detail.includes(`@earendil-works/${name}`));
+    }
+    const runDirectory = join(directory, ".pinata", "runs", "smoke");
+    await mkdir(runDirectory, { recursive: true });
+    await writeFile(
+      join(runDirectory, "run.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        run: "smoke",
+        workspace: directory,
+        store: runDirectory,
+        createdAt: "2026-10-01T00:00:00Z",
+      }),
+    );
+    assert.equal(JSON.parse(command(["runs", "--json"])).runs[0].directory, runDirectory);
+    assert.equal(
+      JSON.parse(command(["status", "--latest", "--json"])).response.result.state.run,
+      "smoke",
+    );
+    assert.match(command(["status", "--latest", "--human"]), /Run smoke/);
     await mkdir(join(prefix, "node_modules", "@earendil-works"), { recursive: true });
     for (const name of ["pi-ai", "pi-coding-agent", "pi-tui"])
       await symlink(
@@ -175,17 +224,10 @@ async function main() {
       { cwd: prefix, encoding: "utf8", timeout: 30_000 },
     );
     assert.equal(publicImports.status, 0, publicImports.stderr || publicImports.stdout);
-    const installed = join(prefix, "node_modules", "pi-pinata");
-    const command = (args: string[]) => {
-      const outcome = spawnSync(process.execPath, [join(installed, "bin", "pinata.mjs"), ...args], {
-        cwd: directory,
-        env: { ...process.env, PI_OFFLINE: "1" },
-        encoding: "utf8",
-        timeout: 30_000,
-      });
-      assert.equal(outcome.status, 0, outcome.stderr || outcome.stdout);
-      return outcome.stdout;
-    };
+    assert.match(command(["agents", "show", "reviewer", "--human"]), /requests write.*bash/);
+    assert.match(command(["doctor"]), /\[ok\] pi-coding-agent/);
+    assert.match(command(["status", "--latest", "--human"]), /Run smoke/);
+    assert.match(command(["config", "explain"]), /default +workspace/);
     const definitions = JSON.parse(command(["agents", "list", "--json"]));
     assert.match(JSON.stringify(definitions), /"name":"scout"/);
     assert.match(command(["schema", "pinata.command.v1", "--json"]), /requestId/);

@@ -13,6 +13,7 @@ export type ProjectRun = {
   createdAt?: string;
   live: boolean;
   control: boolean;
+  summary?: { workers: number; assignments: number; unfinished: number };
 };
 export type ProjectRunList = { runs: ProjectRun[]; skipped: number };
 export type ProjectRunCatalog = {
@@ -20,6 +21,40 @@ export type ProjectRunCatalog = {
   list(): Promise<ProjectRunList>;
   open(run: ProjectRun): Promise<RuntimeSource>;
 };
+
+function compareText(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+// Bound custom stores can lack creation times. Sort dated runs first, using
+// instants (manifest offsets can differ) and a locale-independent tie break.
+export function newestFirst(left: ProjectRun, right: ProjectRun): number {
+  const time = (run: ProjectRun) => (run.createdAt ? Date.parse(run.createdAt) : -Infinity);
+  return (
+    time(right) - time(left) ||
+    compareText(left.run, right.run) ||
+    compareText(left.directory, right.directory)
+  );
+}
+
+function summarize(source: RuntimeSource): ProjectRun["summary"] {
+  let state;
+  try {
+    state = source.snapshot().snapshot;
+  } catch {
+    // A disconnected source can still supply its identity and capabilities.
+    return undefined;
+  }
+  const assignments = Object.values(state.assignments);
+  return {
+    workers: Object.keys(state.workers).length,
+    assignments: assignments.length,
+    unfinished: assignments.filter(
+      ({ execution }) => execution.phase !== "ended" || execution.cleanup !== "confirmed",
+    ).length,
+  };
+}
 
 async function projectIdentity(workspace: string): Promise<string> {
   const location = await discoverWorkspaceStore(workspace);
@@ -86,6 +121,7 @@ export function projectRuns(
             run: source.run,
             workspace: source.location.workspace,
             directory,
+            summary: summarize(source),
             live: source.capabilities.live,
             control: source.capabilities.control,
           });
@@ -95,10 +131,7 @@ export function projectRuns(
       }
       return {
         runs: [...runs.values()].sort(
-          (left, right) =>
-            Number(right.live) - Number(left.live) ||
-            (right.createdAt ?? "").localeCompare(left.createdAt ?? "") ||
-            left.run.localeCompare(right.run),
+          (left, right) => Number(right.live) - Number(left.live) || newestFirst(left, right),
         ),
         skipped,
       };

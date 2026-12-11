@@ -31,16 +31,27 @@ export type MentionResult =
   | { kind: "ordinary" }
   | { kind: "navigate"; source: RuntimeSource; ref?: AssignmentRef }
   | { kind: "receipt"; source: RuntimeSource; receipt: CommandReceipt; messageId: string }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string; uncertain?: boolean };
 
 export async function sendMention(
   source: RuntimeSource,
   envelope: CommandEnvelope,
 ): Promise<MentionResult> {
   const response = await source.request({ method: "execute", input: envelope });
-  if (response.status === "error") return { kind: "error", message: response.error.message };
+  if (response.status === "error")
+    return {
+      kind: "error",
+      message: response.error.message,
+      uncertain: ["commit_unknown", "transport_closed", "internal_error"].includes(
+        response.error.code,
+      ),
+    };
   if (response.response.method !== "execute")
-    return { kind: "error", message: "Runtime returned an unexpected mention receipt" };
+    return {
+      kind: "error",
+      message: "Runtime returned an unexpected mention receipt",
+      uncertain: true,
+    };
   return {
     kind: "receipt",
     source,

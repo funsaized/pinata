@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { matchesKey, Text, type Component } from "@earendil-works/pi-tui";
 import { exportSchemas, schemaRegistry } from "../contracts/schemas.ts";
 import { namePicker } from "../ui/name-picker.ts";
-import { fit } from "../ui/text.ts";
+import { fit, productName, uiText } from "../ui/text.ts";
 
 const names = Object.keys(schemaRegistry).sort();
 
@@ -27,7 +27,9 @@ function schemaPage(name: string, height: () => number, back: () => void): Compo
         fit(name, width),
         ...rows.slice(offset, offset + page()),
         fit(
-          `Lines ${offset + 1}–${Math.min(total, offset + page())} of ${total} · ↑↓ scroll · PgUp/PgDn page · Esc back`,
+          uiText(
+            `Lines ${offset + 1}–${Math.min(total, offset + page())} of ${total} · ↑↓ scroll · PgUp/PgDn page · Esc back`,
+          ),
           width,
         ),
       ].slice(0, height());
@@ -73,7 +75,7 @@ async function inspectSchema(args: string, context: ExtensionContext): Promise<v
         });
       };
       const index = namePicker({
-        title: "Piñata schemas",
+        title: productName() + " schemas",
         names,
         height,
         done: (value) => (value ? open(value) : done()),
@@ -98,7 +100,7 @@ async function inspectSchema(args: string, context: ExtensionContext): Promise<v
 
 export function registerSchemaCommand(pi: ExtensionAPI): void {
   pi.registerCommand("pinata-schema", {
-    description: "Browse Piñata's data formats.",
+    description: `Browse ${productName()} data formats.`,
     getArgumentCompletions: (prefix) =>
       prefix
         ? names

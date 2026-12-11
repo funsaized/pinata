@@ -96,18 +96,59 @@ export async function findDefinition(
   throw new DomainError("invalid_input", `No definition found for ${name}`, "agent");
 }
 
+export type DefinitionScan = {
+  requireDirectories?: boolean;
+  onInvalid?(error: DomainError): void;
+};
+
 export async function discoverDefinitions(
   directories: readonly string[],
+  options: DefinitionScan = {},
 ): Promise<DefinitionSource[]> {
   const names = new Set<string>();
   for (const directory of directories) {
+    let entries: string[];
     try {
-      for (const name of await readdir(directory))
-        if (name.endsWith(".md") && idSchema.safeParse(basename(name, ".md")).success)
-          names.add(basename(name, ".md"));
+      entries = await readdir(directory);
     } catch (error) {
-      if (!isMissing(error)) throw error;
+      if (isMissing(error) && !options.requireDirectories) continue;
+      throw new DomainError(
+        "invalid_input",
+        `${directory}: Cannot read definitions directory. Check the path and permissions.`,
+        "definitions",
+      );
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith(".md")) continue;
+      const name = basename(entry, ".md");
+      if (idSchema.safeParse(name).success) names.add(name);
+      else
+        options.onInvalid?.(
+          new DomainError(
+            "invalid_input",
+            `${join(directory, entry)}: Use a filename matching a lowercase agent name (1-32 letters, digits or hyphens, starting with a letter).`,
+            "name",
+          ),
+        );
     }
   }
-  return Promise.all([...names].sort().map((name) => findDefinition(name, directories)));
+  if (!options.onInvalid)
+    return Promise.all([...names].sort().map((name) => findDefinition(name, directories)));
+  const sources: DefinitionSource[] = [];
+  for (const name of [...names].sort()) {
+    try {
+      sources.push(await findDefinition(name, directories));
+    } catch (error) {
+      options.onInvalid(
+        error instanceof DomainError
+          ? error
+          : new DomainError(
+              "invalid_input",
+              `Cannot read ${name}.md. Check the selected file and permissions in ${directories.join(", ")}.`,
+              "agent",
+            ),
+      );
+    }
+  }
+  return sources;
 }

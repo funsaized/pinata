@@ -5,8 +5,68 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 
+import type { AssignmentRef } from "../contracts/index.ts";
 import type { Paint } from "./palette.ts";
 import type { DetailGroup } from "./projection.ts";
+
+export function asciiMode(): boolean {
+  return process.env.TERM === "dumb" || process.env.PINATA_ASCII === "1";
+}
+
+export function productName(ascii = asciiMode()): string {
+  return ascii ? "Pinata" : "Piñata";
+}
+
+// Only translate UI-owned literals. Worker text, user drafts and file names
+// remain Unicode regardless of the terminal's decoration settings.
+const replacements: Record<string, string> = {
+  ñ: "n",
+  "·": "|",
+  "…": "...",
+  "—": "-",
+  "–": "-",
+  "›": ">",
+  "‹": "<",
+  "↑": "Up",
+  "↓": "Down",
+  "←": "Left",
+  "→": "Right",
+  "↵": "Enter",
+  "─": "-",
+  "│": "|",
+  "✦": "*",
+  "✓": "+",
+  "×": "x",
+  "○": "o",
+  "▾": "-",
+  "▸": "+",
+  "◆": "*",
+  "●": "*",
+  "−": "-",
+};
+export function uiText(text: string, ascii = asciiMode()): string {
+  return ascii
+    ? text
+        .replaceAll("↑↓", "Up/Down")
+        .replace(/\P{ASCII}/gu, (glyph) => replacements[glyph] ?? glyph)
+    : text;
+}
+
+// Worker IDs are restricted to ASCII by idSchema. Keep the disambiguating
+// suffix of names like parser-1 and parser-2 in narrow panes.
+export function workerLabel(ref: AssignmentRef, width: number, ascii = asciiMode()): string {
+  const suffix = "/" + ref.assignment;
+  const nameWidth = Math.max(1, width - suffix.length);
+  if (ref.worker.length <= nameWidth) return ref.worker + suffix;
+  if (nameWidth < 3) return ref.worker.slice(-nameWidth) + suffix;
+  const tail = Math.floor((nameWidth - 1) / 2);
+  return (
+    ref.worker.slice(0, nameWidth - 1 - tail) +
+    (ascii ? "~" : "…") +
+    ref.worker.slice(-tail) +
+    suffix
+  );
+}
 
 export function runArgument(run: string): string {
   if (/^[A-Za-z0-9._-]+$/.test(run)) return run;

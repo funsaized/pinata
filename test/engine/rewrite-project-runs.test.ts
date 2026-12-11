@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { projectRuns } from "../../engine/sources/project.ts";
+import { runCli } from "../../engine/headless/main.ts";
+import { newestFirst, projectRuns } from "../../engine/sources/project.ts";
 import { DurableStore } from "../../engine/storage/index.ts";
 import { discoverWorkspaceStore } from "../../engine/workspace/location.ts";
 import { UiSource, uiState } from "./rewrite-ui-fixture.ts";
@@ -74,7 +75,17 @@ test("project runs include sibling worktrees and matching bound custom stores, e
   const bound = listed.runs.find((entry) => entry.run === live.run);
   const retained = listed.runs.find((entry) => entry.run === "first-run");
   assert(bound && retained);
+  assert.deepEqual(bound.summary, { workers: 0, assignments: 0, unfinished: 0 });
   assert.equal(await catalog.open(bound), live);
+  let inspected = "";
+  const code = await runCli(["status", "--workspace", sibling, "--latest", "--json"], {
+    out: (text) => (inspected += text),
+    error() {},
+    input: async () => "",
+    signal: t.signal,
+  });
+  assert.equal(code, 0, inspected);
+  assert.equal(JSON.parse(inspected).response.result.state.run, "first-run");
   const saved = await catalog.open(retained);
   assert.equal(saved.capabilities.control, false);
   assert.equal(saved.capabilities.recover, false);
@@ -127,4 +138,26 @@ test("non-Git discovery validates manifests and skips unreadable evidence withou
   await assert.rejects(catalog.open(listed.runs[0]), /no longer belongs/);
   assert.equal((await projectRuns(other, () => []).list()).runs.length, 0);
   assert(foreign.startsWith(first));
+});
+
+test("run ordering compares instants, then exact IDs and paths, with undated stores last", () => {
+  const saved = { run: "a", directory: "2", workspace: ".", live: false, control: false };
+  const dated = { ...saved, createdAt: "2026-01-02T00:00:00Z" };
+  const ordered = [
+    saved,
+    { ...dated, run: "z" },
+    { ...saved, run: "older", createdAt: "2026-01-02T01:00:00+02:00" },
+    dated,
+    { ...dated, directory: "1" },
+  ].sort(newestFirst);
+  assert.deepEqual(
+    ordered.map((r) => [r.run, r.directory]),
+    [
+      ["a", "1"],
+      ["a", "2"],
+      ["z", "2"],
+      ["older", "2"],
+      ["a", "2"],
+    ],
+  );
 });

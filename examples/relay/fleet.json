@@ -42,24 +42,7 @@
     "config": {
       "workspace": "shared",
       "setup": false,
-      "mode": "observe",
-      "models": {
-        "scout": {
-          "provider": "APPROVED_PROVIDER",
-          "id": "AVAILABLE_MODEL",
-          "thinking": "medium"
-        },
-        "builder": {
-          "provider": "APPROVED_PROVIDER",
-          "id": "AVAILABLE_MODEL",
-          "thinking": "medium"
-        },
-        "reviewer": {
-          "provider": "APPROVED_PROVIDER",
-          "id": "AVAILABLE_MODEL",
-          "thinking": "medium"
-        }
-      }
+      "mode": "observe"
     }
   }
 }

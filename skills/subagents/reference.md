@@ -1,17 +1,18 @@
 # Tool patterns
 
-Tool input schemas are supplied automatically; ordinary startup needs no schema query.
+Pi supplies tool input schemas automatically.
 For additional details, call `pinata_status` with `query: {kind: "schemas", name: "pinata.command.v1"}`
 to inspect the current command union. `pinata_agents` discovers frozen-definition
 inputs and effective launch grants. Coordinator tool details retain
 `pinata.surface-reply.v1`, except `pinata_page`, which returns
 `pinata.tool-page-reply.v1`. Model-facing agent discovery uses a compact `agents`
 projection, including an effective `delegation` summary and each definition's
-`handoffs`. Plan child work only for an enabled parent in that summary. Unnamed schema discovery uses `schema_index`. Query `definitions`
-for full instructions or request a named schema for its content. Inspect rejected
-receipts and application results rather than reading only prose.
+`handoffs`. Plan child work only for an enabled parent in that summary. Unnamed
+schema discovery uses `schema_index`. Query `definitions` for full instructions
+or request a named schema for its content. Inspect rejected receipts and
+application results.
 
-Start a worker:
+Use this request to start a worker with `pinata_run`.
 
 ```json
 {
@@ -22,7 +23,7 @@ Start a worker:
 }
 ```
 
-Send this to `pinata_run`. Use `launch` again for later batches. This worker takes
+Use `launch` again for later batches. This worker takes
 the ID `scout`. To message it, call the same tool with the following command.
 
 ```json
@@ -37,8 +38,11 @@ the ID `scout`. To message it, call the same tool with the following command.
 ```
 
 `pinata_steer` takes `worker`, `messageId`, `text` and optional `requestId` for the
-current assignment. `pinata_wait` selects workers or exact `targets`; use `next: true`
-for the next pending completion. Aborting a wait does not stop its workers.
+current assignment. `pinata_wait` selects workers or exact `targets`. Use `next: true`
+for the next pending completion. Aborting a wait leaves workers running. If
+workers may need a decision, pass `includeDecisions: true`. On
+`decision_requested`, send the returned `decisionId` and answer text in
+`pinata_answer`'s `answers` array, then wait for the remaining targets.
 
 `pinata_status` supports exact results/conversations, receipts, events, configuration,
 definitions, schemas and application operations. Isolated results include
@@ -54,9 +58,10 @@ tools use a bound scope and CAS revision. See
 [the tool reference](../../README.md#tools) for availability and paging, or
 `pinata tools --json` for complete generated schemas.
 
-For report synthesis, read upstream `result` or `conversation` queries, then
-supply the report text in `context` (or the task). Use `after` for ordering.
-Snapshot `inputs` and `observeWorkspace` are no longer accepted; use shared files
-or ordinary Git operations to transfer code. An upstream assignment with unconfirmed
-cleanup keeps its exact dependents queued until explicit reconciliation; a later follow-up
-does not retarget those dependencies.
+For report synthesis, use `after` to declare dependencies. Workers can read their
+exact predecessors' frozen results with `pinata_dependency`. Use `context` for
+additional quoted evidence. Transfer code through shared files or ordinary Git
+operations. Snapshot `inputs` and `observeWorkspace` are no longer accepted.
+An upstream assignment with unconfirmed cleanup keeps its exact dependents
+queued until explicit reconciliation. A later follow-up does not retarget those
+dependencies.

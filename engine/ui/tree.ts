@@ -4,13 +4,20 @@ import {
   type AssignmentRef,
   type CoreState,
 } from "../contracts/index.ts";
+import { readinessFor } from "../core/readiness.ts";
 import { assignments, isFinished, needsAttention } from "./projection.ts";
+import type { Paint } from "./palette.ts";
 import type { CompletionRows } from "./completion.ts";
 
-export function restingMarker(assignment: Assignment, ascii: boolean): string {
+export function restingMarker(assignment: Assignment, ascii: boolean, state?: CoreState): string {
   const { execution } = assignment;
-  if (execution.phase === "queued") return ascii ? "o" : "○";
-  if (execution.phase !== "ended" || execution.cleanup === "unconfirmed") return "!";
+  if (execution.phase === "queued") {
+    if (state && readinessFor(state, assignmentKey(assignment.ref)) === "dependency")
+      return ascii ? "=" : "◇";
+    return ascii ? "o" : "○";
+  }
+  if (execution.phase !== "ended") return ascii ? "*" : "●";
+  if (execution.cleanup === "unconfirmed") return "!";
   switch (execution.reason) {
     case "completed":
       return ascii ? "+" : "✓";
@@ -23,10 +30,20 @@ export function restingMarker(assignment: Assignment, ascii: boolean): string {
   }
 }
 
-export const activityStepMs = 250;
+export const activityStepMs = 80;
 
 export function activityMouth(frame: number): string {
-  return frame % 3 === 1 ? "C" : "c";
+  return frame % 3 === 1 ? "c" : "C";
+}
+
+export function paintActivity(track: string, paint: Paint): string {
+  const head = track.search(/[cC]/);
+  if (head < 0) return paint("marker.muted", track);
+  return (
+    paint("marker.muted", track.slice(0, head)) +
+    paint("marker.accent.cyan", track[head]) +
+    paint("marker.muted", track.slice(head + 1))
+  );
 }
 
 export function activityIndicator(
@@ -37,21 +54,22 @@ export function activityIndicator(
   cycle = row + Math.min(prefix.length, 3) + 5,
   ascii = true,
 ): string {
+  const pellet = ascii ? "o" : "·";
   const rail = ascii ? "-" : "─";
   const branch = prefix.replace(/[-─] $/, rail + rail) + rail.repeat(5);
   if (motion !== "full") return branch;
   const frame = Math.floor(now / activityStepMs);
-  const position = (frame % cycle) - row;
+  const position = (Math.floor(frame / 3) % cycle) - row;
   return Array.from(branch, (character, column) => {
     if (character === " ") return character;
     // Indentation does not add empty travel frames before a connected branch.
-    const distance = Math.max(0, column - Math.max(0, prefix.length - 3));
+    const distance = column - Math.max(0, prefix.length - 3);
+    if (distance < 0) return character;
     if (position === distance) return activityMouth(frame);
-    if (position < distance) return column % 2 === 0 ? "o" : " ";
-    if (character === "─" || character === "-") return column % 2 === 0 ? "-" : " ";
-    if (character === "│" || character === "├") return "┆";
-    if (character === "|") return ":";
-    return character;
+    if (position < distance) return column % 2 === 0 ? pellet : " ";
+    if (character !== rail) return character;
+    if (ascii) return distance % 2 === 0 ? "-" : " ";
+    return "╌";
   }).join("");
 }
 

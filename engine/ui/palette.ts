@@ -4,6 +4,7 @@ import {
   colorToRgb,
   foregroundAnsi,
   getTerminalColorMode,
+  mixColors,
   parseColor,
   type Color,
   type TerminalColorMode,
@@ -72,7 +73,7 @@ const names = {
 function contrastLuminance(color: Color): number {
   const { r, g, b } = colorToRgb(color);
   const linear = (channel: number) => {
-    const value = channel / 255;
+    const value = Math.round(channel) / 255;
     return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
   };
   return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) + 0.05;
@@ -82,19 +83,34 @@ function namedPaint(swatches: Swatches, mode: TerminalColorMode): Paint {
   const color = (role: keyof Swatches) => parseColor(swatches[role][mode === "truecolor" ? 0 : 1]);
   const background = backgroundAnsi(color("background"), mode);
   const selection = backgroundAnsi(color("selection"), mode);
-  const foreground = foregroundAnsi(color("text"), mode);
+  const textColor = color("text");
+  const foreground = foregroundAnsi(textColor, mode);
   const baseInk = contrastLuminance(color("background"));
   const selectionInk = contrastLuminance(color("selection"));
+  const tint = parseColor(contrastLuminance(textColor) > baseInk ? "#ffffff" : "#000000");
   const selectedOverrides = new Set<string>();
   const styles = new Map<string, string>();
   for (const [token, role] of Object.entries(names)) {
-    const swatch = color(role);
-    const ink = contrastLuminance(swatch);
+    const original = color(role);
+    let swatch = original;
+    let ink = contrastLuminance(swatch);
     const readableOn = (surface: number) => Math.max(ink, surface) / Math.min(ink, surface) >= 4.5;
+    // Retain each accent's hue even on low contrast palettes.
+    // Indexed terminals use only the swatch's tested xterm values.
+    if (mode === "truecolor") {
+      for (
+        let step = 1;
+        step <= 10 && (!readableOn(baseInk) || !readableOn(selectionInk));
+        step++
+      ) {
+        swatch = mixColors(original, tint, step / 10, "srgb");
+        ink = contrastLuminance(swatch);
+      }
+    }
     const ansi = foregroundAnsi(swatch, mode);
     styles.set(token, readableOn(baseInk) ? ansi : foreground);
     if (readableOn(baseInk) && !readableOn(selectionInk)) selectedOverrides.add(ansi);
-    styles.set("marker." + token, ansi);
+    styles.set("marker." + token, readableOn(baseInk) ? ansi : foreground);
   }
   return (token, text) => {
     if (token === "background") {

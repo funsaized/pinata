@@ -1,4 +1,8 @@
 import type { AutocompleteItem, AutocompleteProvider } from "@earendil-works/pi-tui";
+import { assignmentKey, type CoreState, type QueryResult } from "../contracts/index.ts";
+import { requestedAccess, resultStatus, steerTarget } from "../ui/projection.ts";
+import { uiText } from "../ui/text.ts";
+import { preview } from "./receipts.ts";
 import type { RuntimeSource } from "../sources/runtime.ts";
 import { matchingRuns, parseMention } from "./mentions.ts";
 
@@ -7,14 +11,51 @@ type MentionFleet = {
   workers: ReadonlyMap<RuntimeSource, ReadonlySet<string>>;
 };
 
+type Agents = Extract<QueryResult, { kind: "definitions" }>;
+
+function agentDescription(
+  { definition }: Agents["definitions"][number],
+  launch?: Agents["launch"],
+): string {
+  const missing =
+    launch &&
+    ((definition.pinata.access === "write" && launch.grants.access !== "write") ||
+      definition.tools.some((tool) => !launch.grants.tools.includes(tool)));
+  const capability = requestedAccess(definition) + (missing ? " (not granted)" : "");
+  return ["Agent", capability, preview(definition.handoffDescription, 90)].join(uiText(" · "));
+}
+
+function workerDescription(name: string, state: CoreState): string {
+  const worker = state.workers[name];
+  const ref = steerTarget(state, name) ?? {
+    worker: name,
+    run: state.run,
+    assignment: state.latest[name],
+  };
+  const assignment = state.assignments[assignmentKey(ref)];
+  if (!assignment || !worker) return "Worker";
+  const execution = assignment.execution;
+  const status =
+    execution.phase === "ended" && execution.cleanup === "unconfirmed"
+      ? "cleanup unconfirmed"
+      : resultStatus(execution);
+  const tools = worker.tools
+    .filter((tool) => tool === "bash" || tool === "powershell")
+    .map((tool) => (tool === "bash" ? "Bash" : "PowerShell"));
+  const access = [worker.access + " access", ...tools].join(" + ");
+  return [`Worker #${ref.assignment} ${status}`, access, preview(assignment.task, 70)].join(
+    uiText(" · "),
+  );
+}
+
 export function mentionAutocomplete(
   base: AutocompleteProvider,
   fleet: () => MentionFleet | undefined,
 ): AutocompleteProvider {
   const addresses = new WeakSet<AutocompleteItem>();
-  let previous: { source: RuntimeSource; prefix: string; names: string[] } | undefined;
+  let previous: { source: RuntimeSource; prefix: string; agents: Agents } | undefined;
 
-  async function definitionNames(source: RuntimeSource, prefix: string, signal: AbortSignal) {
+  async function discoverAgents(source: RuntimeSource, prefix: string, signal: AbortSignal) {
     // Narrow the open menu without rereading every agent file for each character.
     if (
       previous?.source === source &&
@@ -22,7 +63,7 @@ export function mentionAutocomplete(
       prefix.startsWith(previous.prefix)
     ) {
       previous.prefix = prefix;
-      return previous.names;
+      return previous.agents;
     }
     previous = undefined;
     const reply = await source.request({ method: "query", input: { kind: "definitions" } }, signal);
@@ -31,10 +72,10 @@ export function mentionAutocomplete(
       reply.response.method !== "query" ||
       reply.response.result.kind !== "definitions"
     )
-      return [];
-    const names = reply.response.result.definitions.map(({ definition }) => definition.name);
-    if (!signal.aborted) previous = { source, prefix, names };
-    return names;
+      return;
+    const agents = reply.response.result;
+    if (!signal.aborted) previous = { source, prefix, agents };
+    return agents;
   }
 
   return {
@@ -52,9 +93,9 @@ export function mentionAutocomplete(
       const runs = matchingRuns([...visible.workers.keys()], selector);
       const target = selector ? runs[0] : visible.current;
       if (!target || (selector && runs.length !== 1)) return hostSuggestions;
-      const [host, names] = await Promise.all([
+      const [host, agents] = await Promise.all([
         hostSuggestions,
-        definitionNames(target, prefix, options.signal),
+        discoverAgents(target, prefix, options.signal),
       ]);
       if (options.signal.aborted) return null;
       const workers = new Map<string, RuntimeSource[]>();
@@ -69,17 +110,25 @@ export function mentionAutocomplete(
         items.push(item);
         addresses.add(item);
       }
+      const states = new Map<RuntimeSource, CoreState>();
       for (const [name, owners] of workers) {
         for (const owner of owners) {
           const qualifier =
             selector ?? (owners.length > 1 && owner !== visible.current ? owner.run : undefined);
           const value = qualifier ? `@${qualifier}:${name}` : `@${name}`;
-          if (parseMention(value)) add(value, "Piñata worker");
+          if (!parseMention(value)) continue;
+          const state = states.get(owner) ?? owner.snapshot().snapshot;
+          states.set(owner, state);
+          add(value, workerDescription(name, state));
         }
       }
-      for (const name of names) {
+      for (const agent of agents?.definitions ?? []) {
+        const name = agent.definition.name;
         if (!workers.has(name) && name.startsWith(partial))
-          add(selector ? `@${selector}:${name}` : `@${name}`, "Piñata agent");
+          add(
+            selector ? `@${selector}:${name}` : `@${name}`,
+            agentDescription(agent, agents?.launch),
+          );
       }
       if (!items.length) return host;
       items.sort((a, b) => a.value.localeCompare(b.value));

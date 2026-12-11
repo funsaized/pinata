@@ -1,4 +1,5 @@
 import { bindPiEvents, type PiEventBinding } from "./events.ts";
+import { branchGroups } from "./result-groups.ts";
 import { registerPinataMessageRenderers } from "./message-renderers.ts";
 import { readPersonalGrants } from "./grants.ts";
 import { join } from "node:path";
@@ -28,7 +29,8 @@ import {
   retainMentionIntent,
 } from "./mention-input.ts";
 import { installCoordinatorUi, rejectExtraArguments } from "../ui/pi.ts";
-import { runArgument } from "../ui/text.ts";
+import { runArgument, productName, displayText } from "../ui/text.ts";
+import { safePreview } from "../sources/preview.ts";
 import { ToolPages } from "../sources/pages.ts";
 import { projectRuns } from "../sources/project.ts";
 import { registerMemoryCommand } from "./memory.ts";
@@ -105,7 +107,10 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     let configuredGrants = options.host?.grants;
     let nextRun = false;
     const report = (context: ExtensionContext, error: unknown): void => {
-      context.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      context.ui.notify(
+        displayText(error instanceof Error ? error.message : String(error)),
+        "error",
+      );
     };
     const getBinding = async (context: ExtensionContext): Promise<Binding> => {
       const session = context.sessionManager.getSessionId();
@@ -241,6 +246,8 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           projectRuns(source.location?.workspace ?? context.cwd, () =>
             visibleBindings(context).map((binding) => binding.host.source),
           ),
+        demoSettings: (context) =>
+          bindings.get(context.sessionManager.getSessionId())?.host.config.ui,
         settings: (_context, source) =>
           [...bindings.values()].find((binding) => binding.host.source === source)?.host.config.ui,
         mode: (_context, source) =>
@@ -248,7 +255,12 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
             .mode,
       },
     );
-    registerPinataMessageRenderers(pi, () => ui.animateReveal());
+    let sessionManager: ExtensionContext["sessionManager"] | undefined;
+    registerPinataMessageRenderers(
+      pi,
+      () => ui.animateReveal(),
+      branchGroups(() => sessionManager),
+    );
     registerCoordinatorTools(
       pi,
       async (context) => {
@@ -276,6 +288,13 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     const retryCommand = (run: string, token: string): string => {
       return `/pinata-retry ${runArgument(run)}:${token}`;
     };
+    const uncertainInput = (context: ExtensionContext, retry: string, reason?: string): void => {
+      // A second submission of the original text creates a new assignment.
+      // Offer the exact retained envelope and leave any newer draft alone.
+      restoreDraft(context, retry);
+      const detail = reason ? "\n" + safePreview(reason) : "";
+      context.ui.notify(`Receipt uncertain. Retry the same input with\n${retry}${detail}`, "error");
+    };
     const showReceipt = (
       context: ExtensionContext,
       result: Extract<MentionResult, { kind: "receipt" }>,
@@ -283,12 +302,10 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
       retry?: string,
     ): void => {
       if (result.receipt.status === "rejected") {
+        if (result.receipt.error.code === "commit_unknown" && retry)
+          return uncertainInput(context, retry, result.receipt.error.message);
         restoreDraft(context, input);
-        const recovery =
-          result.receipt.error.code === "commit_unknown" && retry
-            ? ` The receipt is uncertain. Retry the same input with ${retry}.`
-            : "";
-        context.ui.notify(`${result.receipt.error.message}${recovery}`, "error");
+        context.ui.notify(safePreview(result.receipt.error.message), "error");
         return;
       }
       const draft = context.ui.getEditorText();
@@ -341,35 +358,38 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         );
         if (result.kind === "ordinary") return { action: "continue" };
         if (result.kind === "error") {
-          restoreDraft(context, event.text);
-          context.ui.notify(
-            `${result.message}${retry ? ` Retry the same input with ${retry}.` : ""}`,
-            "error",
-          );
+          if (retry && result.uncertain) uncertainInput(context, retry, result.message);
+          else {
+            restoreDraft(context, event.text);
+            context.ui.notify(safePreview(result.message), "error");
+          }
           return { action: "handled" };
         }
         if (result.kind === "navigate") {
           const target =
             [...bindings.values()].find((binding) => binding.host.source === result.source) ??
             active;
-          if (options.navigate) await options.navigate(context, target.host, result.ref);
-          else if (result.ref) await ui.open(context, "conversation", result.ref, result.source);
-          else {
-            const mention = parseMention(event.text);
-            if (mention) await ui.definition(context, mention.handle, result.source);
+          try {
+            if (options.navigate) await options.navigate(context, target.host, result.ref);
+            else if (result.ref) await ui.open(context, "conversation", result.ref, result.source);
+            else {
+              const mention = parseMention(event.text);
+              if (mention) await ui.definition(context, mention.handle, result.source);
+            }
+          } finally {
+            if (!options.navigate && active !== target && bindings.get(active.session) === active)
+              await ui.bind(context, active.host.source);
           }
           return { action: "handled" };
         }
         showReceipt(context, result, event.text, retry);
         return { action: "handled" };
       } catch (error) {
-        restoreDraft(context, event.text);
-        report(context, error);
-        if (retry)
-          context.ui.notify(
-            `The receipt is uncertain. Retry the same input with ${retry}.`,
-            "error",
-          );
+        if (retry) uncertainInput(context, retry);
+        else {
+          restoreDraft(context, event.text);
+          report(context, error);
+        }
         return { action: "handled" };
       }
     };
@@ -385,6 +405,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
       description:
         "Retry an addressed input's retained exact command using its displayed token; never reroute it.",
       handler: async (args, context) => {
+        let retry: string | undefined;
         try {
           const match = /^(?:([\s\S]+):)?([a-f0-9]{64})$/.exec(args.trim());
           if (!match)
@@ -408,17 +429,22 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
             run: target.host.source.run,
             session: context.sessionManager.getSessionId(),
           });
+          retry = retryCommand(target.host.source.run, match[2]);
           const result = await sendMention(target.host.source, intent.envelope);
-          if (result.kind === "error") throw new Error(result.message);
+          if (result.kind === "error" && !result.uncertain) {
+            restoreDraft(context, retry);
+            context.ui.notify(safePreview(result.message), "error");
+            return;
+          }
           if (result.kind !== "receipt")
-            throw new Error("Runtime did not return the addressed input receipt");
-          showReceipt(
-            context,
-            result,
-            `/pinata-retry ${args}`,
-            retryCommand(target.host.source.run, match[2]),
-          );
+            return uncertainInput(
+              context,
+              retry,
+              result.kind === "error" ? result.message : undefined,
+            );
+          showReceipt(context, result, `/pinata-retry ${args}`, retry);
         } catch (error) {
+          if (retry) return uncertainInput(context, retry);
           restoreDraft(context, `/pinata-retry ${args}`);
           report(context, error);
         }
@@ -483,6 +509,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     });
     pi.on("session_start", async (_event, context) => {
       const session = context.sessionManager.getSessionId();
+      sessionManager = context.sessionManager;
       startedSessions.add(session);
       const binding = await getBinding(context);
       if (context.mode === "tui") {
@@ -507,6 +534,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     pi.on("session_shutdown", async (_event, context) => {
       await Promise.allSettled(pending.values());
       const session = context.sessionManager.getSessionId();
+      if (sessionManager === context.sessionManager) sessionManager = undefined;
       startedSessions.delete(session);
       for (const [key, binding] of bindings) {
         if (binding.session !== session) continue;
@@ -526,12 +554,12 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
       }
     });
     pi.registerCommand("pinata-new", {
-      description: "Select a new Pinata run without cancelling existing workers.",
+      description: `Select a new ${productName()} run without cancelling existing workers.`,
       handler: async (args, context) => {
         if (rejectExtraArguments(context, "/pinata-new", args)) return;
         nextRun = true;
         const binding = await getBinding(context);
-        context.ui.notify(`Selected run ${binding.host.caller.run}`, "info");
+        context.ui.notify(`Selected run ${runArgument(binding.host.caller.run)}`, "info");
       },
     });
     pi.registerCommand("pinata-grants", {

@@ -4,8 +4,10 @@ import {
   type AssignmentRef,
   type CoreState,
   type ExecutionState,
+  type DefinitionSummary,
   type StoredWorkerMessage,
 } from "../contracts/index.ts";
+import { steerTarget } from "../core/accept.ts";
 import { dependentAssignments } from "../core/indexes.ts";
 import { isOpenDecision } from "../core/messages.ts";
 import { readinessFor } from "../core/readiness.ts";
@@ -14,7 +16,7 @@ import { assignmentUsage } from "../core/usage.ts";
 export function assignments(state: CoreState): Assignment[] {
   return Object.values(state.assignments).sort((left, right) => left.sequence - right.sequence);
 }
-export { steerTarget } from "../core/accept.ts";
+export { steerTarget };
 export function executionLabel(assignment: Assignment): string {
   const execution = assignment.execution;
   return execution.phase === "ended" ? execution.reason : execution.phase;
@@ -25,14 +27,19 @@ export function resultStatus(execution: ExecutionState): string {
     ? `${execution.reason} (model output limit reached)`
     : execution.reason;
 }
-export function contextLabel(state: CoreState, ref: AssignmentRef): string {
+export function contextLabel(state: CoreState, ref: AssignmentRef, ascii = false): string {
   const usage = state.contextUsage[assignmentKey(ref)];
   if (!usage) return "context unknown";
-  return `context ${usage.tokens ?? "?"}/${usage.window ?? "?"} tokens (${usage.percent === null ? "?" : usage.percent.toFixed(1)}%) · ${usage.source} · ${new Date(usage.timestamp).toISOString()}`;
+  return `context ${usage.tokens ?? "?"}/${usage.window ?? "?"} tokens (${usage.percent === null ? "?" : usage.percent.toFixed(1)}%) ${ascii ? "|" : "·"} ${usage.source} ${ascii ? "|" : "·"} ${new Date(usage.timestamp).toISOString()}`;
 }
 export type DetailGroup = { title: string; fields: [label: string, value: string][] };
 
-export function assignmentDetails(state: CoreState, assignment: Assignment): DetailGroup[] {
+export function assignmentDetails(
+  state: CoreState,
+  assignment: Assignment,
+  ascii = false,
+): DetailGroup[] {
+  const sep = ascii ? " | " : " · ";
   const key = assignmentKey(assignment.ref);
   const worker = state.workers[assignment.ref.worker];
   const result = state.results[key]?.result;
@@ -53,8 +60,8 @@ export function assignmentDetails(state: CoreState, assignment: Assignment): Det
   const execution: DetailGroup = {
     title: "Execution",
     fields: [
-      ["Backend", `${worker.backend} · ${worker.lifetime}`],
-      ["Workspace", `${worker.workspace} · ${worker.access} access`],
+      ["Backend", `${worker.backend}${sep}${worker.lifetime}`],
+      ["Workspace", `${worker.workspace}${sep}${worker.access} access`],
       [
         "Cleanup",
         assignment.execution.phase === "ended" ? assignment.execution.cleanup : "pending",
@@ -64,7 +71,7 @@ export function assignmentDetails(state: CoreState, assignment: Assignment): Det
   if (worker.parentAssignment)
     execution.fields.push([
       "Parent",
-      `${worker.parentAssignment.worker}/${worker.parentAssignment.assignment} · depth ${worker.depth}`,
+      `${worker.parentAssignment.worker}/${worker.parentAssignment.assignment}${sep}depth ${worker.depth}`,
     ]);
   const handoff: DetailGroup = {
     title: "Handoff",
@@ -74,38 +81,38 @@ export function assignmentDetails(state: CoreState, assignment: Assignment): Det
         worker.workspace === "shared"
           ? "Shared checkout"
           : application?.receipt
-            ? `${application.receipt.status} · ${application.receipt.operationId}`
-            : "Isolated worktree · no application receipt",
+            ? `${application.receipt.status}${sep}${application.receipt.operationId}`
+            : `Isolated worktree${sep}no application receipt`,
       ],
       ["Notification", delivery?.state ?? "Not recorded"],
       ["Assessment", result?.report ? "Retained worker report" : "None"],
-      ["Acceptance", "Not recorded · correctness unknown"],
+      ["Acceptance", `Not recorded${sep}correctness unknown`],
     ],
   };
-  if (sent || received) handoff.fields.push(["Messages", `${sent} sent · ${received} received`]);
+  if (sent || received) handoff.fields.push(["Messages", `${sent} sent${sep}${received} received`]);
   if (result?.report) handoff.fields.push(["Report", result.report.digest]);
   if (result?.worktree) handoff.fields.push(["Worktree", result.worktree.path]);
   const resources: DetailGroup = { title: "Resources", fields: [] };
   resources.fields.push([
     "Context",
     context
-      ? `${context.tokens ?? "?"} / ${context.window ?? "?"} tokens${context.percent === null ? "" : ` · ${context.percent.toFixed(1)}%`}`
+      ? `${context.tokens ?? "?"} / ${context.window ?? "?"} tokens${context.percent === null ? "" : `${sep}${context.percent.toFixed(1)}%`}`
       : "Unknown",
   ]);
   if (context)
     resources.fields.push([
       "Measured",
-      `${context.source} · ${new Date(context.timestamp).toISOString()}`,
+      `${context.source}${sep}${new Date(context.timestamp).toISOString()}`,
     ]);
   resources.fields.push([
     "Usage",
     totals
-      ? `${usage.complete && usage.total ? "" : "Partial · "}${totals.input} input · ${totals.output} output`
+      ? `${usage.complete && usage.total ? "" : "Partial" + sep}${totals.input} input${sep}${totals.output} output`
       : "Unknown",
   ]);
   if (totals)
     resources.fields.push(
-      ["Cache", `${totals.cacheRead} read · ${totals.cacheWrite} written`],
+      ["Cache", `${totals.cacheRead} read${sep}${totals.cacheWrite} written`],
       ["Cost", totals.cost === null ? "Unknown" : `$${totals.cost.toFixed(4)}`],
     );
   const groups = [execution, handoff, resources];
@@ -153,13 +160,14 @@ export function assignmentDecisions(
     }
     decisionViews.set(state, byAssignment);
   }
-  return byAssignment.get(assignmentKey(ref));
+  return byAssignment.size ? byAssignment.get(assignmentKey(ref)) : undefined;
 }
 
 export function needsAttention(state: CoreState, assignment: Assignment): boolean {
   if (assignment.execution.phase !== "ended")
     return Boolean(assignmentDecisions(state, assignment.ref)?.open.length);
-  if (assignment.execution.cleanup === "unconfirmed") return true;
+  if (assignment.execution.cleanup === "unconfirmed" || assignment.execution.outputTruncated)
+    return true;
   if (!["failed", "interrupted"].includes(assignment.execution.reason)) return false;
   return (
     state.latest[assignment.ref.worker] === assignment.ref.assignment ||
@@ -220,5 +228,66 @@ export function queueLabel(state: CoreState, assignment: Assignment, compact = f
       return "Waiting for execution recovery";
     default:
       return reason.replaceAll("_", " ");
+  }
+}
+
+export function requestedAccess(definition: DefinitionSummary["definition"]): string {
+  const shells = definition.tools
+    .filter((tool) => tool === "bash" || tool === "powershell")
+    .map((tool) => (tool === "bash" ? "Bash" : "PowerShell"));
+  return [`Requests ${definition.pinata.access} access`, ...shells].join(" + ");
+}
+
+export type ComposerAction =
+  | "Steer"
+  | "Follow up"
+  | "Continue"
+  | "History"
+  | "Finishing"
+  | "Recover"
+  | "Inspect"
+  | "Replace";
+export function composerAction(
+  state: CoreState,
+  ref: AssignmentRef,
+  control: boolean,
+): ComposerAction {
+  if (!control) return "Inspect";
+  const key = assignmentKey(ref);
+  const execution = state.assignments[key]?.execution;
+  if (!execution) return "Inspect";
+  const target = steerTarget(state, ref.worker);
+  if ((target?.assignment ?? state.latest[ref.worker]) !== ref.assignment) return "History";
+  if (execution.phase === "ended") {
+    if (execution.cleanup !== "confirmed") return "Recover";
+    if (execution.reason === "completed") return "Follow up";
+    return Object.hasOwn(state.sessions, ref.worker) ? "Continue" : "Replace";
+  }
+  if (
+    execution.phase === "finalizing" ||
+    execution.phase === "stopping" ||
+    Object.hasOwn(state.cancelled, key)
+  )
+    return "Finishing";
+  return "Steer";
+}
+
+export function composerHint(action: ComposerAction): string {
+  switch (action) {
+    case "Steer":
+    case "Follow up":
+      return action;
+    case "History":
+      return "History · /latest";
+    case "Continue":
+      return "Use /continue <text>";
+    case "Finishing":
+      return "Finishing · wait";
+    case "Recover":
+      return "Cleanup unconfirmed";
+    case "Replace":
+      return "No checkpoint · /replace";
+    case "Inspect":
+      return "Commands only";
   }
 }

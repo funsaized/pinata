@@ -18,7 +18,9 @@ import { ScreenRouter } from "./router.ts";
 import { conversationAutocomplete, parseConversationCommand } from "./conversation-commands.ts";
 import type { ConversationPresentation } from "./conversation.ts";
 import { agentActions } from "./panels.ts";
-import { padded } from "./text.ts";
+import { availableCommand, inputAction } from "./actions.ts";
+import { composerHint } from "./projection.ts";
+import { lines, padded, asciiMode } from "./text.ts";
 import type { FleetRegions, Pane } from "./fleet.ts";
 import type { ProjectRunCatalog } from "../sources/project.ts";
 import type { RuntimeSource } from "../sources/runtime.ts";
@@ -35,6 +37,7 @@ export type ScreenOptions = {
   presentation?(): ConversationPresentation | undefined;
   keybindings?: Pick<KeybindingsManager, "getKeys">;
   ascii?: boolean;
+  tutorial?(router: ScreenRouter): string;
   error?(error: unknown): void;
   runs?: ProjectRunCatalog;
   openRun?(source: RuntimeSource): void | Promise<void>;
@@ -58,18 +61,23 @@ export class PinataScreen implements Component, Focusable {
   private readonly hitRows = new Map<number, AssignmentRef>();
   private readonly fleetRegions: FleetRegions = {};
   private runPicker?: RunPicker;
-  private palettePicker?: Component;
+  private palettePicker?: ReturnType<typeof palettePicker>;
 
   constructor(options: ScreenOptions) {
     this.options = options;
     this.router = options.router;
     this.keys = resolveKeys(this.router.keys);
     const paint = (token: Parameters<Paint>[0], text: string) => this.paint()(token, text);
+    const ascii = options.ascii ?? asciiMode();
     this.editor = new Editor(options.tui, {
-      borderColor: (text) => paint(this.router.transcriptFocus ? "border" : "accent", text),
+      borderColor: (text) =>
+        paint(
+          this.router.transcriptFocus ? "border" : "accent",
+          ascii ? text.replaceAll("─", "-").replaceAll("↑", "^").replaceAll("↓", "v") : text,
+        ),
       selectList: {
         selectedPrefix: (text) => paint("accent", text),
-        selectedText: (text) => paint("text", text),
+        selectedText: (text) => paint("text", ascii ? text.replace(/^→ /, "> ") : text),
         description: (text) => paint("muted", text),
         scrollInfo: (text) => paint("muted", text),
         noMatch: (text) => paint("warning", text),
@@ -118,7 +126,15 @@ export class PinataScreen implements Component, Focusable {
   render(width: number): string[] {
     this.syncEditor();
     const height = Math.max(1, this.options.tui.terminal.rows);
-    if (this.palettePicker || this.runPicker) this.router.completions.clear();
+    const covered = Boolean(
+      this.palettePicker ||
+      this.runPicker ||
+      this.router.help ||
+      this.router.actions ||
+      this.router.inspection,
+    );
+    this.router.setCovered(covered || height < 2);
+    if (covered) this.router.setInspectorVisible(false);
     if (this.palettePicker) return this.palettePicker.render(width);
     if (this.runPicker && this.options.runs) {
       this.router.setInspectorVisible(false);
@@ -131,10 +147,7 @@ export class PinataScreen implements Component, Focusable {
       }).map((line) => this.paint()("background", padded(" " + line, width)));
     }
     const renderedEditor =
-      this.router.screen === "conversation" &&
-      this.router.selected &&
-      !this.router.help &&
-      !this.router.actions
+      this.router.screen === "conversation" && this.router.selected && !covered
         ? this.editor.render(Math.max(1, width))
         : [];
     const editorBudget = Math.max(0, height - 3);
@@ -144,16 +157,23 @@ export class PinataScreen implements Component, Focusable {
       Math.min(renderedEditor.length - editorBudget, cursor - editorBudget + 1),
     );
     const editor = renderedEditor.slice(this.editorOffset, this.editorOffset + editorBudget);
-    const available = Math.max(0, height - editor.length - 1);
+    const hint = !covered && height >= 10 ? this.options.tutorial?.(this.router) : undefined;
+    const tutorial = hint
+      ? lines(hint, width - 2)
+          .slice(0, 2)
+          .map((row) => this.paint()("accent.yellow", row))
+      : [];
+    const available = Math.max(0, height - editor.length - 1 - tutorial.length);
     const rows = available
       ? renderScreen(this.router, {
+          outerWidth: width,
           width: Math.max(1, width - 2),
           height: available,
           presentation: this.options.presentation?.(),
           conversationKeys: resolveConversationKeys(this.router.keys, this.options.keybindings),
           commandMenu: this.editor.isShowingAutocomplete() && !this.router.transcriptFocus,
           paint: this.paint(),
-          ascii: this.options.ascii,
+          ascii: this.options.ascii ?? asciiMode(),
           hitRows: this.hitRows,
           fleetRegions: this.fleetRegions,
           projectRuns: Boolean(this.options.runs),
@@ -166,6 +186,7 @@ export class PinataScreen implements Component, Focusable {
       0,
       ...Array.from({ length: Math.max(0, available - rows.length) }, () => ""),
     );
+    rows.splice(Math.max(0, rows.length - 1), 0, ...tutorial);
     for (let index = 0; index < rows.length; index++) rows[index] = " " + rows[index];
     rows.push("");
     this.editorTop = rows.length;
@@ -214,6 +235,17 @@ export class PinataScreen implements Component, Focusable {
       this.requestRender();
       return;
     }
+    if (this.router.inspection) {
+      const page = Math.max(1, this.options.tui.terminal.rows - 3);
+      if (matchesKey(data, "escape") || matchesKey(data, this.keys.parentScreen))
+        this.router.inspection = undefined;
+      else if (matchesKey(data, "up")) this.router.inspection.scroll--;
+      else if (matchesKey(data, "down")) this.router.inspection.scroll++;
+      else if (matchesKey(data, "pageUp")) this.router.inspection.scroll -= page;
+      else if (matchesKey(data, "pageDown")) this.router.inspection.scroll += page;
+      this.requestRender();
+      return;
+    }
     if (this.router.actions) {
       if (matchesKey(data, "escape")) this.router.actions = false;
       else if (matchesKey(data, "up"))
@@ -231,9 +263,7 @@ export class PinataScreen implements Component, Focusable {
         }
         this.router.actions = false;
         this.run(async () => {
-          const reply = await this.router.control(action.kind, action.scope);
-          if (action.kind === "inspect" && reply.status === "ok")
-            this.router.navigate("conversation");
+          await this.router.control(action.kind, action.scope);
         });
       }
       this.requestRender();
@@ -260,7 +290,12 @@ export class PinataScreen implements Component, Focusable {
       } else if (matchesKey(data, "enter")) this.router.searching = false;
       else if (matchesKey(data, "ctrl+u")) this.router.search = "";
       else if (matchesKey(data, "backspace"))
-        this.router.search = [...this.router.search].slice(0, -1).join("");
+        this.router.search = Array.from(
+          new Intl.Segmenter().segment(this.router.search),
+          (part) => part.segment,
+        )
+          .slice(0, -1)
+          .join("");
       else if (
         [...data].every(
           (character) => character.codePointAt(0)! >= 32 && character.codePointAt(0)! !== 127,
@@ -332,6 +367,7 @@ export class PinataScreen implements Component, Focusable {
       return;
     }
     if (!composing && !this.router.focusedDependency && data === "a") {
+      this.router.actionIndex = 0;
       this.router.actions = true;
       this.requestRender();
       return;
@@ -351,6 +387,10 @@ export class PinataScreen implements Component, Focusable {
     if (matchesKey(data, this.keys.previousAssignment)) return this.router.cycleAssignment(-1);
     if (matchesKey(data, this.keys.nextAssignment)) return this.router.cycleAssignment(1);
     if (matchesKey(data, "escape") || matchesKey(data, this.keys.parentScreen)) {
+      if (this.router.cancelPatch()) {
+        this.requestRender();
+        return;
+      }
       if (this.router.screen === "conversation") this.router.navigate("fleet");
       else {
         this.router.navigate("main");
@@ -390,7 +430,6 @@ export class PinataScreen implements Component, Focusable {
           this.router.state.workers[ref.worker].workspace === "worktree" &&
           this.router.state.results[assignmentKey(ref)]
         ) {
-          this.router.navigate("conversation");
           this.run(() => this.router.inspectPatch());
         }
         return;
@@ -405,15 +444,16 @@ export class PinataScreen implements Component, Focusable {
         return;
       }
       if (data === "w") return this.router.toggleQueued();
-      if (data === "d") {
+      if (data === "d" && !this.router.focusedDependency) {
         this.router.details = !this.router.details;
-        this.router.inspectorFocus = this.router.details && this.router.inspectorVisible;
+        this.router.inspectorFocus = this.router.details && Boolean(this.router.selected);
         this.router.inspectorScroll = 0;
         this.requestRender();
         return;
       }
       if (data === "/") {
         this.router.clearDependencyNavigation();
+        this.router.inspectorFocus = false;
         this.router.searchBeforeEdit = this.router.search;
         this.router.searchSelected = this.router.selected;
         this.router.searching = true;
@@ -479,6 +519,10 @@ export class PinataScreen implements Component, Focusable {
         );
       return { handled: true, render: true };
     }
+    if (this.router.inspection) {
+      if (event.type === "wheel") this.router.inspection.scroll += event.wheelDelta ?? 0;
+      return { handled: true, render: true };
+    }
     if (this.router.help || this.router.actions || this.router.searching)
       return { handled: true, render: false };
     const inside = (pane: Pane | undefined) =>
@@ -503,6 +547,7 @@ export class PinataScreen implements Component, Focusable {
         return { handled: true, focus: true, render: true };
       }
       if (inside(this.fleetRegions.inspector)) {
+        this.router.focusedDependency = undefined;
         this.router.inspectorFocus = true;
         return { handled: true, focus: true, render: true };
       }
@@ -522,6 +567,7 @@ export class PinataScreen implements Component, Focusable {
         if (!inside(this.fleetRegions.list) && !inside(this.fleetRegions.inspector))
           return undefined;
         this.router.inspectorFocus = inside(this.fleetRegions.inspector);
+        if (this.router.inspectorFocus) this.router.focusedDependency = undefined;
       }
       this.router.scroll(event.wheelDelta);
       return { handled: true, render: true };
@@ -531,7 +577,7 @@ export class PinataScreen implements Component, Focusable {
       if (ref) {
         this.router.inspectorFocus = false;
         this.router.navigate("fleet", ref);
-        if ((event.clickCount ?? 1) > 1) this.router.navigate("conversation");
+        if ((event.clickCount ?? 1) > 1) this.run(() => this.router.openFleetSelection());
         return { handled: true, focus: true, render: true };
       }
     }
@@ -597,6 +643,19 @@ export class PinataScreen implements Component, Focusable {
       let reply: SurfaceReply | undefined;
       if (local) {
         const { name, argument } = local;
+        if (
+          ["steer", "continue", "follow-up"].includes(name) &&
+          !this.router.hasPendingInput(ref) &&
+          !availableCommand(this.router, ref, name)
+        ) {
+          this.router.notice =
+            "Cannot " +
+            name +
+            " here. " +
+            composerHint(inputAction(this.router, ref)) +
+            ". Draft retained.";
+          return;
+        }
         switch (name) {
           case "stop":
             reply = await this.router.control("cancel");
@@ -605,7 +664,10 @@ export class PinataScreen implements Component, Focusable {
             reply = await this.router.control("cancel", "assignment");
             break;
           case "stop-run":
-            reply = await this.router.control("cancel", "run");
+            this.router.actionIndex = agentActions(this.router).findIndex(
+              (action) => action.scope === "run",
+            );
+            this.router.actions = true;
             break;
           case "background":
             reply = await this.router.control("background");
@@ -650,6 +712,12 @@ export class PinataScreen implements Component, Focusable {
               return;
             break;
           }
+          case "latest":
+            this.router.navigate("conversation", {
+              ...ref,
+              assignment: this.router.state.latest[ref.worker],
+            });
+            break;
           case "assignment":
             if (!/^[1-9]\d*$/.test(argument.trim()))
               throw new Error("Use /assignment <positive number>");
@@ -675,6 +743,9 @@ export class PinataScreen implements Component, Focusable {
               this.palettePicker = palettePicker({
                 paint: (name) => this.paint(name),
                 current: this.router.palette,
+                ascii: this.options.ascii,
+                motion: () => this.router.motion,
+                requestRender: () => this.requestRender(),
                 height: () => this.options.tui.terminal.rows,
                 done: (name) => {
                   this.palettePicker = undefined;
@@ -705,6 +776,11 @@ export class PinataScreen implements Component, Focusable {
         )
           this.router.clearDraft(ref.worker, text);
       } else {
+        const action = inputAction(this.router, ref);
+        if (!this.router.hasPendingInput(ref) && action !== "Steer" && action !== "Follow up") {
+          this.router.notice = composerHint(action) + ". Draft retained.";
+          return;
+        }
         await this.router.submit();
       }
     } finally {
@@ -717,6 +793,8 @@ export class PinataScreen implements Component, Focusable {
     if (!this.alive) return;
     this.alive = false;
     this.router.setInspectorVisible(false);
+    this.palettePicker?.dispose();
     this.unsubscribe();
+    this.router.setCovered(false);
   }
 }

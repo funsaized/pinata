@@ -24,7 +24,6 @@ import {
   createWorkerResolver,
   availableDefinitions,
   resolveConfig,
-  webToolNames,
   type WorkerResolverOptions,
 } from "../definitions/index.ts";
 import { Runtime, type NotificationPort, type RuntimeDiagnostic } from "../runtime/index.ts";
@@ -38,23 +37,15 @@ import { discoverWorkspaceStore } from "../workspace/location.ts";
 import { createApplicationPort } from "../application/runtime.ts";
 import { verifyArtifact } from "../storage/journal.ts";
 import { isMissing } from "../storage/io.ts";
-import { readConfigLayers } from "../definitions/config.ts";
+import { readConfigLayers, webToolNames } from "../definitions/config.ts";
+import { builtinTools } from "./tools.ts";
 import { freezeConversationSeed } from "../context/conversation.ts";
 import { processArtifacts } from "../backends/process-transport.ts";
 import { loadBootstrap } from "../definitions/typed.ts";
 
 export { defineAgent, type AgentDefinitionInput, type DefinedAgent } from "../definitions/typed.ts";
 
-export const builtinTools = {
-  read: { access: "read" },
-  grep: { access: "read" },
-  find: { access: "read" },
-  ls: { access: "read" },
-  write: { access: "write" },
-  edit: { access: "write" },
-  bash: { access: "write" },
-  powershell: { access: "write" },
-} as const;
+export { builtinTools } from "./tools.ts";
 
 export type HostOptions = {
   workspace?: string;
