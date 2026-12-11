@@ -10,6 +10,7 @@ import { type NotificationPort } from "../runtime/delivery.ts";
 import { storeConversation } from "../storage/conversation.ts";
 import { validateConversation } from "../agent/conversation.ts";
 import { isMissing } from "../storage/io.ts";
+import { resultCard } from "./receipts.ts";
 import { resultStatus } from "../ui/projection.ts";
 
 export const completionMessageType = "pinata.completion.v1";
@@ -167,7 +168,7 @@ export function piNotifications(
                 ref: notice.ref,
                 ...(evidence.length ? { evidence: evidence.join("\n").slice(0, 16384) } : {}),
                 ...("artifact" in notice
-                  ? { artifact: notice.artifact }
+                  ? { artifact: notice.artifact, result: resultCard(notice.result) }
                   : {
                       text: notice.text,
                       ...(notice.decision ? { decision: notice.decision } : {}),

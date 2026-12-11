@@ -35,6 +35,7 @@ import {
 import { MemoryTerminal } from "./rewrite-ui-fixture.ts";
 import { mentionAutocomplete } from "../../engine/pi/mention-autocomplete.ts";
 import { createPinataExtension } from "../../engine/pi/extension.ts";
+import { resultGroups } from "../../engine/pi/result-groups.ts";
 import { invokeCoordinatorTool } from "../../engine/pi/tools.ts";
 import {
   completionMessageType,
@@ -424,7 +425,15 @@ test("the coordinator @ menu completes project agents before files and keeps add
   });
   const options = { signal: new AbortController().signal };
   const suggestions = (text: string) => provider.getSuggestions([text], 0, text.length, options);
-  assert((await suggestions("@"))?.items.some((item) => item.label === "@sf-quant"));
+  const all = (await suggestions("@"))?.items;
+  assert.match(
+    all?.find((item) => item.label === "@sf-quant")?.description ?? "",
+    /Requests read access.*Check the figures/,
+  );
+  assert.match(
+    all?.find((item) => item.label === "@reviewer")?.description ?? "",
+    /Requests write access \+ Bash.*Review a supplied change/,
+  );
   const menu = await suggestions("@sf-q");
   assert(menu);
   assert.deepEqual(
@@ -460,7 +469,13 @@ test("the coordinator @ menu completes project agents before files and keeps add
     },
     host.caller,
   );
-  assert.equal((await suggestions("@sf-l"))?.items[0].label, "@sf-live");
+  const live = (await suggestions("@sf-l"))?.items[0];
+  assert.equal(live?.label, "@sf-live");
+  assert.match(live?.description ?? "", /Worker #1.*read access.*Check the figures/);
+  const cancelled = new AbortController();
+  const pending = provider.getSuggestions(["@r"], 0, 2, { signal: cancelled.signal });
+  cancelled.abort();
+  assert.equal(await pending, null);
 });
 
 test(
@@ -551,6 +566,7 @@ test(
     assert.equal(f.errors.length, 0);
 
     let commitUnknown = false;
+    f.session.extensionRunner.getUIContext().setEditorText("");
     host.source.request = async (call, signal) => {
       const response = await request(call, signal);
       if (!commitUnknown && response.status === "ok" && response.response.method === "execute") {
@@ -578,6 +594,11 @@ test(
       .find((message) => message.includes("/pinata-retry"))
       ?.match(/\/pinata-retry (?:"(?:\\.|[^"])*"|[A-Za-z0-9._-]+):[a-f0-9]{64}/)?.[0];
     assert(commitRetry, JSON.stringify(f.errors));
+    assert.equal(
+      f.draft(),
+      commitRetry,
+      "a lost reply offers the retained command, never a fresh send",
+    );
     f.errors.length = 0;
     await host.runtime.wait({}, host.caller, AbortSignal.timeout(15_000));
     await f.session.prompt(commitRetry);
@@ -878,6 +899,12 @@ test(
     await f.session.waitForIdle();
     await host.runtime.deliverNotifications(host.caller);
     assert.equal(coordinatorRequests, 4);
+    const groups = resultGroups(f.manager.getBranch());
+    assert.equal(groups.size, 9);
+    assert(
+      [...groups.values()].every((group) => !group.length),
+      "the visible batch owns all nine collapsed notices",
+    );
     assert.equal(
       f.manager
         .getEntries()
@@ -916,6 +943,8 @@ test(
     });
     await f.session.prompt("Launch and wait for the worker.");
     assert.equal(coordinatorRequests, 3);
+    const groups = resultGroups(f.manager.getBranch());
+    assert.deepEqual([...groups.values()], [[]], "the completed wait owns this collapsed result");
     assert.equal(
       f.manager
         .getEntries()
@@ -1218,7 +1247,18 @@ test(
     const message = recovered.ready();
     assert(message);
     assert.match(String(message.content), /worker\/1: completed/);
-    assert.deepEqual(message.details, { run: host.caller.run, requests: ["watched-launch"] });
+    const returned = (assignment: number) => [
+      {
+        ref: { run: host.caller.run, worker: "worker", assignment },
+        execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+        summary: "Work completed.",
+      },
+    ];
+    assert.deepEqual(message.details, {
+      run: host.caller.run,
+      requests: ["watched-launch"],
+      results: returned(1),
+    });
     recovered.pause(true);
     assert.equal(
       new CoordinatorCompletion(options).ready(),
@@ -1258,6 +1298,7 @@ test(
     assert.deepEqual(recovered.ready()?.details, {
       run: host.caller.run,
       requests: ["later-work"],
+      results: returned(2),
     });
     assert.deepEqual(f.errors, []);
   },

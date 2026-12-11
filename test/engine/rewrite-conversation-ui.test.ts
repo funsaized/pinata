@@ -398,7 +398,7 @@ test("Pinata notices use readable headings without exposing saved-message versio
     assert(component);
     const rows = component.render(80);
     const output = stripTerminalSequences(rows.join("\n"));
-    assert.match(output, /Subagent result/);
+    assert.match(output, /Worker result/);
     assert.match(output, /tests\/1: completed/);
     assert.match(output, /\/pinata-conversation tests 1 --run retained-run/);
     assert.doesNotMatch(output, /completion\.v1|pinata-notice|Full result: \{/);
@@ -427,10 +427,10 @@ test("Pinata notices use readable headings without exposing saved-message versio
   );
   assert(update);
   const output = stripTerminalSequences(update.render(80).join("\n"));
-  assert.match(output, /Subagent message/);
+  assert.match(output, /Worker message/);
   assert.match(output, /tests\/1: Still working/);
   assert.match(output, /\/pinata-conversation tests 1 --run retained-run/);
-  assert.doesNotMatch(output, /pinata-notice|pinata\.message|Subagent result/);
+  assert.doesNotMatch(output, /pinata-notice|pinata\.message|Worker result/);
 });
 
 test("control cards summarize queued updates and keep the full receipt in expanded details", () => {
@@ -475,12 +475,59 @@ test("control cards summarize queued updates and keep the full receipt in expand
     );
     assert(component);
     const output = stripTerminalSequences(component.render(120).join("\n"));
-    assert.match(output, /Subagent update/);
+    assert.match(output, /Worker update/);
     assert(output.includes("data-map"));
     assert.equal(output.includes("ui/message/message-id"), expanded);
     assert.equal(output.includes("retained-run"), expanded);
-    if (!expanded) assert.match(output, /Update queued for data-map/);
+    if (!expanded) assert.match(output, /Update accepted for data-map/);
   }
   assert.equal(message.content, content);
   assert.deepEqual(message.details, receipt);
+});
+
+test("addressed follow-ups show the exact assignment and keep the retry token in details", () => {
+  const renderers = new Map<string, MessageRenderer>();
+  registerPinataMessageRenderers({
+    registerMessageRenderer(type: string, renderer: MessageRenderer) {
+      renderers.set(type, renderer);
+    },
+  } as unknown as ExtensionAPI);
+  const ref = { run: "older run", worker: "scout", assignment: 3 };
+  const receipt = {
+    status: "accepted",
+    assignments: [ref],
+    messageAction: "follow_up",
+    requestId: "test-input",
+    revision: 3,
+    resolved: [],
+  };
+  const message = {
+    role: "custom" as const,
+    customType: "pinata.addressed.v1",
+    timestamp: 1,
+    display: true,
+    details: receipt,
+    content: JSON.stringify({ retry: '/pinata-retry "older run":token', messageId: "input" }),
+  };
+  const renderer = renderers.get(message.customType);
+  assert(renderer);
+  const theme = {
+    bg: (_key: string, text: string) => text,
+    fg: (_key: string, text: string) => text,
+  } as Theme;
+  for (const expanded of [false, true]) {
+    const component = renderer(
+      message,
+      { expanded, outputPad: 1, keyText: () => "", keyHint: (_key, value) => value },
+      theme,
+    );
+    assert(component);
+    const content = stripTerminalSequences(component.render(80).join("\n"));
+    assert.match(content, /Follow-up accepted for scout\/3/);
+    if (expanded) {
+      assert.match(content, /\/pinata-conversation scout 3 --run "older run"/);
+      assert.match(content, /\/pinata-retry/);
+      assert.match(content, /test-input/);
+    } else assert.doesNotMatch(content, /[{}]|token|input|request|older run/);
+  }
 });

@@ -237,7 +237,7 @@ export function installCoordinatorUi(
           ui: options.settings?.(context, resolved),
           mode: options.mode?.(context, resolved),
           project: resolved.location?.workspace ?? context.cwd,
-          accepted(receipt, messageId) {
+          accepted(receipt, messageId, action) {
             pi.sendMessage(
               {
                 customType: "pinata.control.v1",
@@ -247,7 +247,7 @@ export function installCoordinatorUi(
                   ...(messageId ? { messageId } : {}),
                 }),
                 display: true,
-                details: receipt,
+                details: action ? { receipt, action } : receipt,
               },
               { triggerTurn: false },
             );

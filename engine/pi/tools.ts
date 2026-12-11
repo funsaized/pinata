@@ -5,9 +5,23 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { displayText } from "../ui/text.ts";
+import { displayText, productName, uiText } from "../ui/text.ts";
 import { z } from "zod";
 import {
+  assignmentName,
+  conversationCommand,
+  preview,
+  receiptSummary,
+  resultLine,
+  waitSummary,
+} from "./receipts.ts";
+import { recoverySummary } from "../ui/feedback.ts";
+import { matchesFleetFilter } from "../ui/projection.ts";
+import { terminalColorMode } from "../ui/palette.ts";
+import {
+  assignmentRefSchema,
+  idSchema,
+  type AssignmentRef,
   canonicalJson,
   surfaceReplySchema,
   queryResultSchema,
@@ -203,43 +217,41 @@ export function registerCoordinatorTools(
   for (const tool of coordinatorTools)
     pi.registerTool({
       name: tool.name,
-      label: tool.name.replace(/^pinata_/, "Pinata "),
+      label: tool.name.replace(/^pinata_/, productName() + " "),
       description: tool.description,
       parameters: piParameters(tool.schema, tool.name),
       renderCall(args, theme, context) {
-        const parsed = z.record(z.string(), z.unknown()).safeParse(args);
-        const command = parsed.success ? parsed.data.command : undefined;
-        const kind =
-          command && typeof command === "object" && "kind" in command
-            ? String(command.kind)
-            : tool.name.replace("pinata_", "");
-        const count =
-          command &&
-          typeof command === "object" &&
-          "workers" in command &&
-          Array.isArray(command.workers)
-            ? ` · ${command.workers.length} workers`
-            : "";
-        const phase =
-          context.executionStarted && context.durationMs === undefined
-            ? tool.name === "pinata_wait"
-              ? " · waiting for assignments…"
-              : " · preparing request…"
-            : context.durationMs === undefined
-              ? ""
-              : ` · ${(context.durationMs / 1000).toFixed(2)}s`;
-        return new Text(theme.fg("accent", `Pinata · ${displayText(kind)}${count}${phase}`), 0, 0);
+        const { action, targets } = toolCall(tool.name, args);
+        const rows = [productName(), action.replaceAll("_", " ")];
+        if (targets.length) rows.push(preview(targets.join(", "), 64));
+        if (context.durationMs !== undefined)
+          rows.push(`${(context.durationMs / 1000).toFixed(2)}s`);
+        else if (context.executionStarted)
+          rows.push(uiText(action === "wait" ? "waiting…" : "preparing…"));
+        const text = rows.join(uiText(" · "));
+        return new Text(terminalColorMode() === "plain" ? text : theme.fg("accent", text), 0, 0);
       },
-      renderResult(result, options, theme) {
+      renderResult(result, options, theme, context) {
         const detail = result.details;
         const parsed = surfaceReplySchema.safeParse(detail);
-        const summary = parsed.success
-          ? toolSummary(parsed.data)
-          : "Retained output page · expand for details";
-        const expanded = options.expanded
-          ? "\n" + displayText(JSON.stringify(detail, null, 2))
-          : "";
-        return new Text(theme.fg(result.isError ? "error" : "text", summary + expanded), 0, 0);
+        const { action } = toolCall(tool.name, context?.args);
+        const rows = [
+          parsed.success
+            ? toolSummary(parsed.data, action)
+            : uiText("Retained output page · expand for details"),
+        ];
+        if (options.expanded) {
+          if (parsed.success) rows.push(...toolTargets(parsed.data).map(conversationCommand));
+          rows.push(JSON.stringify(detail, null, 2));
+        }
+        const text = displayText(rows.join("\n"));
+        return new Text(
+          terminalColorMode() === "plain"
+            ? text
+            : theme.fg(result.isError ? "error" : "text", text),
+          0,
+          0,
+        );
       },
       executionMode: tool.name === "pinata_wait" ? "parallel" : "sequential",
       async execute(
@@ -363,27 +375,121 @@ export function registerCoordinatorTools(
     });
 }
 
-export function toolSummary(reply: SurfaceReply | ToolPageReply): string {
-  if ("status" in reply && reply.status === "error")
-    return displayText(`Rejected: ${reply.error.message}`);
-  if (!("response" in reply)) return "Retained output page · expand for details";
-  const response = reply.response;
-  if (response.method === "execute") {
-    const receipt = response.result;
-    return receipt.status === "rejected"
-      ? displayText(`Rejected: ${receipt.error.message}`)
-      : `Accepted · ${receipt.assignments.length} assignments · expand for receipt`;
+// The host also asks for previews of partial arguments. Only project known
+// fields; tasks, shell commands and tool parameters are never activity labels.
+const callFields = z.object({
+  kind: z
+    .string()
+    .regex(/^[a-z_]+$/)
+    .optional(),
+  worker: idSchema.optional(),
+  assignment: z.number().int().positive().optional(),
+  scope: z.enum(["assignment", "worker", "run"]).optional(),
+  workers: z
+    .array(z.union([idSchema, z.object({ id: idSchema.optional(), agent: idSchema })]))
+    .optional(),
+  ref: assignmentRefSchema.optional(),
+  targets: z.array(assignmentRefSchema).optional(),
+});
+function toolCall(name: string, args: unknown) {
+  const parsed = z
+    .object({ command: z.unknown().optional(), query: z.unknown().optional() })
+    .safeParse(args);
+  const call = callFields.safeParse(parsed.data?.command ?? parsed.data?.query ?? args).data;
+  const action = call?.kind ?? name.replace(/^pinata_/, "");
+  const targets = (call?.targets ?? []).map(assignmentName);
+  if (call?.ref) targets.push(assignmentName(call.ref));
+  if (call?.worker) targets.push(call.worker + (call.assignment ? "/" + call.assignment : ""));
+  if (call?.scope === "run") targets.push("whole Fleet");
+  for (const worker of call?.workers ?? [])
+    targets.push(typeof worker === "string" ? worker : (worker.id ?? worker.agent));
+  return { action, targets };
+}
+
+function toolTargets(reply: SurfaceReply): AssignmentRef[] {
+  if (reply.status !== "ok") return [];
+  const { response } = reply;
+  switch (response.method) {
+    case "execute":
+      return response.result.status === "accepted" ? response.result.assignments : [];
+    case "recover":
+      return response.result.map(({ ref }) => ref);
+    case "wait":
+      return response.result.targets;
+    case "query": {
+      const result = response.result;
+      if ("ref" in result) return [result.ref];
+      if (result.kind === "result" && result.result) return [result.result.ref];
+      if (result.kind === "wait") return result.wait.targets;
+      return [];
+    }
+    default:
+      return [];
   }
+}
+
+export function toolSummary(reply: SurfaceReply | ToolPageReply, action?: string): string {
+  if ("status" in reply && reply.status === "error") {
+    const uncertain = ["commit_unknown", "transport_closed", "internal_error"].includes(
+      reply.error.code,
+    );
+    return (
+      (uncertain ? "Receipt uncertain. Inspect before retrying. " : "Rejected: ") +
+      preview(reply.error.message)
+    );
+  }
+  if (!("response" in reply)) return uiText("Retained output page · expand for details");
+  const response = reply.response;
+  if (response.method === "execute") return receiptSummary(response.result, action);
+  if (response.method === "wait") return waitSummary(response.result);
+  if (response.method === "recover")
+    return response.result.map(recoverySummary).join("\n") || "No attempts to recover";
   if (response.method === "query") {
     const result = response.result;
-    if (result.kind === "definitions")
-      return displayText(
-        `Agents: ${result.definitions.map((entry) => entry.definition.name).join(", ")} · expand for details`,
-      );
-    if (result.kind === "schemas") return `Schemas: ${Object.keys(result.schemas).join(", ")}`;
-    return `Pinata ${result.kind} · expand for details`;
+    switch (result.kind) {
+      case "definitions":
+        return (
+          "Agents: " +
+          (result.definitions.map(({ definition }) => definition.name).join(", ") || "none found")
+        );
+      case "schemas":
+        return "Schemas: " + preview(Object.keys(result.schemas).join(", "));
+      case "wait":
+        return waitSummary(result.wait);
+      case "result":
+        return result.result ? resultLine(result.result) : "No result yet";
+      case "receipt":
+        return result.receipt ? receiptSummary(result.receipt) : "Receipt unavailable";
+      case "status": {
+        const rows = Object.values(result.state.assignments);
+        return (["working", "queued", "attention", "finished"] as const)
+          .map((filter) => {
+            const count = rows.filter((row) =>
+              matchesFleetFilter(result.state, row, filter),
+            ).length;
+            return `${count} ${filter}`;
+          })
+          .join(uiText(" · "));
+      }
+      case "messages":
+        return (
+          result.messages
+            .map((message) => {
+              const decision = message.decision
+                ? message.answer
+                  ? "answered"
+                  : "question"
+                : "message";
+              return `${assignmentName(message.from)} ${decision}: ${preview(message.text)}`;
+            })
+            .slice(-5)
+            .join("\n") || "No messages"
+        );
+      case "application":
+        return result.operation?.receipt?.status ?? "No application receipt yet";
+      default:
+        return result.kind.replaceAll("_", " ") + uiText(" · expand for details");
+    }
   }
-  if (response.method === "wait" && response.result.status === "decision_requested")
-    return `Decision requested · ${response.result.decisions?.map((request) => request.from.worker).join(", ")} · expand for questions`;
-  return `Pinata ${response.method} finished · expand for details`;
+  return response.method.replaceAll("_", " ") + uiText(" · expand for details");
 }
