@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DomainError } from "../contracts/common.ts";
-import { configSchema } from "../contracts/config.ts";
+import { configSchema, type Config } from "../contracts/config.ts";
 import { isMissing } from "../storage/io.ts";
 
 export async function readConfigFile(path: string): Promise<unknown | undefined> {
@@ -43,4 +43,47 @@ export async function readConfigLayers(
     readConfigFile(join(workspace, ".pi", "pinata.json")),
   ]);
   return { personal, project };
+}
+
+export const entryMergeFields = ["models", "fallbacks", "toolProviders"] as const;
+
+export function resolveConfig(layers: readonly unknown[]): Config {
+  let merged: Record<string, unknown> = {};
+  for (const layer of layers) {
+    if (layer === undefined) continue;
+    if (!layer || typeof layer !== "object" || Array.isArray(layer))
+      throw new DomainError("invalid_input", "Configuration layer must be an object", "config");
+    const parsed = configSchema.safeParse(layer);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      throw new DomainError(
+        "invalid_input",
+        `Configuration ${issue.path.join(".")}: ${issue.message}`,
+        issue.path.join(".") || "config",
+      );
+    }
+    const supplied = Object.fromEntries(
+      Object.keys(layer).map((key) => [key, parsed.data[key as keyof Config]]),
+    );
+    const previous = merged;
+    merged = { ...merged, ...supplied };
+    for (const name of entryMergeFields)
+      if (Object.hasOwn(layer, name))
+        merged[name] = { ...(previous[name] as object | undefined), ...parsed.data[name] };
+  }
+  return configSchema.parse(merged);
+}
+
+export const webToolNames: readonly string[] = [
+  "web_enable",
+  "web_search",
+  "fetch_content",
+  "get_search_content",
+];
+
+export function configuredProviders(config: Config): [string, Config["toolProviders"][string]][] {
+  const providers = Object.entries(config.toolProviders);
+  if (config.webExtension)
+    providers.push(["webExtension", { extension: config.webExtension, tools: [...webToolNames] }]);
+  return providers;
 }

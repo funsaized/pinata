@@ -14,7 +14,8 @@ import {
 import { digestBytes } from "../storage/io.ts";
 import { loadBootstrap } from "../definitions/typed.ts";
 import { type RuntimeSource, surfaceError } from "../sources/runtime.ts";
-import { openSavedSource } from "../sources/saved.ts";
+import { describeRuns, listedRuns, selectSource } from "./runs.ts";
+import { safeLabel } from "../sources/preview.ts";
 import { parseArguments, requireArgument, usage, type CliArguments } from "./arguments.ts";
 import { paletteSchema } from "../contracts/config.ts";
 
@@ -71,8 +72,7 @@ function exactRef(args: CliArguments, source: RuntimeSource): AssignmentRef {
   return { run: source.run, worker, assignment };
 }
 async function surfaceCommand(args: CliArguments, io: CliIO): Promise<number> {
-  const directory = resolve(requireArgument(args, 0, "run directory"));
-  const source = await openSavedSource(directory);
+  const source = await selectSource(args, (text) => io.error(text));
   if (args.command === "view") {
     if (!(io.terminal || (process.stdin.isTTY && process.stdout.isTTY)))
       throw new DomainError(
@@ -123,7 +123,10 @@ async function surfaceCommand(args: CliArguments, io: CliIO): Promise<number> {
       throw new DomainError("invalid_input", `Unknown command ${args.command}`);
   }
   const reply = await source.request(call, io.signal);
-  output(args, io, reply);
+  if (args.flags.has("human")) {
+    const { describeReply } = await import("./human.ts");
+    io.out(describeReply(reply) + "\n");
+  } else output(args, io, reply);
   return replyExitCode(reply);
 }
 
@@ -169,9 +172,14 @@ async function discovery(args: CliArguments, io: CliIO): Promise<number> {
   if (!["list", "show", "validate"].includes(action))
     throw new DomainError("invalid_input", "agents accepts list, show or validate");
   const selected = args.options.get("bootstrap");
+  const errors: DomainError[] = [];
   const available = await availableDefinitions(
     directories,
     selected ? await loadBootstrap(selected) : undefined,
+    {
+      requireDirectories: args.definitions.length > 0,
+      onInvalid: action === "validate" ? (error) => errors.push(error) : undefined,
+    },
   );
   const name = action === "show" ? requireArgument(args, 1, "definition name") : undefined;
   const definitions = name
@@ -179,15 +187,44 @@ async function discovery(args: CliArguments, io: CliIO): Promise<number> {
     : available;
   if (!definitions.length && name)
     throw new DomainError("invalid_input", `No definition found for ${name}`, "agent");
-  if (action === "validate")
-    for (const { definition, path } of definitions)
-      await freezeSkills(definition.pinata.skills, {
-        cwd: dirname(path),
-        agentDir,
-        artifacts: {
-          put: async (bytes) => ({ digest: digestBytes(bytes), size: bytes.byteLength }),
-        },
-      });
+  if (action === "validate") {
+    let valid = 0;
+    for (const { definition, path } of definitions) {
+      try {
+        await freezeSkills(definition.pinata.skills, {
+          cwd: dirname(path),
+          agentDir,
+          artifacts: {
+            put: async (bytes) => ({ digest: digestBytes(bytes), size: bytes.byteLength }),
+          },
+        });
+        valid++;
+      } catch (error) {
+        const detail = surfaceError(error);
+        errors.push(
+          new DomainError(
+            "invalid_input",
+            `${path}: ${detail.message}`,
+            detail.field ?? "pinata.skills",
+          ),
+        );
+      }
+    }
+    if (errors.length)
+      throw new DomainError(
+        "invalid_input",
+        [
+          `${valid} valid, ${errors.length} invalid. Fix the listed fields and run pinata agents validate again.`,
+          ...errors.map((error) => `${error.field ?? "agent"}: ${safeLabel(error.message)}`),
+        ].join("\n"),
+        errors[0].field,
+      );
+  }
+  if (args.flags.has("human")) {
+    const { describeDefinitions } = await import("./human.ts");
+    io.out(describeDefinitions(action, definitions) + "\n");
+    return 0;
+  }
   output(args, io, {
     kind: "definitions",
     definitions: definitions.map(({ definition, path, digest, outputSchema }) => ({
@@ -216,6 +253,20 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         );
         return 0;
       }
+      case "config":
+      case "doctor": {
+        const { inspectLocal, formatInspection } = await import("./diagnostics.ts");
+        const inspection = await inspectLocal(args);
+        if (args.flags.has("json")) output(args, io, inspection);
+        else io.out(formatInspection(inspection) + "\n");
+        return 0;
+      }
+      case "runs": {
+        const { list } = await listedRuns(args);
+        if (args.flags.has("json")) output(args, io, list);
+        else io.out(describeRuns(list));
+        return 0;
+      }
       case "help":
         io.out(`${usage}\n`);
         return 0;
@@ -232,7 +283,7 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         ? { code: "invalid_input", message: "Input is not valid JSON" }
         : surfaceError(error);
     if (args?.flags.has("json")) output(args, io, { status: "error", error: detail });
-    else io.error(`pinata: ${detail.message}\n`);
+    else io.error(`pinata: ${detail.message.split("\n").map(safeLabel).join("\n  ")}\n`);
     return 2;
   }
 }

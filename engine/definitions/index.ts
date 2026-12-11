@@ -1,6 +1,6 @@
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { configSchema, type Config } from "../contracts/config.ts";
+import { configuredProviders, resolveConfig } from "./config.ts";
 import { digestBytes } from "../storage/io.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import {
@@ -22,7 +22,12 @@ import {
 import { loadoutSchema, type FrozenLoadout } from "../contracts/loadout.ts";
 import { schemaRegistry } from "../contracts/schemas.ts";
 import type { WorkerResolver } from "../runtime/index.ts";
-import { findDefinition, discoverDefinitions, type DefinitionSource } from "./markdown.ts";
+import {
+  findDefinition,
+  discoverDefinitions,
+  type DefinitionScan,
+  type DefinitionSource,
+} from "./markdown.ts";
 import { freezeSkills } from "./resources.ts";
 import { trustedSource, verifyBootstrap, type TrustedBootstrap } from "./typed.ts";
 
@@ -34,39 +39,7 @@ export {
 } from "./markdown.ts";
 export { freezeSkills, materializeSkills, readLoadout, verifyProviders } from "./resources.ts";
 
-export const webToolNames: readonly string[] = [
-  "web_enable",
-  "web_search",
-  "fetch_content",
-  "get_search_content",
-];
-
-export function resolveConfig(layers: readonly unknown[]): Config {
-  let merged: Record<string, unknown> = {};
-  for (const layer of layers) {
-    if (layer === undefined) continue;
-    if (!layer || typeof layer !== "object" || Array.isArray(layer))
-      throw new DomainError("invalid_input", "Configuration layer must be an object", "config");
-    const parsed = configSchema.safeParse(layer);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new DomainError(
-        "invalid_input",
-        `Configuration ${issue.path.join(".")}: ${issue.message}`,
-        issue.path.join(".") || "config",
-      );
-    }
-    const supplied = Object.fromEntries(
-      Object.keys(layer).map((key) => [key, parsed.data[key as keyof Config]]),
-    );
-    const previous = merged;
-    merged = { ...merged, ...supplied };
-    for (const name of ["models", "fallbacks", "toolProviders"] as const)
-      if (Object.hasOwn(layer, name))
-        merged[name] = { ...(previous[name] as object | undefined), ...parsed.data[name] };
-  }
-  return configSchema.parse(merged);
-}
+export { resolveConfig, webToolNames } from "./config.ts";
 
 export type WorkerResolverOptions = {
   cwd: string;
@@ -219,18 +192,7 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
                   (access !== "read" || options.tools[name]?.access === "read"),
               )
             : definition.tools;
-        const configuredProviders = [
-          ...Object.entries(config.toolProviders),
-          ...(config.webExtension
-            ? [
-                [
-                  "webExtension",
-                  { extension: config.webExtension, tools: [...webToolNames] },
-                ] as const,
-              ]
-            : []),
-        ];
-        const selectedProviders = configuredProviders.filter(([, provider]) =>
+        const selectedProviders = configuredProviders(config).filter(([, provider]) =>
           provider.tools.some((name) => selectedTools.includes(name)),
         );
         for (const name of selectedTools) {
@@ -431,8 +393,9 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
 export async function availableDefinitions(
   directories: readonly string[],
   bootstrap?: TrustedBootstrap,
+  options?: DefinitionScan,
 ): Promise<DefinitionSource[]> {
-  const markdown = await discoverDefinitions(directories);
+  const markdown = await discoverDefinitions(directories, options);
   if (!bootstrap) return markdown;
   await verifyBootstrap(bootstrap);
   for (const source of markdown)
