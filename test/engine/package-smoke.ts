@@ -62,6 +62,12 @@ async function main() {
     const guide = await readFile(join(root, "README.md"), "utf8");
     for (const [, target] of guide.matchAll(/\]\((?!https?:|#)([^)#]+)(?:#[^)]*)?\)/g))
       assert(files.includes(target), `README target missing from package: ${target}`);
+    const install = guide.match(/^npm install --global pi-pinata .+$/m)?.[0].split(/\s+/);
+    for (const peer of Object.keys(candidate.peerDependencies))
+      assert(
+        install?.includes(`${peer}@${candidate.devDependencies[peer]}`),
+        `Missing global peer: ${peer}`,
+      );
     const prefix = join(directory, "prefix");
     await mkdir(prefix);
     const installManifest = {
@@ -151,9 +157,13 @@ async function main() {
       assert.equal(outcome.status, 0, outcome.stderr || outcome.stdout);
       return outcome.stdout;
     };
-    const doctor = command(["doctor", "--json"]);
-    assert.match(doctor, /pi-coding-agent/);
-    assert.match(doctor, /Missing/);
+    const { checks } = JSON.parse(command(["doctor", "--json"]));
+    for (const name of ["pi-coding-agent", "pi-ai", "pi-tui"]) {
+      const check = checks.find((entry: { name: string }) => entry.name === name);
+      assert.equal(check?.status, "warning");
+      assert.match(check.detail, /Missing/);
+      assert(check.detail.includes(`@earendil-works/${name}`));
+    }
     const runDirectory = join(directory, ".pinata", "runs", "smoke");
     await mkdir(runDirectory, { recursive: true });
     await writeFile(

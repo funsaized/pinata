@@ -27,10 +27,12 @@ Restart Pi to load the extension. It includes the `subagents` skill and five pro
 `/scout`, `/builder`, `/reviewer`, `/pinata-review` and `/pinata-fix`. Choose an
 available provider/model in Pi.
 
-For the **standalone CLI**, install Piñata and the Pi host peer in the same npm prefix.
+For the **standalone CLI**, install all three Pi packages alongside Piñata so
+the viewer and tool commands can find them. Keep their versions in sync.
 
 ```sh
-npm install --global pi-pinata @earendil-works/pi-coding-agent@1.5.0
+npm install --global pi-pinata @earendil-works/pi-coding-agent@1.5.0 @earendil-works/pi-ai@1.5.0 @earendil-works/pi-tui@1.5.0
+pinata doctor
 pinata help
 ```
 

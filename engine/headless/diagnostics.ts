@@ -95,7 +95,7 @@ async function doctor(workspace: string, config: Config): Promise<Inspection> {
       status: available ? "ok" : "warning",
       detail: available
         ? "Installed"
-        : "Missing. Install @earendil-works/pi-coding-agent alongside pi-pinata.",
+        : `Missing. Install @earendil-works/${peer} alongside pi-pinata.`,
     });
   }
   const models = Object.keys(config.models).length;
