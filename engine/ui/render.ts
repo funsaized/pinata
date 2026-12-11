@@ -1,9 +1,14 @@
-import { renderFleet, type FleetRegions } from "./fleet.ts";
+import { currentAction, renderFleet, type FleetRegions } from "./fleet.ts";
 import { actionsPanel, helpPanel } from "./panels.ts";
 import { renderConversation, type ConversationPresentation } from "./conversation.ts";
 import { resolveConversationKeys, type ConversationKeys } from "./keys.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { assignmentKey, type AssignmentRef, type CoreState } from "../contracts/index.ts";
+import {
+  assignmentKey,
+  type AssignmentRef,
+  type AssignmentProgress,
+  type CoreState,
+} from "../contracts/index.ts";
 import {
   assignmentDecisions,
   assignmentDetails,
@@ -14,22 +19,30 @@ import {
   isFinished,
   queueLabel,
   resultStatus,
-  steerTarget,
+  composerHint,
+  requestedAccess,
 } from "./projection.ts";
 import { agentAccent, modelAccent, type Paint } from "./palette.ts";
-import { detailRows, displayText, fit, lines, padded } from "./text.ts";
-import type { ConversationView, ScreenRouter } from "./router.ts";
+import { inputAction } from "./actions.ts";
+import { inspectRows, recoveryDetails } from "./inspection.ts";
 import {
-  paintActivity,
-  activityIndicator,
-  activityStepMs,
-  assignmentTree,
-  restingMarker,
-  type TreeNode,
-} from "./tree.ts";
-import type { CompletionRows } from "./completion.ts";
+  detailRows,
+  displayText,
+  fit,
+  lines,
+  padded,
+  uiText,
+  productName,
+  workerLabel,
+  asciiMode,
+} from "./text.ts";
+import type { ConversationView, ScreenRouter } from "./router.ts";
+import { assignmentTree, type TreeNode } from "./tree.ts";
+import { workerTrack, type CompletionRows } from "./completion.ts";
+import { safePreview } from "../sources/preview.ts";
 
 export type RenderOptions = {
+  outerWidth?: number;
   width: number;
   height: number;
   paint: Paint;
@@ -94,6 +107,7 @@ type TreeOptions = {
   ascii?: boolean;
   mode?: "lean" | "observe";
   activity?: ReadonlyMap<string, string>;
+  progress?: ReadonlyMap<string, AssignmentProgress>;
   elapsed?(ref: AssignmentRef): number | undefined;
   selected?: AssignmentRef;
   motion?: "full" | "reduced" | "off";
@@ -102,152 +116,124 @@ type TreeOptions = {
   showModels?: boolean;
   completions?: CompletionRows;
 };
-type TreeLine = { text: string; ref: AssignmentRef; worker: boolean; track?: string };
-function treeLines(
-  state: CoreState,
-  nodes: TreeNode[],
-  options: TreeOptions,
-  now: number,
-): TreeLine[] {
-  const output: TreeLine[] = [];
-  const models = Object.values(state.workers).flatMap((worker) =>
-    worker.model ? [`${worker.model.provider}/${worker.model.id}`] : [],
-  );
-  // Completed and queued rows must not lengthen the animated wave.
+function treeLines(state: CoreState, nodes: TreeNode[], options: TreeOptions): string[] {
+  const output: string[] = [];
+  const { ascii = false, paint, width } = options;
+  const separator = ascii ? " | " : " · ";
+  const models = options.showModels
+    ? Object.values(state.workers).flatMap((worker) =>
+        worker.model ? [`${worker.model.provider}/${worker.model.id}`] : [],
+      )
+    : [];
+  // Static rows shouldn't create gaps in the staggered wave.
   const activeNodes = nodes.filter(
-    (node) => !["ended", "queued"].includes(node.assignment.execution.phase),
+    ({ assignment }) =>
+      !["ended", "queued"].includes(assignment.execution.phase) &&
+      !assignmentDecisions(state, assignment.ref)?.open.length,
   );
   const cycle = Math.max(
     1,
-    ...activeNodes.map((node, row) => row + Math.min(node.prefix.length, 3) + 5),
+    ...activeNodes.map((node, row) => row + (width < 45 ? 0 : Math.min(node.prefix.length, 3)) + 5),
   );
   let activeRow = 0;
+  const now = performance.now();
   for (const node of nodes) {
     const assignment = node.assignment;
     const key = assignmentKey(assignment.ref);
-    const sweep = options.completions?.render(key, options.width, options.paint);
-    if (sweep !== undefined) {
-      output.push({ text: sweep, ref: assignment.ref, worker: true });
-      continue;
-    }
     const worker = state.workers[assignment.ref.worker];
     const question = assignmentDecisions(state, assignment.ref)?.open[0];
     const status = executionLabel(assignment);
-    const elapsed = options.elapsed?.(assignment.ref);
-    const duration =
-      elapsed === undefined
-        ? ""
-        : ` · ${elapsed < 60_000 ? (elapsed / 1000).toFixed(1) + "s" : (elapsed / 60_000).toFixed(1) + "m"}`;
-    const isSelected =
-      options.selected && assignmentKey(options.selected) === assignmentKey(assignment.ref);
     const active = !["ended", "queued"].includes(assignment.execution.phase);
-    const activity = active
-      ? activityIndicator(
-          options.motion ?? "off",
-          now,
-          node.prefix,
-          activeRow++,
-          cycle,
-          options.ascii ?? false,
-        )
-      : node.prefix + `  ${restingMarker(assignment, Boolean(options.ascii))}  `;
-    const markerColor = "marker." + (active ? "accent.cyan" : statusToken(status));
+    const uncertain =
+      assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed";
+    const color = uncertain ? "error" : statusToken(status);
+    const track = {
+      paint,
+      ascii,
+      row: active && !question ? activeRow++ : 0,
+      cycle,
+      prefix: width < 45 ? "" : node.prefix,
+      color: active ? "accent.cyan" : color,
+    };
     const marker =
-      active && options.motion === "full"
-        ? paintActivity(activity, options.paint)
-        : options.paint(markerColor, activity);
+      options.completions?.track(state, assignment, track) ??
+      workerTrack(state, assignment, track, options.motion ?? "off", now);
+    const elapsed = options.elapsed?.(assignment.ref);
+    const action =
+      assignment.execution.phase === "running"
+        ? currentAction(options.progress?.get(key), ascii)
+        : undefined;
+    const duration =
+      elapsed === undefined || width < 60
+        ? ""
+        : separator +
+          (elapsed < 60_000
+            ? (elapsed / 1000).toFixed(1) + "s"
+            : (elapsed / 60_000).toFixed(1) + "m") +
+          " observed";
+    const isSelected = options.selected && assignmentKey(options.selected) === key;
+    const name = `${displayText(worker.id)}/${assignment.ref.assignment}`;
+    const accent = worker.color ?? agentAccent(worker.agent);
+    const identity =
+      width >= 45 && worker.agent !== worker.id
+        ? paint("strong", paint(accent, displayText(worker.agent))) + paint("muted", " " + name)
+        : paint("strong", paint(accent, name));
     let modelLabel = "";
     if (options.showModels)
       modelLabel = worker.model
-        ? options.paint(
+        ? paint(
             modelAccent(`${worker.model.provider}/${worker.model.id}`, models),
-            ` [${displayText(worker.model.id)} · ${worker.model.thinking}]`,
+            ` [${displayText(worker.model.id)}${separator}${worker.model.thinking}]`,
           )
-        : options.paint("muted", " [model unknown]");
-    const identity =
-      options.paint(
-        "strong",
-        options.paint(worker.color ?? agentAccent(worker.agent), worker.agent),
-      ) +
-      options.paint("muted", ` ${worker.id}/${assignment.ref.assignment}`) +
-      modelLabel;
+        : paint("muted", " [model unknown]");
     const prefix =
       marker +
-      options.paint(markerColor, ` ${isSelected ? ">" : " "} `) +
-      options.paint(
+      paint("marker." + color, isSelected ? " > " : width < 45 ? " " : "   ") +
+      paint(
         "border",
-        node.hasChildren
-          ? options.collapsed?.has(assignmentKey(assignment.ref))
-            ? "[+] "
-            : "[-] "
-          : "",
+        node.hasChildren && width >= 45 ? (options.collapsed?.has(key) ? "[+] " : "[-] ") : "",
       ) +
-      identity;
+      identity +
+      modelLabel;
+    const label = question?.decision === "wait" ? "waiting" : status;
     const suffix =
-      (question
-        ? options.paint(question.decision === "wait" ? "warning" : "accent.cyan", "  ?")
-        : "") +
-      options.paint(statusToken(status), ` · ${status}`) +
-      options.paint("muted", options.width >= 60 ? duration : "");
-    const identityWidth = Math.max(1, options.width - visibleWidth(suffix));
-    const text = fit(prefix, identityWidth) + suffix;
-    output.push({
-      text,
-      ref: assignment.ref,
-      worker: true,
-      track: active ? activity : undefined,
-    });
+      paint(question ? "warning" : color, separator + label) +
+      (uncertain ? paint("error", width >= 60 ? separator + "cleanup unconfirmed" : " !") : "");
+    const identityWidth = Math.max(1, width - visibleWidth(suffix));
+    const context = question ? safePreview(question.text) : action;
+    const detail = options.mode !== "observe" && context ? separator + context : duration;
+    output.push(fit(prefix, identityWidth) + suffix + paint("muted", detail));
     if (options.dependencies && assignment.after.length) {
       const dependencyText =
         "Depends on " + assignment.after.map((ref) => `${ref.worker}/${ref.assignment}`).join(", ");
       for (const line of lines(
         dependencyText,
-        Math.max(1, options.width - visibleWidth(node.continuation)),
+        Math.max(1, width - visibleWidth(node.continuation)),
       ))
-        output.push({
-          text: options.paint("muted", node.continuation + line),
-          ref: assignment.ref,
-          worker: false,
-        });
+        output.push(paint("muted", node.continuation + line));
     }
-    if (assignment.execution.phase === "queued") {
-      output.push({
-        text: options.paint("muted", `${node.continuation}${queueLabel(state, assignment, true)}`),
-        ref: assignment.ref,
-        worker: false,
-      });
-    }
+    if (assignment.execution.phase === "queued")
+      output.push(paint("muted", node.continuation + queueLabel(state, assignment, true)));
     if (options.mode === "observe") {
-      const activity = displayText(options.activity?.get(assignmentKey(assignment.ref)) ?? "")
-        .split("\n")
-        .filter((line) => line.trim())
-        .at(-1);
-      const detail =
-        activity ??
-        (assignment.execution.phase === "ended"
-          ? `cleanup ${assignment.execution.cleanup} · correctness unknown`
-          : contextLabel(state, assignment.ref));
-      const branch = node.hasChildren
-        ? options.ascii
-          ? "|- "
-          : "├─ "
-        : options.ascii
-          ? "`- "
-          : "└─ ";
-      output.push({
-        text:
-          options.paint("border", node.continuation + branch) +
-          options.paint("muted", displayText(detail)),
-        ref: assignment.ref,
-        worker: false,
-      });
+      const activity = safePreview(displayText(options.activity?.get(key) ?? ""));
+      let detail = action || activity || contextLabel(state, assignment.ref, ascii);
+      if (question) detail = safePreview(displayText(question.text));
+      if (assignment.execution.phase === "ended")
+        detail =
+          safePreview(displayText(state.results[key]?.result.summary ?? "")) ||
+          "Cleanup " + assignment.execution.cleanup;
+      const branch = node.hasChildren ? (ascii ? "|- " : "├─ ") : ascii ? "`- " : "└─ ";
+      output.push(
+        paint("border", node.continuation + branch) + paint("muted", displayText(detail)),
+      );
     }
   }
   return output;
 }
-export function fleetWidget(state: CoreState, options: TreeOptions): string[] {
-  const completing = options.motion === "full" ? options.completions : undefined;
-  completing?.begin("main");
+export function fleetWidget(state: CoreState, settings: TreeOptions): string[] {
+  const options = { ...settings, ascii: settings.ascii ?? asciiMode() };
+  const completing = options.completions;
+  completing?.begin("main/" + options.width, options.motion ?? "off");
   const all = assignments(state);
   const active = all.filter(
     (assignment) => !["queued", "ended"].includes(assignment.execution.phase),
@@ -258,7 +244,10 @@ export function fleetWidget(state: CoreState, options: TreeOptions): string[] {
   );
   const cleanup = attention.filter((assignment) => assignment.execution.phase === "ended").length;
   const visibleCount = active + cleanup + (completing?.size ?? 0);
-  if (!visibleCount && !queued) return [];
+  if (!visibleCount && !queued && !completing?.batchCount) {
+    completing?.end();
+    return [];
+  }
   const nodes = assignmentTree(state, {
     ascii: options.ascii,
     activeOnly: true,
@@ -268,31 +257,24 @@ export function fleetWidget(state: CoreState, options: TreeOptions): string[] {
     limit: 4,
     trailing: queued > 0 || visibleCount > 4,
   }).slice(0, 8);
-  const output = [options.paint("accent.cyan", `${options.ascii ? "*" : "●"} Agents`)];
-  const now = performance.now();
-  const rows = treeLines(state, nodes, { ...options, completions: completing }, now);
-  const positioned =
-    completing?.positionRows(rows, (row) => (row.worker ? assignmentKey(row.ref) : undefined)) ??
-    rows;
-  for (const [position, row] of positioned.entries()) {
-    if (row.track)
-      completing?.remember(assignmentKey(row.ref), {
-        line: row.text,
-        track: row.track,
-        ascii: Boolean(options.ascii),
-        start: 0,
-        position,
-        frame: Math.floor(now / activityStepMs),
-      });
-    output.push(row.text);
-  }
+  const heading = completing?.batchCount
+    ? completing.heading(Boolean(options.ascii), options.paint) +
+      options.paint("success", `Fleet  ${completing.batchCount} completed`)
+    : options.paint("accent.cyan", `${options.ascii ? "*" : "●"} Fleet`);
+  const output = [heading, ...treeLines(state, nodes, options)];
+  completing?.end();
   if (attention.length)
-    output.push(options.paint(cleanup ? "error" : "warning", `${attention.length} need attention`));
+    output.push(
+      options.paint(
+        cleanup ? "error" : "warning",
+        `${attention.length} ${attention.length === 1 ? "needs" : "need"} attention`,
+      ),
+    );
   if (visibleCount > 4)
     output.push(
       options.paint(
         "muted",
-        `${options.ascii ? "|-" : "├─"} ${visibleCount - 4} more assignments · /pinata`,
+        `${options.ascii ? "|-" : "├─"} ${visibleCount - 4} more assignments ${options.ascii ? "|" : "·"} /pinata`,
       ),
     );
   if (queued)
@@ -303,21 +285,38 @@ export function fleetWidget(state: CoreState, options: TreeOptions): string[] {
 
 type Shortcut = [key: string, label: string];
 
-function shortcutLine(primary: Shortcut[], extra: Shortcut[], width: number, paint: Paint): string {
-  const pinned = primary.map(([key, label]): Shortcut => [key, label]);
+function shortcutLine(
+  primary: Shortcut[],
+  extra: Shortcut[],
+  width: number,
+  paint: Paint,
+  ascii: boolean,
+): string {
+  const format = ([key, label]: Shortcut): Shortcut => [uiText(key, ascii), uiText(label, ascii)];
+  const pinned = primary.map(format);
+  const separator = width < 42 ? " " : uiText(" · ", ascii);
   const plain = (items: Shortcut[]) =>
-    items.map(([key, label]) => key + (label ? " " + label : "")).join(" · ");
+    items.map(([key, label]) => key + (label ? " " + label : "")).join(separator);
   for (let index = pinned.length - 1; index >= 0 && visibleWidth(plain(pinned)) > width; index--)
     pinned[index][1] = "";
   const chosen: Shortcut[] = [];
-  for (const hint of extra)
+  for (const hint of extra.map(format))
     if (visibleWidth(plain([...chosen, hint, ...pinned])) <= width) chosen.push(hint);
   return fit(
     [...chosen, ...pinned]
       .map(([key, label]) => paint("accent.cyan", key) + (label ? paint("muted", " " + label) : ""))
-      .join(paint("border", " · ")),
+      .join(paint("border", separator)),
     width,
   );
+}
+
+function fleetEnterLabel(router: ScreenRouter, width: number): string {
+  const ref = router.fleetEnterRef;
+  if (!ref) return "toggle";
+  const herdr = router.canFocusWorkspace(ref);
+  if (router.focusedDependency) return `${herdr ? "Herdr " : ""}${ref.worker}/${ref.assignment}`;
+  if (herdr) return width < 45 ? "Herdr" : "Herdr workspace";
+  return width < 45 ? "open" : "conversation";
 }
 
 export function renderScreen(router: ScreenRouter, options: RenderOptions): string[] {
@@ -332,6 +331,10 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     options.fleetRegions.inspector = undefined;
     options.fleetRegions.filters = [];
   }
+  if (router.inspection)
+    return inspectRows(router.state, router.inspection, width, height, paint).map((line) =>
+      paint("background", padded(line, width)),
+    );
   if (router.actions || router.help) {
     router.completions.clear();
     return (
@@ -341,25 +344,21 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     ).map((line) => paint("background", padded(line, width)));
   }
 
-  const header =
-    paint("accent.pink", options.ascii ? "[P] Pinata" : "✦ Pinata") +
-    paint("border", " › ") +
-    paint("strong", paint("accent.blue", router.screen)) +
-    paint(
-      "muted",
-      ` · ${router.source.capabilities.live ? "live" : "saved"} · ${router.mode}${router.source.capabilities.control ? "" : " · read-only"}`,
-    ) +
-    (router.transcriptDetails ? paint("muted", ` · ${displayText(router.state.run)}`) : "");
-  const output = [fit(header, width)];
+  const ascii = options.ascii ?? asciiMode();
+  const sep = uiText(" · ", ascii);
+  const output: string[] = [];
+  if (!router.selected && router.screen === "conversation")
+    output.push(paint("accent.pink", productName(ascii) + sep + "Agents"));
   const footer: string[] = [];
   if (router.screen === "main")
     return fleetWidget(router.state, {
       ...options,
       width,
       mode: router.mode,
-      motion: router.motion,
+      motion: router.source.capabilities.live && router.connectionAvailable ? router.motion : "off",
       completions: router.source.capabilities.live ? router.completions : undefined,
       activity: router.activity,
+      progress: router.progress,
       elapsed: (ref) => router.observedElapsed(ref),
     }).slice(0, height);
   if (router.screen === "fleet") {
@@ -368,6 +367,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
       output.length,
       ...renderFleet(router, {
         ...options,
+        ascii,
         width,
         height: Math.max(0, height - (router.notice ? 2 : 1)),
       }),
@@ -380,9 +380,9 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
       const body = [
         `Definition @${definition.name}`,
         definition.handoffDescription,
-        `${definition.pinata.access} · ${definition.pinata.workspace} · tools: ${definition.tools.join(", ") || "none"}`,
-        `Return to main and send @${definition.name} <task> to start an agent.`,
-        `Source: ${path} · ${digest}`,
+        `${requestedAccess(definition)}${sep}${definition.pinata.workspace}${sep}tools: ${definition.tools.join(", ") || "none"}`,
+        `Return to main and send @${definition.name} <task> to start a worker.`,
+        `Source: ${path}${sep}${digest}`,
         "",
         definition.instructions,
       ].flatMap((line) => lines(line, width));
@@ -397,61 +397,80 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     else {
       const view = router.conversation();
       const status = executionLabel(assignment);
+      const latest = router.state.latest[assignment.ref.worker];
+      const action = inputAction(router, assignment.ref);
+      const position = latest > 1 ? " of " + latest : "";
+      const badge = router.source.capabilities.control ? "" : sep + "read-only";
+      const brand = width >= 60 ? paint("accent.pink", productName(ascii) + sep) : "";
       const worker = router.state.workers[assignment.ref.worker];
       const color = worker.color ?? agentAccent(worker.agent);
       const context = router.state.contextUsage[assignmentKey(assignment.ref)];
       output.push(
         fit(
-          paint(
-            "strong",
-            paint(color, displayText(`${assignment.ref.worker}/${assignment.ref.assignment}`)),
-          ) +
-            paint("border", " › ") +
+          brand +
+            paint(
+              "strong",
+              paint(
+                color,
+                workerLabel(
+                  assignment.ref,
+                  width - visibleWidth(brand + status + badge + sep + position),
+                  ascii,
+                ),
+              ),
+            ) +
+            paint("muted", position + sep) +
             paint(statusToken(status), status) +
+            paint("warning", badge) +
             (assignment.execution.phase === "queued"
-              ? paint(
-                  "muted",
-                  " · " + fit(displayText(queueLabel(router.state, assignment)), width),
-                )
+              ? paint("muted", sep + fit(displayText(queueLabel(router.state, assignment)), width))
               : "") +
             (assignment.execution.phase === "ended" &&
             assignment.execution.cleanup === "unconfirmed"
-              ? paint("error", " · cleanup unconfirmed")
+              ? paint("error", sep + "cleanup unconfirmed")
               : ""),
           width,
         ),
       );
       output.push(
         fit(
-          paint("muted", "Workspace ") +
+          paint("muted", width < 50 ? "" : "Workspace ") +
             paint("accent.purple", worker.workspace) +
-            paint("muted", " · Access ") +
+            paint("muted", sep + (width < 50 ? "" : "Access ")) +
             paint("accent.yellow", worker.access) +
             (context?.percent != null
-              ? paint("muted", " · Context ") +
+              ? paint("muted", sep + "Context ") +
                 paint("accent.cyan", `${context.percent.toFixed(1)}%`)
               : ""),
           width,
         ),
       );
       const result = router.state.results[assignmentKey(assignment.ref)]?.result;
+      const recovery = router.recovery;
       const body = [
+        ...(router.transcriptDetails ? [router.mode + sep + displayText(router.state.run)] : []),
         ...(result &&
         result.execution.phase === "ended" &&
         (result.execution.reason !== "completed" || !view.page?.entries.length)
-          ? [`Result · ${resultStatus(result.execution)}`, result.summary, ""]
+          ? [
+              `Result${sep}${resultStatus(result.execution)}`,
+              ...(result.summary && result.summary !== result.execution.reason
+                ? [result.summary]
+                : []),
+              "",
+            ]
           : []),
         ...(router.transcriptDetails
-          ? [detailRows(assignmentDetails(router.state, assignment), width, paint)]
+          ? [detailRows(assignmentDetails(router.state, assignment, ascii), width, paint)]
           : []),
         ...(router.transcriptDetails || !view.page?.entries.length
           ? [`Task: ${assignment.task}`, ""]
           : []),
-        ...(view.loading && !view.page ? ["Loading retained conversation…"] : []),
+        ...(view.loading && !view.page ? [uiText("Loading retained conversation…", ascii)] : []),
         ...(view.error ? [`Conversation unavailable: ${view.error}`] : []),
         ...(view.page && router.transcriptDetails
           ? [
-              `${view.page.source === "assignment" ? "Saved assignment transcript" : view.page.source === "checkpoint" ? "Live or saved session checkpoint" : "Conversation unavailable"}${view.page.artifact ? ` · ${view.page.artifact.digest.slice(0, 12)}` : ""}`,
+              `${view.page.source === "assignment" ? "Saved assignment transcript" : view.page.source === "checkpoint" ? "Live or saved session checkpoint" : "Conversation unavailable"}${view.page.artifact ? `${sep}${view.page.artifact.digest.slice(0, 12)}` : ""}`,
             ]
           : []),
         ...(view.page
@@ -474,34 +493,21 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
         ...(router.mode === "observe" && router.activity.get(assignmentKey(assignment.ref))
           ? [
               "Live activity (transient excerpt)",
-              router.activity.get(assignmentKey(assignment.ref)) ?? "",
+              safePreview(router.activity.get(assignmentKey(assignment.ref)) ?? ""),
             ]
           : []),
         ...(!view.loading && (!view.page || view.page.source === "unavailable" || view.error)
           ? [
-              "Inspect /inspect · reconcile owned activity /recover · replace /replace <new-id> <task>",
+              router.source.capabilities.control
+                ? "Use /help for inspection and recovery options."
+                : "Use /help for inspection options.",
             ]
           : []),
-        ...(view.worktreePatch
-          ? ["Current worktree · changes since frozen base", view.worktreePatch]
+        ...(router.transcriptDetails &&
+        recovery &&
+        assignmentKey(recovery.ref) === assignmentKey(assignment.ref)
+          ? [recoveryDetails(recovery, width, paint)]
           : []),
-        ...(view.inspection?.kind === "changes"
-          ? [
-              "Workspace changes",
-              ...(view.inspection.source === "unavailable"
-                ? ["No retained snapshot"]
-                : view.inspection.changes.length
-                  ? view.inspection.changes.map(
-                      (change) =>
-                        (change.before ? (change.after ? "Modified" : "Deleted") : "Added") +
-                        "  " +
-                        change.path,
-                    )
-                  : ["No file changes"]),
-            ]
-          : view.inspection
-            ? ["Retained result", JSON.stringify(view.inspection, null, 2)]
-            : []),
       ].flatMap((line) => (Array.isArray(line) ? line : conversationLines(view, line, width)));
       // Reserve the focus, feedback and shortcut rows even when feedback is empty.
       const available = Math.max(0, height - output.length - 3);
@@ -510,31 +516,21 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
       view.scroll = Math.min(view.scroll, view.maxScroll);
       const visible = body.slice(view.scroll, view.scroll + available);
       output.push(...Array.from({ length: available - visible.length }, () => ""), ...visible);
-      const current =
-        assignment.execution.phase === "ended"
-          ? router.state.latest[assignment.ref.worker] === assignment.ref.assignment
-          : steerTarget(router.state, assignment.ref.worker)?.assignment ===
-            assignment.ref.assignment;
-      const action = !router.source.capabilities.control
-        ? "read-only · commands only"
-        : !current
-          ? "earlier assignment · select latest to message"
-          : assignment.execution.phase !== "ended"
-            ? "Steer"
-            : assignment.execution.reason === "completed"
-              ? "Follow up"
-              : "Use /continue";
       footer.push(
         fit(
-          paint("focus", router.transcriptFocus ? " TRANSCRIPT " : " AGENT MESSAGE ") +
-            paint(color, ` ${displayText(assignment.ref.worker)}`) +
-            paint("muted", ` · ${router.transcriptFocus ? "↑↓ scroll" : action} · `) +
+          paint("focus", router.transcriptFocus ? " TRANSCRIPT " : " MESSAGE ") +
+            (width >= 55 ? paint(color, " " + assignment.ref.worker + sep.trimEnd()) : "") +
+            paint(
+              "strong",
+              uiText(" " + (router.transcriptFocus ? "↑↓ scroll" : composerHint(action)), ascii),
+            ) +
+            paint("muted", sep) +
             paint(
               view.follow ? "success" : view.newOutput ? "warning" : "accent.cyan",
               view.follow
                 ? "following latest"
                 : view.newOutput
-                  ? "new output · scroll to bottom"
+                  ? uiText("new output · scroll to bottom", ascii)
                   : "reading history",
             ),
           width,
@@ -543,7 +539,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     }
   }
   if (router.notice || router.screen === "conversation")
-    footer.push(fit(paint(router.noticeTone, displayText(router.notice)), width));
+    footer.push(fit(paint(router.noticeTone, safePreview(router.notice)), width));
   const inspectorFocus = router.screen === "fleet" && router.inspectorFocus;
   const dependencyFocus = router.focusedDependency;
   const focusedGroup = dependencyFocus === "prerequisites" || dependencyFocus === "dependents";
@@ -555,9 +551,13 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     else if (router.selectedBranchCollapsed) horizontal.push(["→", "expand branch"]);
     else if (router.selectedHasChildren) horizontal.push(["→", "first child"]);
     else if (router.hasDependencies) horizontal.push(["→", "dependencies"]);
-    else if (options.fleetRegions?.inspector) horizontal.push(["→", "details"]);
+    else if (options.fleetRegions?.inspector) horizontal.push(["→", "focus"]);
   }
   const preview = router.screen === "conversation" && !router.selected;
+  const messageAction =
+    router.screen === "conversation" && router.selected
+      ? inputAction(router, router.selected)
+      : undefined;
   const primary: Shortcut[] = router.searching
     ? [
         ["Enter", "apply"],
@@ -565,8 +565,13 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
       ]
     : router.screen === "fleet"
       ? [
-          ...(width >= 30 ? [["↑↓", inspectorFocus ? "scroll" : "select"] as Shortcut] : []),
-          ...(!router.focusedDependency ? [["a", "actions"] as Shortcut] : []),
+          ...(router.selected ? [["Enter", fleetEnterLabel(router, width)] as Shortcut] : []),
+          ...(!router.selected && Object.keys(router.state.workers).length
+            ? [["a", "actions"] as Shortcut]
+            : []),
+          ...(router.selected && width >= 24
+            ? [["↑↓", inspectorFocus ? "scroll" : "select"] as Shortcut]
+            : []),
           ["?", "help"],
           ["Esc", "back"],
         ]
@@ -588,7 +593,14 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
                 ["Esc", "close list"],
               ]
             : [
-                ["Enter", router.source.capabilities.control ? "send" : "command"],
+                [
+                  "Enter",
+                  messageAction &&
+                  !router.draft.startsWith("/") &&
+                  ["Steer", "Follow up"].includes(messageAction)
+                    ? messageAction.toLowerCase()
+                    : "command",
+                ],
                 ["Tab", "transcript"],
                 ["?", "help (empty message)"],
                 ["Esc", "back"],
@@ -600,22 +612,13 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
       ]
     : router.screen === "fleet"
       ? [
+          ...(router.selected && !router.focusedDependency ? [["a", "actions"] as Shortcut] : []),
           ...horizontal,
-          ...(router.selected
-            ? [
-                [
-                  "Enter",
-                  focusedGroup
-                    ? "toggle group"
-                    : router.canFocusWorkspace(router.fleetEnterRef)
-                      ? "Herdr workspace"
-                      : "conversation",
-                ] as Shortcut,
-              ]
-            : []),
           ...(router.canReturnToDependencyOrigin ? [["Backspace", "previous"] as Shortcut] : []),
-          ["d", router.details ? "less" : "details"],
-          ["/", "search"],
+          ...(router.selected && !router.focusedDependency
+            ? [["d", router.details ? "less" : "details"] as Shortcut]
+            : []),
+          ...(Object.keys(router.state.workers).length ? [["/", "search"] as Shortcut] : []),
           ...(options.projectRuns ? [["r", "runs"] as Shortcut] : []),
         ]
       : preview
@@ -635,7 +638,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
             [conversationKeys.expandTools.join(" / "), "tools"],
             [conversationKeys.toggleThinking.join(" / "), "thinking"],
           ];
-  footer.push(shortcutLine(primary, extra, width, paint));
+  footer.push(shortcutLine(primary, extra, width, paint, ascii));
   const bodyHeight = Math.max(0, height - footer.length);
   return [
     ...output.slice(0, bodyHeight),

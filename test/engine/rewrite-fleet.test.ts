@@ -3,6 +3,8 @@ import test from "node:test";
 import { TuiAltScreen, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import {
   assignmentKey,
+  type AssignmentResult,
+  type ExecutionState,
   type AssignmentRef,
   type AssignmentProgress,
   type StoredWorkerMessage,
@@ -10,8 +12,8 @@ import {
 } from "../../engine/contracts/index.ts";
 import { prepareCommand } from "../../engine/core/accept.ts";
 import { reduce } from "../../engine/core/state.ts";
-import { CompletionRows, pelletStepMs } from "../../engine/ui/completion.ts";
-import { activityIndicator } from "../../engine/ui/tree.ts";
+import { palettePicker } from "../../engine/ui/name-picker.ts";
+import { CompletionRows } from "../../engine/ui/completion.ts";
 import { fleetWidget, renderScreen } from "../../engine/ui/render.ts";
 import type { FleetRegions } from "../../engine/ui/fleet.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
@@ -38,46 +40,393 @@ const previewReply = (target: AssignmentRef, text: string): SurfaceReply => ({
   },
 });
 
-test("the departing wave extends its last track and leaves dashes across the text", (t) => {
-  let now = 800;
-  t.mock.method(performance, "now", () => now);
-  const rows = new CompletionRows();
-  const paint = createPaint("gruvbox-dark");
-  const track = activityIndicator("full", now);
-  const line = "  " + paint("accent.cyan", track) + paint("strong", "12界56789");
-  rows.remember("worker", { line, track, ascii: true, start: 2, position: 0, frame: 10 });
-  rows.finish("worker");
-  const frame = () => stripTerminalSequences(rows.render("worker", 20, paint) ?? "");
-  now += 2500;
-  rows.expire();
-  assert.equal(frame(), "  - -co12界56789");
-  now += pelletStepMs;
-  assert.equal(frame(), "  - -co 2界56789");
-  now += pelletStepMs;
-  assert.equal(frame(), "  - --C o界56789");
-  now += pelletStepMs;
-  assert.equal(frame(), "  - --C o  56789", "half-eaten wide glyph keeps its remaining cell");
-  now += pelletStepMs;
-  assert.equal(frame(), "  - ---Co  56789");
-  now += 2000;
-  assert.equal(frame(), "  ------c o56789", "a late redraw eats only the next cell");
-  assert.equal(frame(), "  ------c o56789", "repainting the same tick preserves the frame");
-  for (let step = 0; step < 5; step++) {
-    now += 2 * pelletStepMs;
-    assert(frame().endsWith("89"), "the mouth reaches the final letters before they disappear");
+function motionFixture() {
+  let now = 0;
+  const state = uiState(2);
+  const rows = new CompletionRows(
+    () => now,
+    () => {},
+  );
+  const assignments = Object.values(state.assignments);
+  for (const assignment of assignments) assignment.execution = { phase: "running" };
+  const begin = (mode: "full" | "reduced" | "off" = "full") => rows.begin("fleet", mode);
+  const frame = (visible = assignments) => {
+    begin();
+    const painted = visible.map((assignment, row) =>
+      rows.track(state, assignment, {
+        ascii: false,
+        paint: createPaint("gruvbox-dark"),
+        row,
+        cycle: 6,
+        color: "success",
+      }),
+    );
+    rows.end();
+    return painted.map(stripTerminalSequences);
+  };
+  function settle(
+    index: number,
+    execution: ExecutionState = { phase: "ended", reason: "completed", cleanup: "confirmed" },
+  ) {
+    const assignment = assignments[index];
+    assignment.execution = execution;
+    const result: AssignmentResult = {
+      ref: assignment.ref,
+      summary: "Handled 12界5👩🏽‍💻6789",
+      execution,
+      artifacts: [],
+      usage: { expectedAttempts: [], observations: [], complete: true },
+    };
+    const artifact = { digest: "a".repeat(64), size: 0 };
+    state.results[assignmentKey(assignment.ref)] = { result, artifact };
+    rows.observe(
+      { kind: "settled", result, resultArtifact: artifact, notificationId: "notice/" + index },
+      { ...state },
+    );
   }
-  now += 2 * pelletStepMs;
-  assert.equal(frame(), "  " + "-".repeat(12) + "c9");
-  now += 2 * pelletStepMs;
-  assert.equal(frame(), "  " + "-".repeat(13) + "C");
-  now += 2 * pelletStepMs;
-  assert.equal(frame(), "  " + "-".repeat(14));
-  now += 2 * pelletStepMs;
-  rows.expire();
-  assert(rows.has("worker"));
-  now += 2 * pelletStepMs;
-  rows.expire();
-  assert(!rows.has("worker"));
+  function accept() {
+    rows.observe(
+      {
+        kind: "accepted",
+        requestId: "pair",
+        payloadDigest: "a".repeat(64),
+        assignments,
+        workers: Object.values(state.workers),
+        messages: [],
+        receipt: {
+          status: "accepted",
+          revision: 1,
+          requestId: "pair",
+          assignments: assignments.map((a) => a.ref),
+          resolved: [],
+        },
+      },
+      state,
+    );
+  }
+  return {
+    setTime(value: number) {
+      now = value;
+    },
+    assignments,
+    rows,
+    state,
+    begin,
+    frame,
+    settle,
+    accept,
+  };
+}
+
+test("simultaneous completions keep five-cell tracks, visible Unicode and an exact deadline", () => {
+  for (const width of [40, 80, 120]) {
+    const { rows, state, settle, setTime } = motionFixture();
+    const frame = () =>
+      fleetWidget(state, {
+        width,
+        mode: "observe",
+        motion: "full",
+        completions: rows,
+        paint: createPaint("gruvbox-dark"),
+      }).map(stripTerminalSequences);
+    frame();
+    settle(0);
+    settle(1);
+    const initial = frame();
+    assert.equal(rows.size, 2);
+    for (const time of [0, 40, 80, 140, 240, 340, 439]) {
+      setTime(time);
+      const current = frame();
+      assert.deepEqual(frame(), current);
+      assert(current.every((line) => visibleWidth(line) <= width));
+      assert.equal(current.filter((line) => line.includes("completed")).length, 2);
+      assert.equal(current.filter((line) => line.includes("12界5👩🏽‍💻6789")).length, 2);
+      assert.deepEqual(
+        current.map((line) => line.slice(8)),
+        initial.map((line) => line.slice(8)),
+      );
+    }
+    setTime(width === 80 ? 2400 : 440);
+    assert.deepEqual(frame(), []);
+    assert.equal(rows.delay, undefined);
+  }
+});
+
+test("only a witnessed, wholly successful group celebrates once, including after burst settlements", () => {
+  const { frame, rows, setTime, accept, settle } = motionFixture();
+  const paint = createPaint("terminal-default");
+  frame();
+  accept();
+  settle(0);
+  assert.equal(rows.batchCount, undefined);
+  settle(1);
+  assert.equal(rows.batchCount, 2);
+  const stars = rows.heading(false, paint);
+  setTime(180);
+  frame();
+  assert.notEqual(rows.heading(false, paint), stars);
+  setTime(599);
+  frame();
+  assert.equal(rows.batchCount, 2);
+  setTime(600);
+  frame();
+  assert.equal(rows.batchCount, undefined);
+  assert.equal(rows.delay, undefined);
+  for (const situation of [
+    "reconnect",
+    "replay",
+    "cancelled",
+    "interrupted",
+    "failed",
+    "partial",
+    "question",
+  ] as const) {
+    const f = motionFixture();
+    f.frame();
+    if (situation !== "replay") f.accept();
+    if (situation === "reconnect") f.rows.reset();
+    if (situation === "question")
+      f.state.messages.ask = {
+        id: "ask",
+        revision: 1,
+        requestDigest: "a".repeat(64),
+        from: ref(),
+        to: "coordinator",
+        text: "Which format?",
+        decision: "continue",
+      };
+    switch (situation) {
+      case "partial":
+        f.settle(0, {
+          phase: "ended",
+          reason: "failed",
+          outputTruncated: true,
+          cleanup: "confirmed",
+        });
+        break;
+      case "failed":
+      case "interrupted":
+      case "cancelled":
+        f.settle(0, {
+          phase: "ended",
+          reason: situation,
+          cleanup: situation === "interrupted" ? "unconfirmed" : "confirmed",
+        });
+        break;
+      default:
+        f.settle(0);
+    }
+    f.frame();
+    f.settle(1);
+    assert.equal(f.rows.batchCount, undefined, situation);
+  }
+});
+
+test("unfold, wake, tool accents, questions and dependency diamonds use the same frame clock", () => {
+  const { rows, assignments, state, setTime, frame, accept } = motionFixture();
+  frame();
+  accept();
+  assert.equal(frame()[0], "─    ");
+  setTime(120);
+  assert.equal(frame()[0], "──── ");
+  setTime(160);
+  rows.observe({ kind: "assignment_state", execution: { phase: "running" }, ref: ref() }, state);
+  assert.equal(frame()[0], "  c  ");
+  setTime(280);
+  assert.equal(frame()[0], " C  ·");
+  setTime(360);
+  rows.toolChanged(assignmentKey(ref()));
+  const tool = () => {
+    rows.begin("fleet", "full");
+    const track = rows.track(state, assignments[0], {
+      paint: createPaint("pinata"),
+      ascii: false,
+      row: 0,
+      cycle: 5,
+      color: "accent.cyan",
+    });
+    rows.end();
+    return track;
+  };
+  assert(tool().includes("\x1b[1m"));
+  setTime(480);
+  assert(!tool().includes("\x1b[1m"));
+  rows.released(ref(), [ref(2)]);
+  assert.equal(frame()[1], "◆────");
+  setTime(700);
+  assert.equal(frame()[1], "──◆──");
+  setTime(920);
+  assert(!frame()[1].includes("◆"));
+  const message: StoredWorkerMessage = {
+    id: "ask",
+    revision: 1,
+    requestDigest: "a".repeat(64),
+    from: ref(),
+    to: "coordinator",
+    text: "Which format?",
+    decision: "wait",
+  };
+  const decision = { ...state, messages: { ask: message } };
+  rows.observe({ kind: "message_sent", message }, decision);
+  const pulse = () => {
+    rows.begin("fleet", "full");
+    const track = rows.track(decision, assignments[0], {
+      paint: createPaint("terminal-default"),
+      ascii: false,
+      row: 0,
+      cycle: 5,
+      color: "accent.cyan",
+    });
+    rows.end();
+    return track;
+  };
+  assert.equal(pulse(), "  ?  ");
+  setTime(1020);
+  assert.equal(pulse(), "· ? ·");
+  setTime(1220);
+  assert.equal(pulse(), "  ?  ");
+  assert.equal(rows.delay, undefined);
+});
+
+test("handoffs stop on settlement, stay quiet offscreen and respect reduced and off", () => {
+  const { rows, frame, setTime, settle, assignments } = motionFixture();
+  frame();
+  rows.released(ref(), [ref(2)]);
+  frame([]);
+  assert.equal(rows.delay, undefined);
+  assert.match(rows.handoff(ref(), false, "full") ?? "", /◆/);
+  frame();
+  settle(1);
+  assert.equal(rows.handoff(ref(), false, "full"), undefined);
+  assert.equal(rows.handoff(ref(2), true, "full"), undefined);
+  setTime(500);
+  assert(!frame()[1].includes("◆"));
+
+  for (const mode of ["reduced", "off"] as const) {
+    assignments[1].execution = { phase: "queued" };
+    const render = () => {
+      rows.begin("fleet", mode);
+      const track = rows.track(uiState(2), assignments[1], {
+        ascii: false,
+        paint: createPaint("pinata"),
+        row: 0,
+        cycle: 5,
+        color: "muted",
+      });
+      rows.end();
+      return track;
+    };
+    const quiet = render();
+    rows.released(ref(), [ref(2)]);
+    const released = render();
+    assert.equal(rows.handoff(ref(), false, mode), undefined);
+    assert.equal(rows.delay, mode === "reduced" ? 160 : undefined);
+    assert.equal(stripTerminalSequences(released), stripTerminalSequences(quiet));
+    assert.equal(quiet === released, mode === "off");
+    setTime(700);
+    assert.equal(render(), quiet);
+    assert.equal(rows.delay, undefined);
+  }
+});
+
+test("a visible palette preview animates only while requested and retains ASCII navigation", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let height = 12;
+  let requests = 0;
+  let now = 0;
+  let mode: "full" | "reduced" | "off" = "full";
+  const picker = palettePicker({
+    current: "pinata",
+    ascii: true,
+    height: () => height,
+    paint: createPaint,
+    requestRender: () => {
+      requests++;
+    },
+    motion: () => mode,
+    now: () => now,
+    done() {},
+  });
+  const render = () => stripTerminalSequences(picker.render(48).join("\n"));
+  const first = render();
+  assert(!/\P{ASCII}/u.test(first));
+  assert.match(first, /> C o o +builder\/1 +Running/);
+  assert.match(first, /\? +reviewer\/1 +Waiting for answer/);
+  assert.match(first, /\+ +scout\/1 +Completed/);
+  now = 80;
+  t.mock.timers.tick(80);
+  assert.equal(requests, 1);
+  assert.notEqual(render(), first);
+  height = 6;
+  assert(!render().includes("builder/1"));
+  t.mock.timers.tick(1000);
+  height = 12;
+  for (const motion of ["reduced", "off"] as const) {
+    mode = motion;
+    const quiet = render();
+    now += 250;
+    assert.equal(render(), quiet);
+    t.mock.timers.tick(1000);
+  }
+  mode = "full";
+  render();
+  picker.dispose();
+  t.mock.timers.tick(1000);
+  assert.equal(requests, 1);
+});
+
+test("hidden, filtered, disconnected or saved rows never keep a motion ticker alive", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const state = uiState(1);
+  state.assignments[assignmentKey(ref())].execution = { phase: "running" };
+  const source = new UiSource(state);
+  const router = new ScreenRouter(source);
+  await router.start();
+  router.navigate("fleet");
+  const render = () =>
+    renderScreen(router, { width: 100, height: 24, paint: createPaint("terminal-default") });
+  let requests = 0;
+  const stop = router.onChange(() => {
+    requests++;
+  });
+  const idle = () => {
+    const before = requests;
+    t.mock.timers.tick(2000);
+    assert.equal(requests, before);
+  };
+  render();
+  t.mock.timers.tick(160);
+  assert(requests > 0);
+  router.setCovered(true);
+  idle();
+  router.setCovered(false);
+  const terminal = new MemoryTerminal();
+  const tui = new TuiAltScreen(terminal);
+  tui.requestRender = () => {};
+  const screen = new PinataScreen({ tui, router, main() {} });
+  screen.render(100);
+  terminal.rows = 1;
+  screen.render(100);
+  idle();
+  screen.dispose();
+  router.setFilter("finished");
+  render();
+  idle();
+  router.setFilter("working");
+  render();
+  for (const connection of source.connections) connection(false);
+  render();
+  idle();
+  for (const connection of source.connections) connection(true);
+  source.capabilities.live = false;
+  render();
+  idle();
+  source.capabilities.live = true;
+  render();
+  stop();
+  idle();
+  router.dispose();
+  idle();
 });
 
 test("Fleet Enter focuses the selected running Herdr workspace and falls back to its conversation", async (t) => {
@@ -131,22 +480,23 @@ test("Fleet Enter focuses the selected running Herdr workspace and falls back to
   assert.equal(focused.length, 3);
 });
 
-test("scrolling away retires a departure that no longer receives frames", () => {
-  const rows = new CompletionRows();
-  rows.begin("fleet");
-  rows.remember("worker", {
-    line: "c o o worker",
-    track: "c o o",
-    ascii: true,
-    start: 0,
-    position: 0,
-    frame: 0,
-  });
-  rows.finish("worker");
-  rows.begin("fleet");
-  assert(rows.has("worker"));
-  rows.begin("fleet");
-  assert(!rows.has("worker"));
+test("scrolling, filtering and resizing retire offscreen effects", () => {
+  const { frame, rows, settle, assignments } = motionFixture();
+  frame([assignments[0]]);
+  settle(0);
+  settle(1);
+  assert.equal(rows.size, 1, "only visible assignments get a departure");
+  frame([]);
+  assert.equal(rows.size, 0);
+  assert.equal(rows.delay, undefined);
+  for (const scope of ["fleet:finished", "fleet:80x20"]) {
+    const f = motionFixture();
+    f.frame();
+    f.settle(1);
+    assert.equal(f.rows.size, 1);
+    f.rows.begin(scope, "full");
+    assert.equal(f.rows.size, 0);
+  }
 });
 
 test("lean fleet restores live action time, orders tool updates and clears stale progress", async (t) => {
@@ -243,7 +593,8 @@ test("fleet follows worker questions through coordinator answers and saved histo
     router.fleetAssignments().map((a) => a.ref),
     [ref(), ref(2)],
   );
-  assert.match(render(), /worker-1\/1 +\? Running/);
+  assert.match(render(), /\? +worker-1\/1 +Waiting +Keep malformed lines/);
+  assert.match(render(), /\? +worker-2\/1 +Running +Use UTF-8/);
   assert.match(render(), /\? Waiting for coordinator\s+Keep malformed lines\?/);
   assert.match(render(), /\+1 more open/);
   router.details = true;
@@ -274,7 +625,7 @@ test("fleet follows worker questions through coordinator answers and saved histo
   });
   assert.deepEqual(router.selected, ref(2));
   assert.match(render(), /\[Attention 1\]/);
-  assert.match(render(), /\? Asked coordinator · still working\s+Use UTF-8\?/);
+  assert.match(render(), /\? Asked coordinator - still working\s+Use UTF-8\?/);
   router.setFilter("working");
   router.navigate("fleet", ref());
   assert.equal(router.draft, "Remember the example");
@@ -288,7 +639,7 @@ test("fleet follows worker questions through coordinator answers and saved histo
   t.after(() => saved.dispose());
   saved.navigate("fleet", ref());
   saved.details = true;
-  assert.match(render(saved), /Saved · read-only/);
+  assert.match(render(saved), /Saved \| read-only/);
   assert.match(render(saved), /> Use CSV\./);
   saved.navigate("fleet", ref(2));
   assert.match(render(saved), /Closed without an answer\s+Use UTF-8\?/);
@@ -413,10 +764,11 @@ test("dependency groups show distinct status icons, exceptions and static fallba
   assert.doesNotMatch(full, /└─ worker-7\/1/);
   const running = full.split("\n").filter((line) => /worker-1\/1 +Running/.test(line));
   assert.equal(running.length, 2);
-  assert.equal(running[0].slice(2, 7), running[1].slice(2, 7), "both appearances share a wave");
+  assert.match(running[0].slice(2, 7), /[cC]/);
+  assert.match(running[1], /● +│ {2}├─ worker-1\/1/, "dependency links use one static marker");
   router.motion = "reduced";
-  assert.match(render(), /───── +│ {2}├─ worker-1\/1/);
-  assert.match(render(true), /----- +\| {2}\|- worker-1\/1/);
+  assert.match(render(), /● +│ {2}├─ worker-1\/1/);
+  assert.match(render(true), /\* +\| {2}\|- worker-1\/1/);
   assert.match(render(true), /o +\| {2}\|- worker-2\/1/);
 });
 

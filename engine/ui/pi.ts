@@ -21,6 +21,7 @@ import {
   type SemanticToken,
 } from "./palette.ts";
 import { palettePicker } from "./name-picker.ts";
+import { asciiMode, productName, uiText } from "./text.ts";
 import { fleetWidget } from "./render.ts";
 import { projectRuns, type ProjectRunCatalog } from "../sources/project.ts";
 
@@ -125,20 +126,27 @@ async function choosePalette(
       );
       return;
     }
-    name = await context.ui.custom<string | undefined>(
-      (tui, _theme, _keys, done) =>
-        palettePicker({
-          paint: (name) => paint(context, name),
-          current: router.palette,
-          height: () => tui.terminal.rows,
-          done,
-        }),
-      { overlay: true, overlayOptions: { width: "70%", maxHeight: "100%" } },
-    );
+    router.setCovered(true);
+    try {
+      name = await context.ui.custom<string | undefined>(
+        (tui, _theme, _keys, done) =>
+          palettePicker({
+            paint: (name) => paint(context, name),
+            current: router.palette,
+            motion: () => router.motion,
+            requestRender: () => tui.requestRender(),
+            height: () => tui.terminal.rows,
+            done,
+          }),
+        { overlay: true, overlayOptions: { width: "70%", maxHeight: "100%" } },
+      );
+    } finally {
+      router.setCovered(false);
+    }
     if (!name) return;
   }
   router.setPalette(readPalette(name, "/pinata palette"));
-  context.ui.notify(`Pinata palette: ${router.palette}`, "info");
+  context.ui.notify(`${productName()} palette: ${router.palette}`, "info");
 }
 
 export function installCoordinatorUi(
@@ -163,12 +171,16 @@ export function installCoordinatorUi(
     const shortcutPaint = paint(context, selected?.router.palette ?? "inherit");
     const shortcut = resolveKeys(keys)
       .openFleet.split("+")
-      .map((key) => (key === "down" ? "↓" : key.charAt(0).toUpperCase() + key.slice(1)))
+      .map((key) =>
+        key === "down" && !asciiMode() ? "↓" : key.charAt(0).toUpperCase() + key.slice(1),
+      )
       .join(" + ");
     if (context.mode === "tui")
       context.ui.setStatus?.(
         "pinata.shortcut",
-        visible ? `🤖 ${rainbowText(shortcut, shortcutPaint)}` : undefined,
+        visible
+          ? `${asciiMode() ? "[P]" : "🤖"} ${rainbowText(shortcut, shortcutPaint)}`
+          : undefined,
       );
   };
   const widget = (binding: UiBinding): void => {
@@ -192,13 +204,17 @@ export function installCoordinatorUi(
             width,
             paint: paint(binding.context, binding.router.palette),
             mode: binding.router.mode,
-            motion: binding.router.motion,
+            motion:
+              binding.router.source.capabilities.live && binding.router.connectionAvailable
+                ? binding.router.motion
+                : "off",
             completions: binding.router.source.capabilities.live
               ? binding.router.completions
               : undefined,
             activity: binding.router.activity,
+            progress: binding.router.progress,
             elapsed: (ref) => binding.router.observedElapsed(ref),
-            ascii: process.env.TERM === "dumb" || process.env.PINATA_ASCII === "1",
+            ascii: asciiMode(),
           }),
         invalidate() {},
         dispose() {
@@ -264,12 +280,12 @@ export function installCoordinatorUi(
     async open(context, screen = "fleet", ref, source) {
       if (context.mode !== "tui") {
         context.ui.notify(
-          "Pinata screens require a terminal. Use pinata_status or the JSON CLI in this mode.",
+          `${productName()} screens require a terminal. Use pinata_status or the JSON CLI in this mode.`,
           "info",
         );
         return;
       }
-      context.ui.setStatus?.("pinata.opening", "Opening fleet…");
+      context.ui.setStatus?.("pinata.opening", uiText("Opening Fleet…"));
       let router: ScreenRouter;
       try {
         router = await api.bind(context, source);
@@ -421,7 +437,7 @@ export function installCoordinatorUi(
         return;
       }
       if (!["fleet", "conversation"].includes(action))
-        throw new Error("Unknown Piñata command. Use /pinata help to see the commands.");
+        throw new Error(uiText("Unknown Piñata command. Use /pinata help to see the commands."));
       const match = /^(\S+)(?:\s+([1-9]\d*))?(?:\s+--run\s+([\s\S]+))?$/.exec(argument);
       if (argument && !match)
         throw new Error(
@@ -480,11 +496,11 @@ export function installCoordinatorUi(
   });
   for (const screen of ["main", "fleet", "conversation"] as const)
     pi.registerCommand(`pinata-${screen}`, {
-      description: `Open the Pinata ${screen} screen.`,
+      description: `Open the ${productName()} ${screen} screen.`,
       handler: (args, context) => command(`${screen} ${args}`, context, `/pinata-${screen}`),
     });
   pi.registerCommand("pinata-palette", {
-    description: "Switch the Pinata semantic palette without restarting workers.",
+    description: `Switch the ${productName()} palette without restarting workers.`,
     handler: (args, context) => command(`palette ${args}`, context),
     getArgumentCompletions: (prefix) => paletteNames(prefix),
   });

@@ -160,7 +160,7 @@ test("staged fleets use aligned rows, one shared model, and keep the selected ag
   router.setDraft("keep this draft");
   screen.handleInput("d");
   assert.equal(router.details, true);
-  assert.match(stripTerminalSequences(screen.render(120).join("\n")), /○ +│ {2}└─ worker-3\/1/);
+  assert.match(stripTerminalSequences(screen.render(120).join("\n")), /◇ +│ {2}└─ worker-3\/1/);
   assert.match(stripTerminalSequences(screen.render(120).join("\n")), /in-process/);
   screen.handleInput("d");
   assert.equal(router.details, false);
@@ -260,6 +260,10 @@ test("every palette has readable text, semantic accents and explicit terminal fa
         "warning",
         "error",
         ...semanticColorSchema.options,
+        "marker.warning",
+        "marker.muted",
+        "marker.success",
+        "marker.accent.cyan",
       ]) {
         const label = paint(token, "sample");
         for (const surface of ["background", "selection"]) {
@@ -279,6 +283,8 @@ test("every palette has readable text, semantic accents and explicit terminal fa
     "warning:care",
   );
   assert(createPaint("one-light")("background", "light surface").includes("\u001b[48;"));
+  const solarized = createPaint("solarized-light");
+  assert.notEqual(solarized("marker.muted", "x"), solarized("marker.accent.cyan", "x"));
   assert.throws(() => resolveKeys({ nextWorker: "shift+left" }), /distinct/);
   assert.throws(() => resolveKeys({ unknown: "ctrl+a" }), /Unknown/);
 });
@@ -313,7 +319,7 @@ test("compact trees retain actual ancestry, queued totals and only witnessed ela
       activity: router.activity,
       elapsed: (target) => router.observedElapsed(target),
     }).join("\n");
-  assert.match(render(), /● Agents/);
+  assert.match(render(), /● Fleet/);
   assert.match(render(), /│  └───────   fixture worker-2\/1/);
   assert.match(render(), / · 1\.7s/);
   assert.match(render(), /└─ ○ 2 queued/);
@@ -363,7 +369,7 @@ test("rendering sanitizes terminal controls, preserves graphemes and fits narrow
     paint: createPaint("terminal-default"),
     ascii: true,
   }).join("\n");
-  assert.match(widget, /\* Agents/);
+  assert.match(widget, /\* Fleet/);
   assert(!widget.includes("\u001b") && !widget.includes("fake title"));
   router.dispose();
 });
@@ -1024,7 +1030,11 @@ test("Pi overlays inherit display settings and preserve drafts across source swi
   assert.equal(router.filter, "queued");
   assert.deepEqual(router.selected, ref());
   assert.equal(router.draft, "worker draft");
-  assert.equal(other.calls.length, 0, "Browsing a run never dispatches a control");
+  assert.deepEqual(
+    other.calls,
+    [{ method: "query", input: { kind: "definitions" } }],
+    "An empty live run only discovers definitions",
+  );
   ui.navigate("main");
   await tick();
   assert.equal(draft, "parent draft 👩🏽‍💻");
@@ -1169,7 +1179,7 @@ test("worker commands reject extra targets before acting and keep the full comma
   screen.render(80);
   screen.handleInput("\r");
   await tick();
-  assert.equal(router.notice, "Connection lost");
+  assert.match(router.notice, /Receipt uncertain.*unchanged draft.*Connection lost/);
   assert.equal(router.draft, "/follow-up Keep my instructions");
 });
 
@@ -1361,7 +1371,7 @@ test("fleet help, search, filtering and actions are usable without a composer", 
   tui.requestRender = () => {};
   const screen = new PinataScreen({ tui, router, main() {} });
   screen.handleInput("?");
-  assert.match(screen.render(80).join("\n"), /Pinata help/);
+  assert.match(screen.render(80).join("\n"), /Piñata help/);
   screen.handleInput("\u001b[B");
   assert.equal(router.helpScroll, 1);
   screen.handleInput("\u001b");
@@ -1415,7 +1425,7 @@ test("fleet stop actions preserve their scope and background only releases the w
     const { command } = commandEnvelopeSchema.parse(call.input);
     if (scope === "background") {
       assert.equal(command.kind, "background");
-      assert.match(router.notice, /agents keep working/);
+      assert.match(router.notice, /Workers keep working/);
     } else {
       assert.equal(command.kind, "cancel");
       if (command.kind !== "cancel") throw new Error("Expected cancellation");
@@ -1631,7 +1641,7 @@ test("compact status keeps interrupted work visible alongside queued dependents"
   );
   assert.match(output, /worker-1/);
   assert.match(output, /interrupted/);
-  assert.match(output, /1 need attention/);
+  assert.match(output, /1 needs attention/);
   assert.match(output, /1 queued/);
 });
 
@@ -1831,7 +1841,7 @@ test("short conversations and send feedback stay beside the composer without shi
   const screen = new PinataScreen({ tui, router, main() {} });
   const render = (width: number) => screen.render(width).map(stripTerminalSequences);
   const initial = render(100);
-  const focusRow = initial.findIndex((line) => line.includes("AGENT MESSAGE"));
+  const focusRow = initial.findIndex((line) => line.includes("MESSAGE"));
   const replyRow = initial.findIndex((line) => line.includes(answer));
   assert(focusRow > terminal.rows - 10);
   assert(focusRow - replyRow <= 3, "Short replies stay near the message controls");
@@ -1841,15 +1851,15 @@ test("short conversations and send feedback stay beside the composer without shi
   screen.handleInput("\r");
   await tick();
   assert.equal(router.draft, "");
-  assert.equal(router.notice, "Message queued for worker-1");
+  assert.equal(router.notice, "Message saved for worker-1/1");
   assert.equal(router.noticeTone, "success");
   assert.match(retainedMessageId ?? "", /^ui\/message\//);
   let output = render(100);
   assert.equal(
-    output.findIndex((line) => line.includes("AGENT MESSAGE")),
+    output.findIndex((line) => line.includes("MESSAGE")),
     focusRow,
   );
-  assert.match(output[focusRow + 1], /Message queued for worker-1/);
+  assert.match(output[focusRow + 1], /Message saved for worker-1\/1/);
   assert.doesNotMatch(output.join("\n"), /ui\/message\/|Accepted ui-run|recorded/);
 
   screen.handleInput("another message");
@@ -1858,7 +1868,7 @@ test("short conversations and send feedback stay beside the composer without shi
   assert.equal(router.noticeTone, "warning");
   output = render(100);
   assert.equal(
-    output.findIndex((line) => line.includes("AGENT MESSAGE")),
+    output.findIndex((line) => line.includes("MESSAGE")),
     focusRow,
   );
   assert.match(output[focusRow + 1], /Connection unavailable/);
@@ -1879,7 +1889,7 @@ test("short conversations and send feedback stay beside the composer without shi
     assert.equal(output.length, height);
     assert(output.every((line) => visibleWidth(line) === width));
     assert(output.some((line) => line.includes("Latest answer")));
-    assert(output.findIndex((line) => line.includes("AGENT MESSAGE")) > height - 10);
+    assert(output.findIndex((line) => line.includes("MESSAGE")) > height - 10);
   }
   screen.dispose();
   router.dispose();
@@ -1963,8 +1973,8 @@ test("Tab visibly identifies the agent message target and transcript focus", asy
   tui.requestRender = () => {};
   const screen = new PinataScreen({ tui, router, main() {}, paint: () => createPaint("pinata") });
   let output = screen.render(100).join("\n");
-  assert(output.includes("\u001b[1;7m AGENT MESSAGE "));
-  assert.match(stripTerminalSequences(output), /AGENT MESSAGE.*worker-1/);
+  assert(output.includes("\u001b[1;7m MESSAGE "));
+  assert.match(stripTerminalSequences(output), /MESSAGE.*worker-1/);
   assert(screen.editor.focused);
   screen.handleInput("\t");
   output = screen.render(100).join("\n");
@@ -1976,7 +1986,7 @@ test("Tab visibly identifies the agent message target and transcript focus", asy
     "Scrolling a short transcript must not silently disable following",
   );
   screen.handleInput("\t");
-  assert.match(screen.render(100).join("\n"), /AGENT MESSAGE/);
+  assert.match(screen.render(100).join("\n"), /MESSAGE/);
   screen.dispose();
   router.dispose();
 });
@@ -2210,14 +2220,14 @@ test("help and footer follow fleet, transcript and composer context without swal
   const rendered = () => stripTerminalSequences(screen.render(150).join("\n"));
   router.navigate("fleet");
   screen.handleInput("?");
-  assert.match(rendered(), /Pinata help · Fleet/);
+  assert.match(rendered(), /Piñata help · Fleet/);
   assert.match(rendered(), /Tab\s+Next status/);
   assert.match(rendered(), /←\s+Return to the list/);
   assert.match(rendered(), /alt\+left\s+Previous assignment/);
   assert.doesNotMatch(rendered(), /Send message|Follow latest|\/steer/);
   const wideHelp = screen.render(240).map((row) => stripTerminalSequences(row).trimEnd());
   assert(
-    wideHelp.some((row) => row.includes("Browse assignments") && row.includes("Agent controls")),
+    wideHelp.some((row) => row.includes("Browse assignments") && row.includes("Worker controls")),
   );
   assert(wideHelp.every((row) => visibleWidth(row) <= 129));
   screen.handleInput("?");
@@ -2225,12 +2235,12 @@ test("help and footer follow fleet, transcript and composer context without swal
   router.transcriptFocus = true;
   assert.doesNotMatch(rendered(), /\/help/);
   screen.handleInput("?");
-  assert.match(rendered(), /Pinata help · Transcript/);
+  assert.match(rendered(), /Piñata help · Transcript/);
   assert.doesNotMatch(rendered(), /Cycle all|Search worker|Send message/);
   screen.handleInput("?");
   screen.handleInput("\t");
   screen.handleInput("?");
-  assert.match(rendered(), /Pinata help · Message/);
+  assert.match(rendered(), /Piñata help · Message/);
   assert.match(rendered(), /Expand[\s\S]*tool[\s\S]*output/);
   assert.match(rendered(), /Show.*thinking/);
   assert.doesNotMatch(rendered(), /Cycle all/);

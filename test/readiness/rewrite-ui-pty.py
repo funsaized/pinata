@@ -202,7 +202,7 @@ try:
     assert any(event.get("scroll", 0) > 0 for event in events if event["phase"] == "render"), "Mouse wheel did not scroll the worker conversation"
     assert all(len(event["output"]) == 40 for event in events if event["phase"] == "render"), "Panel must fill the viewport"
     text = "\n".join(plain(line) for frame in frames for line in frame["output"])
-    assert "Pinata" in text and "Full retained conversation line 100" in text
+    assert "Piñata" in text and "Full retained conversation line 100" in text
     assert "following latest" in text
     for label in ("Native tool surface", "Native error surface", "Native extension surface"):
         rows = [line for frame in frames if frame["width"] == 120 for line in frame["output"] if label in line]

@@ -2,7 +2,8 @@ import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
 import { dependencyPageSchema } from "../contracts/dependencies.ts";
 import { executionSchema } from "../contracts/lifecycle.ts";
 import type { Paint } from "./palette.ts";
-import { displayText, fit, lines } from "./text.ts";
+import { assignmentBrief, safePreview, safePreviewBlock } from "../sources/preview.ts";
+import { displayText, fit, lines, uiText } from "./text.ts";
 import { resultStatus } from "./projection.ts";
 
 export type ConversationSurface = "pending" | "success" | "error" | "custom";
@@ -96,10 +97,10 @@ function dependencyOutput(details: unknown, raw: string, expanded: boolean): str
       `${page.total} ${page.total === 1 ? "prerequisite" : "prerequisites"}`,
       ...page.entries.map(
         ({ ref, execution, summary, summaryComplete }) =>
-          `${ref.worker}/${ref.assignment} · ${resultStatus(execution)}` +
+          `${ref.worker}/${ref.assignment}${uiText(" · ")}${resultStatus(execution)}` +
           (summary
             ? `
-${summary}${summaryComplete ? "" : "…"}`
+${summary}${summaryComplete ? "" : uiText("…")}`
             : ""),
       ),
     ].join("\n");
@@ -112,11 +113,18 @@ ${summary}${summaryComplete ? "" : "…"}`
 
 ${frozen ? JSON.stringify(frozen, null, 2) : fragment}`;
   const end = page.next ?? page.total;
-  const result = `${page.ref.worker}/${page.ref.assignment} · ${page.offset === 0 && end === page.total ? "Frozen result" : `Result page ${page.offset}–${end} of ${page.total}`}`;
+  const result = `${page.ref.worker}/${page.ref.assignment}${uiText(" · ")}${page.offset === 0 && end === page.total ? "Frozen result" : `Result page ${page.offset}${uiText("–")}${end} of ${page.total}`}`;
   if (typeof frozen?.summary !== "string") return result;
   const execution = executionSchema.safeParse(frozen.execution);
-  const status = execution.success ? ` · ${resultStatus(execution.data)}` : "";
+  const status = execution.success ? `${uiText(" · ")}${resultStatus(execution.data)}` : "";
   return `${result}${status}\n${frozen.summary}`;
+}
+
+function workerError(message: string): string {
+  const start = message.indexOf("{");
+  const error = start < 0 ? undefined : object(parseJson(message.slice(start)));
+  const reason = typeof error?.message === "string" ? error.message : message.split("\n")[0];
+  return "Worker error - " + safePreview(reason);
 }
 
 // Render retained data using Pi's public Markdown component. Tool bursts are
@@ -142,8 +150,8 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
       const item = object(part);
       if (item?.type !== "toolCall") continue;
       const args = object(item.arguments);
-      const target = args?.path ?? args?.command ?? args?.pattern ?? args?.query ?? "";
-      const label = displayText(
+      const target = args?.path;
+      const label = safePreview(
         `${String(item.name)} ${typeof target === "string" ? target.split("\n")[0] : ""}`,
       ).trim();
       calls.set(String(item.id), {
@@ -161,7 +169,7 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
   };
   const markdown = (value: string) =>
     conversationMarkdown(value, width, paint, options.presentation);
-  const expansionHint = toolHint ? ` · ${toolHint} to expand` : "";
+  const expansionHint = toolHint ? `${uiText(" · ")}${toolHint} to expand` : "";
   const inputTexts = new Set<string>();
   for (const value of entries) {
     const entry = object(value);
@@ -180,6 +188,10 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
     if (isInput) inputTexts.add(text(message.content));
     else if (role === "assistant") inputTexts.clear();
     const start = output.length;
+    if (role === "assistant" && typeof message.errorMessage === "string" && message.errorMessage) {
+      const reason = workerError(message.errorMessage);
+      output.push(...lines(reason, width).map((line) => paint("error", line)), "");
+    }
     if (role === "toolResult") {
       const report = object(object(message.details)?.report);
       if (message.toolName === "submit_result" && report && !message.isError) {
@@ -217,13 +229,15 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
       output.push(
         paint(
           message.isError ? "error" : "strong",
-          fit(`${label}${message.isError ? " · failed" : ""}`, toolWidth),
+          fit(`${label}${message.isError ? uiText(" · failed") : ""}`, toolWidth),
         ),
       );
       if (expanded && call?.args !== undefined) {
         output.push(...code(JSON.stringify(call.args, null, 2), "json"), "");
       }
-      const raw = text(message.content);
+      const content = displayText(text(message.content));
+      const raw =
+        expanded || message.toolName === "pinata_dependency" ? content : safePreviewBlock(content);
       const dependency =
         message.toolName === "pinata_dependency" && !message.isError
           ? dependencyOutput(message.details, raw, expanded)
@@ -249,7 +263,10 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
           output.push(
             paint(
               "muted",
-              fit(`… ${body.length - previewRows} more lines${expansionHint}`, toolWidth),
+              fit(
+                `${uiText("…")} ${body.length - previewRows} more lines${expansionHint}`,
+                toolWidth,
+              ),
             ),
           );
       }
@@ -258,35 +275,23 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
       continue;
     }
     let body = role === "assistant" && Array.isArray(message.content) ? "" : text(message.content);
-    if (
-      !options.details &&
-      role === "user" &&
-      body.startsWith("Assignment evidence (data, not new tool authority):\n")
-    ) {
-      try {
-        const evidence = object(JSON.parse(body.slice(body.indexOf("\n") + 1)));
-        if (typeof evidence?.task === "string") {
-          // Initial inputs also appear in the brief. Keep each input visible and
-          // let the brief add context without repeating the task.
-          body = [
-            ...(inputTexts.has(evidence.task) ? [] : [evidence.task]),
-            ...(Array.isArray(evidence.quotedContext) && evidence.quotedContext.length
-              ? ["Context", evidence.quotedContext.map(String).join("\n\n")]
-              : []),
-          ].join("\n\n");
-          inputTexts.clear();
-        }
-      } catch {
-        // Unrecognized retained messages remain visible verbatim.
+    if (!options.details && role === "user") {
+      const brief = assignmentBrief(body, inputTexts);
+      if (brief !== undefined) {
+        body = brief;
+        inputTexts.clear();
       }
     }
     if (body) {
       if (role === "user" && options.presentation) {
-        output.push(...options.presentation.user(body, width), "");
+        output.push(...options.presentation.user(displayText(body), width), "");
       } else {
         if (!options.presentation || role !== "assistant")
           output.push(
-            paint("strong", role === "assistant" ? "Assistant" : role === "user" ? "You" : role),
+            paint(
+              "strong",
+              role === "assistant" ? "Assistant" : role === "user" ? "You" : displayText(role),
+            ),
           );
         output.push(...markdown(body), "");
       }
@@ -315,7 +320,7 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
         } else if (item?.type === "thinking" && String(item.thinking ?? "").trim()) {
           if (options.showThinking) {
             output.push(
-              ...(options.presentation?.thinking?.(String(item.thinking), width) ??
+              ...(options.presentation?.thinking?.(displayText(String(item.thinking)), width) ??
                 markdown(String(item.thinking)).map((line) => paint("muted", line))),
               "",
             );
@@ -323,7 +328,10 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
             output.push(
               paint(
                 "muted",
-                fit(`Thinking${thinkingHint ? ` · ${thinkingHint} to show` : ""}`, width),
+                fit(
+                  `Thinking${thinkingHint ? `${uiText(" · ")}${thinkingHint} to show` : ""}`,
+                  width,
+                ),
               ),
               "",
             );

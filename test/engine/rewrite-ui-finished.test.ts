@@ -19,7 +19,7 @@ const fleet = (router: ScreenRouter) =>
 const widget = (source: UiSource) =>
   fleetWidget(source.state, { width: 140, paint }).map(stripTerminalSequences).join("\n");
 
-test("finished runs disappear for every outcome and remain available through the history toggle", async (t) => {
+test("settled runs open on Finished for every outcome and preserve a deliberate filter", async (t) => {
   for (const reason of ["completed", "failed", "cancelled", "interrupted"] as const) {
     for (const saved of [false, true]) {
       const source = new UiSource(uiState(1));
@@ -41,11 +41,17 @@ test("finished runs disappear for every outcome and remain available through the
       });
       router.navigate("fleet", ref());
       assert.equal(widget(source), "", `${reason} must not keep the compact widget alive`);
+      assert.equal(router.filter, "finished");
+      assert.deepEqual(router.selected, ref());
+      screen.handleInput("h");
+      router.navigate("main");
+      router.navigate("fleet");
+      assert.equal(router.filter, "unfinished");
       assert.deepEqual(router.fleetAssignments(), []);
       assert.equal(router.selected, undefined);
       assert.match(fleet(router), /No unfinished work/);
       assert.match(fleet(router), /h show finished/);
-      assert.doesNotMatch(fleet(router), /Selected: worker-1|need attention|Enter open/);
+      assert.doesNotMatch(fleet(router), /Selected: worker-1|needs? attention|Enter open/);
       screen.handleInput("\r");
       assert.equal(router.screen, "fleet", "an empty fleet cannot open a hidden assignment");
       screen.handleInput("h");
@@ -90,8 +96,8 @@ test("settlement removes the selected row while cleanup uncertainty remains visi
   };
   await source.emit(source.snapshot());
   assert.equal(router.selected?.worker, "worker-2");
-  assert.doesNotMatch(widget(source), /worker-1\/1|need attention/);
-  assert.doesNotMatch(fleet(router), /worker-1\/1|need attention/);
+  assert.doesNotMatch(widget(source), /worker-1\/1|needs? attention/);
+  assert.doesNotMatch(fleet(router), /worker-1\/1|needs? attention/);
   source.state.assignments[assignmentKey(ref(2))].execution = {
     phase: "ended",
     reason: "completed",
@@ -123,7 +129,7 @@ test("an older uncertain cleanup keeps the fleet visible until it is confirmed",
     [ref()],
   );
   assert.match(widget(source), /worker-1\/1/);
-  assert.match(widget(source), /1 need attention/);
+  assert.match(widget(source), /1 needs attention/);
   first.execution = { phase: "ended", reason: "failed", cleanup: "confirmed" };
   await source.emit(source.snapshot());
   assert.equal(widget(source), "");

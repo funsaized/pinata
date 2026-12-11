@@ -1,6 +1,7 @@
 import type { AutocompleteProvider, SlashCommand } from "@earendil-works/pi-tui";
-import { assignmentKey, type AssignmentRef } from "../contracts/index.ts";
-import { steerTarget } from "./projection.ts";
+import { type AssignmentRef } from "../contracts/index.ts";
+import { availableCommand } from "./actions.ts";
+import { uiText } from "./text.ts";
 import type { ScreenRouter } from "./router.ts";
 
 export function conversationCommands(ref: AssignmentRef): SlashCommand[] {
@@ -14,6 +15,7 @@ export function conversationCommands(ref: AssignmentRef): SlashCommand[] {
       argumentHint: "<number>",
       description: `Open an assignment for ${worker}`,
     },
+    { name: "latest", description: `Open the latest assignment for ${worker}` },
     { name: "inspect", description: `Inspect the result for ${worker}/${assignment}` },
     { name: "palette", argumentHint: "[name]", description: "Choose a color palette" },
     { name: "steer", argumentHint: "<text>", description: `Guide ${worker}/${assignment}` },
@@ -29,15 +31,15 @@ export function conversationCommands(ref: AssignmentRef): SlashCommand[] {
     },
     { name: "stop", description: `Stop ${worker} and its children` },
     { name: "stop-assignment", description: `Stop ${worker}/${assignment} and its children` },
-    { name: "stop-run", description: "Stop all workers in this run" },
-    { name: "background", description: "Release the coordinator’s wait" },
+    { name: "stop-run", description: "Review the run stop before confirming" },
+    { name: "background", description: "Release the coordinator's wait" },
     { name: "recover", description: `Recover the original attempt for ${worker}/${assignment}` },
     {
       name: "replace",
       argumentHint: "<new-id> <task>",
       description: `Create a replacement for ${worker}`,
     },
-    { name: "queued", description: "Toggle the fleet’s Queued filter" },
+    { name: "queued", description: "Toggle the fleet's Queued filter" },
     { name: "more", description: "Load older messages" },
     { name: "scroll", argumentHint: "<up|down|lines>", description: "Scroll this conversation" },
     { name: "refresh", description: "Refresh this view" },
@@ -50,7 +52,8 @@ export function parseConversationCommand(
   text: string,
   ref: AssignmentRef,
 ): { name: string; argument: string } | undefined {
-  if (text.trim() === "/") throw new Error("Choose a command with ↑/↓ and press Tab to insert it.");
+  if (text.trim() === "/")
+    throw new Error("Choose a command with Up/Down and press Tab to insert it.");
   const match = /^\/([^/\s]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (!match) return;
   const [, spelling, argument = ""] = match;
@@ -80,50 +83,14 @@ export function conversationAutocomplete(router: ScreenRouter): AutocompleteProv
         !/^\/[a-z-]*$/.test(prefix)
       )
         return null;
-      const control = router.connectionAvailable && router.source.capabilities.control;
-      const latest = router.state.latest[ref.worker] === ref.assignment;
-      const key = assignmentKey(ref);
       const items = conversationCommands(ref)
-        .filter(({ name }) => {
-          if (!`/${name}`.startsWith(prefix)) return false;
-          switch (name) {
-            case "inspect":
-              return Boolean(router.state.results[key]);
-            case "more":
-              return Boolean(router.conversation(ref).page?.cursor);
-            case "reconnect":
-              return Boolean(router.source.reconnect);
-            case "recover":
-              return control && router.source.capabilities.recover;
-            case "steer":
-              return (
-                control && steerTarget(router.state, ref.worker)?.assignment === ref.assignment
-              );
-            case "follow-up":
-              return control && latest;
-            case "continue": {
-              const execution = router.state.assignments[key]?.execution;
-              return (
-                control &&
-                latest &&
-                execution?.phase === "ended" &&
-                execution.cleanup === "confirmed"
-              );
-            }
-            case "stop":
-            case "stop-assignment":
-            case "stop-run":
-            case "replace":
-            case "background":
-              return control;
-            default:
-              return true;
-          }
-        })
+        .filter(
+          ({ name }) => ("/" + name).startsWith(prefix) && availableCommand(router, ref, name),
+        )
         .map(({ name, description, argumentHint }) => ({
           value: `/${name}`,
           label: `/${name}`,
-          description: [argumentHint, description].filter(Boolean).join(" · "),
+          description: [argumentHint, description].filter(Boolean).join(uiText(" · ")),
         }));
       return items.length ? { prefix, items } : null;
     },

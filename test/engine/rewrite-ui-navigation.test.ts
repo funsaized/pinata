@@ -89,7 +89,8 @@ test("responsive footers retain help and back across fleet, message, transcript 
         assert(footer.includes("Esc"), `${context} back at ${width}`);
         assert(rows.every((row) => visibleWidth(row) <= width));
         if (context === "fleet") {
-          assert(footer.includes("a actions"));
+          assert(footer.includes("Enter"));
+          if (width >= 80) assert(footer.includes("a actions"));
           if (width >= 32) assert(footer.includes("select"));
         }
       }
@@ -102,7 +103,7 @@ test("responsive footers retain help and back across fleet, message, transcript 
               paint: createPaint("terminal-default"),
             }).join("\n"),
           ),
-          /read-only · commands only/,
+          /read-only[\s\S]+Commands only/,
         );
     }
   }
@@ -140,15 +141,15 @@ test("unavailable saved-view controls stay in the menu without requests; inspect
   source.capabilities.recover = false;
   router.navigate("fleet", ref());
   screen.handleInput("a");
-  for (const index of [0, 1, 2, 3, 4]) {
+  for (const index of [1, 2, 3, 4, 5]) {
     router.actionIndex = index;
-    assert.match(stripTerminalSequences(screen.render(140).join("\n")), /Read-only: attach/);
+    assert.match(stripTerminalSequences(screen.render(140).join("\n")), /Read-only. Attach/);
     screen.handleInput("\r");
     await tick();
     assert.equal(router.actions, true);
     assert.equal(source.calls.length, 0);
   }
-  router.actionIndex = 5;
+  router.actionIndex = 0;
   screen.handleInput("\r");
   await tick();
   assert.deepEqual(source.calls, [{ method: "query", input: { kind: "result", ref: ref() } }]);
@@ -225,7 +226,7 @@ test("definition previews scroll to their end and offer their own help without a
   router.scroll(10_000);
   assert.match(render(), /Definition line 60/);
   screen.handleInput("?");
-  assert.match(render(), /Pinata help · Definition/);
+  assert.match(render(), /Piñata help · Definition/);
   assert.doesNotMatch(render(), /Send message|Stop selected/);
   screen.handleInput("\u001b[6~");
   assert(router.helpScroll > 1, "PageDown scrolls a page instead of one line");
@@ -449,20 +450,19 @@ test("returning from a linked conversation restores the viewport and open groups
   );
 });
 
-test("a successful worker eats through its last visible row in the widget and fleet", async (t) => {
+test("widget and Fleet show the actual outcome immediately and retire decoration by wall time", async () => {
   let now = 0;
-  t.mock.method(performance, "now", () => now);
   await withDemoFleet(async (source) => {
-    const widget = new ScreenRouter(source);
-    const fleet = new ScreenRouter(source);
-    const quiet = new ScreenRouter(source, { ui: { motion: "reduced" } });
-    const views = [widget, fleet, quiet];
+    const views = (["full", "full", "reduced", "off"] as const).map(
+      (motion) => new ScreenRouter(source, { now: () => now, ui: { motion } }),
+    );
+    const [widget, fleet, quiet, off] = views;
     const paint = createPaint("terminal-default");
+    const hitRows = new Map<number, AssignmentRef>();
     const render = (router: ScreenRouter) =>
-      renderScreen(router, { width: 100, height: 12, paint });
+      renderScreen(router, { width: 100, height: 20, paint, hitRows });
     try {
       for (const router of views) await router.start();
-      fleet.navigate("fleet");
       for (const worker of ["scout", "review"]) {
         const ref = { run: source.run, worker, assignment: 1 };
         const key = assignmentKey(ref);
@@ -474,13 +474,10 @@ test("a successful worker eats through its last visible row in the widget and fl
           await tick();
         }
         fleet.navigate("fleet", ref);
-        const rowIndexes = views.map((router) => {
-          const row = render(router).findIndex(
-            (line) => line.includes(worker + "/1") && /running/i.test(line),
+        for (const router of views)
+          assert(
+            render(router).some((line) => line.includes(worker + "/1") && /running/i.test(line)),
           );
-          assert(row >= 0, "the active row was on screen at settlement");
-          return row;
-        });
         const reply = await source.request({
           method: "execute",
           input: {
@@ -501,63 +498,56 @@ test("a successful worker eats through its last visible row in the widget and fl
           deadline.throwIfAborted();
           await tick();
         }
-        assert.equal(quiet.completions.size, 0);
-        if (worker === "scout") {
-          const released = assignmentKey({ ...ref, worker: "review" });
-          while (
-            !views.every(
-              (router) => router.state.assignments[released]?.execution.phase === "running",
-            )
-          ) {
-            deadline.throwIfAborted();
-            await tick();
-          }
-        }
         assert(!fleet.fleetAssignments().some((a) => a.ref.worker === worker));
-        const frames = () =>
-          [widget, fleet].map((router, index) => render(router)[rowIndexes[index]].trimEnd());
-        const first = frames();
-        assert(first.every((line) => line.includes(worker + "/1")));
-        const finalDash = [false, false];
-        const lastMouth: (number | undefined)[] = [];
-        for (let step = 0; step <= 200 && finalDash.includes(false); step++) {
-          now += step === 15 ? 2000 : 125;
-          for (const [index, router] of [widget, fleet].entries()) {
-            if (finalDash[index]) continue;
-            const line = render(router)[rowIndexes[index]]?.trimEnd();
-            assert(line, "the row stays in place until the entire line is eaten");
-            if (/^ *-+$/.test(line)) {
-              assert.equal(line.length, first[index].length);
-              finalDash[index] = true;
-            } else {
-              const trail = /^ *-+[cC]/.exec(line);
-              if (!trail) continue;
-              const mouth = trail[0].length - 1;
-              const previous = lastMouth[index];
-              if (previous !== undefined) assert(mouth === previous || mouth === previous + 1);
-              lastMouth[index] = mouth;
-              // Beyond the original activity track, only the next three cells can change.
-              const untouched = Math.max(11, mouth + 4);
-              assert.equal(line.slice(untouched), first[index].slice(untouched));
-              if (mouth < first[index].length - 1) assert.equal(line.at(-1), first[index].at(-1));
-            }
+        assert.equal(off.completions.size, 0);
+        const completed = (router: ScreenRouter) => {
+          const rows = render(router);
+          const row = rows.findIndex(
+            (line) => line.includes(worker + "/1") && /completed/i.test(line),
+          );
+          assert(row >= 0, rows.join("\n"));
+          assert.doesNotMatch(rows[row], /running/i);
+          if (router === fleet) {
+            assert(!hitRows.has(row), "a departure cannot forward input to the next assignment");
+            for (const [index, target] of hitRows)
+              assert(rows[index].includes(target.worker + "/" + target.assignment));
           }
+          return rows[row];
+        };
+        const initialRows = [widget, fleet].map(completed);
+        const selection = fleet.selected;
+        const quietRow = completed(quiet);
+        assert.match(quietRow, /✓/);
+        now += 100;
+        assert.equal(completed(quiet), quietRow);
+        now += 160;
+        assert.equal(quiet.completions.size, 1);
+        render(quiet);
+        assert.equal(quiet.completions.size, 0);
+        for (const [i, router] of [widget, fleet].entries()) {
+          const line = completed(router);
+          assert.match(line, /✦ ✓ ✦/);
+          const label = worker + "/1";
+          assert.equal(
+            line.slice(line.indexOf(label)),
+            initialRows[i].slice(initialRows[i].indexOf(label)),
+          );
         }
-        assert.equal(lastMouth.length, 2);
-        assert.deepEqual(finalDash, [true, true], "both views hold a complete dash trail");
-
-        // Even when the last worker leaves, a mounted widget gets a final redraw.
+        assert.deepEqual(fleet.selected, selection);
+        now += 160;
+        assert.match(completed(widget), /✓/);
+        assert.match(completed(fleet), /✓/);
         let repainted = false;
         const unsubscribe = widget.onChange(() => {
           repainted = true;
         });
         try {
-          now += 500;
+          now += worker === "scout" ? 20 : 2000;
           while (widget.completions.size) {
             deadline.throwIfAborted();
             await tick();
           }
-          assert(repainted);
+          assert(repainted, "a mounted widget gets a final redraw, including after a stall");
         } finally {
           unsubscribe();
         }
@@ -618,7 +608,8 @@ test("offline demo consumes a correction, releases review and preserves the coor
       assert.match(router.handoff(false) ?? "", /◆.*review ready/);
       assert.match(router.handoff(true) ?? "", /scout -> review ready/);
       router.motion = "off";
-      assert.match(router.handoff(false) ?? "", / -> /);
+      assert.equal(router.handoff(false), undefined);
+      router.motion = "full";
       now += 2500;
       assert.equal(router.handoff(false), undefined);
       assert(

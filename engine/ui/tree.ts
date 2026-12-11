@@ -4,14 +4,20 @@ import {
   type AssignmentRef,
   type CoreState,
 } from "../contracts/index.ts";
+import { readinessFor } from "../core/readiness.ts";
 import { assignments, isFinished, needsAttention } from "./projection.ts";
 import type { Paint } from "./palette.ts";
 import type { CompletionRows } from "./completion.ts";
 
-export function restingMarker(assignment: Assignment, ascii: boolean): string {
+export function restingMarker(assignment: Assignment, ascii: boolean, state?: CoreState): string {
   const { execution } = assignment;
-  if (execution.phase === "queued") return ascii ? "o" : "○";
-  if (execution.phase !== "ended" || execution.cleanup === "unconfirmed") return "!";
+  if (execution.phase === "queued") {
+    if (state && readinessFor(state, assignmentKey(assignment.ref)) === "dependency")
+      return ascii ? "=" : "◇";
+    return ascii ? "o" : "○";
+  }
+  if (execution.phase !== "ended") return ascii ? "*" : "●";
+  if (execution.cleanup === "unconfirmed") return "!";
   switch (execution.reason) {
     case "completed":
       return ascii ? "+" : "✓";

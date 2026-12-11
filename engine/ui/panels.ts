@@ -6,7 +6,9 @@ import {
   type ConversationKeys,
   type UiKeys,
 } from "./keys.ts";
-import { displayText, fit, padded } from "./text.ts";
+import { displayText, fit, padded, uiText, productName } from "./text.ts";
+import { availableCommand, fleetStopScope, inputAction } from "./actions.ts";
+import { composerHint } from "./projection.ts";
 import type { ScreenRouter } from "./router.ts";
 
 type Section = { title: string; rows: [string, string][] };
@@ -55,7 +57,7 @@ function fleetHelp(keys: UiKeys): Section[] {
         ["↑ / ↓", "Move through rows or scroll details"],
         ["→", "Open branches, links or details"],
         ["←", "Return to the list or fold a branch"],
-        ["Enter", "Open the worker’s Herdr workspace or conversation, or toggle a group"],
+        ["Enter", "Open the worker's Herdr workspace or conversation, or toggle a group"],
         ["d", "Expand and focus details, or collapse them"],
         ["PageUp / PageDown", "Page through the focused pane"],
         ["Backspace", "Retrace a link jump in the fleet"],
@@ -73,11 +75,11 @@ function fleetHelp(keys: UiKeys): Section[] {
       ],
     },
     {
-      title: "Agent controls",
+      title: "Worker controls",
       rows: [
         ["a", "Open the actions menu"],
-        [keys.stop, "Stop work for this agent and its children"],
-        [keys.background, "Release the wait and keep agents working"],
+        [keys.stop, "Stop work for this worker and its children"],
+        [keys.background, "Release the wait and leave workers running"],
         [keys.recover, "Recover the selected assignment"],
         [keys.refresh, "Refresh or reconnect"],
       ],
@@ -85,11 +87,11 @@ function fleetHelp(keys: UiKeys): Section[] {
     {
       title: "Switch views",
       rows: [
-        [keys.previousWorker, "Previous agent"],
-        [keys.nextWorker, "Next agent"],
+        [keys.previousWorker, "Previous worker"],
+        [keys.nextWorker, "Next worker"],
         [keys.previousAssignment, "Previous assignment"],
         [keys.nextAssignment, "Next assignment"],
-        [`Esc / ${keys.parentScreen}`, "Leave the fleet and keep agents working"],
+        [`Esc / ${keys.parentScreen}`, "Leave Fleet and keep workers running"],
       ],
     },
   ];
@@ -110,10 +112,10 @@ export function helpPanel(
   const stopping: Section = {
     title: "Stop or leave",
     rows: [
-      [keys.stop, "Stop selected agent's active and queued work, including child agents."],
-      ["a · actions", "Choose one task (assignment), one agent, or the entire fleet (this run)."],
-      [keys.background, "Release the foreground wait; agents keep working."],
-      ["Esc / " + keys.parentScreen, "Leave this view; agents keep working."],
+      [keys.stop, "Stop selected worker's active and queued work, including child workers."],
+      ["a · actions", "Choose one task (assignment), one worker, or the entire fleet (this run)."],
+      [keys.background, "Release the foreground wait; workers keep working."],
+      ["Esc / " + keys.parentScreen, "Leave this view; workers keep working."],
       [
         "Stop behavior",
         "Interrupt active work and cancel queued work. Output and file edits are kept; cleanup may take time.",
@@ -123,12 +125,12 @@ export function helpPanel(
   const navigation: Section = {
     title: "Navigation",
     rows: [
-      [keys.previousWorker, "Previous agent"],
-      [keys.nextWorker, "Next agent"],
+      [keys.previousWorker, "Previous worker"],
+      [keys.nextWorker, "Next worker"],
       [keys.previousAssignment, "Previous assignment"],
       [keys.nextAssignment, "Next assignment"],
       [keys.openFleet, "Open fleet"],
-      [keys.parentScreen + " / Esc", "Back; agents keep working"],
+      [keys.parentScreen + " / Esc", "Back; workers keep working"],
       [keys.refresh, "Refresh or reconnect"],
       ["?", "Open / close help"],
     ],
@@ -141,7 +143,7 @@ export function helpPanel(
             ["↑ / ↓", "Scroll definition"],
             ["PageUp / PageDown", "Scroll by page"],
             ["Esc / " + keys.parentScreen, "Return to fleet"],
-            ["Start an agent", "Return to the coordinator and send @agent <task>."],
+            ["Start a worker", "Return to the coordinator and send @agent <task>."],
             ["?", "Open / close help"],
           ],
         },
@@ -155,9 +157,9 @@ export function helpPanel(
               rows: [
                 [
                   "Enter",
-                  router.source.capabilities.control
-                    ? "Send message"
-                    : "Run a local command; this source is read-only",
+                  router.selected
+                    ? composerHint(inputAction(router, router.selected)) + " or run a command"
+                    : "Run a command",
                 ],
                 ["Shift+Enter", "Insert newline"],
                 ["Ctrl+Left / Right", "Move by word"],
@@ -168,11 +170,11 @@ export function helpPanel(
                 ["? (empty message)", "Open help"],
                 [
                   keys.stop + " / /stop",
-                  "Stop this agent's active and queued work, including child agents.",
+                  "Stop this worker's active and queued work, including child workers.",
                 ],
-                ["/stop-assignment", "Stop only the selected assignment and its child agents."],
-                ["/stop-run", "Stop all active and queued work in this fleet."],
-                ["/background", "Let the coordinator continue; agents keep working."],
+                ["/stop-assignment", "Stop only the selected assignment and its child workers."],
+                ["/stop-run", "Review the scope, then confirm stopping the entire run."],
+                ["/background", "Let the coordinator continue; workers keep working."],
               ],
             },
             navigation,
@@ -188,10 +190,11 @@ export function helpPanel(
                 ["/reconnect", "Reconnect to the owning runtime"],
                 [
                   "/replace <new-id> <task>",
-                  "Create a replacement agent with this assignment as origin",
+                  "Create a replacement worker with this assignment as origin",
                 ],
-                ["/worker <id> [n]", "Open an agent's latest or numbered assignment"],
-                ["/assignment <n>", "Open a numbered assignment for this agent"],
+                ["/latest", "Open the latest assignment for this worker"],
+                ["/worker <id> [n]", "Open a worker's latest or numbered assignment"],
+                ["/assignment <n>", "Open a numbered assignment for this worker"],
                 ["/fleet /main", "Return to the fleet or coordinator"],
                 ["/queued", "Open the Queued filter; repeat to return"],
                 ["/scroll up|down|N", "Scroll the transcript"],
@@ -212,13 +215,31 @@ export function helpPanel(
                 ["m", "Load older messages"],
                 [keys.refresh, "Refresh or reconnect"],
                 ["Tab", "Focus message"],
-                ["a", "Stop / manage agents"],
+                ["a", "Stop / manage workers"],
                 ["?", "Open / close help"],
               ],
             },
             stopping,
             navigation,
           ];
+  for (const section of sections) {
+    section.rows = section.rows
+      .filter(([key]) => {
+        if (section === stopping && !router.source.capabilities.control)
+          return key.startsWith("Esc");
+        if (
+          key === keys.stop ||
+          key === keys.background ||
+          key === keys.recover ||
+          key.endsWith(" / /stop")
+        )
+          return router.source.capabilities.control;
+        if (key.startsWith("/") && router.selected)
+          return availableCommand(router, router.selected, key.slice(1).split(" ")[0]);
+        return true;
+      })
+      .map(([key, description]) => [uiText(key), uiText(description)]);
+  }
   const body = columns(sections, width, paint);
   const available = Math.max(1, height - 4);
   router.helpScroll = Math.min(router.helpScroll, Math.max(0, body.length - available));
@@ -226,16 +247,13 @@ export function helpPanel(
   if (body.length > available)
     footer += width < 40 ? " · ↑↓" : " · ↑↓ scroll · PageUp/PageDown page";
   return [
-    paint("strong", `Pinata help · ${context}`),
+    paint("strong", uiText(`${productName()} help · ${context}`)),
     router.source.capabilities.control
       ? ""
-      : fit(
-          paint("warning", "Read-only · inspect output; attach to the owning runtime for control."),
-          width,
-        ),
+      : fit(paint("warning", "Read-only. Attach to the owning runtime for control."), width),
     ...body.slice(router.helpScroll, router.helpScroll + available),
     "",
-    paint("muted", footer),
+    paint("muted", uiText(footer)),
   ]
     .slice(0, height)
     .map((line) => fit(line, width));
@@ -253,31 +271,26 @@ export function agentActions(router: ScreenRouter): AgentAction[] {
   const target = router.selected
     ? `${router.selected.worker}/${router.selected.assignment}`
     : "no assignment selected";
-  const worker = router.selected?.worker ?? "the selected agent";
+  const worker = router.selected?.worker ?? "the selected worker";
   const actions: [AgentAction["kind"], AgentAction["scope"], string, string][] = [
     [
       "cancel",
       "assignment",
       "Stop selected task (assignment)",
-      `Interrupt ${target} if active, or cancel it if queued. Includes its child agents; other assignments are not cancelled.`,
+      `Interrupt ${target} if active, or cancel it if queued. Includes its child workers; other assignments are not cancelled.`,
     ],
     [
       "cancel",
       "worker",
-      "Stop selected agent",
-      `Stop all active and queued work for ${worker}, including child agents. Unrelated agents keep working.`,
+      "Stop selected worker",
+      `Stop all active and queued work for ${worker}, including child workers. Unrelated workers keep working.`,
     ],
-    [
-      "cancel",
-      "run",
-      "Stop entire fleet (this run)",
-      "Stop all active and queued work in this run, including hidden or filtered agents.",
-    ],
+    ["cancel", "run", "Stop entire fleet (this run)", fleetStopScope(router)],
     [
       "background",
       undefined,
-      "Release wait (keep agents running)",
-      "Let the coordinator continue. Agents and queued work keep running; nothing is paused or cancelled.",
+      "Release wait (keep workers running)",
+      "Let the coordinator continue. Workers and queued work keep running; nothing is paused or cancelled.",
     ],
     [
       "recover",
@@ -292,16 +305,28 @@ export function agentActions(router: ScreenRouter): AgentAction[] {
       "Open the saved result and execution details for this assignment.",
     ],
   ];
-  return actions.map(([kind, scope, label, description]) => {
-    let unavailable: string | undefined;
-    if (kind !== "inspect" && !router.source.capabilities.control)
-      unavailable = "Read-only: attach to the owning runtime to control agents.";
-    else if (!router.selected && kind !== "background" && scope !== "run")
-      unavailable = "Select an assignment first.";
-    else if (kind === "recover" && !router.source.capabilities.recover)
-      unavailable = "Recovery is unavailable from this source.";
-    return { kind, scope, label, description, unavailable };
-  });
+  return actions
+    .map(([kind, scope, label, description]) => {
+      let unavailable: string | undefined;
+      if (kind !== "inspect" && !router.source.capabilities.control) unavailable = "Read-only";
+      else if (!router.connectionAvailable) unavailable = "Reconnect first.";
+      else if (!router.selected && kind !== "background" && scope !== "run")
+        unavailable = "Select an assignment first.";
+      else if (kind === "recover" && !router.source.capabilities.recover)
+        unavailable = "Recovery is unavailable from this source.";
+      else if (
+        kind === "cancel" &&
+        router.selected &&
+        !availableCommand(
+          router,
+          router.selected,
+          scope === "run" ? "stop-run" : scope === "assignment" ? "stop-assignment" : "stop",
+        )
+      )
+        unavailable = "No pending work in this scope.";
+      return { kind, scope, label, description, unavailable };
+    })
+    .sort((a, b) => Number(Boolean(a.unavailable)) - Number(Boolean(b.unavailable)));
 }
 
 export function actionsPanel(
@@ -336,7 +361,7 @@ export function actionsPanel(
         (line) => "  " + paint("muted", line),
       ),
     );
-    if (unavailable)
+    if (unavailable && unavailable !== "Read-only")
       body.push(
         ...wrapTextWithAnsi(unavailable, Math.max(1, width - 2)).map(
           (line) => "  " + paint("warning", line),
@@ -346,27 +371,40 @@ export function actionsPanel(
     body.push("");
   });
   const header = [
-    paint("strong", "Agent actions"),
+    paint("strong", "Worker actions"),
     fit(paint(color, `Selected: ${displayText(target)}`), width),
-    ...wrapTextWithAnsi("Stops keep output and edits; cleanup may take time.", width).map((line) =>
-      paint("muted", line),
-    ),
+    ...wrapTextWithAnsi(
+      router.source.capabilities.control
+        ? "Stops keep output and edits. Cleanup may take time."
+        : "Read-only. Attach to the owning runtime for control.",
+      width,
+    ).map((line) => paint("muted", line)),
     "",
   ];
   const available = Math.max(1, height - header.length - 1);
   const first = Math.min(selectedStart, Math.max(0, selectedEnd - available));
+  if (height < 16 && actions[router.actionIndex]?.scope === "run") {
+    const action = actions[router.actionIndex];
+    return [
+      paint("warning", "Stop entire fleet"),
+      ...wrapTextWithAnsi(action.description, width),
+      paint("muted", action.unavailable ? "Unavailable. Esc back" : "Enter stop all / Esc back"),
+    ];
+  }
   return [
     ...header,
     ...body.slice(first, first + available),
     paint(
       "muted",
-      actions[router.actionIndex]?.unavailable
-        ? width < 40
-          ? "↑↓ · unavailable · Esc"
-          : "↑↓ select · unavailable · Esc close menu"
-        : width < 40
-          ? "↑↓ · Enter · Esc close"
-          : "↑↓ select · Enter execute · Esc close menu",
+      uiText(
+        actions[router.actionIndex]?.unavailable
+          ? width < 40
+            ? "↑↓ · unavailable · Esc"
+            : "↑↓ select · unavailable · Esc close menu"
+          : width < 40
+            ? "↑↓ · Enter · Esc close"
+            : "↑↓ select · Enter execute · Esc close menu",
+      ),
     ),
   ].slice(0, height);
 }
