@@ -564,3 +564,59 @@ test(
     assert.equal(await world.setup("show", updated + ":file.txt"), "uncommitted");
   },
 );
+
+test(
+  "capture drains sibling publications on failure and stops before a later group",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t, false);
+    for (let index = 0; index < 40; index++) {
+      const file = index.toString().padStart(2, "0");
+      await writeFile(join(world.root, file), file);
+    }
+    let unblock = () => {};
+    const failure = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const puts = new Set<string>();
+    let finished = false;
+    await assert.rejects(
+      captureManifest(world.root, world.git, {
+        read: world.artifacts.read,
+        async put(bytes) {
+          const name = Buffer.from(bytes).toString();
+          puts.add(name);
+          if (name === "01") {
+            unblock();
+            throw new Error("failed write");
+          }
+          if (name === "00") {
+            await failure;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            finished = true;
+            throw new Error("earlier file");
+          }
+          return world.artifacts.put(bytes);
+        },
+      }),
+      /earlier file/,
+    );
+    assert(finished);
+    assert.deepEqual(
+      [...puts].sort(),
+      Array.from({ length: 32 }, (_, index) => index.toString().padStart(2, "0")),
+    );
+    const abort = new AbortController();
+    let inspected = 0;
+    await assert.rejects(
+      captureManifest(world.root, world.git, world.artifacts, {
+        signal: abort.signal,
+        beforeRead: async () => {
+          if (++inspected === 1) abort.abort();
+        },
+      }),
+      { name: "AbortError" },
+    );
+    assert.equal(inspected, 1);
+  },
+);

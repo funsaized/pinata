@@ -32,6 +32,7 @@ import {
   syncDirectory,
   type FaultHook,
 } from "../storage/io.ts";
+import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { captureManifest, readManifest, writeTree } from "./capture.ts";
 import { GitCommands, gitLine } from "./git.ts";
 import { WorkspaceOperations } from "./operations.ts";
@@ -824,35 +825,45 @@ export class WorkspaceLayer implements WorkspacePort {
     artifacts: ArtifactPort,
     signal: AbortSignal,
   ): Promise<void> {
-    for (const entry of manifest.entries) {
-      signal.throwIfAborted();
-      const path = await workspacePath(root, entry.path);
-      await mkdir(dirname(path), { recursive: true });
-      await workspacePath(root, entry.path);
-      if (entry.mode === "160000") {
-        await mkdir(path);
-        continue;
-      }
-      const bytes = await artifacts.read(entry.blob);
-      if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
-        throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
-      await this.options.fault?.(`workspace.file.${entry.path}.before`);
-      if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
-      else {
-        const file = await open(
-          path,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-          entry.mode === "100755" ? 0o755 : 0o644,
-        );
-        try {
-          await file.writeFile(bytes);
-          await file.sync();
-        } finally {
-          await file.close();
+    // Never race link creation against another path's parent checks, even
+    // on a filesystem with case or normalization aliases. Drain all writes
+    // and syncs before advancing or recovering this phase.
+    for (const batch of fileBatches(manifest.entries, {
+      maxFiles: 32,
+      isolate: (entry) => entry.mode === "120000",
+      sizeOf: (entry) => (entry.mode === "160000" ? 0 : entry.blob.size),
+    })) {
+      await mapFileBatch(batch, async (entry) => {
+        signal.throwIfAborted();
+        const path = await workspacePath(root, entry.path);
+        await mkdir(dirname(path), { recursive: true });
+        await workspacePath(root, entry.path);
+        if (entry.mode === "160000") {
+          await mkdir(path);
+          return;
         }
-      }
-      await syncDirectory(dirname(path));
-      await this.options.fault?.(`workspace.file.${entry.path}.after`);
+        const bytes = await artifacts.read(entry.blob);
+        if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
+          throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
+        await this.options.fault?.(`workspace.file.${entry.path}.before`);
+        signal.throwIfAborted();
+        if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
+        else {
+          const file = await open(
+            path,
+            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+            entry.mode === "100755" ? 0o755 : 0o644,
+          );
+          try {
+            await file.writeFile(bytes);
+            await file.sync();
+          } finally {
+            await file.close();
+          }
+        }
+        await syncDirectory(dirname(path));
+        await this.options.fault?.(`workspace.file.${entry.path}.after`);
+      });
     }
   }
 

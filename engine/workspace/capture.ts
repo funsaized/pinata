@@ -164,17 +164,10 @@ async function scan(
     );
     paths = [...new Set([...tracked.keys(), ...nulPaths(others.stdout)])].sort();
   } else paths = await filePaths(root, options.paths ?? ["."]);
-  const entries: WorkspaceEntry[] = [];
-  let changed = false;
-  for (const path of paths) {
+  type Observation = { entry: WorkspaceEntry } | { changed: boolean };
+  type PendingFile = { path: string; absolute: string; before: BigIntStats };
+  const prepare = async (path: string): Promise<Observation | PendingFile> => {
     options.signal?.throwIfAborted();
-    if (
-      options.excludePaths?.some((excluded) => path === excluded || path.startsWith(`${excluded}/`))
-    )
-      continue;
-    // Runtime metadata is never a candidate file, even in a repository whose
-    // ignore rules have not yet been updated for Pinata.
-    if (path.split("/").some((part) => [".git", ".pinata"].includes(part.toLowerCase()))) continue;
     const absolute = await workspacePath(root, path, { allowLeafSymlink: true });
     const indexEntry = tracked.get(path);
     if (indexEntry?.mode === "160000") {
@@ -198,8 +191,7 @@ async function scan(
       } catch (error) {
         if (!isMissing(error)) throw error;
       }
-      entries.push({ path, mode: "160000", objectId });
-      continue;
+      return { entry: { path, mode: "160000", objectId } };
     }
     let before: BigIntStats;
     try {
@@ -208,11 +200,16 @@ async function scan(
       if (!isMissing(error)) throw error;
       // Tracked deletions are ordinary checkout state. A just-enumerated
       // untracked path disappearing is evidence that this scan was unstable.
-      changed ||= !indexEntry;
-      continue;
+      return { changed: !indexEntry };
     }
     if (!before.isFile() && !before.isSymbolicLink())
       throw new DomainError("unsupported", `Cannot capture non-file workspace entry: ${path}`);
+    return { path, absolute, before };
+  };
+  const capture = async (file: PendingFile | Observation): Promise<Observation> => {
+    if (!("before" in file)) return file;
+    options.signal?.throwIfAborted();
+    const { path, absolute, before } = file;
     await options.beforeRead?.(path);
     let content: { bytes: Buffer; changed: boolean };
     try {
@@ -227,13 +224,12 @@ async function scan(
         )
       )
         throw error;
-      changed = true;
-      continue;
+      return { changed: true };
     }
     if (content.changed) {
-      changed = true;
-      continue;
+      return { changed: true };
     }
+    options.signal?.throwIfAborted();
     const bytes = content.bytes;
     const blob = await artifacts.put(bytes);
     const mode = before.isSymbolicLink()
@@ -244,8 +240,40 @@ async function scan(
     const objectId = repo
       ? createHash(repo.objectFormat).update(`blob ${bytes.length}\0`).update(bytes).digest("hex")
       : undefined;
-    entries.push({ path, mode, blob, ...(objectId ? { objectId } : {}) });
+    return { entry: { path, mode, blob, ...(objectId ? { objectId } : {}) } };
+  };
+  const entries: WorkspaceEntry[] = [];
+  let changed = false;
+  const excluded = new Set(options.excludePaths);
+  const selected = paths.filter((path) => {
+    // Honor excluded ancestors without scanning every inclusion per file.
+    if (excluded.size) {
+      for (let parent = path; parent;) {
+        if (excluded.has(parent)) return false;
+        const slash = parent.lastIndexOf("/");
+        if (slash < 0) break;
+        parent = parent.slice(0, slash);
+      }
+    }
+    // Runtime and Git metadata stay excluded even without ignore rules.
+    return !path.split("/").some((part) => [".git", ".pinata"].includes(part.toLowerCase()));
+  });
+  // Inspect sizes before opening a batch. Always check the opened identity
+  // against its own observation, including on a repeated capture.
+  for (const group of fileBatches(selected, { maxFiles: 32 })) {
+    options.signal?.throwIfAborted();
+    const files = await mapFileBatch(group, prepare);
+    for (const batch of fileBatches(files, {
+      maxFiles: 32,
+      sizeOf: (file) => ("before" in file ? Number(file.before.size) : 0),
+    })) {
+      for (const observation of await mapFileBatch(batch, capture)) {
+        if ("entry" in observation) entries.push(observation.entry);
+        else if (observation.changed) changed = true;
+      }
+    }
   }
+  options.signal?.throwIfAborted();
   return { entries, ...(repo ? { repository: repo } : {}), changed };
 }
 
