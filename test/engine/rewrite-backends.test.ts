@@ -548,6 +548,16 @@ test("a failed assignment transcript write retains the worker checkpoint for ins
     "the full worker checkpoint remains referenced after excerpt failure",
   );
   assert.equal(result.result.transcript, undefined);
+  const status = await world.runtime.query({ kind: "status" }, world.caller);
+  assert(status.kind === "status");
+  const initial = status.state.inbox["start/worker/initial"];
+  assert.equal(initial.state, "consumed");
+  const consumed = initial.attempts.at(-1)?.checkpoint;
+  assert(consumed);
+  const bytes = await materializeConversation(consumed, {
+    read: (artifact) => verifyArtifact(world.storeDirectory, artifact),
+  });
+  assert.match(bytes.toString("utf8"), /"messageId":"start\/worker\/initial"/);
   const conversation = await world.runtime.query({ kind: "conversation", ref }, world.caller);
   assert(conversation.kind === "conversation");
   assert.equal(conversation.source, "checkpoint");

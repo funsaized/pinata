@@ -291,7 +291,9 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           ([id, item]) => item.entryId && !consumed.has(id),
         );
         if (!ready.length) return;
-        const saved = await checkpoint();
+        // Consumption names the full Pi session. Only previews and results
+        // need a separate assignment excerpt.
+        const saved = await checkpointConversation(manager, launch.worker.id, launch.artifacts);
         for (const [messageId, item] of ready) {
           await observe({
             kind: "input_consumed",
