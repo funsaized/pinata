@@ -11,9 +11,11 @@ import { processArtifacts } from "../engine/backends/process-transport.ts";
 import {
   runtimeQuerySchema,
   surfaceCallSchema,
+  surfaceReplySchema,
   type ArtifactPort,
 } from "../engine/contracts/index.ts";
 import { ConversationQueries, type ConversationSnapshot } from "../engine/runtime/queries.ts";
+import { immutable } from "../engine/runtime/immutable.ts";
 import {
   materializeConversation,
   verifyConversationArtifact,
@@ -24,10 +26,11 @@ import { renderScreen } from "../engine/ui/render.ts";
 import { ScreenRouter } from "../engine/ui/router.ts";
 import { UiSource, uiState } from "../test/engine/rewrite-ui-fixture.ts";
 
-const [location, length = "10000", port = "durable"] = process.argv.slice(2);
+const [location, length = "10000", port = "durable", boundary = "direct"] = process.argv.slice(2);
 const count = Number(length);
 assert(Number.isSafeInteger(count) && count >= 4);
 assert(port === "durable" || port === "process");
+assert(boundary === "direct" || boundary === "surface");
 await mkdir(resolve(location));
 const directory = await realpath(location);
 const file = join(directory, "session.jsonl");
@@ -51,7 +54,8 @@ let reads = 0,
   writes = 0,
   readBytes = 0,
   writtenBytes = 0,
-  queries = 0;
+  queries = 0,
+  cursorBytes = 0;
 const artifacts: ArtifactPort = {
   read(ref) {
     reads++;
@@ -65,7 +69,7 @@ const artifacts: ArtifactPort = {
   },
 };
 const source = new UiSource(uiState(1));
-const reader = new ConversationQueries(artifacts);
+const reader = new ConversationQueries({ read: (ref) => artifacts.read(ref) });
 let snapshot: ConversationSnapshot | undefined;
 source.respond = async (input) => {
   const call = surfaceCallSchema.parse(input);
@@ -74,13 +78,19 @@ source.respond = async (input) => {
   assert(query.kind === "conversation");
   queries++;
   const result = await reader.query(query, snapshot);
+  if (result.cursor) cursorBytes += Buffer.byteLength(result.cursor);
+  if (boundary === "surface")
+    return surfaceReplySchema.parse({
+      status: "ok",
+      response: { method: "query", result: immutable(result) },
+    });
   return { status: "ok", response: { method: "query", result } };
 };
 const router = new ScreenRouter(source, { now: () => 1000 });
 const screen = { width: 120, height: 40, paint: createPaint("terminal-default") };
 const measurements: unknown[] = [];
 async function measure<T>(step: string, operation: () => Promise<T> | T): Promise<T> {
-  reads = writes = readBytes = writtenBytes = queries = 0;
+  reads = writes = readBytes = writtenBytes = queries = cursorBytes = 0;
   const cpu = process.cpuUsage();
   const start = performance.now();
   const value = await operation();
@@ -95,6 +105,7 @@ async function measure<T>(step: string, operation: () => Promise<T> | T): Promis
     writes,
     writtenBytes,
     queries,
+    cursorBytes,
     heap: process.memoryUsage().heapUsed,
   });
   return value;
@@ -193,6 +204,7 @@ try {
     JSON.stringify({
       count,
       port,
+      boundary,
       bytes: initial.length,
       measurements,
       heap: process.memoryUsage().heapUsed,
