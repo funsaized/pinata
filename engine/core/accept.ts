@@ -287,6 +287,7 @@ export function prepareCommand(
   const command = resolveCommand(state, envelope);
   const assignments: Assignment[] = [];
   const workers: FrozenWorker[] = [];
+  const resolvedWorkers = new Map<string, FrozenWorker>();
   const messages: InboxMessage[] = [];
   let decisionTargets: AssignmentRef[] | undefined;
   const firstSequence = state.nextSequence;
@@ -295,6 +296,8 @@ export function prepareCommand(
     case "add": {
       if (command.kind === "create" && Object.keys(state.workers).length)
         throw new DomainError("conflict", "Run is already created");
+      for (const worker of options.workers ?? [])
+        if (!resolvedWorkers.has(worker.id)) resolvedWorkers.set(worker.id, worker);
       const names = new Set<string>();
       for (const request of command.workers) {
         if (Object.hasOwn(state.workers, request.id) || names.has(request.id))
@@ -316,7 +319,7 @@ export function prepareCommand(
             "Replacement origin must name an existing assignment in this run",
             "origin",
           );
-        const worker = options.workers?.find((resolved) => resolved.id === request.id);
+        const worker = resolvedWorkers.get(request.id);
         if (!worker)
           throw new DomainError(
             "invalid_input",
@@ -434,8 +437,7 @@ export function prepareCommand(
         : {}),
       assignments: targets,
       resolved: targets.map((ref) => {
-        const worker =
-          workers.find((entry) => entry.id === ref.worker) ?? requireWorker(state, ref.worker);
+        const worker = resolvedWorkers.get(ref.worker) ?? requireWorker(state, ref.worker);
         return {
           ref,
           workspace: worker.workspace,

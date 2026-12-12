@@ -22,6 +22,7 @@ import {
   type Transition,
 } from "../../engine/contracts/index.ts";
 import { prepareCommand } from "../../engine/core/accept.ts";
+import { validateAcceptance } from "../../engine/core/invariants.ts";
 import {
   dependencyResults,
   initialState,
@@ -526,6 +527,47 @@ test("rewrite reducer records effect uncertainty and refuses fabricated consumpt
   );
   state = settle(state, 1, "done");
   assert.throws(() => settle(state, 1, "again"), { code: "conflict" });
+});
+
+test("batch admission reads worker and inbox identities a bounded number of times per entry", () => {
+  for (const count of [32, 64, 128]) {
+    const state = initialState("run");
+    const ids = Array.from({ length: count }, (_, index) => "build-" + index);
+    const envelope = request("group", {
+      kind: "create",
+      workers: ids.map((id) => ({ id, agent: "builder", task: "inspect " + id })),
+    });
+    let lookups = 0;
+    const workers = ids.toReversed().map((id) => ({
+      ...worker(id),
+      get id() {
+        lookups++;
+        return id;
+      },
+    }));
+    const accepted = prepareCommand(state, envelope, caller, { workers });
+    assert.deepEqual(
+      accepted.workers.map((w) => w.id),
+      ids,
+    );
+    assert(lookups <= count * 8);
+    let targets = 0;
+    accepted.messages = accepted.messages.toReversed().map((message) => ({
+      ...message,
+      get target() {
+        targets++;
+        return message.target;
+      },
+    }));
+    validateAcceptance(state, accepted, 1);
+    assert(targets <= count * 4);
+    assert.equal(Object.keys(reduce(state, accepted, 1).inbox).length, count);
+    const duplicate = { ...accepted.messages[0], id: "second" };
+    accepted.messages.push(duplicate);
+    assert.throws(() => reduce(state, accepted, 1), /initial inbox/);
+    accepted.messages.splice(0, 2);
+    assert.throws(() => reduce(state, accepted, 1), /initial inbox/);
+  }
 });
 
 test("rewrite replay rejects semantically corrupt committed acceptances even with recomputed frame digests", () => {
