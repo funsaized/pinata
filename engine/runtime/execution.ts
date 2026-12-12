@@ -270,7 +270,17 @@ export class ExecutionCoordinator {
     }
     // A replayed in-flight assignment has no live handle here. Its persisted phase
     // continues to occupy capacity until explicit backend reconciliation.
-    if (hasQueuedAssignments(state)) this.wake();
+    if (
+      (transition.kind === "accepted" ||
+        transition.kind === "schedule_occurrence" ||
+        transition.kind === "control_accepted" ||
+        transition.kind === "capacity_changed" ||
+        transition.kind === "effect_observed" ||
+        transition.kind === "cleanup_observed" ||
+        transition.kind === "settled") &&
+      hasQueuedAssignments(state)
+    )
+      this.wake();
   }
 
   wake(): void {
@@ -295,77 +305,91 @@ export class ExecutionCoordinator {
     void tracked.then(() => this.tasks.delete(tracked));
   }
 
+  private reserve(state: CoreState, assignment: Assignment): ActiveAssignment {
+    const key = assignmentKey(assignment.ref);
+    let resolveStopped = (_receipt: StopReceipt): void => {};
+    const stopped = new Promise<StopReceipt>((resolve) => {
+      resolveStopped = resolve;
+    });
+    const active: ActiveAssignment = {
+      assignment: immutable(assignment),
+      worker: immutable(state.workers[assignment.ref.worker]),
+      attemptId: `${key}/attempt/1`,
+      ownerEpoch: this.host.ownerEpoch,
+      recovered: false,
+      controller: new AbortController(),
+      stopped,
+      resolveStopped,
+      sending: new Set(),
+      launchInvoked: false,
+    };
+    // Register before yielding so close can abort a reservation during sync.
+    this.active.set(key, active);
+    return active;
+  }
+
   private async pump(): Promise<void> {
     if (this.pumping || this.closing || this.halted) return;
     this.pumping = true;
     try {
       while (!this.closing && !this.halted) {
         const selected = await this.host.transaction(async (transaction) => {
-          if (this.closing || this.halted) return undefined;
+          if (this.closing || this.halted) return [];
           const state = transaction.state();
           const cancelled = queuedAssignments(state, true).find(
             (assignment) => !this.active.has(assignmentKey(assignment.ref)),
           );
-          const assignment = cancelled ?? readyAssignments(state, 1)[0];
-          if (!assignment) return undefined;
-          const key = assignmentKey(assignment.ref);
-          if (this.active.has(key)) return undefined;
-          const worker = state.workers[assignment.ref.worker];
-          let resolveStopped = (_receipt: StopReceipt): void => {};
-          const stopped = new Promise<StopReceipt>((resolve) => {
-            resolveStopped = resolve;
-          });
-          const active: ActiveAssignment = {
-            assignment: immutable(assignment),
-            worker: immutable(worker),
-            attemptId: `${key}/attempt/1`,
-            ownerEpoch: this.host.ownerEpoch,
-            recovered: false,
-            controller: new AbortController(),
-            stopped,
-            resolveStopped,
-            sending: new Set(),
-            launchInvoked: false,
-          };
-          this.active.set(key, active);
-          if (!cancelled) {
-            await transaction.commitAll([
-              {
-                kind: "assignment_state",
-                ref: assignment.ref,
-                execution: { phase: "preparing" },
-              },
+          if (cancelled) return [{ active: this.reserve(state, cancelled) }];
+          // Start the first worker without waiting on its peers. Subsequent
+          // groups amortize the barrier and recheck capacity and cancellation
+          // at each turn. This bounds reservation work, not running workers.
+          const ready = readyAssignments(state, this.active.size ? 4 : 1);
+          const reservations = [];
+          const transitions: Transition[] = [];
+          for (const assignment of ready) {
+            const { ref } = assignment;
+            if (this.active.has(assignmentKey(ref))) break;
+            const active = this.reserve(state, assignment);
+            transitions.push(
+              { kind: "assignment_state", ref, execution: { phase: "preparing" } },
               {
                 kind: "attempt_started",
                 attempt: {
                   id: active.attemptId,
-                  ref: assignment.ref,
+                  ref,
                   ordinal: 1,
-                  backend: worker.backend,
+                  backend: active.worker.backend,
                   ownerEpoch: this.host.ownerEpoch,
                 },
               },
               {
                 kind: "effect_intent",
-                effect: { id: `${active.attemptId}/prepare`, ref: assignment.ref, kind: "prepare" },
+                effect: { id: `${active.attemptId}/prepare`, ref, kind: "prepare" },
               },
-            ]);
+            );
+            const inputs = assignment.inputs.map((input) => ({
+              ref: input,
+              stored: state.results[assignmentKey(input)],
+            }));
+            reservations.push({ active, inputs: immutable(inputs) });
           }
-          const inputs: SelectedInput[] = cancelled
-            ? []
-            : assignment.inputs.map((ref) => ({ ref, stored: state.results[assignmentKey(ref)] }));
-          return { active, cancelled: Boolean(cancelled), inputs: immutable(inputs) };
+          if (transitions.length) await transaction.commitAll(transitions);
+          return reservations;
         });
-        if (!selected) break;
-        const execution = selected.cancelled
-          ? this.finishQueuedCancellation(selected.active)
-          : this.run(selected.active, selected.inputs);
-        this.track(
-          execution.finally(() => {
-            this.active.delete(assignmentKey(selected.active.assignment.ref));
-            this.wake();
-          }),
-        );
+        if (!selected.length) break;
+        for (const reservation of selected) {
+          const { active } = reservation;
+          const execution =
+            "inputs" in reservation
+              ? this.run(active, reservation.inputs)
+              : this.finishQueuedCancellation(active);
+          this.track(
+            execution.finally(() => {
+              this.active.delete(assignmentKey(active.assignment.ref));
+              this.wake();
+            }),
+          );
+        }
       }
     } finally {
       this.pumping = false;

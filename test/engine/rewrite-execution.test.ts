@@ -2572,3 +2572,80 @@ for (const [point, prefix] of [
     },
   );
 }
+
+test(
+  "a reservation wave waits for sync, respects capacity and yields to cancellation",
+  { timeout: 10000 },
+  async (t) => {
+    const syncing = deferred<void>();
+    const release = deferred<void>();
+    let syncs = 0;
+    let writes = 0;
+    const fixture = await world(t, {
+      async fault(point) {
+        if (point === "journal.write.after") writes++;
+        if (point === "journal.sync.before" && ++syncs === 3) {
+          syncing.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const preparation: string[] = [];
+    const observed: string[] = [];
+    fixture.workspace.prepareHook = async (request, signal) => {
+      preparation.push(request.ref.worker);
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      throw new PreparationFailure("Cancelled during wave", {
+        cleanup: {
+          status: "stopped",
+          ownerEpoch: request.ownerEpoch,
+          identities: [],
+          evidence: [],
+        },
+        artifacts: [],
+      });
+    };
+    const unsubscribe = fixture.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "committed" && event.transition.kind === "attempt_started")
+        observed.push(event.transition.attempt.ref.worker);
+    });
+    t.after(unsubscribe);
+    const workers = Array.from({ length: 10 }, (_, i) => worker("w" + i));
+    accepted(
+      await fixture.runtime.execute(
+        {
+          requestId: "create",
+          command: { kind: "create", config: { execution: { maxConcurrent: 4 } }, workers },
+        },
+        caller,
+      ),
+    );
+    await syncing.promise;
+    const cancel = fixture.runtime.execute(
+      { requestId: "stop", command: { kind: "cancel", scope: "run" } },
+      caller,
+    );
+    try {
+      assert.equal(writes, 1 + 4 * 3);
+      assert.deepEqual(observed, ["w0"]);
+      assert(preparation.every((id) => id === "w0"));
+    } finally {
+      release.resolve();
+    }
+    accepted(await cancel);
+    const results = await fixture.runtime.wait({}, caller);
+    assert.equal(results.results.length, workers.length);
+    assert(
+      results.results.every(
+        (result) => result.execution.phase === "ended" && result.execution.reason === "cancelled",
+      ),
+    );
+    assert.deepEqual(observed, ["w0", "w1", "w2", "w3"]);
+    assert(preparation.every((id) => observed.includes(id)));
+    assert.equal(fixture.backend.launches.length, 0);
+    assert.equal(fixture.workspace.resources.size, 0);
+  },
+);
