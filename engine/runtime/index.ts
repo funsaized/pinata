@@ -54,7 +54,7 @@ import type { DefinitionSummary } from "../contracts/definition.ts";
 import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
 import { StateSnapshots } from "../core/snapshot.ts";
-import { snapshotProjection } from "../core/indexes.ts";
+import { outstandingAssignments, snapshotProjection } from "../core/indexes.ts";
 import { initialState, ProjectionWriter } from "../core/state.ts";
 import { artifactReader } from "../storage/journal.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
@@ -863,17 +863,17 @@ export class Runtime {
           "Coordinator decision requests are outside the child wait scope",
         );
       const cursor = this.state.revision;
-      const workers = request.workers ?? Object.keys(this.state.workers);
-      for (const worker of workers)
+      for (const worker of request.workers ?? [])
         if (!Object.hasOwn(this.state.workers, worker))
           throw new DomainError("invalid_input", `Unknown worker: ${worker}`, "workers");
+      const wanted = request.next && request.workers ? new Set(request.workers) : undefined;
       const selected =
         request.targets ??
         (request.next
-          ? Object.values(this.state.assignments)
-              .filter((assignment) => workers.includes(assignment.ref.worker))
+          ? outstandingAssignments(this.state)
+              .filter((assignment) => !wanted || wanted.has(assignment.ref.worker))
               .map((assignment) => assignment.ref)
-          : workers.map((worker) => ({
+          : (request.workers ?? Object.keys(this.state.workers)).map((worker) => ({
               run: this.state.run,
               worker,
               assignment: this.state.latest[worker],

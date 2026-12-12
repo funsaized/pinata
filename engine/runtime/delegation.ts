@@ -16,7 +16,7 @@ import {
 import { type CoreState } from "../contracts/lifecycle.ts";
 import { type CommandEnvelope } from "../contracts/commands.ts";
 import { childAuthority, descendantWorkers } from "../core/delegation.ts";
-import { occupiedAssignments } from "../core/readiness.ts";
+import { occupiedAssignments, outstandingAssignments } from "../core/indexes.ts";
 import { type Runtime } from "./index.ts";
 import { immutable } from "./immutable.ts";
 
@@ -174,7 +174,7 @@ export class ChildBindings {
         "Child wait targets a worker outside its parent's descendants",
       );
     const wanted = requested ? new Set(requested) : descendants;
-    const selected = Object.values(state.assignments).filter(
+    const selected = outstandingAssignments(state).filter(
       (assignment) => wanted.has(assignment.ref.worker) && assignment.execution.phase !== "ended",
     );
     const queued = selected.filter((assignment) => assignment.execution.phase === "queued");

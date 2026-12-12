@@ -43,6 +43,7 @@ import {
   dependentAssignments,
   indexSnapshot,
   occupiedCount,
+  outstandingAssignments,
   queuedAssignments,
 } from "../../engine/core/indexes.ts";
 import { assignmentUsage, reconcileUsage } from "../../engine/core/usage.ts";
@@ -1041,6 +1042,12 @@ test("assignment indexes match scans across generated histories, cancellation an
       Object.keys(expected).filter((key) => expected[key] === "ready"),
     );
     assert.equal(occupiedCount(next), occupiedAssignments(next).length);
+    const outstanding = Object.values(next.assignments).filter(
+      ({ execution }) => execution.phase !== "ended" || execution.cleanup === "unconfirmed",
+    );
+    assert.deepEqual(outstandingAssignments(next), outstanding);
+    assert.deepEqual(outstandingAssignments(cursor.current), outstanding);
+    assert.deepEqual(outstandingAssignments(structuredClone(next)), outstanding);
     for (const key of Object.keys(next.assignments)) {
       assert.equal(readinessFor(next, key), expected[key]);
       assert.deepEqual(
@@ -1162,4 +1169,79 @@ test("private replay isolates caller records and previous checkpoints through er
   reopened.attempts[attemptId].attempt.ownerEpoch = "changed";
   assert.deepEqual(frames, original);
   assert.deepEqual(checkpoint, before);
+});
+
+test("cancellation follows the exact parent assignment through a settled ancestor", () => {
+  const world = fixture(["lead", "old", "younger", "grandchild", "sibling"].map((id) => ({ id })));
+  world.command("follow", { kind: "follow_up", worker: "lead", messageId: "again", text: "next" });
+  world.start(ref("lead"));
+  world.outcome(ref("lead"));
+  world.cleanup(ref("lead"));
+  world.settle(ref("lead"));
+  world.start(ref("old"));
+  world.outcome(ref("old"));
+  world.cleanup(ref("old"));
+  world.settle(ref("old"));
+  world.start(ref("sibling"));
+  world.outcome(ref("sibling"));
+  world.cleanup(ref("sibling"), "unconfirmed");
+  world.settle(ref("sibling"), "interrupted", "unconfirmed");
+  const state = structuredClone(world.state);
+  for (const [id, parent] of [
+    ["old", ref("lead")],
+    ["younger", ref("lead", 2)],
+    ["grandchild", ref("old")],
+  ] as const) {
+    state.workers[id].parentAssignment = parent;
+    state.workers[id].depth = state.workers[parent.worker].depth + 1;
+  }
+  let scans = 0;
+  const indexed = indexSnapshot({
+    ...state,
+    assignments: new Proxy(state.assignments, {
+      ownKeys(rows) {
+        scans++;
+        return Reflect.ownKeys(rows);
+      },
+    }),
+  });
+  scans = 0;
+  for (const snapshot of [state, indexed]) {
+    const select = (command: object) =>
+      prepareControl(
+        snapshot,
+        commandEnvelopeSchema.parse({ requestId: "stop", command: { kind: "cancel", ...command } }),
+        caller,
+      ).receipt.assignments;
+    assert.deepEqual(select({ scope: "assignment", worker: "lead", assignment: 1 }), [
+      ref("grandchild"),
+    ]);
+    assert.deepEqual(
+      select({ scope: "assignment", worker: "lead", assignment: 1, descendants: false }),
+      [],
+    );
+    assert.deepEqual(select({ scope: "assignment", worker: "lead", assignment: 2 }), [
+      ref("younger"),
+      ref("lead", 2),
+    ]);
+    assert.deepEqual(select({ scope: "worker", worker: "lead", descendants: false }), [
+      ref("lead", 2),
+    ]);
+    assert.deepEqual(select({ scope: "worker", worker: "lead" }), [
+      ref("younger"),
+      ref("grandchild"),
+      ref("lead", 2),
+    ]);
+    assert.deepEqual(select({ scope: "run" }), [
+      ref("younger"),
+      ref("grandchild"),
+      ref("sibling"),
+      ref("lead", 2),
+    ]);
+  }
+  assert.equal(
+    scans,
+    0,
+    "Indexed cancellation should only visit work that still occupies a slot or queue",
+  );
 });

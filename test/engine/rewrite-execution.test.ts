@@ -605,6 +605,26 @@ test(
         caller,
       ),
     );
+    await assert.rejects(
+      fixture.runtime.wait({ workers: ["missing"], next: true }, caller),
+      /Unknown worker/,
+    );
+    await assert.rejects(
+      fixture.runtime.wait({ targets: [ref("base", 3)], next: true }, caller),
+      /Unknown wait target/,
+    );
+    assert.equal(
+      (await fixture.runtime.wait({ workers: [], next: true }, caller)).status,
+      "nothing_pending",
+    );
+    const captured = await fixture.runtime.wait({ next: true }, caller, AbortSignal.abort());
+    assert.deepEqual(captured.targets, [ref("base"), ref("base", 2)]);
+    const repeated = await fixture.runtime.wait(
+      { next: true, workers: ["base", "base"] },
+      caller,
+      AbortSignal.abort(),
+    );
+    assert.deepEqual(repeated.targets, captured.targets);
     const waiting = fixture.runtime.wait({ workers: ["base"], next: true }, caller);
     await fixture.runtime.query({ kind: "status" }, caller);
     await fixture.backend.complete(ref("base"));

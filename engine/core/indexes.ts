@@ -478,6 +478,19 @@ export function occupiedAssignments(state: CoreState): Assignment[] {
   return indexes(state).occupied.map((key) => state.assignments[key]);
 }
 
+// Preserve acceptance order across the two queues. An ended assignment still
+// occupies its slot and can receive controls until cleanup is confirmed.
+export function outstandingAssignments(state: CoreState): Assignment[] {
+  const known = attached(state) ?? published.get(state);
+  if (!known)
+    return Object.values(state.assignments).filter((assignment) => !completed(assignment));
+  const assignments = known.queued.map((key) => state.assignments[key]);
+  for (const key of known.occupied) assignments.push(state.assignments[key]);
+  if (known.queued.length && known.occupied.length)
+    assignments.sort((left, right) => left.sequence - right.sequence);
+  return assignments;
+}
+
 export function readiness(state: CoreState): Record<string, ReadinessReason> {
   const value = indexes(state);
   const reasons: Record<string, ReadinessReason> = {};
