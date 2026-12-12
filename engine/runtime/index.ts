@@ -184,7 +184,9 @@ export class Runtime {
   private constructor(store: DurableStore, options: RuntimeOptions) {
     this.store = store;
     this.options = options;
-    this.children = new ChildBindings(this, () => this.serialize(async () => this.snapshot()));
+    this.children = new ChildBindings(this, (select) =>
+      this.serialize(async () => select(this.state)),
+    );
     const { state, checkpointRevision } = store.restore();
     this.checkpointAttemptRevision = checkpointRevision;
     this.state = state;

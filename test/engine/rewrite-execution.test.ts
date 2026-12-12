@@ -31,6 +31,8 @@ import {
   type Transition,
 } from "../../engine/contracts/lifecycle.ts";
 import { initialState, reduce, type CoreState } from "../../engine/core/state.ts";
+import { indexSnapshot } from "../../engine/core/indexes.ts";
+import { ChildBindings } from "../../engine/runtime/delegation.ts";
 import { digestValue } from "../../engine/contracts/digest.ts";
 import { Runtime, type NotificationPort, type WorkerResolver } from "../../engine/runtime/index.ts";
 import type { FaultHook } from "../../engine/storage/io.ts";
@@ -2915,3 +2917,68 @@ test("reentrant subscription snapshots keep every published revision across late
     assert(Object.isFrozen(snapshots[index].attempts));
   }
 });
+
+test(
+  "a child wait checks a shared chain once, keeps target order and separates both blocking reasons",
+  { timeout: 10_000 },
+  async (t) => {
+    const fixture = await world(t, { grants: nestedGrants });
+    const { runtime } = fixture;
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "start",
+          command: {
+            kind: "create",
+            workers: [worker("lead"), worker("outside")],
+            config: { execution: { maxConcurrent: 1 } },
+          },
+        },
+        nestedCaller,
+      ),
+    );
+    await fixture.backend.waitStarted(ref("lead"));
+    const port = runtime.bindChild(ref("lead"));
+    const chain = Array.from({ length: 48 }, (_, i) =>
+      worker("child-" + i, i ? ["child-" + (i - 1)] : []),
+    );
+    const leaves = Array.from({ length: 48 }, (_, i) => worker("leaf-" + i, ["child-47"]));
+    const children = [...chain, ...leaves];
+    accepted(
+      await port.execute({
+        requestId: "more",
+        command: { kind: "add", workers: [...children, worker("blocked", ["lead", "child-47"])] },
+      }),
+    );
+    const requested = children.map((child) => child.id);
+    const response = await port.wait({ workers: requested.toReversed(), next: true });
+    assert.equal(response.status, "capacity_blocked");
+    assert.deepEqual(
+      response.targets,
+      requested.map((id) => ref(id)),
+    );
+    assert(response.targets.every(Object.isFrozen));
+    const blocked = await port.wait({});
+    assert.equal(blocked.status, "dependency_blocked");
+    assert.deepEqual(blocked.targets, [...response.targets, ref("blocked")]);
+    await assert.rejects(port.wait({ workers: ["outside"] }), { code: "capability_denied" });
+    const state = indexSnapshot(structuredClone(await fixture.status()));
+    let visits = 0;
+    for (const assignment of Object.values(state.assignments)) {
+      const after = assignment.after;
+      Object.defineProperty(assignment, "after", {
+        enumerable: true,
+        get() {
+          visits++;
+          return after;
+        },
+      });
+    }
+    const probe = new ChildBindings(runtime, async (select) => select(state)).bind(ref("lead"));
+    assert.deepEqual(await probe.wait({ workers: requested }), response);
+    assert(visits <= 2 * children.length);
+    assert.equal((await runtime.close()).status, "closed");
+    assert.equal(fixture.backend.launches.length, 1);
+    assert.equal(fixture.workspace.resources.size, 0);
+  },
+);
