@@ -1,5 +1,7 @@
 // Create once on a fresh repository. Run saved and owner reads in fresh hosts.
-// Each 100 revisions include one completed assignment with 40 model responses.
+// Mixed sessions add one assignment with 40 responses per 100 revisions.
+// Long sessions hold one attempt open. Fixed sessions vary only the journal
+// length after one completed assignment.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, realpath, stat } from "node:fs/promises";
@@ -29,7 +31,8 @@ const [mode, location, countText, shape = "mixed"] = process.argv.slice(2);
 const workspace = resolve(location);
 const count = Number(countText);
 assert(Number.isSafeInteger(count) && count >= 100 && count % 100 === 0);
-assert(shape === "mixed" || shape === "fixed");
+assert(shape === "mixed" || shape === "fixed" || shape === "long");
+const turns = shape === "long" ? (count - 20) / 2 : 40;
 const workers = shape === "mixed" ? count / 100 : 1;
 const run = `retained-${shape}-${count}`;
 const directory = join(workspace, ".git", "pinata", "runs", run);
@@ -129,7 +132,7 @@ async function create() {
       record({ kind: "backend_enrolled", attemptId, identity, evidence: [evidence] });
       record({ kind: "effect_observed", effectId: attemptId + "/launch", status: "completed" });
       record({ kind: "assignment_state", ref, execution: { phase: "running" } });
-      for (let turn = 0; turn < 40; turn++) {
+      for (let turn = 0; turn < turns; turn++) {
         const responseId = "turn-" + turn;
         record({ kind: "response_observed", attemptId, responseId, status: "started" });
         record({ kind: "response_observed", attemptId, responseId, status: "completed" });
@@ -146,7 +149,7 @@ async function create() {
               attempt: attemptId,
               kind: "attempt_total",
               source: "script",
-              usage: { input: 40, output: 40, cacheRead: 0, cacheWrite: 0, cost: 0 },
+              usage: { input: turns, output: turns, cacheRead: 0, cacheWrite: 0, cost: 0 },
             },
           ],
         },
@@ -197,6 +200,7 @@ async function create() {
         count,
         workers,
         shape,
+        turns,
         digest: digestValue(state),
         bytes: (await stat(join(directory, "journal.jsonl"))).size,
       }),
