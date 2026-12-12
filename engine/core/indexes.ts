@@ -441,6 +441,10 @@ export function assignmentEffects(state: CoreState, key: string): EffectState[] 
   return entryAt(indexes(state).entries, key).effects.map((id) => state.effects[id]);
 }
 
+export function assignmentOrder(state: CoreState): readonly string[] {
+  return indexes(state).ordered;
+}
+
 export function queuedAssignments(state: CoreState, cancelled = false): Assignment[] {
   const value = indexes(state);
   return (cancelled ? value.cancelled : value.queued).map((key) => state.assignments[key]);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import {
   assignmentKey,
   surfaceCallSchema,
@@ -221,6 +222,88 @@ test("private response batches fork tables only across retained viewer revisions
   );
   assert.deepEqual(router.state, source.state);
   assert(!Object.hasOwn(retained.attempts["worker-2"].responses, "later"));
+});
+
+test("a visible lifecycle change leaves unrelated finished rows untouched", async (t) => {
+  for (const size of [128, 256]) {
+    const state = uiState(size + 1);
+    const rows = Object.values(state.assignments);
+    for (const row of rows.slice(0, size))
+      row.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+    const source = new CountedSource(state);
+    const router = new ScreenRouter(source, { ui: { motion: "off" } });
+    t.after(() => router.dispose());
+    await router.start();
+    let reads = 0;
+    for (const row of Object.values(router.state.assignments).slice(0, size)) {
+      const execution = row.execution;
+      Object.defineProperty(row, "execution", {
+        get() {
+          reads++;
+          return execution;
+        },
+      });
+    }
+    const frame = () =>
+      stripTerminalSequences(
+        renderScreen(router, {
+          width: 140,
+          height: 30,
+          paint: createPaint("terminal-default"),
+        }).join("\n"),
+      );
+    router.navigate("fleet");
+    assert(frame().includes("Finished " + size));
+    assert(reads > 0);
+    reads = 0;
+    await source.emit(
+      source.commit({
+        kind: "assignment_state",
+        ref: rows[size].ref,
+        execution: { phase: "preparing" },
+      }),
+    );
+    assert(frame().includes("Working 1"));
+    assert.equal(reads, 0);
+  }
+});
+
+test("a past failure leaves Attention when its final queued dependent starts", async (t) => {
+  const state = uiState(3);
+  const [failed, first, second] = Object.values(state.assignments);
+  failed.execution = { phase: "ended", reason: "failed", cleanup: "confirmed" };
+  const replacement = { ...failed.ref, assignment: 2 };
+  state.latest[replacement.worker] = 2;
+  state.assignments[assignmentKey(replacement)] = {
+    ...failed,
+    ref: replacement,
+    sequence: state.nextSequence++,
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+  };
+  first.after = [failed.ref];
+  second.after = [failed.ref];
+  const source = new CountedSource(state);
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const frame = () =>
+    stripTerminalSequences(
+      renderScreen(router, { width: 140, height: 30, paint: createPaint("terminal-default") }).join(
+        "\n",
+      ),
+    );
+  assert.match(frame(), /Attention 1/);
+  for (const row of [first, second]) {
+    await source.emit(
+      source.commit({ kind: "assignment_state", ref: row.ref, execution: { phase: "preparing" } }),
+    );
+    assert(frame().includes(row === first ? "Attention 1" : "Attention 0"));
+  }
+  router.setFilter("attention");
+  assert.deepEqual(router.fleetAssignments(), []);
+  await source.emit(source.snapshot());
+  assert.match(frame(), /Attention 0/);
 });
 
 test("only responses for the visible assignment reload its transcript", async (t) => {

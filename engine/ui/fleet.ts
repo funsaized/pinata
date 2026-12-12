@@ -382,8 +382,12 @@ function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilt
 }
 function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): string {
   const { width, paint } = options;
-  const matched = router.matchingAssignments();
-  const counts = filterCounts(router.viewState, matched);
+  const matched = router.search ? router.matchingAssignments() : router.unfinishedAssignments();
+  const counts = { ...filterCounts(router.viewState, matched) };
+  if (!router.search) {
+    counts.finished = router.assignmentCount - matched.length;
+    counts.attention += router.finishedAttentionCount;
+  }
   const labels = fleetFilters.map((filter) => ({
     filter,
     text: `${filterLabels[filter]} ${counts[filter]}`,
@@ -751,7 +755,7 @@ export function renderFleet(router: ScreenRouter, options: FleetOptions): string
       width,
     ),
   ];
-  if (!router.searching && !router.search && !router.matchingAssignments().length) {
+  if (!router.searching && !router.search && !router.assignmentCount) {
     router.completions.end();
     return [...output, "", ...welcome(router, width, height - 2, paint, Boolean(ascii))].slice(
       0,

@@ -28,7 +28,13 @@ import {
   type Transition,
   type SurfaceReply,
 } from "../contracts/index.ts";
-import { dependentAssignments, readinessFor } from "../core/indexes.ts";
+import {
+  assignmentOrder,
+  dependentAssignments,
+  occupiedAssignments,
+  queuedAssignments,
+  readinessFor,
+} from "../core/indexes.ts";
 import { ProjectionCursor } from "../core/state.ts";
 import { type RuntimeSource, surfaceError } from "../sources/runtime.ts";
 import {
@@ -36,6 +42,7 @@ import {
   fleetFilters,
   matchesFleetFilter,
   isFinished,
+  needsAttention,
   steerTarget,
   type FleetFilter,
 } from "./projection.ts";
@@ -121,6 +128,8 @@ export class ScreenRouter {
   private conversationFleetLocation?: FleetLocation;
   private restoredExpandedGroups?: ReadonlySet<DependencyGroup>;
   private readonly positions = new WeakMap<TreeNode[], Map<Assignment, number>>();
+  private openRows?: Assignment[];
+  private finishedAlerts?: Set<Assignment>;
   private fleetCache?: {
     messages: CoreState["messages"];
     cancelled: CoreState["cancelled"];
@@ -197,7 +206,7 @@ export class ScreenRouter {
     this.mode = options.mode ?? "lean";
     this.motion = options.ui?.motion ?? "full";
     this.keys = { ...options.ui?.keys };
-    this.selected = this.matchingAssignments()[0]?.ref;
+    this.selected = this.firstAssignment();
   }
 
   get state(): CoreState {
@@ -386,10 +395,7 @@ export class ScreenRouter {
     }
     const assignmentsChanged =
       edited !== undefined || previous.assignments !== this.viewState.assignments;
-    if (assignmentsChanged || event.kind === "snapshot") {
-      this.searchCache = undefined;
-      this.fleetCache = undefined;
-    }
+    if (assignmentsChanged || event.kind === "snapshot") this.refreshFleetRows(edited);
     if (event.kind === "committed" && !this.affectsView(event.transition, previous)) return;
     if (event.kind === "committed" && this.source.capabilities.live && this.connectionAvailable)
       this.completions.observe(event.transition, this.viewState);
@@ -431,7 +437,7 @@ export class ScreenRouter {
     if (previous.config?.digest !== this.viewState.config?.digest)
       void this.loadSettings().catch((error: unknown) => this.fail(error));
     this.refreshFeedback();
-    if (!this.selected && !this.definition) this.selected = assignments(this.viewState)[0]?.ref;
+    if (!this.selected && !this.definition) this.selected = this.firstAssignment();
     const previousSelection = this.selected && assignmentKey(this.selected);
     if (this.screen === "fleet") {
       this.selectVisible();
@@ -769,8 +775,12 @@ export class ScreenRouter {
     }
     if (screen === "fleet") {
       if (!this.openedFleet) {
-        const rows = this.matchingAssignments();
-        if (!this.search && this.filter === "unfinished" && rows.length && rows.every(isFinished))
+        if (
+          !this.search &&
+          this.filter === "unfinished" &&
+          this.assignmentCount &&
+          !this.unfinishedAssignments().length
+        )
           this.filter = "finished";
         this.openedFleet = true;
       }
@@ -880,9 +890,59 @@ export class ScreenRouter {
   fleetAssignments(): Assignment[] {
     return this.fleetNodes(this.fleetCache?.ascii).map((node) => node.assignment);
   }
+  private firstAssignment(): AssignmentRef | undefined {
+    const first = assignmentOrder(this.viewState)[0];
+    return first ? this.viewState.assignments[first].ref : undefined;
+  }
+  get assignmentCount(): number {
+    return assignmentOrder(this.viewState).length;
+  }
+  unfinishedAssignments(): Assignment[] {
+    // Occupancy includes ended rows still waiting on confirmed cleanup.
+    return (this.openRows ??= [
+      ...queuedAssignments(this.viewState),
+      ...occupiedAssignments(this.viewState),
+    ].sort((a, b) => a.sequence - b.sequence));
+  }
+  get finishedAttentionCount(): number {
+    if (!this.finishedAlerts) {
+      this.finishedAlerts = new Set();
+      const state = this.viewState;
+      for (const key of assignmentOrder(state)) {
+        const row = state.assignments[key];
+        if (isFinished(row) && needsAttention(state, row)) this.finishedAlerts.add(row);
+      }
+    }
+    return this.finishedAlerts.size;
+  }
+  private refreshFleetRows(edited?: Assignment): void {
+    this.searchCache = undefined;
+    this.fleetCache = undefined;
+    this.openRows = undefined;
+    if (!edited) {
+      this.finishedAlerts = undefined;
+      return;
+    }
+    if (!this.finishedAlerts) return;
+    const state = this.viewState;
+    const alerts = this.finishedAlerts;
+    function update(ref: AssignmentRef) {
+      const row = state.assignments[assignmentKey(ref)];
+      if (!row || !isFinished(row)) return;
+      if (needsAttention(state, row)) alerts.add(row);
+      else alerts.delete(row);
+    }
+    alerts.delete(edited);
+    update(edited.ref);
+    // A historical failure stops needing attention when its last queued
+    // dependent starts or settles. Admission and snapshots reset the set.
+    if (edited.execution.phase === "queued") for (const ref of edited.after) update(ref);
+  }
   fleetNodes(ascii = false, showCompletions = false): TreeNode[] {
     const completing = showCompletions ? this.completions.size : 0;
-    const matched = this.matchingAssignments();
+    const needsHistory =
+      this.search || completing || this.filter === "finished" || this.filter === "attention";
+    const matched = needsHistory ? this.matchingAssignments() : this.unfinishedAssignments();
     const cached = this.fleetCache;
     const { messages, cancelled, latest } = this.viewState;
     if (
@@ -968,7 +1028,8 @@ export class ScreenRouter {
         : undefined;
     const search = this.search.toLowerCase();
     if (cached?.search === search) return cached.matched;
-    const all = cached?.all ?? assignments(this.viewState);
+    const all =
+      cached?.all ?? assignmentOrder(this.viewState).map((key) => this.viewState.assignments[key]);
     // Only a prefix extension after case folding can narrow the last result.
     // Reuse its identity when all rows match so typing keeps the same tree.
     const source = cached && search.startsWith(cached.search) ? cached.matched : all;
