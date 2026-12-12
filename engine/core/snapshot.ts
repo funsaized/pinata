@@ -1,10 +1,24 @@
-import type { CoreState } from "../contracts/lifecycle.ts";
+import { transitionSchema, type CoreState, type Transition } from "../contracts/lifecycle.ts";
 
 // Use only for private JSON data that no other owner can change.
 export function freezeOwned<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   for (const child of Object.values(value)) freezeOwned(child);
   return Object.freeze(value);
+}
+
+// Only the exact detached JSON value checked here can cross both the
+// projection and journal boundaries without another parse or copy.
+const validated = new WeakSet<object>();
+
+export function validatedTransition(input: unknown): Transition {
+  const transition = freezeOwned(transitionSchema.parse(input));
+  validated.add(transition);
+  return transition;
+}
+
+export function isValidatedTransition(value: unknown): value is Transition {
+  return value !== null && typeof value === "object" && validated.has(value);
 }
 
 // The reducer replaces a row on every edit, including the enclosing

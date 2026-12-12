@@ -13,6 +13,7 @@ import { reduceApplication } from "./application.ts";
 import { validateAcceptance } from "./invariants.ts";
 import { reduceLifecycle, type UpdateEntry } from "./lifecycle.ts";
 import { validateExecutionTransition, validateSettlement } from "./execution.ts";
+import { isValidatedTransition } from "./snapshot.ts";
 import { childCompletionId, indexPublished, indexSnapshot, indexTransition } from "./indexes.ts";
 
 export type { CoreState, EffectState } from "../contracts/index.ts";
@@ -234,7 +235,7 @@ function reduceTransition(
   if (revision !== state.revision + 1)
     throw new DomainError("conflict", "Journal revision is not contiguous");
   const next = { ...state };
-  const transition = structuredClone(value);
+  const transition = isValidatedTransition(value) ? value : structuredClone(value);
   next.revision = revision;
   switch (transition.kind) {
     case "message_sent":

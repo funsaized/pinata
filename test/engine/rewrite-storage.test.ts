@@ -22,7 +22,11 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { digestValue } from "../../engine/contracts/digest.ts";
 import { coreStateSchema } from "../../engine/contracts/lifecycle.ts";
-import { StateSnapshots } from "../../engine/core/snapshot.ts";
+import {
+  isValidatedTransition,
+  StateSnapshots,
+  validatedTransition,
+} from "../../engine/core/snapshot.ts";
 import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import { initialState } from "../../engine/core/state.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
@@ -1485,4 +1489,74 @@ test("a failed combined journal write fences the writer before any acknowledgmen
     ["first"],
   );
   assert.deepEqual(saved.tail, Buffer.from('{"record'));
+});
+
+test("shared journal inputs retain only a validated and deeply frozen transition", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const shared = { shareTransitions: true };
+  try {
+    const input = entry();
+    const artifact = await store.putArtifact(Buffer.from("evidence"));
+    const raw = { ...input.transition, effect: { ...input.transition.effect, input: artifact } };
+    const transition = validatedTransition(raw);
+    assert(transition.kind === "effect_intent");
+    assert(isValidatedTransition(transition));
+    assert(!isValidatedTransition(Object.freeze(structuredClone(transition))));
+    assert(Object.isFrozen(transition.effect.ref));
+    assert(Object.isFrozen(transition.effect.input));
+    raw.effect.ref.assignment = 3;
+    assert.equal(transition.effect.ref.assignment, 1);
+    const request = { ...input, transition };
+    await assert.rejects(store.appendBatch([request], shared), /Missing referenced artifact/);
+    await assert.rejects(
+      store.appendBatch([{ ...request, artifacts: [artifact, { ...artifact, size: 0 }] }], shared),
+      /Conflicting sizes/,
+    );
+    const receipt = {
+      status: "accepted",
+      requestId: input.requestId,
+      revision: 2,
+      assignments: [],
+      resolved: [],
+    };
+    const mismatched = validatedTransition({
+      kind: "control_accepted",
+      requestId: input.requestId,
+      payloadDigest: input.payloadDigest,
+      receipt,
+      action: { kind: "background" },
+    });
+    await assert.rejects(
+      store.appendBatch([{ ...request, transition: mismatched }], shared),
+      /receipt and journal identity disagree/,
+    );
+    const invalid = entry();
+    Object.freeze(invalid.transition);
+    invalid.transition.effect.ref.assignment = 0;
+    await assert.rejects(store.appendBatch([invalid], shared), /assignment/);
+    assert.equal(store.frames.length, 0);
+    const submitted = { ...request, artifacts: [artifact] };
+    const pending = store.appendBatch([submitted], shared);
+    submitted.artifacts.length = 0;
+    const [frame] = await pending;
+    assert.equal(frame.record.transition, transition);
+    frame.record.artifacts[0].size = 1;
+    assert.deepEqual(store.frames[0].record.artifacts, [artifact]);
+    const [retry] = await store.appendBatch([{ ...request, artifacts: [artifact] }]);
+    assert.deepEqual(retry, store.frames[0]);
+    assert(retry.record.transition.kind === "effect_intent");
+    retry.record.transition.effect.ref.assignment = 9;
+    assert.deepEqual(store.frames[0].record.transition, transition);
+    await assert.rejects(
+      store.appendBatch([{ ...request, transition: validatedTransition(raw) }], shared),
+      /different content/,
+    );
+  } finally {
+    await store.close();
+  }
+  const inspection = await inspectStore(directory);
+  assert.equal(inspection.frames.length, 1);
+  assert.equal(inspection.tail.length, 0);
+  assert(!inspection.owner);
 });

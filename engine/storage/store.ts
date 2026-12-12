@@ -1,6 +1,7 @@
 import { constants, type BigIntStats } from "node:fs";
 import { mkdir, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { z } from "zod";
 import {
   checkpointSchema,
   type CoreState,
@@ -14,6 +15,7 @@ import {
   type Transition,
 } from "../contracts/index.ts";
 import { replayTransitions } from "../core/state.ts";
+import { isValidatedTransition } from "../core/snapshot.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
 import {
   digestBytes,
@@ -41,6 +43,20 @@ export type AppendRequest = {
   transition: Transition;
   artifacts?: ArtifactRef[];
 };
+
+// Preserve the record refinements for identity, revision and artifacts.
+const validatedRecord = journalRecordSchema.safeExtend({
+  transition: z.custom<Transition>(isValidatedTransition),
+});
+
+function detachEnvelope<T extends AppendRequest>(request: T): T {
+  const { transition } = request;
+  if (!isValidatedTransition(transition)) return structuredClone(request);
+  // Other record fields are scalars. The artifact list still belongs to
+  // the sender and must not change under the asynchronous writer.
+  return { ...request, transition, artifacts: structuredClone(request.artifacts) };
+}
+
 type ArtifactVersion = Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;
 
 function sameArtifactVersion(left: ArtifactVersion, right: ArtifactVersion): boolean {
@@ -385,8 +401,12 @@ export class DurableStore {
     return frame;
   }
 
-  appendBatch(requests: readonly AppendRequest[]): Promise<JournalFrame[]> {
-    const inputs = structuredClone(requests);
+  appendBatch(
+    requests: readonly AppendRequest[],
+    options?: { shareTransitions: boolean },
+  ): Promise<JournalFrame[]> {
+    const share = options?.shareTransitions;
+    const inputs = share ? Array.from(requests, detachEnvelope) : structuredClone(requests);
     return this.serialize(async () => {
       await this.assertOwner();
       const staged = new Map<string, JournalFrame>();
@@ -407,7 +427,10 @@ export class DurableStore {
           continue;
         }
         // Duplicate retries may refer to older revisions, so chain only new frames.
-        const record = journalRecordSchema.parse({
+        const schema = isValidatedTransition(input.transition)
+          ? validatedRecord
+          : journalRecordSchema;
+        const record = schema.parse({
           schemaVersion: 1,
           revision: this.committed.length + staged.size + 1,
           requestId: input.requestId,
@@ -478,7 +501,9 @@ export class DurableStore {
         this.committed.push(frame);
         this.requests.set(frame.record.requestId, frame);
       }
-      return structuredClone(results);
+      return share
+        ? results.map((frame) => ({ ...frame, record: detachEnvelope(frame.record) }))
+        : structuredClone(results);
     });
   }
 

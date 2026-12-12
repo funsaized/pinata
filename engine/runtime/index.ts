@@ -26,7 +26,6 @@ import {
   type ModelLayers,
 } from "../contracts/config.ts";
 import {
-  transitionSchema,
   transitionArtifacts,
   notificationAcknowledgmentRequestSchema,
   type NotificationAcknowledgmentReceipt,
@@ -53,7 +52,7 @@ import type { JournalFrame, Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
 import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
-import { StateSnapshots } from "../core/snapshot.ts";
+import { StateSnapshots, validatedTransition } from "../core/snapshot.ts";
 import { outstandingAssignments, snapshotProjection } from "../core/indexes.ts";
 import { initialState, ProjectionWriter } from "../core/state.ts";
 import { artifactReader } from "../storage/journal.ts";
@@ -646,7 +645,7 @@ export class Runtime {
     for (const operation of inputs) {
       const requests = typeof operation === "function" ? operation(writer.current) : [operation];
       for (const input of requests) {
-        const transition = transitionSchema.parse(input.transition);
+        const transition = validatedTransition(input.transition);
         const pending = staged.get(input.requestId);
         const previous = pending
           ? {
@@ -688,7 +687,10 @@ export class Runtime {
     // Stage only deterministic transitions. No state, receipt, subscriber event
     // or execution effect becomes visible until the complete sync barrier passes.
     const entries = [...staged.values()];
-    const frames = await this.store.appendBatch(entries.map((entry) => entry.input));
+    const frames = await this.store.appendBatch(
+      entries.map((entry) => entry.input),
+      { shareTransitions: true },
+    );
     for (const [index, entry] of entries.entries()) {
       this.state = entry.publish();
       this.publicState = undefined;
