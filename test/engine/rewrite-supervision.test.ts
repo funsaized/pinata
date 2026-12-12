@@ -25,7 +25,11 @@ import {
   type SupervisorIdentity,
 } from "../../engine/backends/supervision/index.ts";
 import { supervisorIdentitySchema } from "../../engine/backends/supervision/contracts.ts";
-import { observeProcesses } from "../../engine/backends/supervision/processes.ts";
+import {
+  observeProcesses,
+  observeScope,
+  remainingActivity,
+} from "../../engine/backends/supervision/processes.ts";
 import { ControlClient } from "../../engine/backends/supervision/client.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
 import {
@@ -406,7 +410,7 @@ for (const disconnectedStops of [1, 2])
 test(
   "Linux identifies one process without enumerating the host and keeps full scans for membership",
   { skip: process.platform !== "linux" },
-  async () => {
+  async (t) => {
     const children: ChildProcess[] = [];
     const collect = (event: unknown) => {
       if (
@@ -419,23 +423,106 @@ test(
     };
     const launches = channel("child_process");
     launches.subscribe(collect);
+    const scans = t.mock.method(fs.promises, "readdir");
+    syncBuiltinESMExports();
     try {
       const current = await observeProcess(process.pid);
       assert(current);
       assert.match(current.startIdentity, /^linux:[^:]+:\d+$/);
-      assert.deepEqual(
-        children.map((child) => child.spawnargs.slice(0, 3)),
-        [["ps", "-p", String(process.pid)]],
-      );
+      assert.equal(scans.mock.callCount(), 0);
+      assert.equal(children.length, 0);
       const all = await observeProcesses();
+      assert.equal(scans.mock.callCount(), 1);
+      assert.equal(scans.mock.calls[0].arguments[0], "/proc");
       const self = all.find((identity) => identity.pid === process.pid);
       assert(self);
       assert.equal(current.parent, self.parent);
       assert.equal(current.group, self.group);
-      assert.equal(children.at(-1)?.spawnargs[1], "-axo");
+      if (children.length) assert.equal(children[0].spawnargs[1], "-axo");
+      else assert.equal(current.startIdentity, self.startIdentity);
+      const previous = { ...current, group: 42, startIdentity: "linux:historical start" };
+      assert.deepEqual(remainingActivity([current], 42, [previous]), [current]);
+      const prior = children.length;
       assert.equal(await observeProcess(2_147_483_647), undefined);
+      assert.equal(scans.mock.callCount(), 1);
+      assert.equal(children.length, prior);
     } finally {
+      scans.mock.restore();
+      syncBuiltinESMExports();
       launches.unsubscribe(collect);
+    }
+  },
+);
+
+test(
+  "Linux membership reads every stat, tolerates exits and discards incomplete scans",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const leader = process.pid;
+    const pids = Array.from({ length: 48 }, (_, index) => leader + index);
+    const exited = leader + 40;
+    const escaped = leader + 10;
+    const zombie = leader + 12;
+    let fault = "ESRCH";
+    const names = t.mock.method(fs.promises, "readdir", async () => [
+      ...pids
+        .filter((pid) => fault !== "hidden" || pid !== leader)
+        .map(String)
+        .reverse(),
+      "self",
+      "cpuinfo",
+    ]);
+    const seen: number[] = [];
+    const stats = t.mock.method(fs, "readFileSync", (path: string) => {
+      const pid = Number(path.split("/")[2]);
+      seen.push(pid);
+      if (pid === exited && fault !== "hidden") {
+        if (fault === "short") return pid + " (torn) R 39 1";
+        throw Object.assign(new Error("Process disappeared or became inaccessible"), {
+          code: fault,
+        });
+      }
+      const state = pid === zombie ? "Z" : "S";
+      const group = pid === escaped || pid === zombie ? pid : leader;
+      const parent = pid === escaped + 1 ? escaped : Math.min(pid - 1, leader);
+      return [
+        pid,
+        "(odd ) name\n) )",
+        state,
+        parent,
+        group,
+        ...Array(16).fill("0"),
+        "99999999999999999",
+        "0",
+      ].join(" ");
+    });
+    syncBuiltinESMExports();
+    try {
+      const observed = await observeProcesses();
+      assert.deepEqual(seen, pids);
+      assert.equal(observed.length, 47);
+      assert(!observed.some((row) => row.pid === exited));
+      assert(observed.every((row) => row.startIdentity.endsWith(":99999999999999999")));
+      const membership = observeScope(observed, leader, []);
+      assert.deepEqual(
+        membership.escaped.map((row) => row.pid),
+        [escaped],
+      );
+      assert(membership.enrolled.some((row) => row.pid === escaped + 1 && row.parent === escaped));
+      fault = "hidden";
+      await assert.rejects(observeProcesses(), /omits its observer/);
+      fault = "short";
+      await assert.rejects(observeProcesses(), /incomplete/);
+      fault = "EIO";
+      await assert.rejects(observeProcesses(), { code: "EIO" });
+      fault = "EACCES";
+      const fresh = await observeProcesses();
+      assert(fresh.some((row) => row.pid === process.pid));
+      assert(!fresh.some((row) => row.startIdentity.endsWith(":99999999999999999")));
+    } finally {
+      names.mock.restore();
+      stats.mock.restore();
+      syncBuiltinESMExports();
     }
   },
 );
@@ -479,7 +566,7 @@ try {
       return original(...args);
     };
     syncBuiltinESMExports();
-    // The real ps lookup must find this live child before either injected read.
+    // A disappearing PID cannot mask a failed boot identity read.
     if (scenario.fails) {
       await assert.rejects(observeProcess(process.pid), (error) => error === errors[scenario.fails]);
     } else {
