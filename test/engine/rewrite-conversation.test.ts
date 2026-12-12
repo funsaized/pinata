@@ -20,6 +20,7 @@ import {
   isConversationManifest,
   materializeConversation,
   parseConversationManifest,
+  readConversationPage,
   storeConversation,
   verifyConversation,
 } from "../../engine/storage/conversation.ts";
@@ -228,6 +229,62 @@ test("chunk publication stays bounded and drains in-flight writes before reporti
     assert(peak > 1 && peak <= 8);
     assert.equal(writing, 0);
   }
+});
+
+test("verified pages only decode selected records and recheck every overlapping file", async (t) => {
+  const artifacts = artifactPort();
+  const metadata = { kind: "pi" as const, session: "verified" };
+  const header = { type: "session", id: metadata.session };
+  const rows = Array.from({ length: 512 }, (_, i) => ({
+    type: "message",
+    id: "m" + i,
+    parentId: i ? "m" + (i - 1) : null,
+    data: [{ text: "🌲", index: i }],
+  }));
+  const input = Buffer.from(
+    [header, ...rows].map((entry) => JSON.stringify(entry) + "\n").join(""),
+  );
+  const artifact = await storeConversation(input, metadata, artifacts);
+  const manifest = parseConversationManifest(await artifacts.read(artifact));
+  assert(manifest);
+  let reads = 0;
+  let changed = "";
+  const reader = {
+    async read(ref: { digest: string; size: number }) {
+      reads++;
+      if (ref.digest === changed) return Buffer.alloc(ref.size);
+      return artifacts.read(ref);
+    },
+  };
+  await verifyConversation(manifest, reader);
+  reads = 0;
+  const parse = t.mock.method(JSON, "parse");
+  const page = await readConversationPage(manifest, reader, 126, 4);
+  assert.deepEqual(page, rows.slice(126, 130));
+  assert.equal(reads, 2);
+  assert.equal(parse.mock.callCount(), 4);
+  parse.mock.restore();
+  const row = page[0];
+  assert(row && typeof row === "object" && !Array.isArray(row));
+  row.data = [];
+  assert.deepEqual(await readConversationPage(manifest, reader, 126, 4), rows.slice(126, 130));
+  for (const chunk of manifest.chunks.slice(0, 2)) {
+    changed = chunk.artifact.digest;
+    await assert.rejects(readConversationPage(manifest, reader, 126, 4), /content changed/);
+  }
+  changed = "";
+  await assert.rejects(
+    readConversationPage(
+      { ...manifest, metadata: { ...metadata, session: "other" } },
+      reader,
+      0,
+      1,
+    ),
+    /identity changed/,
+  );
+  const altered = structuredClone(manifest);
+  altered.chunks[0].entries--;
+  await assert.rejects(readConversationPage(altered, reader, 0, 1), /count changed/);
 });
 
 test("verified chunks recheck identity, counts and links across reordered or damaged files", async () => {

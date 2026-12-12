@@ -226,7 +226,13 @@ export class ConversationQueries {
       const entries =
         saved.kind === "entries"
           ? structuredClone(saved.entries.slice(cursor.offset, cursor.offset + 100))
-          : await readConversationPage(saved.manifest, this.artifacts, cursor.offset, 100);
+          : await readConversationPage(
+              saved.manifest,
+              this.artifacts,
+              cursor.offset,
+              100,
+              this.verification,
+            );
       const offset = cursor.offset + entries.length;
       return {
         kind: "conversation",

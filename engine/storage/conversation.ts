@@ -86,15 +86,15 @@ async function readBytes(reference: ArtifactRef, artifacts: Reader): Promise<Buf
   return bytes;
 }
 
-function lines(bytes: Buffer): unknown[] {
+function records(bytes: Buffer): string[] {
   if (!bytes.length) return [];
   if (bytes.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Conversation chunk has an incomplete record");
-  return bytes
-    .toString("utf8")
-    .slice(0, -1)
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  return bytes.toString("utf8").slice(0, -1).split("\n");
+}
+
+function lines(bytes: Buffer): unknown[] {
+  return records(bytes).map((line) => JSON.parse(line));
 }
 
 // Only called on private JSON.parse results. Check the tree in place so a
@@ -115,29 +115,48 @@ function isPlainEntry(value: unknown, depth = 0): value is JsonValue {
   return true;
 }
 
-function chunkEntries(manifest: ConversationManifest, index: number, bytes: Buffer): JsonValue[] {
+// Capture the interpretation and the reference together before awaiting I/O.
+function chunkAt(manifest: ConversationManifest, index: number) {
+  const { metadata, chunks } = manifest;
+  const { entries, firstEntry, artifact: reference } = chunks[index];
+  const artifact = { ...reference };
+  const header = metadata.kind === "pi" && index === 0 ? metadata.session : null;
+  const key = JSON.stringify([artifact.digest, metadata.kind, header, entries]);
+  return { artifact, key, header, entries, firstEntry, kind: metadata.kind };
+}
+type Chunk = ReturnType<typeof chunkAt>;
+
+function chunkEntries(chunk: Chunk, bytes: Buffer) {
   const values = lines(bytes);
-  if (manifest.metadata.kind === "pi" && index === 0) {
+  if (chunk.header !== null) {
     const header = piHeaderSchema.parse(values.shift());
-    if (header.id !== manifest.metadata.session)
+    if (header.id !== chunk.header)
       throw new DomainError("context_unavailable", "Conversation header identity changed");
   }
-  if (values.length !== manifest.chunks[index].entries)
+  if (values.length !== chunk.entries)
     throw new DomainError("context_unavailable", "Conversation chunk entry count changed");
-  return values.map((value) => (isPlainEntry(value) ? value : jsonValueSchema.parse(value)));
+  let isPlain = true;
+  const entries = values.map((value) => {
+    if (isPlainEntry(value)) return value;
+    isPlain = false;
+    return jsonValueSchema.parse(value);
+  });
+  return { entries, isPlain };
 }
 
 type EntryLink = { id: string; parentId: string | null };
-type VerifiedChunks = Map<string, EntryLink[]>;
+type VerifiedChunk = { links: EntryLink[]; isPlain: boolean };
+type VerifiedChunks = Map<string, VerifiedChunk>;
 const checked = new WeakMap<object, VerifiedChunks>();
 
-function entryLinks(manifest: ConversationManifest, index: number, bytes: Buffer): EntryLink[] {
-  const entries = chunkEntries(manifest, index, bytes);
-  if (manifest.metadata.kind !== "pi") return [];
-  return entries.map((value) => {
+function verifyChunk(chunk: Chunk, bytes: Buffer): VerifiedChunk {
+  const { entries, isPlain } = chunkEntries(chunk, bytes);
+  if (chunk.kind !== "pi") return { links: [], isPlain };
+  const links = entries.map((value) => {
     const { id, parentId } = piEntrySchema.parse(value);
     return { id, parentId };
   });
+  return { links, isPlain };
 }
 
 export async function verifyConversation(
@@ -154,24 +173,22 @@ export async function verifyConversation(
     manifest.content.size <= 16 * 1024 * 1024 && manifest.entries <= 100_000
       ? new Map()
       : undefined;
-  const { metadata } = manifest;
   let index = 0;
   for (const batch of fileBatches(manifest.chunks, {
     maxFiles: 4,
     sizeOf: (chunk) => chunk.artifact.size,
   })) {
+    const chunks = batch.map(() => chunkAt(manifest, index++));
     const files = await Promise.allSettled(
-      batch.map((chunk) => readBytes(chunk.artifact, artifacts)),
+      chunks.map((chunk) => readBytes(chunk.artifact, artifacts)),
     );
-    for (const file of files) {
+    for (const [position, file] of files.entries()) {
       if (file.status === "rejected") throw file.reason;
       hash.update(file.value);
-      const chunk = manifest.chunks[index];
-      const header = metadata.kind === "pi" && index === 0 ? metadata.session : null;
-      const key = JSON.stringify([chunk.artifact.digest, metadata.kind, header, chunk.entries]);
-      const links = previous?.get(key) ?? entryLinks(manifest, index, file.value);
-      next?.set(key, links);
-      for (const { id, parentId } of links) {
+      const chunk = chunks[position];
+      const verified = previous?.get(chunk.key) ?? verifyChunk(chunk, file.value);
+      next?.set(chunk.key, verified);
+      for (const { id, parentId } of verified.links) {
         if (ids.has(id) || (parentId !== null && !ids.has(parentId)))
           throw new DomainError(
             "context_unavailable",
@@ -179,7 +196,6 @@ export async function verifyConversation(
           );
         ids.add(id);
       }
-      index++;
     }
   }
   if (hash.digest("hex") !== manifest.content.digest)
@@ -225,6 +241,7 @@ export async function readConversationPage(
   artifacts: Reader,
   offset: number,
   limit: number,
+  owner: object = artifacts,
 ): Promise<JsonValue[]> {
   const result: JsonValue[] = [];
   let start = 0;
@@ -236,12 +253,20 @@ export async function readConversationPage(
     else end = middle;
   }
   for (let index = start; index < manifest.chunks.length; index++) {
-    const chunk = manifest.chunks[index];
+    const chunk = chunkAt(manifest, index);
     if (chunk.firstEntry >= offset + limit) break;
-    const entries = chunkEntries(manifest, index, await readBytes(chunk.artifact, artifacts));
-    result.push(
-      ...entries.slice(Math.max(0, offset - chunk.firstEntry), offset + limit - chunk.firstEntry),
-    );
+    const bytes = await readBytes(chunk.artifact, artifacts);
+    const from = Math.max(0, offset - chunk.firstEntry);
+    const to = offset + limit - chunk.firstEntry;
+    // Rehash every read. Only skip decoding adjacent records if this exact
+    // chunk passed complete verification without any schema normalization.
+    if (checked.get(owner)?.get(chunk.key)?.isPlain) {
+      const header = chunk.header === null ? 0 : 1;
+      const selected = records(bytes).slice(from + header, to + header);
+      for (const line of selected) result.push(JSON.parse(line));
+    } else {
+      result.push(...chunkEntries(chunk, bytes).entries.slice(from, to));
+    }
   }
   return result;
 }
