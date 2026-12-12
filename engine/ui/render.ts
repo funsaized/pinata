@@ -508,13 +508,26 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
         assignmentKey(recovery.ref) === assignmentKey(assignment.ref)
           ? [recoveryDetails(recovery, width, paint)]
           : []),
-      ].flatMap((line) => (Array.isArray(line) ? line : conversationLines(view, line, width)));
+      ].map((line) => (Array.isArray(line) ? line : conversationLines(view, line, width)));
       // Reserve the focus, feedback and shortcut rows even when feedback is empty.
       const available = Math.max(0, height - output.length - 3);
-      view.maxScroll = Math.max(0, body.length - available);
+      // A cached transcript can contain thousands of rows. Slice its visible
+      // portion before joining it to headers, transient output and controls.
+      const rowCount = body.reduce((total, block) => total + block.length, 0);
+      view.maxScroll = Math.max(0, rowCount - available);
       if (view.follow) view.scroll = view.maxScroll;
       view.scroll = Math.min(view.scroll, view.maxScroll);
-      const visible = body.slice(view.scroll, view.scroll + available);
+      const visible: string[] = [];
+      let skip = view.scroll;
+      for (const block of body) {
+        if (skip >= block.length) {
+          skip -= block.length;
+          continue;
+        }
+        visible.push(...block.slice(skip, skip + available - visible.length));
+        if (visible.length === available) break;
+        skip = 0;
+      }
       output.push(...Array.from({ length: available - visible.length }, () => ""), ...visible);
       footer.push(
         fit(

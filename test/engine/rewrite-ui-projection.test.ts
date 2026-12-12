@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assignmentKey, type RuntimeEvent, type Transition } from "../../engine/contracts/index.ts";
+import {
+  assignmentKey,
+  surfaceCallSchema,
+  runtimeQuerySchema,
+  type RuntimeEvent,
+  type Transition,
+} from "../../engine/contracts/index.ts";
 import { reduce } from "../../engine/core/state.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
-import { UiSource } from "./rewrite-ui-fixture.ts";
+import { tick, UiSource } from "./rewrite-ui-fixture.ts";
 
 class CountedSource extends UiSource {
   reads = 0;
@@ -150,4 +156,109 @@ test("UI replaces coalesced activity snapshots and ignores their replay", async 
   assert.equal(router.activity.get(assignmentKey(ref)), "current tail");
   await source.activity(1, 11, " plus delta");
   assert.equal(router.activity.get(assignmentKey(ref)), "current tail plus delta");
+});
+
+test("only responses for the visible assignment reload its transcript", async (t) => {
+  const source = new CountedSource();
+  for (const { ref } of Object.values(source.state.assignments)) {
+    const id = ref.worker;
+    const ownerEpoch = source.epoch;
+    source.state.assignments[assignmentKey(ref)] = {
+      ...source.state.assignments[assignmentKey(ref)],
+      execution: { phase: "running" },
+    };
+    source.state.attempts[id] = {
+      attempt: { id, ref, ordinal: 1, backend: "in-process", ownerEpoch },
+      identity: { id, kind: "in-process", ownerEpoch },
+      enrollmentEvidence: [],
+      responses: {},
+      usageObservations: [],
+    };
+  }
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const nodes = router.fleetNodes();
+  const response = (attemptId: string, status: "started" | "completed") =>
+    source.commit({ kind: "response_observed", attemptId, responseId: "response", status });
+  await source.emit(response("worker-2", "started"));
+  assert.equal(router.fleetNodes(), nodes);
+  router.navigate("conversation", router.selected);
+  await tick();
+  const page = router.conversation().page;
+  assert(page);
+  router.setDraft("Keep this");
+  const calls = source.calls.length;
+  const other = response("worker-2", "completed");
+  await source.emit(other);
+  await source.emit(other);
+  await tick();
+  assert.equal(source.calls.length, calls);
+  assert.equal(router.conversation().page, page);
+  await source.emit(response("worker-1", "started"));
+  await tick();
+  await source.emit(response("worker-1", "completed"));
+  await tick();
+  assert.equal(source.calls.length, calls + 2);
+  assert.equal(router.draft, "Keep this");
+  assert.deepEqual(router.state, source.state);
+});
+
+test("following checks the first page after gaps and only reuses a complete matching artifact", async (t) => {
+  const source = new CountedSource();
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  const ref = router.selected;
+  assert(ref);
+  let digest = "a".repeat(64);
+  let requests = 0;
+  let damaged = false;
+  source.respond = async (call) => {
+    requests++;
+    if (damaged)
+      return { status: "error", error: { code: "context_unavailable", message: "Corrupt chunk" } };
+    const request = surfaceCallSchema.parse(call);
+    assert(request.method === "query");
+    const query = runtimeQuerySchema.parse(request.input);
+    assert(query.kind === "conversation");
+    const first = !query.cursor;
+    return {
+      status: "ok",
+      response: {
+        method: "query",
+        result: {
+          kind: "conversation",
+          ref,
+          source: "checkpoint",
+          artifact: { digest, size: 100 },
+          entries: [{ id: first ? "one" : "two", digest }],
+          complete: !first,
+          ...(first ? { cursor: "after-one" } : {}),
+        },
+      },
+    };
+  };
+  router.navigate("conversation", ref);
+  await tick();
+  const previous = router.conversation().page;
+  assert.equal(previous?.entries.length, 2);
+  source.commit({ kind: "capacity_changed", maxConcurrent: 2 });
+  await source.emit(source.commit({ kind: "capacity_changed", maxConcurrent: 3 }));
+  await tick();
+  assert.equal(requests, 3);
+  assert.equal(router.conversation().page, previous);
+  damaged = true;
+  await router.loadConversation();
+  assert.equal(router.conversation().error, "Corrupt chunk");
+  damaged = false;
+  digest = "b".repeat(64);
+  await router.loadConversation();
+  assert.equal(router.conversation().error, undefined);
+  assert.equal(requests, 6);
+  assert.deepEqual(router.conversation().page?.entries, [
+    { id: "one", digest },
+    { id: "two", digest },
+  ]);
 });

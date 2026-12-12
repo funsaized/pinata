@@ -23,6 +23,7 @@ import {
   type DefinitionSummary,
   type RecoveryReceipt,
   type RuntimeEvent,
+  type Transition,
   type SurfaceReply,
 } from "../contracts/index.ts";
 import { dependentAssignments, readinessFor, indexSnapshot } from "../core/indexes.ts";
@@ -342,21 +343,18 @@ export class ScreenRouter {
     }
     if (event.kind === "committed" && this.source.capabilities.live && this.connectionAvailable)
       this.completions.observe(event.transition, this.state);
-    if (event.kind === "committed" && previous.assignments !== this.state.assignments) {
-      for (const [key, assignment] of Object.entries(this.state.assignments)) {
-        const before = previous.assignments[key]?.execution.phase;
-        if (before === "queued" && !["queued", "ended"].includes(assignment.execution.phase))
-          this.observedTimes.set(key, { start: this.now() });
-        const timing = this.observedTimes.get(key);
-        if (timing && timing.end === undefined && assignment.execution.phase === "ended")
-          timing.end = this.now();
-      }
+    if (event.kind === "committed" && event.transition.kind === "assignment_state") {
+      const key = assignmentKey(event.transition.ref);
+      if (previous.assignments[key]?.execution.phase === "queued")
+        this.observedTimes.set(key, { start: this.now() });
     }
     if (event.kind === "committed" && event.transition.kind === "settled") {
       const from = event.transition.result.ref;
       const key = assignmentKey(from);
+      const timing = this.observedTimes.get(key);
+      if (timing && timing.end === undefined) timing.end = this.now();
       this.progress.delete(key);
-      const targets = dependentAssignments(this.state, assignmentKey(from))
+      const targets = dependentAssignments(this.state, key)
         .filter(
           (a) =>
             readinessFor(previous, assignmentKey(a.ref)) === "dependency" &&
@@ -407,21 +405,21 @@ export class ScreenRouter {
       }
     }
     this.changed();
-    if (
-      event.kind === "snapshot" ||
-      (event.kind === "committed" &&
-        (event.transition.kind === "settled" || event.transition.kind === "response_observed")) ||
-      previousSelection !== (this.selected && assignmentKey(this.selected))
-    )
-      this.schedulePreview();
-    if (
-      this.screen === "conversation" &&
-      this.selected &&
-      event.kind === "committed" &&
-      (event.transition.kind === "settled" || event.transition.kind === "response_observed")
-    )
+    const selected = this.selected && assignmentKey(this.selected);
+    const changed = event.kind === "snapshot" || this.transcriptChanged(event.transition, selected);
+    if (changed || previousSelection !== selected) this.schedulePreview();
+    if (this.screen === "conversation" && changed)
       void this.loadConversation().catch((error: unknown) => this.fail(error));
   }
+
+  private transcriptChanged(transition: Transition, selected?: string): boolean {
+    if (!selected) return false;
+    if (transition.kind === "settled") return assignmentKey(transition.result.ref) === selected;
+    if (transition.kind !== "response_observed") return false;
+    const { attempt } = this.state.attempts[transition.attemptId];
+    return assignmentKey(attempt.ref) === selected;
+  }
+
   get hasDependencies(): boolean {
     const selected = this.selected && this.state.assignments[assignmentKey(this.selected)];
     return Boolean(
@@ -768,7 +766,11 @@ export class ScreenRouter {
     const completing = showCompletions ? this.completions.size : 0;
     const cached = this.fleetCache;
     if (
-      cached?.state === this.state &&
+      cached?.state.assignments === this.state.assignments &&
+      cached.state.workers === this.state.workers &&
+      (this.filter !== "attention" ||
+        (cached.state.messages === this.state.messages &&
+          cached.state.cancelled === this.state.cancelled)) &&
       cached.completing === completing &&
       cached.filter === this.filter &&
       cached.search === this.search &&
@@ -836,14 +838,20 @@ export class ScreenRouter {
     if (next) this.navigate("fleet", next.assignment.ref);
   }
   matchingAssignments(): ReturnType<typeof assignments> {
-    if (this.searchCache?.state === this.state && this.searchCache.search === this.search)
+    if (
+      this.searchCache?.state.assignments === this.state.assignments &&
+      this.searchCache.state.workers === this.state.workers &&
+      this.searchCache.search === this.search
+    )
       return this.searchCache.matched;
-    const matched = assignments(this.state).filter((assignment) => {
-      const worker = this.state.workers[assignment.ref.worker];
-      return `${worker.id} ${worker.agent} ${assignment.task}`
-        .toLowerCase()
-        .includes(this.search.toLowerCase());
-    });
+    const query = this.search.toLowerCase();
+    const all = assignments(this.state);
+    const matched = query
+      ? all.filter((assignment) => {
+          const worker = this.state.workers[assignment.ref.worker];
+          return `${worker.id} ${worker.agent} ${assignment.task}`.toLowerCase().includes(query);
+        })
+      : all;
     this.searchCache = { state: this.state, search: this.search, matched };
     return matched;
   }
@@ -1260,6 +1268,20 @@ export class ScreenRouter {
         if (!more && view.page && !view.follow) {
           view.error = undefined;
           if (page.artifact?.digest !== view.page.artifact?.digest) view.newOutput = true;
+          return;
+        }
+        // Every fresh first page verifies the complete artifact. If it is
+        // still the displayed snapshot, keep the entries and their layout.
+        if (
+          !cursor &&
+          page.artifact &&
+          view.page?.complete &&
+          view.page.source === page.source &&
+          view.page.artifact?.digest === page.artifact.digest &&
+          view.page.artifact.size === page.artifact.size
+        ) {
+          view.newOutput = false;
+          view.error = undefined;
           return;
         }
         for (const entry of page.entries) entries.push(entry);
