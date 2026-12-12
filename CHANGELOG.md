@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Nested workers use the immediate parent's model and thinking level when the
+  child has no configured model, definition model or default. Parents that set
+  `model` in `pinata_children` now need an exact `delegation.models` host grant.
+  Coordinator overrides still work as before.
+- Press `d` in Fleet or use `pinata status --latest --human` to see where a
+  worker's model came from and whether the backend reported a different choice.
+
 ## 0.2.1
 
 This release packages the changes from the `v0.2.0` Git tag. An earlier npm

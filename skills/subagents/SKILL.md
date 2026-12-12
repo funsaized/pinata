@@ -12,6 +12,8 @@ supplies execution, communication, workspaces and lifecycle. Discover definition
 with `pinata_agents`. Pi already supplies tool input schemas. Start with
 `pinata_run` and
 `command: {kind: "launch", workers: [{agent: "builder", task: "..."}]}`.
+Leave `model` out to use the configured model or inherit from the coordinator.
+Set it only for a deliberate override with a known provider, ID and thinking level.
 Omit `inheritContext` unless parent import is explicitly granted. Put necessary
 context in the task. For additional schema details request only the relevant
 name, such as `pinata.command.v1` or `pinata_run`. See [reference.md](reference.md)
