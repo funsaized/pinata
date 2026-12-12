@@ -30,7 +30,9 @@ export const noticeSchema = z
   .refine(({ ref, result }) => !result || assignmentKey(ref) === assignmentKey(result.ref));
 
 export function preview(value: string, cells = 120): string {
-  return truncateToWidth(safePreview(value), cells, uiText("…"));
+  const text = safePreview(value);
+  // With controls and tabs removed, even double-width text fits this bound.
+  return text.length * 2 <= cells ? text : truncateToWidth(text, cells, uiText("…"));
 }
 
 // Only presentation fields are copied to custom-message details. The original

@@ -19,6 +19,7 @@ import type { Config, ModelLayers } from "../contracts/config.ts";
 import { prepareDecisionAnswers } from "./messages.ts";
 import { validateAssignmentGraph } from "./graph.ts";
 import { checkChildCommand } from "./delegation.ts";
+import { outstandingAssignments } from "./indexes.ts";
 
 export type AcceptanceOptions = {
   workers?: FrozenWorker[];
@@ -34,13 +35,30 @@ function requireWorker(state: CoreState, id: string): FrozenWorker {
   return state.workers[id];
 }
 
+function preferredTarget(candidate: Assignment, current: Assignment): boolean {
+  const queued = candidate.execution.phase === "queued";
+  if (queued !== (current.execution.phase === "queued")) return !queued;
+  return candidate.ref.assignment < current.ref.assignment;
+}
+
+// A send addresses active work before queued follow-ups. A menu needs
+// precisely the same choice for every visible worker in the run.
+export function steeringTargets(
+  state: CoreState,
+  worker?: string,
+): ReadonlyMap<string, Assignment> {
+  const targets = new Map<string, Assignment>();
+  for (const assignment of outstandingAssignments(state)) {
+    const { ref, execution } = assignment;
+    if (execution.phase === "ended" || (worker !== undefined && ref.worker !== worker)) continue;
+    const current = targets.get(ref.worker);
+    if (!current || preferredTarget(assignment, current)) targets.set(ref.worker, assignment);
+  }
+  return targets;
+}
+
 export function steerTarget(state: CoreState, worker: string): AssignmentRef | undefined {
-  const pending = Object.values(state.assignments)
-    .filter(
-      (assignment) => assignment.ref.worker === worker && assignment.execution.phase !== "ended",
-    )
-    .sort((a, b) => a.ref.assignment - b.ref.assignment);
-  return (pending.find((assignment) => assignment.execution.phase !== "queued") ?? pending[0])?.ref;
+  return steeringTargets(state, worker).get(worker)?.ref;
 }
 
 export function resolveCommand(state: CoreState, envelope: CommandEnvelope): RuntimeCommand {

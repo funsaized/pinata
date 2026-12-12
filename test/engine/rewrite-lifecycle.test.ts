@@ -18,7 +18,7 @@ import {
   type UsageObservation,
   type CoreState,
 } from "../../engine/contracts/index.ts";
-import { prepareCommand } from "../../engine/core/accept.ts";
+import { prepareCommand, steeringTargets, steerTarget } from "../../engine/core/accept.ts";
 import { prepareControl } from "../../engine/core/control.ts";
 import {
   initialState,
@@ -1244,4 +1244,40 @@ test("cancellation follows the exact parent assignment through a settled ancesto
     0,
     "Indexed cancellation should only visit work that still occupies a slot or queue",
   );
+});
+
+test("steering follows active work, queued ordinals and cleanup through replay", () => {
+  const world = fixture([{ id: "listener" }, { id: "idle" }]);
+  const target = ref("listener");
+  const history: CoreState[] = [world.state];
+  for (const id of ["again", "third"]) {
+    world.command(id, { kind: "follow_up", worker: target.worker, messageId: id, text: id });
+    history.push(world.state);
+  }
+  world.start(target);
+  history.push(world.state);
+  world.outcome(target);
+  world.cleanup(target, "unconfirmed");
+  world.settle(target, "interrupted", "unconfirmed");
+  history.push(world.state);
+  world.cleanup(target);
+  world.command("stop", { kind: "cancel", scope: "worker", worker: target.worker });
+  history.push(world.state);
+  world.settle(ref("listener", 3), "cancelled");
+  history.push(world.state);
+  world.settle(ref("listener", 2), "cancelled");
+  history.push(world.state);
+  for (const [i, state] of history.entries()) {
+    const expected = i < 4 ? target : i < 7 ? ref("listener", 2) : undefined;
+    const wire = structuredClone(state);
+    wire.assignments = Object.fromEntries(Object.entries(wire.assignments).reverse());
+    for (const copy of [state, wire, indexSnapshot(wire)]) {
+      assert.deepEqual(steerTarget(copy, target.worker), expected);
+      const targets = steeringTargets(copy);
+      assert.deepEqual(targets.get(target.worker)?.ref, expected);
+      assert.deepEqual(targets.get("idle")?.ref, ref("idle"));
+      assert.deepEqual(steerTarget(copy, "idle"), ref("idle"));
+      assert.equal(steerTarget(copy, "unknown"), undefined);
+    }
+  }
 });
