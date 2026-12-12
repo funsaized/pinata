@@ -41,13 +41,16 @@ export class VerifiedPages<T> {
       throw new DomainError("context_unavailable", "Retained artifact integrity failure");
     }
     const { value, decodedBytes } = this.decode(bytes);
-    // Reserve space for one reusable block. A one-page reader never allocates it.
+    // Use readFile for files that fit in one block. Reserve scratch space only
+    // when a block can replace repeated allocations of a larger buffer.
     const content = bytes.length + decodedBytes;
     if (content <= byteLimit && size >= 12_000) {
-      const comparison = fromFile ? new FileComparison(bytes) : undefined;
+      const block = FileComparison.blockSize;
       const file =
-        comparison && content + comparison.blockSize <= byteLimit ? comparison : undefined;
-      const cost = content + (file?.blockSize ?? 0);
+        fromFile && size > block && content + block <= byteLimit
+          ? new FileComparison(bytes)
+          : undefined;
+      const cost = content + (file ? block : 0);
       if (entry) this.evict(digest);
       while (this.entries.size >= 32 || this.retained + cost > byteLimit) {
         const oldest = this.entries.keys().next().value;

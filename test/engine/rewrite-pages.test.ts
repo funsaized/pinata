@@ -25,6 +25,7 @@ import {
   type ArtifactRef,
 } from "../../engine/contracts/index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { FileComparison } from "../../engine/storage/journal.ts";
 import { ToolPages, toolContentBytes } from "../../engine/sources/pages.ts";
 
 function artifacts() {
@@ -150,6 +151,28 @@ test("file-backed cursors verify beyond the page even after replacement with res
   const other = toolPageSchema.parse(JSON.parse(await wrapped.format({ text: "é".repeat(50000) })));
   assert(other.nextCursor);
   await assert.rejects(wrapped.read(other.nextCursor), { code: "context_unavailable" });
+});
+
+test("concurrent pages use block reads only for artifacts larger than one block", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-page-size-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pages = new ToolPages({ artifacts: processArtifacts(directory), scope: "size" });
+  const comparisons = t.mock.method(FileComparison.prototype, "matches");
+  const block = 512 * 1024;
+  for (const size of [block, block + 1]) {
+    const first = toolPageSchema.parse(JSON.parse(await pages.format("x".repeat(size - 2))));
+    assert.equal(first.totalBytes, size);
+    const cursor = first.nextCursor;
+    assert(cursor);
+    const expected = await pages.read(cursor);
+    const concurrent = await Promise.all(Array.from({ length: 8 }, () => pages.read(cursor)));
+    for (const page of concurrent) assert.deepEqual(page, expected);
+    assert.equal(comparisons.mock.callCount(), size > block ? 8 : 0);
+    const path = join(directory, "artifacts", first.digest);
+    await appendFile(path, "x");
+    await assert.rejects(pages.read(cursor), { code: "context_unavailable" });
+    comparisons.mock.resetCalls();
+  }
 });
 
 test("file-backed cursors verify short reads through EOF with independent, reusable blocks", async (t) => {

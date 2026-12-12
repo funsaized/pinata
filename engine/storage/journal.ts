@@ -121,18 +121,17 @@ export async function readForVerification(
 // A cursor cannot pin the path or trust a timestamp. Reopen it for every
 // page and compare through EOF, including short reads and appended bytes.
 export class FileComparison {
+  static readonly blockSize = 512 * 1024;
   readonly bytes: Buffer;
-  readonly blockSize: number;
   private block?: Buffer;
 
   constructor(bytes: Buffer) {
     this.bytes = bytes;
-    this.blockSize = Math.min(bytes.length, 512 * 1024);
   }
 
   async matches(path: string): Promise<boolean> {
     const { bytes } = this;
-    const block = this.block ?? Buffer.allocUnsafe(this.blockSize);
+    const block = this.block ?? Buffer.allocUnsafe(FileComparison.blockSize);
     // Concurrent cursors need separate storage until each read has drained.
     this.block = undefined;
     const file = await open(path, "r");
