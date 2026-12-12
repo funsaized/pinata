@@ -17,7 +17,7 @@ export function prepareControl(
 ): ControlTransition {
   if (caller.run !== state.run || caller.kind === "viewer")
     throw new DomainError("capability_denied", "Caller cannot control this run");
-  if (caller.kind === "worker") checkChildCommand(state, caller, envelope.command);
+  if (caller.kind === "worker") checkChildCommand(state, caller, envelope);
   if (envelope.expectedRevision !== undefined && envelope.expectedRevision !== state.revision)
     throw new DomainError("conflict", "Control request has a stale revision", "expectedRevision");
   if (Object.hasOwn(state.receipts, envelope.requestId))

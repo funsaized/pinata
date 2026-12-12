@@ -127,6 +127,7 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
       if (transition.config) {
         if (state.config) throw new DomainError("conflict", "Run configuration is already frozen");
         next.config = transition.config;
+        if (transition.modelLayers) next.modelLayers = transition.modelLayers;
       }
       if (transition.maxConcurrent !== undefined) {
         if (state.nextSequence !== 1)

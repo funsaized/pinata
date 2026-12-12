@@ -87,3 +87,7 @@ export const configLayerSchema = z.strictObject({
   ui: fields.ui.removeDefault().optional(),
 });
 export type ConfigLayer = z.infer<typeof configLayerSchema>;
+
+export const modelLayerSchema = z.enum(["personal", "project", "run"]);
+export const modelLayersSchema = z.record(z.string(), modelLayerSchema);
+export type ModelLayers = z.infer<typeof modelLayersSchema>;

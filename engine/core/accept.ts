@@ -1,5 +1,6 @@
 import {
   assignmentKey,
+  delegatesModel,
   digestValue,
   DomainError,
   type AcceptedTransition,
@@ -14,7 +15,7 @@ import {
   type RuntimeCommand,
 } from "../contracts/index.ts";
 import type { CoreState } from "./state.ts";
-import type { Config } from "../contracts/config.ts";
+import type { Config, ModelLayers } from "../contracts/config.ts";
 import { prepareDecisionAnswers } from "./messages.ts";
 import { validateAssignmentGraph } from "./graph.ts";
 import { checkChildCommand } from "./delegation.ts";
@@ -23,6 +24,7 @@ export type AcceptanceOptions = {
   workers?: FrozenWorker[];
   config?: ArtifactRef;
   resolvedConfig?: Config;
+  modelLayers?: ModelLayers;
   nextRevision?: number;
 };
 
@@ -185,6 +187,7 @@ export function checkResolvedWorker(
   const delegation = worker.grants.delegation;
   if (
     delegation.maxDepth > grants.delegation.maxDepth ||
+    delegation.models?.some((model) => !delegatesModel(grants, model)) ||
     delegation.agents.some((agent) => !grants.delegation.agents.includes(agent)) ||
     delegation.tools.some((tool) => !grants.delegation.tools.includes(tool)) ||
     delegation.workspaces.some((workspace) => !grants.delegation.workspaces.includes(workspace))
@@ -202,6 +205,18 @@ export function checkResolvedWorker(
         field,
       );
   }
+  if (
+    caller.kind === "worker" &&
+    request.model &&
+    (!delegatesModel(grants, request.model) ||
+      !worker.model ||
+      !delegatesModel(grants, worker.model))
+  )
+    throw new DomainError(
+      "capability_denied",
+      `Child model override exceeds the caller grant for ${worker.id}`,
+      "model",
+    );
   if (
     request.model &&
     digestValue(request.model) !== digestValue(worker.model ?? null) &&
@@ -253,7 +268,7 @@ export function prepareCommand(
 ): AcceptedTransition {
   if (caller.run !== state.run || caller.kind === "viewer")
     throw new DomainError("capability_denied", "Caller cannot mutate this run");
-  if (caller.kind === "worker") checkChildCommand(state, caller, envelope.command);
+  if (caller.kind === "worker") checkChildCommand(state, caller, envelope);
   if (envelope.expectedRevision !== undefined && envelope.expectedRevision !== state.revision)
     throw new DomainError(
       "conflict",
@@ -443,5 +458,8 @@ export function prepareCommand(
     assignments,
     messages,
     ...(options.config ? { config: options.config } : {}),
+    ...(options.config && options.modelLayers && Object.keys(options.modelLayers).length
+      ? { modelLayers: options.modelLayers }
+      : {}),
   };
 }

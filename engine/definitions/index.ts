@@ -1,6 +1,7 @@
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { configuredProviders, resolveConfig } from "./config.ts";
+import { resolveModel } from "./models.ts";
+import { configuredProviders, resolveRunConfig } from "./config.ts";
 import { digestBytes } from "../storage/io.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import {
@@ -64,16 +65,12 @@ export type WorkerResolverOptions = {
   ): Promise<FrozenWorker>;
 };
 
-function definitionModel(value: string, thinking: ModelRef["thinking"]): ModelRef {
-  const separator = value.indexOf("/");
-  return { provider: value.slice(0, separator), id: value.slice(separator + 1), thinking };
-}
-
 export function createWorkerResolver(options: WorkerResolverOptions): WorkerResolver {
   return async (requests, caller, storage, context) => {
-    const config =
-      context?.config ??
-      resolveConfig([options.config?.personal, options.config?.project, options.config?.run]);
+    const { config, modelLayers } = context?.config
+      ? { config: context.config, modelLayers: context.modelLayers }
+      : resolveRunConfig(options.config ?? {});
+    const parentModel = caller.kind === "worker" ? context?.parentModel : options.parentModel;
     const artifacts = new Map<string, Promise<ArtifactRef>>();
     const put = (bytes: Uint8Array): Promise<ArtifactRef> => {
       const digest = digestBytes(bytes);
@@ -119,52 +116,17 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
             `Backend ${backend} cannot survive its host`,
             "lifetime",
           );
-        const candidates: Array<[string, ModelRef | undefined]> = [
-          ["task", request.model],
-          ["agent-config", config.models[request.agent]],
-          [
-            "definition",
-            definition.model
-              ? definitionModel(
-                  definition.model,
-                  definition.modelSettings.reasoning?.effort ?? "off",
-                )
-              : undefined,
-          ],
-          ["default-config", config.models.default],
-          ["parent", options.parentModel],
-        ];
-        const selected = candidates.find((entry) => entry[1] !== undefined);
-        if (!selected?.[1])
-          throw new DomainError(
-            "unsupported",
-            `No model was resolved for ${request.agent}`,
-            "model",
-          );
-        const requestedModel = selected[1];
-        const fallbacks = Object.hasOwn(config.fallbacks, request.agent)
-          ? config.fallbacks[request.agent]
-          : definition.pinata.fallbacks.length
-            ? definition.pinata.fallbacks
-            : (config.fallbacks.default ?? []);
-        if (fallbacks.length && !capabilities.fallbacks)
-          throw new DomainError(
-            "unsupported",
-            `Backend ${backend} does not support explicit model fallbacks`,
-            "fallbacks",
-          );
-        const modelChoices = [requestedModel, ...fallbacks];
-        const availability = await Promise.all(
-          modelChoices.map((candidate) => options.modelAvailable(candidate)),
-        );
-        const selectedIndex = availability.findIndex(Boolean);
-        const model = modelChoices[selectedIndex];
-        if (!model)
-          throw new DomainError(
-            "unsupported",
-            `None of the configured models is available for ${request.agent}`,
-            "model",
-          );
+        const { model, modelSource, fallbacks } = await resolveModel({
+          request,
+          definition,
+          config,
+          modelLayers,
+          parentModel,
+          caller,
+          backend,
+          supportsFallbacks: Boolean(capabilities.fallbacks),
+          available: (model) => options.modelAvailable(model),
+        });
         const access =
           caller.kind === "worker" && caller.grants.access === "read"
             ? "read"
@@ -319,7 +281,7 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
             : {}),
           ...(definition.pinata.color ? { color: definition.pinata.color } : {}),
           provenance: {
-            model: selectedIndex === 0 ? selected[0] : `fallback:${selectedIndex}`,
+            model: modelSource.index ? `fallback:${modelSource.index}` : modelSource.kind,
             workspace: request.workspace
               ? "task"
               : source.workspaceDeclared
@@ -341,6 +303,7 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
           loadout: loadoutRef,
           config: configRef,
           model,
+          modelSource,
           fallbacks,
           tools: selectedTools,
           access,
@@ -355,6 +318,9 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
             memory,
             delegation: {
               maxDepth: depth,
+              ...(depth && caller.grants.delegation.models?.length
+                ? { models: caller.grants.delegation.models }
+                : {}),
               agents: depth
                 ? definition.handoffs.filter((name) =>
                     caller.grants.delegation.agents.includes(name),
