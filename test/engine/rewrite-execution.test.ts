@@ -101,6 +101,7 @@ class ScriptedBackend implements BackendPort {
   unconfirmedCleanup = false;
   missingUsage = false;
   startHook?: () => Promise<void>;
+  inputHook?: (id: string) => Promise<void>;
   checkpointError?: Error;
   reattach?: BackendPort["reattach"];
 
@@ -156,6 +157,7 @@ class ScriptedBackend implements BackendPort {
       done: run.done.promise,
       input: async (message) => {
         run.messages.push(message.id);
+        if (this.inputHook) await this.inputHook(message.id);
         if (this.consumeInputs) {
           const checkpoint = await this.checkpoint(run);
           await observe({
@@ -419,6 +421,73 @@ function accepted(
   receipt: CommandReceipt,
 ): asserts receipt is Extract<CommandReceipt, { status: "accepted" }> {
   assert.equal(receipt.status, "accepted", JSON.stringify(receipt));
+}
+
+const sendInput = (requestId: string) => ({
+  requestId,
+  command: { kind: "send", worker: "base", messageId: requestId, text: "Check " + requestId },
+});
+const createBase = { requestId: "create", command: { kind: "create", workers: [worker("base")] } };
+
+for (const cancel of [false, true]) {
+  test(
+    cancel
+      ? "cancellation stops a blocked input queue without dispatching the remaining intents"
+      : "an overlapping send cannot overtake a pending input",
+    { timeout: 10_000 },
+    async (t) => {
+      const f = await world(t);
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      f.backend.inputHook = async (id) => {
+        if (id !== "first") return;
+        entered.resolve();
+        await release.promise;
+      };
+      accepted(await f.runtime.execute(createBase, caller));
+      const run = await f.backend.waitStarted(ref("base"));
+      f.backend.consumeInputs = !cancel;
+      try {
+        await Promise.all(
+          ["first", "second"].map((id) => f.runtime.execute(sendInput(id), caller).then(accepted)),
+        );
+        await entered.promise;
+        accepted(await f.runtime.execute(sendInput("third"), caller));
+        if (cancel) {
+          accepted(
+            await f.runtime.execute(
+              { requestId: "stop", command: { kind: "cancel", scope: "run" } },
+              caller,
+            ),
+          );
+          await run.done.promise;
+          assert.equal(run.stopCount, 1);
+        }
+        assert.equal((await f.status()).inbox.third.state, "recorded");
+      } finally {
+        release.resolve();
+      }
+      if (!cancel) {
+        await Promise.all(["second", "third"].map((id) => f.backend.waitInput(id)));
+        await f.backend.complete(ref("base"));
+      }
+      await f.runtime.wait({}, caller);
+      await f.reopen();
+      assert.deepEqual(run.messages.slice(1), cancel ? ["first"] : ["first", "second", "third"]);
+      const { inbox } = await f.status();
+      if (cancel) {
+        assert.equal(inbox.first.state, "transport_handled");
+        assert.equal(inbox.second.state, "recorded");
+        assert.deepEqual(
+          inbox.second.attempts.map((a) => a.state),
+          ["dispatch_intent"],
+        );
+        assert.equal(inbox.third.state, "recorded");
+        assert.deepEqual(inbox.third.attempts, []);
+      } else
+        for (const id of ["first", "second", "third"]) assert.equal(inbox[id].state, "consumed");
+    },
+  );
 }
 
 test(

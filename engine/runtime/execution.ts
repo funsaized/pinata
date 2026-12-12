@@ -109,6 +109,7 @@ type ActiveAssignment = {
   stopped: Promise<StopReceipt>;
   resolveStopped: (receipt: StopReceipt) => void;
   sending: Set<string>;
+  delivery?: { pending: boolean };
   launchInvoked: boolean;
 };
 
@@ -261,22 +262,14 @@ export class ExecutionCoordinator {
     }
     if (transition.kind === "accepted") {
       const affected = new Set(transition.messages.map((message) => assignmentKey(message.target)));
-      for (const key of affected) {
-        const active = this.active.get(key);
-        if (active?.handle && !active.controller.signal.aborted)
-          this.track(this.deliverInputs(active));
-      }
+      for (const key of affected) this.deliverInputs(this.active.get(key));
     }
     if (transition.kind === "message_sent" && transition.message.to !== "coordinator") {
-      const active = this.active.get(assignmentKey(transition.message.to));
-      if (active?.handle && !active.controller.signal.aborted)
-        this.track(this.deliverInputs(active));
+      this.deliverInputs(this.active.get(assignmentKey(transition.message.to)));
     }
     if (transition.kind === "settled") {
       const parent = state.workers[transition.result.ref.worker].parentAssignment;
-      const active = parent ? this.active.get(assignmentKey(parent)) : undefined;
-      if (active?.handle && !active.controller.signal.aborted)
-        this.track(this.deliverInputs(active));
+      if (parent) this.deliverInputs(this.active.get(assignmentKey(parent)));
     }
     // A replayed in-flight assignment has no live handle here. Its persisted phase
     // continues to occupy capacity until explicit backend reconciliation.
@@ -682,7 +675,7 @@ export class ExecutionCoordinator {
       if (!handle) throw new Error("Recovered cleanup lacks a retained outcome");
       if (active.controller.signal.aborted)
         this.track(this.stop(active, "recovered cancellation").then(() => undefined));
-      else this.track(this.deliverInputs(active));
+      else this.deliverInputs(active);
       const completed = handle.done.then(
         (value) => ({ kind: "outcome" as const, outcome: backendOutcomeSchema.parse(value) }),
         (error: unknown) => ({ kind: "error" as const, error }),
@@ -903,7 +896,7 @@ export class ExecutionCoordinator {
         });
         if (active.controller.signal.aborted)
           this.track(this.stop(active, "cancelled").then(() => undefined));
-        else this.track(this.deliverInputs(active));
+        else this.deliverInputs(active);
         const completion = await Promise.race([
           completed,
           active.stopped.then((receipt) => ({ kind: "stopped" as const, receipt })),
@@ -1226,30 +1219,53 @@ export class ExecutionCoordinator {
     );
   }
 
-  private async deliverInputs(active: ActiveAssignment): Promise<void> {
-    if (!active.handle || active.controller.signal.aborted) return;
-    const messages = await this.host.transaction(async (transaction) => {
-      const pending = this.pendingInputs(active, transaction.state());
-      await transaction.commitAll(
-        pending.map((message) => inputState(active, message, "dispatch_intent")),
-      );
-      for (const message of pending) active.sending.add(message.id);
-      return immutable(pending);
-    });
-    for (const message of messages) {
+  private deliverInputs(active: ActiveAssignment | undefined): void {
+    if (!active?.handle || active.stop || active.controller.signal.aborted) return;
+    // One sender per worker. Later arrivals wake it without overtaking an
+    // earlier batch or holding the runtime queue during backend I/O.
+    if (active.delivery) active.delivery.pending = true;
+    else this.track(this.drainInputs(active, active.handle));
+  }
+
+  private async drainInputs(active: ActiveAssignment, handle: BackendHandle): Promise<void> {
+    const delivery = { pending: true };
+    active.delivery = delivery;
+    try {
+      while (delivery.pending) {
+        const messages = await this.host.transaction(async (transaction) => {
+          delivery.pending = false;
+          if (active.stop || active.controller.signal.aborted) return [];
+          const pending = this.pendingInputs(active, transaction.state());
+          await transaction.commitAll(
+            pending.map((message) => inputState(active, message, "dispatch_intent")),
+          );
+          for (const message of pending) active.sending.add(message.id);
+          return immutable(pending);
+        });
+        await this.sendInputs(active, handle, messages);
+      }
+    } finally {
+      active.delivery = undefined;
+    }
+  }
+
+  private async sendInputs(
+    active: ActiveAssignment,
+    handle: BackendHandle,
+    messages: readonly InboxMessage[],
+  ): Promise<void> {
+    for (const [index, message] of messages.entries()) {
       let state: "transport_queued" | "transport_handled" | "uncertain" = "uncertain";
       try {
         await this.host.assertOwner();
-        const transport = transportReceiptSchema.parse(await active.handle.input(message));
+        if (active.stop || active.controller.signal.aborted) {
+          // These intents committed, but no transport call was made.
+          await this.undelivered(active, messages.slice(index));
+          return;
+        }
+        const transport = transportReceiptSchema.parse(await handle.input(message));
         if (transport.status === "undelivered") {
-          const receipt = await this.host.artifacts.put(Buffer.from(canonicalJson(transport)));
-          await this.record({
-            kind: "inbox_not_delivered",
-            messageId: message.id,
-            attemptId: `${active.attemptId}/input/${message.id}`,
-            receipt,
-          });
-          active.sending.delete(message.id);
+          await this.undelivered(active, [message]);
           continue;
         }
         state = transport.status;
@@ -1261,6 +1277,24 @@ export class ExecutionCoordinator {
           await transaction.commit(inputState(active, message, state));
       });
     }
+  }
+
+  private async undelivered(
+    active: ActiveAssignment,
+    messages: readonly InboxMessage[],
+  ): Promise<void> {
+    const receipt = await this.host.artifacts.put(
+      Buffer.from(canonicalJson({ status: "undelivered" })),
+    );
+    await this.host.recordAll(() =>
+      messages.map((message) => ({
+        kind: "inbox_not_delivered",
+        messageId: message.id,
+        attemptId: `${active.attemptId}/input/${message.id}`,
+        receipt,
+      })),
+    );
+    for (const message of messages) active.sending.delete(message.id);
   }
 
   private async observe(
