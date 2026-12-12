@@ -510,3 +510,57 @@ test(
     assert.equal(publications, 0);
   },
 );
+
+test(
+  "writing an existing tree verifies every artifact and stages only missing blobs",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t);
+    for (let i = 0; i < 48; i++) await writeFile(join(world.root, `tracked-${i}`), `file ${i}\n`);
+    await world.setup("add", "-A");
+    const originalTree = await world.setup("write-tree");
+    const index = await readFile(join(world.root, ".git", "index"));
+    const base = await manifestAtTree(world.root, originalTree, world.git, world.artifacts);
+    const staged: number[] = [];
+    const run = world.git.run.bind(world.git);
+    world.git.run = (cwd, args, options) => {
+      if (args[0] === "hash-object") staged.push(options?.input?.trimEnd().split("\n").length ?? 0);
+      return run(cwd, args, options);
+    };
+    let reads = 0;
+    const retained = {
+      ...world.artifacts,
+      async read(ref: Parameters<ArtifactPort["read"]>[0]) {
+        reads++;
+        return world.artifacts.read(ref);
+      },
+    };
+    assert.equal(await writeTree(world.root, base, world.git, retained), originalTree);
+    assert.equal(reads, base.entries.length);
+    assert.deepEqual(staged, []);
+    const corrupt = base.entries.at(-1);
+    assert(corrupt && corrupt.mode !== "160000");
+    await assert.rejects(
+      writeTree(world.root, base, world.git, {
+        ...retained,
+        async read(ref) {
+          const bytes = Buffer.from(await retained.read(ref));
+          if (ref.digest === corrupt.blob.digest) bytes[0] ^= 1;
+          return bytes;
+        },
+      }),
+      /does not match/,
+    );
+    assert.deepEqual(staged, []);
+    await writeFile(join(world.root, "file.txt"), "uncommitted\n");
+    await writeFile(join(world.root, "also.txt"), "uncommitted\n");
+    const changed = await captureManifest(world.root, world.git, world.artifacts);
+    const updated = await writeTree(world.root, changed, world.git, retained);
+    assert.notEqual(updated, originalTree);
+    assert.deepEqual(staged, [1]);
+    assert.equal(await writeTree(world.root, changed, world.git, retained), updated);
+    assert.deepEqual(staged, [1]);
+    assert.deepEqual(await readFile(join(world.root, ".git", "index")), index);
+    assert.equal(await world.setup("show", updated + ":file.txt"), "uncommitted");
+  },
+);

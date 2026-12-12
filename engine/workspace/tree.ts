@@ -7,6 +7,7 @@ import {
   type WorkspaceEntry,
   type WorkspaceManifest,
 } from "../contracts/index.ts";
+import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { validateManifest } from "./capture.ts";
 import { GitCommands, nulPaths } from "./git.ts";
 import { repository } from "./location.ts";
@@ -41,23 +42,6 @@ function parseTree(listing: Buffer, format: RepositoryObservation["objectFormat"
     blobs.set(objectId, blob);
   }
   return { entries, blobs };
-}
-
-// Bound both the request and its binary reply. An oversized object travels
-// alone, as it did with individual cat-file commands.
-function* batches(blobs: Iterable<BlobRequest>): Generator<BlobRequest[]> {
-  let batch: BlobRequest[] = [];
-  let size = 0;
-  for (const blob of blobs) {
-    if (batch.length && (batch.length >= 2048 || size + blob.size > 8 * 1024 * 1024)) {
-      yield batch;
-      batch = [];
-      size = 0;
-    }
-    batch.push(blob);
-    size += blob.size;
-  }
-  if (batch.length) yield batch;
 }
 
 function verifyBatch(
@@ -98,21 +82,21 @@ export async function manifestAtTree(
     ? (await git.run(root, ["ls-tree", "-r", "-z", "-l", tree], { signal })).stdout
     : Buffer.alloc(0);
   const { entries, blobs } = parseTree(listing, before.objectFormat);
-  for (const batch of batches(blobs.values())) {
+  for (const batch of fileBatches(blobs.values(), {
+    maxFiles: 2048,
+    sizeOf: (blob) => blob.size,
+  })) {
     const input = batch.map((blob) => blob.objectId + "\n").join("");
     const reply = await git.run(root, ["cat-file", "--batch", "--buffer"], { signal, input });
     const contents = verifyBatch(reply.stdout, batch, before.objectFormat);
     for (let start = 0; start < batch.length; start += 32) {
-      const results = await Promise.allSettled(
-        contents.slice(start, start + 32).map(async (bytes) => {
-          signal?.throwIfAborted();
-          return artifacts.put(bytes);
-        }),
-      );
-      for (const [index, result] of results.entries()) {
-        if (result.status === "rejected") throw result.reason;
+      const references = await mapFileBatch(contents.slice(start, start + 32), async (bytes) => {
+        signal?.throwIfAborted();
+        return artifacts.put(bytes);
+      });
+      for (const [index, blob] of references.entries()) {
         const { objectId, files } = batch[start + index];
-        for (const file of files) entries.push({ ...file, objectId, blob: result.value });
+        for (const file of files) entries.push({ ...file, objectId, blob });
       }
     }
   }
