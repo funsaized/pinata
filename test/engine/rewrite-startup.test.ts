@@ -1,17 +1,43 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalJson, digestValue } from "../../engine/contracts/digest.ts";
 import { writeRecord } from "../../engine/backends/process-transport.ts";
 
 const execute = promisify(execFile);
 const loader = new URL("../../engine/typescript.mjs", import.meta.url).href;
 const cli = fileURLToPath(new URL("../../bin/pinata.mjs", import.meta.url));
+
+test("Node uses native TypeScript when available and scopes fallback hooks to the engine", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata startup-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const installed of [false, true]) {
+    const parent = installed ? join(directory, "node_modules", "pinata") : directory;
+    const engine = join(parent, "engine");
+    await mkdir(engine, { recursive: true });
+    await copyFile(fileURLToPath(loader), join(engine, "typescript.mjs"));
+    await writeFile(join(parent, "package.json"), JSON.stringify({ type: "module" }));
+    await writeFile(join(engine, "entry.ts"), "export const value: number = 42;");
+    await writeFile(join(parent, "other.ts"), "export const separate: boolean = true;");
+    const probe = `
+      import assert from "node:assert/strict";
+      const { hooks } = await import(${JSON.stringify(pathToFileURL(join(engine, "typescript.mjs")).href)});
+      assert.equal(Boolean(hooks), ${installed} || !process.features.typescript);
+      const { value } = await import(${JSON.stringify(pathToFileURL(join(engine, "entry.ts")).href)});
+      assert.equal(value, 42);
+      if(hooks) await assert.rejects(import(${JSON.stringify(pathToFileURL(join(parent, "other.ts")).href)}));
+      hooks?.deregister();
+    `;
+    for (const flags of [[], ["--no-experimental-strip-types"]]) {
+      await execute(process.execPath, [...flags, "--input-type=module", "-e", probe]);
+    }
+  }
+});
 
 test(
   "compile caching preserves CLI output when cold, warm, disabled or unavailable",
