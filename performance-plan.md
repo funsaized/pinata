@@ -115,3 +115,104 @@ command p95 worker waited 5522 ms after acceptance. Even eliminating that
 interval leaves 602 ms. The 64-worker wall range was 6822 to 9099 ms. Each
 attempt synced 2177 frames in 1793 groups. The supplied 5504 ms observation
 is a useful reference, but the comparison needs fresh pairs.
+
+## Reservation experiments
+
+The trace in `lab/base/` adds queue entry, commit, subscriber and GC timestamps
+to the same scripted engine. Its p95 worker was scout-61. The 5,727 ms path
+comprised 198 ms to acceptance, 5,149 ms to preparing, 129 ms to backend and
+252 ms to first workload request (rounded). Of the reservation work through
+that rank, 4,858 ms went to waiting and 288 ms to holding the queue. Earlier
+workspace and launch turns held it for 899 ms, response turns 875 ms, usage
+439 ms, outcomes 438 ms, settlement 375 ms and context 362 ms. Removing all
+reservation wait alone would still leave about 869 ms.
+
+`lab/waves.jsonl` and `lab/cancel.jsonl` record one diagnostic run per design,
+with a separate 64-worker cancellation during first preparation. The first four
+times are command to workload request in ms. Cancel is time to receipt in the
+controlled fixture. Peak RSS is MiB. Use these runs to choose experiments only.
+
+| Wave | Shared sync | First | p50 | p95 | Last | Wall | Cancel | RSS | Journal syncs |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | no | 412 | 2878 | 6084 | 6427 | 7473 | 11 | 268 | 1793 |
+| 1 | yes | 335 | 4887 | 7726 | 7977 | 8763 | 11 | 245 | 1793 |
+| 2 | no | 351 | 2059 | 4674 | 4814 | 6340 | 18 | 264 | 1793 |
+| 2 | yes | 365 | 2091 | 4955 | 5111 | 6777 | 12 | 263 | 1761 |
+| 4 | no | 404 | 1769 | 3677 | 3691 | 6477 | 17 | 255 | 1793 |
+| 4 | yes | 530 | 1935 | 3926 | 3947 | 6938 | 20 | 262 | 1745 |
+| 8 | no | 686 | 1882 | 3077 | 3164 | 6929 | 24 | 260 | 1793 |
+| 8 | yes | 1805 | 3448 | 4939 | 5008 | 8345 | 13 | 252 | 1737 |
+| 16 | no | 1135 | 2035 | 3091 | 3175 | 6775 | 37 | 261 | 1793 |
+| 16 | yes | 1102 | 1824 | 2592 | 2735 | 6330 | 15 | 259 | 1733 |
+
+Large waves move contention into preparation and delay the first worker.
+Try smaller waves and reduce the lifecycle traffic before choosing a policy.
+The two size-one cells have identical behavior and illustrate timing noise.
+
+## Transcript evidence
+
+`transcript-1/` compares `8c94195` with the baseline plus the identical
+`bench/transcript.ts`. Run `node bench/transcript.ts NEW_DIRECTORY 10000`.
+Seven alternating fresh process pairs use synthetic response events, a live
+router, chunked disk artifacts and a 120 by 40 screen. Each process checks the
+composed lines for equality and consumes all revisions. The boundary ends at
+composition, before terminal writes. Rows report medians and paired ratios
+with the full observed range.
+
+| Operation | Baseline ms | Candidate ms | Paired speedup |
+| --- | ---: | ---: | ---: |
+| Initial open | 507 | 506 | 1.00× (0.94–1.02) |
+| Cached frame p95 across 40 frames | 0.91 | 0.49 | 1.86× (1.18–2.35) |
+| Other assignment response to complete frame, median of four | 399 | 0.33 | 1229× (792–1364) |
+| Selected assignment, unchanged evidence, median of two | 382 | 60.9 | 6.46× (5.93–7.17) |
+
+The unrelated event now requires zero queries and zero retained reads, down
+from 100 queries and 4,073,494 logical bytes. Peak RSS for the whole process
+fell from 329 to 232 MiB. The first page still checks the entire saved chain
+on a selected refresh. Gaps prompt a fresh read. The follow-up experiment
+will measure changed evidence and the cost of rendering a fresh viewport.
+
+## Paging experiments
+
+`lab/offsets.mjs` covers 101 seeks in 1.2 MB of ASCII, emoji, combining marks
+and mixed text. Five runs per shape included index creation. On ASCII the
+flat table took 56.1 ms, the tree 56.2 ms and full byte comparison with a
+private snapshot 3.1 ms. On mixed text the same medians were 57.7, 58.0
+and 3.8 ms. A chunk-only read took 5.9 ms and a resident-only read took
+1.5 ms for mixed text. Both miss edits outside the selected range of the
+original file. The output of a mutable port alone cannot prove unchanged
+content without checking every byte.
+
+`pages-1/` (two exploratory pairs) still paid for the file reader's SHA on
+every request. The next experiment moved verification of the built-in read
+into the page reader. Wrappers still see every read. Each of the two caches
+keeps at most 32 weakly owned snapshots, charging up to 16 MiB for source
+bytes and decoded text. A miss, eviction or large result takes the full
+validation path. Every request checks authority or a signed cursor and the
+entire current artifact.
+
+`pages-2/` contains five interleaved pairs using `lab/paging-raw.mjs`, a
+fresh directory, canonical response encoding, exact reassembly, identical
+offsets and fresh read counts. These timings include the first page and
+all continuations. The tool case includes publication. A dependency is
+already published when the worker starts reading it.
+
+| Result and port | Baseline ms | Candidate ms | Paired speedup | Logical reads |
+| --- | ---: | ---: | ---: | ---: |
+| 4 MiB tool, memory | 462 | 56.7 | 8.04× (7.07–8.81) | 132 |
+| 4 MiB tool, disk | 684 | 202 | 3.37× (3.12–3.68) | 132 |
+| 1.2 MB dependency, memory | 174 | 11.0 | 16.1× (14.3–18.0) | 101 |
+| 1.2 MB dependency, disk | 218 | 64.5 | 3.39× (3.28–3.61) | 101 |
+| Mixed dependency, disk | 332 | 55.6 | 5.98× (5.04–6.47) | 77 |
+
+The 101-page traversal needs one full dependency decode and schema parse
+when resident. Byte traffic through the original port is unchanged. The
+48-way mixed dependency traversal took 203 to 39.5 ms, and abandoning the
+first page took 22.4 to 5.4 ms for all 48. The mixed tool first page after
+an ASCII traversal regressed from 23.5 to 28.8 ms in memory. Fresh first
+page pairs in `pages-first/` showed 26.3 to 28.5 ms (nine pairs). Recheck
+separately after removing a duplicate envelope encoding.
+
+After reusing the encoded envelope, eleven fresh pairs in `pages-first2/`
+gave 26.2 to 26.5 ms in memory, 29.8 to 30.6 ms on disk and 56.0 to 52.0 ms
+with 48 concurrent readers. All three paired ranges span parity.

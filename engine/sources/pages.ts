@@ -16,13 +16,15 @@ import {
   type ToolPage,
 } from "../contracts/index.ts";
 import { digestBytes } from "../storage/io.ts";
+import { VerifiedPages } from "../storage/page-cache.ts";
 
 export const toolContentBytes = 32 * 1024;
 const cursorSchema = z.strictObject({ artifact: artifactRefSchema, offset: revisionSchema });
 type PageCursor = z.infer<typeof cursorSchema>;
+const verified = new VerifiedPages((bytes) => ({ value: bytes, decodedBytes: 0 }));
 
 // A page cursor grants access only to bytes already exposed by this presentation
-// adapter. Retained artifacts hold the content; the live adapter holds no cache.
+// adapter. Every continuation checks the retained artifact.
 export class ToolPages {
   private readonly artifacts: ArtifactPort;
   private readonly scope: string;
@@ -35,12 +37,14 @@ export class ToolPages {
 
   async format(value: unknown): Promise<string> {
     const text = canonicalJson(value);
+    // A UTF-16 code unit contributes at most three UTF-8 bytes.
+    if (text.length * 3 <= toolContentBytes) return text;
     const bytes = Buffer.from(text);
     if (bytes.length <= toolContentBytes) return text;
     try {
       const artifact = await this.artifacts.put(bytes);
       this.verify(bytes, artifact);
-      return canonicalJson(this.page(bytes, { artifact, offset: 0 }));
+      return this.page(bytes, { artifact, offset: 0 }).content;
     } catch {
       // The operation already returned. A presentation/storage failure cannot
       // turn its accepted mutation into an invitation to dispatch it again.
@@ -82,8 +86,7 @@ export class ToolPages {
     const value = this.decode(request.data.cursor);
     let bytes: Buffer;
     try {
-      bytes = Buffer.from(await this.artifacts.read(value.artifact));
-      this.verify(bytes, value.artifact);
+      bytes = await verified.read(this.artifacts, value.artifact);
     } catch (cause) {
       const error = new DomainError(
         "context_unavailable",
@@ -94,7 +97,7 @@ export class ToolPages {
     }
     if (value.offset >= bytes.length || (bytes[value.offset] & 0xc0) === 0x80)
       throw new DomainError("invalid_input", "Tool page cursor has an invalid byte boundary");
-    return this.page(bytes, value);
+    return this.page(bytes, value).page;
   }
 
   private verify(bytes: Buffer, artifact: ArtifactRef): void {
@@ -102,7 +105,7 @@ export class ToolPages {
       throw new DomainError("context_unavailable", "Tool output artifact integrity failure");
   }
 
-  private page(bytes: Buffer, cursor: PageCursor): ToolPage {
+  private page(bytes: Buffer, cursor: PageCursor): { page: ToolPage; content: string } {
     let length = Math.min(toolContentBytes - 1024, bytes.length - cursor.offset);
     for (;;) {
       let end = cursor.offset + length;
@@ -122,7 +125,8 @@ export class ToolPages {
           ? { nextCursor: this.encode({ ...cursor, offset: end }), readNext: "pinata_page" }
           : {}),
       });
-      if (Buffer.byteLength(canonicalJson(page)) <= toolContentBytes) return page;
+      const content = canonicalJson(page);
+      if (Buffer.byteLength(content) <= toolContentBytes) return { page, content };
       // Escaping a JSON text fragment can expand it. Bound the actual envelope,
       // and always cut at a UTF-8 boundary so concatenated text remains exact.
       length = Math.floor(length / 2);

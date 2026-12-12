@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { ArtifactPort } from "../contracts/backend.ts";
 import { digestValue } from "../contracts/digest.ts";
 import {
   journalFrameSchema,
@@ -36,18 +37,41 @@ export async function verifyArtifact(
   return bytes;
 }
 
-export async function verifyArtifactBytes(
-  directory: string,
-  artifact: ArtifactRef,
-): Promise<Buffer> {
-  let bytes: Buffer;
+// Only a reader created here can hand raw file bytes directly to a verifier.
+// Custom ports, including wrappers, must still perform their own read.
+const fileReaders = new WeakMap<ArtifactPort["read"], string>();
+
+export function artifactReader(directory: string): ArtifactPort["read"] {
+  const read = (ref: ArtifactRef) => verifyArtifactBytes(directory, ref);
+  fileReaders.set(read, directory);
+  return read;
+}
+
+export async function readForVerification(
+  port: ArtifactPort,
+  ref: ArtifactRef,
+): Promise<{ bytes: Uint8Array; fromFile: boolean }> {
+  const read = port.read;
+  const directory = fileReaders.get(read);
+  if (directory === undefined) return { bytes: await read.call(port, ref), fromFile: false };
+  return { bytes: await readBytes(directory, ref), fromFile: true };
+}
+
+async function readBytes(directory: string, artifact: ArtifactRef): Promise<Buffer> {
   try {
-    bytes = await readFile(join(directory, "artifacts", artifact.digest));
+    return await readFile(join(directory, "artifacts", artifact.digest));
   } catch (cause) {
     throw new StorageError("conflict", `Referenced artifact is unavailable: ${artifact.digest}`, {
       cause,
     });
   }
+}
+
+export async function verifyArtifactBytes(
+  directory: string,
+  artifact: ArtifactRef,
+): Promise<Buffer> {
+  const bytes = await readBytes(directory, artifact);
   if (bytes.length !== artifact.size || digestBytes(bytes) !== artifact.digest) {
     throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);
   }

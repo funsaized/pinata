@@ -23,7 +23,7 @@ import {
   type ArtifactPort,
 } from "../contracts/index.ts";
 import { digestBytes, isMissing, publishImmutable } from "../storage/io.ts";
-import { verifyArtifactBytes } from "../storage/journal.ts";
+import { artifactReader } from "../storage/journal.ts";
 import { supervisorIdentitySchema } from "./supervision/contracts.ts";
 
 export const processOptionsSchema = z.strictObject({
@@ -181,6 +181,6 @@ export function processArtifacts(storeDirectory: string): ArtifactPort {
       );
       return reference;
     },
-    read: (reference) => verifyArtifactBytes(storeDirectory, reference),
+    read: artifactReader(storeDirectory),
   };
 }

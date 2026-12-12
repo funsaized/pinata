@@ -9,13 +9,19 @@ import {
 } from "../contracts/dependencies.ts";
 import { resultSchema } from "../contracts/lifecycle.ts";
 import { piParameters } from "../pi/schema.ts";
-import { digestBytes } from "../storage/io.ts";
+import { VerifiedPages } from "../storage/page-cache.ts";
 
 export const dependencyTool = "pinata_dependency";
 const entriesPerPage = 8;
 const summaryLength = 512;
 const resultPageLength = 12_000;
 const contentBytes = 32_768;
+const verified = new VerifiedPages((bytes) => {
+  const text = bytes.toString("utf8");
+  const result = resultSchema.parse(JSON.parse(text));
+  const key = assignmentKey(result.ref);
+  return { value: { text, key }, decodedBytes: 2 * (text.length + key.length) };
+});
 
 function endOfPage(text: string, offset: number, length: number): number {
   const end = Math.min(text.length, offset + length);
@@ -79,23 +85,15 @@ export async function readDependency(
 ): Promise<DependencyPage> {
   const query = dependencyQuerySchema.parse(input);
   if (query.kind === "list") return dependencyList(launch.brief.dependencies, query.offset);
-  const dependency = launch.brief.dependencies.find(
-    ({ ref }) => assignmentKey(ref) === assignmentKey(query.ref),
-  );
+  const requested = assignmentKey(query.ref);
+  const dependency = launch.brief.dependencies.find(({ ref }) => assignmentKey(ref) === requested);
   if (!dependency)
     throw new DomainError(
       "capability_denied",
       "Only this assignment's frozen dependency results are available",
     );
-  const bytes = await launch.artifacts.read(dependency.artifact);
-  if (
-    bytes.byteLength !== dependency.artifact.size ||
-    digestBytes(bytes) !== dependency.artifact.digest
-  )
-    throw new DomainError("context_unavailable", "Retained dependency artifact integrity failure");
-  const text = Buffer.from(bytes).toString("utf8");
-  const result = resultSchema.parse(JSON.parse(text));
-  if (assignmentKey(result.ref) !== assignmentKey(query.ref))
+  const { text, key } = await verified.read(launch.artifacts, dependency.artifact);
+  if (key !== requested)
     throw new DomainError(
       "context_unavailable",
       "Retained dependency artifact has a different assignment identity",

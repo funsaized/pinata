@@ -53,6 +53,7 @@ import type { DefinitionSummary } from "../contracts/definition.ts";
 import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
 import { initialState, reduce } from "../core/state.ts";
+import { artifactReader } from "../storage/journal.ts";
 import { DurableStore } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
 import { RuntimeApplications, type RuntimeApplicationPort } from "./application.ts";
@@ -226,7 +227,7 @@ export class Runtime {
         {
           directory: store.directory,
           ownerEpoch: store.owner.epoch,
-          artifacts,
+          artifacts: { ...artifacts, read: artifactReader(store.directory) },
           transaction,
           assertOwner: () => store.assertOwner(),
           activity: (ref, observation) => this.publishActivity(ref, observation),

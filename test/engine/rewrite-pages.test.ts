@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { processArtifacts } from "../../engine/backends/process-transport.ts";
 import {
   canonicalJson,
   resultSchema,
@@ -83,6 +87,57 @@ test("tool page cursors cannot select arbitrary evidence, cross hosts or hide ch
   stored.values.set(first.digest, Buffer.from("replaced bytes"));
   await assert.rejects(pages.read(first.nextCursor), /unavailable or changed/);
   assert.equal(second.text, "x".repeat(Buffer.byteLength(second.text)));
+});
+
+test("tool continuations detect in-place edits outside their range and can retry after repair", async () => {
+  const stored = artifacts();
+  const pages = new ToolPages({ artifacts: stored.port, scope: "reader" });
+  const first = toolPageSchema.parse(JSON.parse(await pages.format({ text: "🌵".repeat(30000) })));
+  assert(first.nextCursor);
+  const second = await pages.read(first.nextCursor);
+  assert(second.nextCursor);
+  const original = stored.values.get(first.digest);
+  assert(original);
+  original[1] ^= 1;
+  await assert.rejects(pages.read(second.nextCursor), { code: "context_unavailable" });
+  original[1] ^= 1;
+  assert.deepEqual(await pages.read(first.nextCursor), second);
+  const replacement = Buffer.from(original);
+  replacement[replacement.length - 1] ^= 1;
+  stored.values.set(first.digest, replacement);
+  await assert.rejects(pages.read(first.nextCursor), { code: "context_unavailable" });
+  stored.values.delete(first.digest);
+  await assert.rejects(pages.read(first.nextCursor), { code: "context_unavailable" });
+});
+
+test("file-backed cursors verify beyond the page even after replacement with restored times", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-page-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const port = processArtifacts(directory);
+  const pages = new ToolPages({ artifacts: port, scope: "disk" });
+  const first = toolPageSchema.parse(JSON.parse(await pages.format({ text: "é".repeat(50000) })));
+  assert(first.nextCursor);
+  const page = await pages.read(first.nextCursor);
+  const path = join(directory, "artifacts", first.digest);
+  const original = await readFile(path);
+  const times = await stat(path);
+  const changed = Buffer.from(original);
+  changed[changed.length - 1] ^= 1;
+  const replacement = join(directory, "replacement");
+  await writeFile(replacement, changed);
+  await utimes(replacement, times.atime, times.mtime);
+  await rename(replacement, path);
+  await assert.rejects(pages.read(first.nextCursor), { code: "context_unavailable" });
+  await assert.rejects(port.read({ digest: first.digest, size: first.totalBytes }), /corrupt/);
+  await writeFile(path, original);
+  assert.deepEqual(await pages.read(first.nextCursor), page);
+  const wrapped = new ToolPages({
+    artifacts: { ...port, read: async () => changed },
+    scope: "wrapped",
+  });
+  const other = toolPageSchema.parse(JSON.parse(await wrapped.format({ text: "é".repeat(50000) })));
+  assert(other.nextCursor);
+  await assert.rejects(wrapped.read(other.nextCursor), { code: "context_unavailable" });
 });
 
 test("paging failures provide bounded recovery queries for receipts, results and unknown output", async (t) => {

@@ -92,6 +92,34 @@ test("dependency fan-in previews stay bounded while every exact result remains r
     offset = page.next;
   }
   assert.equal(text, bytes.toString("utf8"));
+  // A cached result can never supply authorization or cover a change outside
+  // the requested page. The fixture deliberately returns the same array.
+  const seek = text.indexOf("🙂", 24000);
+  assert(seek > 24000);
+  const request = { kind: "result", ref: result.ref, offset: seek };
+  await assert.rejects(readDependency(compactLaunch, { ...request, offset: seek + 1 }), {
+    code: "invalid_input",
+  });
+  bytes[0] ^= 1;
+  await assert.rejects(readDependency(compactLaunch, request), /integrity failure/);
+  bytes[0] ^= 1;
+  const sought = await readDependency(compactLaunch, request);
+  assert(sought.kind === "result");
+  assert.equal(sought.text, text.slice(seek, sought.next));
+  await assert.rejects(
+    readDependency(
+      { ...compactLaunch, brief: { ...compactLaunch.brief, dependencies: [] } },
+      request,
+    ),
+    { code: "capability_denied" },
+  );
+  await assert.rejects(
+    readDependency(
+      { ...launch, brief: { ...launch.brief, dependencies: [dependencies[1]] } },
+      { ...request, ref: dependencies[1].ref },
+    ),
+    /different assignment identity/,
+  );
   await assert.rejects(
     readDependency(launch, { kind: "result", ref: { ...result.ref, assignment: 2 } }),
     { code: "capability_denied" },
