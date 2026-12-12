@@ -138,27 +138,42 @@ export async function writeRecord(path: string, value: unknown): Promise<void> {
     "process-transport",
   );
 }
-export async function readRecord<T>(path: string, schema: z.ZodType<T>): Promise<T | undefined> {
+async function readFrame<T>(
+  path: string,
+  schema: z.ZodType<T>,
+): Promise<{ value: T; digest: string } | undefined> {
   try {
     const frame = transportFrameSchema.parse(JSON.parse(await readFile(path, "utf8")));
     if (digestValue(frame.payload) !== frame.digest)
       throw new Error("Worker transport payload digest does not match its retained frame");
-    return schema.parse(frame.payload);
+    return { value: schema.parse(frame.payload), digest: frame.digest };
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw error;
   }
 }
-// A file event can arrive between linking the synced file and syncing its
-// directory. Finish that barrier before acting on the command or its reply.
-export async function readControlRecord<T>(
-  path: string,
-  schema: z.ZodType<T>,
-): Promise<T | undefined> {
-  const record = await readRecord(path, schema);
-  if (record !== undefined) await syncDirectory(dirname(path));
-  return record;
+export async function readRecord<T>(path: string, schema: z.ZodType<T>): Promise<T | undefined> {
+  return (await readFrame(path, schema))?.value;
 }
+
+export class ControlReader {
+  private synced?: { path: string; digest: string };
+
+  async read<T>(path: string, schema: z.ZodType<T>): Promise<T | undefined> {
+    const previous = this.synced;
+    this.synced = undefined;
+    const frame = await readFrame(path, schema);
+    if (!frame) return;
+    // A file event can arrive before the publisher's directory sync.
+    // Only an exact retry of the last verified record has already crossed
+    // this barrier. Retain no command or response content.
+    if (previous?.path !== path || previous.digest !== frame.digest)
+      await syncDirectory(dirname(path));
+    this.synced = { path, digest: frame.digest };
+    return frame.value;
+  }
+}
+
 export async function readCommands(directory: string): Promise<ProcessCommand[]> {
   let entries: string[];
   try {

@@ -29,8 +29,8 @@ import { observeProcesses } from "../../engine/backends/supervision/processes.ts
 import { ControlClient } from "../../engine/backends/supervision/client.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
 import {
+  ControlReader,
   processCommandSchema,
-  readControlRecord,
   writeRecord,
 } from "../../engine/backends/process-transport.ts";
 
@@ -135,7 +135,7 @@ test(
       const before = reader.version;
       await writeFile(file, "{}");
       await until(() => reader.version !== before, "incoming file");
-      await assert.rejects(readControlRecord(file, processCommandSchema));
+      await assert.rejects(new ControlReader().read(file, processCommandSchema));
       await Promise.all([reader.connect(), publisher.connect()]);
       const connected = publisher.version;
       reader.notify();
@@ -169,7 +169,8 @@ test(
       ordinal: 1,
       command: { action: "stop", reason: "Cancel fixture" },
     };
-    assert.equal(await readControlRecord(path, processCommandSchema), undefined);
+    const reader = new ControlReader();
+    assert.equal(await reader.read(path, processCommandSchema), undefined);
     await writeRecord(path, command);
     const failure = new Error("Injected sync failure");
     let closed = false;
@@ -186,16 +187,69 @@ test(
     });
     try {
       syncBuiltinESMExports();
-      await assert.rejects(
-        readControlRecord(path, processCommandSchema),
-        (error) => error === failure,
-      );
+      await assert.rejects(reader.read(path, processCommandSchema), (error) => error === failure);
       assert(closed);
     } finally {
       mock.mock.restore();
       syncBuiltinESMExports();
     }
-    assert.deepEqual(await readControlRecord(path, processCommandSchema), command);
+    assert.deepEqual(await reader.read(path, processCommandSchema), command);
+  },
+);
+
+test(
+  "only an exact control retry can reuse a completed directory sync",
+  { skip: !posix },
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const path = join(directory, "0000000000000001.json");
+    const other = join(directory, "other.json");
+    const command = {
+      schemaVersion: 1,
+      id: "inspect",
+      runtimeOwnerEpoch: "owner",
+      ordinal: 1,
+      command: { action: "checkpoint" },
+    };
+    await writeRecord(path, command);
+    await writeRecord(other, command);
+    const replacement = { ...command, id: "changed" };
+    const changed = join(directory, "changed.json");
+    await writeRecord(changed, replacement);
+    const original = await readFile(path, "utf8");
+    const reader = new ControlReader();
+    const read = () => reader.read(path, processCommandSchema);
+    let barriers = 0;
+    const open = fs.promises.open;
+    const mock = t.mock.method(fs.promises, "open", async (target: string, flags: string) => {
+      if (target === directory) barriers++;
+      return open(target, flags);
+    });
+    try {
+      syncBuiltinESMExports();
+      assert.deepEqual(await read(), command);
+      assert.deepEqual(await read(), command);
+      assert.equal(barriers, 1);
+      await reader.read(other, processCommandSchema);
+      await read();
+      assert.equal(barriers, 3);
+      await writeFile(path, original.replace("inspect", "changed"));
+      await assert.rejects(read(), /digest/);
+      await writeFile(path, original);
+      await read();
+      assert.equal(barriers, 4);
+      await rm(path);
+      assert.equal(await read(), undefined);
+      await writeFile(path, original);
+      await read();
+      assert.equal(barriers, 5);
+      await writeFile(path, await readFile(changed));
+      assert.deepEqual(await read(), replacement);
+      assert.equal(barriers, 6);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
   },
 );
 

@@ -14,6 +14,7 @@ import { loadBootstrap } from "../definitions/typed.ts";
 import { readLoadout } from "../definitions/resources.ts";
 import { fileChildClient } from "./delegation-transport.ts";
 import {
+  ControlReader,
   numberedPath,
   processArtifacts,
   processBriefSchema,
@@ -24,7 +25,6 @@ import {
   processOutcomeSchema,
   processReadySchema,
   processResponseSchema,
-  readControlRecord,
   readRecord,
   writeRecord,
   type ProcessResponse,
@@ -176,11 +176,12 @@ async function runSession(
     signals.wake();
   });
   let runtimeOwnerEpoch = manifest.launch.ownerEpoch;
+  const commands = new ControlReader();
   let commandOrdinal = 1;
   while (true) {
     const version = signals.version;
     if (outcomeFailure) throw outcomeFailure;
-    const command = await readControlRecord(
+    const command = await commands.read(
       numberedPath(directory, "commands", commandOrdinal),
       processCommandSchema,
     );
