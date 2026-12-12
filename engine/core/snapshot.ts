@@ -28,43 +28,49 @@ export const snapshotTables = [
 ] as const satisfies readonly (keyof CoreState)[];
 
 const snapshots = new WeakSet<CoreState>();
+const tables = new Set<string>(snapshotTables);
 
 export function isFrozenSnapshot(state: CoreState): boolean {
   return snapshots.has(state);
+}
+
+// Reducer values are JSON records and arrays. Detach and freeze them in
+// one pass. A response table can change in place, so only remember nested
+// objects within a single capture, even when their parent row is reusable.
+function copyFrozen(value: object, copies: WeakMap<object, object>): object {
+  const previous = copies.get(value);
+  if (previous) return previous;
+  const copy: object = Array.isArray(value) ? value.slice() : { ...value };
+  copies.set(value, copy);
+  for (const key of Object.keys(copy)) {
+    const child: unknown = Reflect.get(copy, key);
+    if (child && typeof child === "object") Reflect.set(copy, key, copyFrozen(child, copies));
+  }
+  return Object.freeze(copy);
 }
 
 export class StateSnapshots {
   private readonly rows = new WeakMap<object, object>();
 
   capture(state: CoreState): CoreState {
-    // Clone new rows together to preserve internal aliases without exposing
-    // any reference into live state.
-    const pending = { ...state };
-    for (const name of snapshotTables) {
-      const rows: Record<string, object> = Object.create(null);
-      const table = state[name];
-      for (const key of Object.keys(table)) {
-        const row = table[key];
-        if (!this.rows.has(row)) rows[key] = row;
-      }
-      Object.assign(pending, { [name]: rows });
+    const copies = new WeakMap<object, object>();
+    const snapshot = { ...state };
+    for (const [name, value] of Object.entries(state)) {
+      if (!tables.has(name) && value && typeof value === "object")
+        Object.assign(snapshot, { [name]: copyFrozen(value, copies) });
     }
-    const snapshot = structuredClone(pending);
     for (const name of snapshotTables) {
       const table: Record<string, object> = { ...state[name] };
       for (const key of Object.keys(table)) {
         const row = table[key];
         let captured = this.rows.get(row);
         if (!captured) {
-          captured = freezeOwned(snapshot[name][key]);
+          captured = copyFrozen(row, copies);
           this.rows.set(row, captured);
         }
         table[key] = captured;
       }
       Object.assign(snapshot, { [name]: Object.freeze(table) });
-    }
-    for (const value of Object.values(snapshot)) {
-      if (!Object.isFrozen(value)) freezeOwned(value);
     }
     Object.freeze(snapshot);
     snapshots.add(snapshot);

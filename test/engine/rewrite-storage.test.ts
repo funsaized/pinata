@@ -1332,6 +1332,41 @@ test("earlier missing conversation chunks take precedence over later broken refe
   });
 });
 
+test("snapshot copies preserve aliases and detach nested response edits between publications", () => {
+  const snapshots = new StateSnapshots();
+  const state = initialState("storage-run");
+  const effect = entry().transition.effect;
+  state.effects[effect.id] = { effect, status: "completed" };
+  const config = { digest: "a".repeat(64), size: 0 };
+  state.config = config;
+  state.attempts.first = {
+    attempt: { id: "first", ref: effect.ref, ordinal: 1, backend: "in-process", ownerEpoch: "one" },
+    enrollmentEvidence: [config],
+    usageObservations: [],
+    responses: { ["__proto__"]: "started" },
+  };
+  const first = snapshots.capture(state);
+  assert.deepEqual(first, state);
+  const attempt = first.attempts.first;
+  assert.equal(attempt.attempt.ref, first.effects[effect.id].effect.ref);
+  assert.notEqual(attempt.attempt.ref, effect.ref);
+  assert.equal(attempt.enrollmentEvidence[0], first.config);
+  assert.notEqual(first.config, config);
+  assert.throws(() => attempt.enrollmentEvidence.push(config), TypeError);
+  assert.throws(() => (attempt.responses["__proto__"] = "completed"), TypeError);
+  assert.throws(() => (attempt.attempt.ref.worker = "changed"), TypeError);
+
+  state.attempts.first.responses["__proto__"] = "completed";
+  state.attempts.first = { ...state.attempts.first };
+  state.latest.base = 2;
+  const next = snapshots.capture(state);
+  assert.deepEqual(next, state);
+  assert.equal(next.effects[effect.id], first.effects[effect.id]);
+  assert.equal(next.attempts.first.responses["__proto__"], "completed");
+  assert.equal(attempt.responses["__proto__"], "started");
+  assert.deepEqual(first.latest, {});
+});
+
 test("incremental checkpoints preserve validated v1 bytes across changed, shared and reordered rows", () => {
   const encoder = new CheckpointEncoder();
   const snapshots = new StateSnapshots();
