@@ -1247,7 +1247,7 @@ Neither change alone won 10% at scale.
       frame with a fresh render after each event at a fixed clock.
       Preserve every transition and activation, progress, visible
       tool, connection, prompt and completion change.
-- [ ] Compare full layout with measuring the last 8, 24 or 96 entries
+- [x] Compare full layout with measuring the last 8, 24 or 96 entries
       at a time. Aim for a first frame within 20 ms from loaded entries
       at 10k, also under 20 ms for a page through history. Recompute
       cross-page pairs and duplicate input suppression. Charge complete
@@ -1862,7 +1862,7 @@ At 10k dense that took 8.86 vs 2.25 s, CPU 9.65 vs 2.81 s, peak
       subscription and repeat attachments independently of the test
       source. Consider only immutable indexes belonging to the exact
       live or saved projection. Require edited copies to rebuild.
-- [ ] Compare first and incremental snapshot publication. Try one-pass
+- [x] Compare first and incremental snapshot publication. Try one-pass
       copying, freezing selected private values and detaching response
       maps. Predict 2× lower first publication cost on a large live
       history. Charge later edits and all 101 queue checkpoints.
@@ -1931,3 +1931,197 @@ CPU 48.08 vs 13.39 s, sampled peak 1062 vs 719 MiB. That wider
 boundary also runs the reference reducer and reconstructs the fixture.
 The 136× result describes processing a fixed burst with a large
 backlog. It cannot predict a worker team's time to finish.
+
+### First publication from an owning host
+
+The writer changes records and replaces rows. Even when an attempt
+row changes, the nested response map can stay at the same address and
+gain a new entry. Reuse frozen **rows** across revisions. Reuse shared
+children only within a single capture. Copy private JSON arrays and
+records and freeze each on the same visit. This preserves string keys
+such as `__proto__`, shared references within the new data and the
+detachment of every public value. `check/capture1-tests.log` includes
+a nested response change across two captures and 303 other passes.
+
+`capture-design1/` ran two rotations. At 10k dense, building a sparse
+projection for `structuredClone` took 403 ms. Cloning the whole first
+state took 367. Copying and freezing new data in one pass took 153.
+Freezing live rows apart from response maps took 163. Treating any
+frozen row as reusable took 144. Reject the latter two. They change
+the writer's inputs and a shallow freeze alone proves nothing.
+
+`capture-pairs1/` failed trying to patch a retired loop. Run the
+actual implementations directly in `capture-pairs2/`. Seven fresh
+pairs against `4fa67e0` give the following first snapshot costs.
+Held heap is the change after forced collection on both sides of
+six visits. At 10k dense it fell from 20.3 to 12.3 MiB.
+
+| Old rows plus 16 current | Before ms | After ms | Paired gain (range) | Publication through paint | CPU through paint |  Peak MiB |
+| ------------------------ | --------: | -------: | ------------------: | ------------------------: | ----------------: | --------: |
+| 1                        |      0.82 |     0.82 |    1.01 (0.88–1.67) |               29.8 → 28.1 |           34 → 33 | 125 → 125 |
+| 1024                     |      42.0 |     12.1 |    3.69 (2.91–4.30) |               45.6 → 15.1 |           54 → 25 | 125 → 125 |
+| 10k                      |       367 |      131 |    2.90 (2.00–3.66) |                 374 → 137 |         449 → 146 | 232 → 174 |
+
+At 10k repeat visits went from 2.83 to 3.47 ms (0.73×, 0.50–1.01).
+Check the production path in `attach-copy1/`. At 100k revisions on
+the real mixed journals, first view after reopening took 139 vs 112
+ms (1.21×, 1.08–1.37). Repeat visits took 2.49 vs 2.59 ms
+(0.94×, 0.65–1.37). From disk through the first view took 2736
+vs 2751 ms (1.00×, 0.94–1.04). Complete owner probe CPU took
+4239 vs 4266 ms, peak 392 vs 381 MiB. No cold win. Reopening
+already costs about 2.64 s. See the journal experiments above.
+
+For all 101 recorded queue checkpoints, all 639,251,084 encoded bytes
+matched by digest. Cumulative capture and encoding went from 1565
+to 1324 ms, paired 1.11× (1.02–1.22). Including the 26,001 edits took
+2510 vs 2224 ms (1.07×, 0.99–1.17), CPU 2955 vs 2646 ms, peak 299
+vs 293 MiB. This records the projection and encoding in memory.
+Live queue measurements must include the syncs separately.
+
+### Viewport, wrapping and complete conversations
+
+In `tile-variants2/` the first 10k plain display took 329 ms eager,
+36 with 24-entry blocks and 24 with blocks plus a native card template.
+The template replaced a sentinel in Pi's styled output. Reject that
+shortcut. It assumes the shell around one string also applies to
+another and can bypass presentation changes. A user card on screen
+still uses the selected renderer.
+
+The hard case is changing width while reading. A fixed position
+counts from the **start** of the conversation. Counting only the
+visible rows would move that position. Store the measured suffix
+in blocks aligned to the first entry. As the reader moves up, grow
+the suffix. On transfer or an absolute position request, measure
+the missing prefix. Ask the native user card how tall a plain line
+is. A different renderer without that method gets full layout.
+Always render visible cards, tools, styled text and markup. Rebuild
+links on demand for cross-block tool pairs and input suppression.
+Keep prior text layouts by block and position with an exact match
+on value, kind, style and width.
+
+- `tile-lazy1/` compares eager, incremental, deferred link indexing
+  and measuring only the height of hidden plain text. At 1024 mixed
+  entries, returning to widths visited while following took 113 vs 19
+  ms with the latter change. In `tile-lazy2/` a conservative width
+  bound before Pi's full cell measurement cut the equivalent 10k plain
+  step from 80 to 8 ms. Specializing the entry loop saved little.
+  Disabling the native height hint raised mixed resize to 73 ms.
+- `tile-traverse1/` has four rotations traversing 2048 mixed entries.
+  Eager took 341 ms. Blocks of 8, 24, 48 and 96 took 372, 357, 358
+  and 352 ms. Their page p95s were 1.9, 2.5, 3.6 and 3.8 ms. Keep
+  24, near the fastest total with a shorter synchronous page.
+- `tile-pairs1/` took 292 vs 228 ms for a mixed traversal following
+  larger resize cases (0.79×, 0.75–0.87). `tile-profile1/` at 8192
+  mixed showed the opposite, 1065 vs 1134 ms. The candidate profile
+  charged 804 samples to clipping, 455 to padding, 623 to native cards
+  and 508 to Markdown. Try reducing duplicate width measurement.
+- `pad-design1/` and `pad-design2/` compare caching padded rows,
+  bypassing redundant clipping, caching headers, skipping control
+  scans and directly padding literal text. At 8192 plain entries in
+  the second sweep the initial time was 941 ms. Reusing labels took
+  935, checking unstyled widths took 849, combining them took 763,
+  also skipping control scans took 736, keeping the control scans and
+  padding simple literal paragraphs directly took 403. Keep the
+  latter. Use Pi's width and retain terminal sequence handling.
+- `literal-proof1/` and `literal-proof2/` compare the rules against
+  public Pi components, dark and light, widths 1–125 and padding
+  0–3. The second used the same 64k generated inputs on Node 22.19,
+  24.19, 26.14 and Bun. All four outputs matched for 8177 qualifying
+  paragraphs, card heights and 192k clipping comparisons per host.
+  `check/{viewport1,viewport2,pad1}-tests.log` includes renderer
+  changes, doubled history with at most 24 entry reads for an eight-row
+  plain tail, exact Unicode widths, cross-block results, zero-height
+  windows, anchor transfer and edits. The final run passed 151 tests.
+
+`lab/tile-pairs.sh` and `tile-pairs2/gains.txt` compare `30abccb`
+with `125a79a` in seven pairs. Each trial has the following scenarios
+in order. The first screen is cold. Later screens have warm Pi code
+with fresh routers and entries. Count every frame hash, charge the
+whole action sequence and include full scroll extents on refresh
+and resize. The numbers exclude storage and provider work.
+
+| Entries and actions                           | Before ms | After ms | Paired gain (range) |     CPU ms |
+| --------------------------------------------- | --------: | -------: | ------------------: | ---------: |
+| 10k plain, first screen, 36 arrows, six pages |       393 |     36.1 | 11.29 (10.01–12.99) |   531 → 48 |
+| 10k plain, six edits, absolute position       |       379 |     20.3 | 18.47 (14.72–22.45) |   524 → 35 |
+| 1024 mixed, resize, tools and details         |       351 |      132 |    2.59 (2.44–3.29) |  494 → 227 |
+| 10k plain, resize, tools and details          |      1949 |     48.1 | 41.49 (27.84–45.13) | 2423 → 120 |
+| 2048 mixed, traverse and reverse              |       252 |      229 |    1.11 (0.99–1.30) |  369 → 285 |
+| 8192 plain, traverse and reverse              |       764 |      331 |    2.41 (1.84–2.88) |  919 → 367 |
+
+The cold first paint took 373 vs 27.4 ms (13.80×, 12.61–16.34),
+still over 20 ms. A fresh plain 10k view with warm code in the edit
+case took 323 vs 0.53 ms (570×, 419–745). An absolute position after
+edits took 0.23 vs 4.65 ms. The already visited widths while reading
+took 0.29 vs 7.6 ms plain and 0.37 vs 16.5 mixed. The mixed page
+p95 went from 0.62 to 1.72 ms, and cold-sequence arrow p95 from
+0.31 to 0.58 ms. This is the cost of deferring layout. Whole hosts
+took 5639 vs 1656 ms (3.31×, 2.86–3.43), CPU 8359 vs 2674 ms,
+peak 418 vs 248 MiB.
+
+`tile-random1/` and `tile-random2/` compare frame hashes, follow
+state and periodic absolute positions with eager layout. In the
+second run all 3840 frames matched across 24 deterministic scripts.
+These include edits, changes in order, replacements, Unicode, duplicate
+tools, late results, changing details and variable-height cards.
+Short histories with frequent reflow can still cost more. The second
+run took 6.42 vs 6.82 s, CPU 8.42 vs 8.81 s, peak 476 vs 471 MiB.
+
+### Reading a complete retained conversation
+
+`long-pairs1/` uses `lab/long2.sh`, `long.py` and `read-long2.ts`
+with the history fixture. For each trial, create a new 100-revision
+store on disk with a checkpoint of 10k messages alternating between a
+user and a scripted assistant. Start a fresh process. Open the owning runtime and bind its
+source, or open the saved source. Use two new routers in turn. In each,
+load all 100 pages, paint at 120×40, compare the entry and frame digests,
+refresh unchanged, paint again, scroll 5×20 lines and check the absolute
+extent. Then close. Creation runs separately. Process totals include
+startup, explicit GC, the oracle and teardown. Display here sums the
+same trial's load and composition. It excludes startup and terminal
+output. `bytes` counts cursor characters, not artifact I/O.
+
+Five alternating pairs per host, base vs `125a79a`. Medians in ms,
+paired median and full range. All content and first frame hashes agree.
+
+| Host and boundary   | Base | Candidate |    Paired speedup |
+| ------------------- | ---: | --------: | ----------------: |
+| Owner first display | 1116 |       325 | 3.27× (2.28–3.79) |
+| Owner second router | 1052 |       238 | 4.41× (3.80–4.60) |
+| Owner whole process | 5145 |      1505 | 3.31× (2.98–3.79) |
+| Saved first display |  996 |       226 | 4.40× (3.09–4.73) |
+| Saved second router |  694 |       121 | 6.63× (5.16–8.37) |
+| Saved whole process | 4282 |      1407 | 3.44× (2.42–3.64) |
+
+CPU fell from 6.32 to 1.97 s and 5.23 to 1.89 s respectively. Sampled
+peak RSS fell from 364 to 249 and 350 to 244 MiB. Reading the first
+absolute extent costs 7.34 vs 0.06 ms for the owner and 6.59 vs 0.12 ms
+for saved. The five scrolls cost 3.61 vs 8.27 and 3.78 vs 17.67 ms.
+We pay for the extent when requested.
+
+Of 299 ms inside the owner's first 100 source calls, about 202 ms
+was in the service. `long-pilot1/` flagged copies and validation.
+`reply-design1/` stopped at a broken cache variant. `reply-design2/`
+rotates eleven approaches three times on this same fixture. The
+unchanged load took 328 ms. Freezing the freshly decoded private page
+in place took 289. Bypassing redundant parsing and using structured
+clone took 233, a JSON round trip 202 and a direct copy of validated
+values 168. Sharing an immutable reply took 162 but denied the surface
+caller an editable copy. JSON serialization also loses negative zero.
+Only the disposable timing probes assume the whole source is trusted.
+
+`570dd3d` detaches the artifact and request references, freezes the
+runtime's own result and recognizes just that exact publication by weak
+identity. The bound source validates metadata and copies the already
+validated entries. Adapters returning other objects, even frozen
+lookalikes, still face the full schema. Saved views also detach the
+artifact before returning a page, including before their first snapshot.
+Tests cover mutable nested values, negative zero, special keys, invalid
+numbers and edits to both sources.
+
+`reply-pairs1/` compares five fresh owning hosts per side against
+`125a79a`. First load 308→186 ms, 1.57× (1.43–1.72). First display
+338→217 ms, 1.48× (1.34–1.62). Second display 230→122 ms, 1.80×
+(1.59–2.22). Whole process 1505→1341 ms, 1.10× (1.08–1.22), CPU
+1968→1777 ms and peak 249→252 MiB. Use `PRIOR=125a79a bash "$R/lab/long2.sh" new-tag 5 owner-10000`
+and `python3 -I "$R/lab/long-stats.py" new-tag` for this comparison.
