@@ -55,6 +55,8 @@ import { verifyConversationArtifact } from "../storage/conversation.ts";
 import { immutable } from "./immutable.ts";
 
 export type ExecutionTransaction = {
+  // The private tables are valid until the next commit. Take any needed
+  // values before committing, and never return a table to an async reader.
   state(): CoreState;
   commitAll(transitions: readonly Transition[]): Promise<void>;
   commit(
@@ -73,7 +75,10 @@ export type ExecutionHost = {
     plan: (state: CoreState) => Transition | undefined,
     identity?: { requestId: string; payloadDigest: string },
   ): Promise<void>;
-  recordAll(plan: (state: CoreState) => readonly Transition[]): Promise<CoreState>;
+  recordAll(plan: (state: CoreState) => readonly Transition[]): Promise<void>;
+  // Read only committed values. A selector must not retain the state or
+  // its tables while awaiting a backend or file operation.
+  read<T>(select: (state: CoreState) => T): T;
   transaction<T>(operation: (transaction: ExecutionTransaction) => Promise<T>): Promise<T>;
   assertOwner(): Promise<void>;
   activity(
@@ -689,7 +694,7 @@ export class ExecutionCoordinator {
     const { attemptId, worker, assignment } = active;
     const { ref } = assignment;
     const id = `${attemptId}/launch`;
-    const before = await this.host.recordAll(() => [
+    await this.host.recordAll(() => [
       { kind: "workspace_prepared", attemptId, prepared },
       { kind: "effect_observed", effectId: `${attemptId}/prepare`, status: "completed" },
     ]);
@@ -697,15 +702,33 @@ export class ExecutionCoordinator {
 
     // The assignment and settled dependencies are immutable. Steering can
     // change the initial inbox until the launch intent is committed.
-    const freeze = async (state: CoreState) => {
-      const continuation = Object.hasOwn(state.sessions, worker.id)
-        ? state.sessions[worker.id]
-        : undefined;
+    const continuationFor = (state: CoreState) =>
+      Object.hasOwn(state.sessions, worker.id) ? state.sessions[worker.id] : undefined;
+    const select = (state: CoreState) => {
+      const continuation = continuationFor(state);
       if (ref.assignment > 1 && !continuation)
         throw new DomainError(
           "context_unavailable",
           "Saved worker conversation is unavailable; restore it before continuing",
         );
+      const initialMessages = this.pendingInputs(active, state);
+      const brief = {
+        task: assignment.task,
+        context: assignment.context,
+        dependencies: dependencyResults(state, assignment),
+      };
+      return {
+        ref,
+        attemptId,
+        worker,
+        cwd: prepared.cwd,
+        initialMessages,
+        brief,
+        continuation,
+      };
+    };
+    const freeze = async (launch: ReturnType<typeof select>) => {
+      const { continuation, initialMessages } = launch;
       if (continuation) {
         try {
           await verifyConversationArtifact(continuation.artifact, this.host.artifacts);
@@ -716,21 +739,6 @@ export class ExecutionCoordinator {
           );
         }
       }
-      const initialMessages = this.pendingInputs(active, state);
-      const brief = {
-        task: assignment.task,
-        context: assignment.context,
-        dependencies: dependencyResults(state, assignment),
-      };
-      const launch = {
-        ref,
-        attemptId,
-        worker,
-        cwd: prepared.cwd,
-        initialMessages,
-        brief,
-        continuation,
-      };
       const input = await this.host.artifacts.put(Buffer.from(canonicalJson(launch)));
       const transitions: Transition[] = [
         ...initialMessages.map((message) => inputState(active, message, "dispatch_intent")),
@@ -738,25 +746,25 @@ export class ExecutionCoordinator {
       ];
       return { launch, transitions };
     };
-    let pending = await freeze(before);
-    const after = await this.host.recordAll((current) => {
+    let pending = await freeze(this.host.read(select));
+    await this.host.recordAll((current) => {
       if (active.controller.signal.aborted) return [];
       const messages = this.pendingInputs(active, current);
       const initial = pending.launch.initialMessages;
       if (
-        before.sessions[worker.id] !== current.sessions[worker.id] ||
+        pending.launch.continuation !== continuationFor(current) ||
         initial.length !== messages.length ||
         initial.some((message, index) => message !== messages[index])
       )
         return [];
       return pending.transitions;
     });
-    if (!Object.hasOwn(after.effects, id)) {
+    if (!this.host.read((state) => Object.hasOwn(state.effects, id))) {
       if (active.controller.signal.aborted) return;
       // Rebuild once under the queue to avoid starvation under continuous input.
       const updated = await this.host.transaction(async (transaction) => {
         if (active.controller.signal.aborted) return;
-        const next = await freeze(transaction.state());
+        const next = await freeze(select(transaction.state()));
         await transaction.commitAll(next.transitions);
         return next;
       });
@@ -998,12 +1006,14 @@ export class ExecutionCoordinator {
       }
     }
     const receipt = cleanup;
-    let state = await this.host.recordAll((current) => {
+    await this.host.recordAll((current) => {
       if (current.attempts[active.attemptId].cleanup?.status === "stopped") return [];
       return [{ kind: "cleanup_observed", attemptId: active.attemptId, receipt }];
     });
     // Only retained intents from older hosts require a checkout capture.
-    const captureRequested = Object.hasOwn(state.effects, `${active.attemptId}/capture`);
+    const captureRequested = this.host.read((state) =>
+      Object.hasOwn(state.effects, `${active.attemptId}/capture`),
+    );
     if (captureRequested && cleanup.status === "stopped" && active.prepared && !capture) {
       await this.recordEffectIntent(active, "capture");
       try {
@@ -1031,10 +1041,9 @@ export class ExecutionCoordinator {
         finalizationErrors.push(message);
         await this.recordEffectObservation(`${active.attemptId}/capture`, "failed", message);
       }
-      state = await this.host.transaction(async (transaction) => transaction.state());
     }
     finalizationErrors.push(...(capture?.errors ?? []));
-    await this.finish(active, state, {
+    await this.finish(active, {
       outcome,
       cleanup,
       checkpoint,
@@ -1085,7 +1094,6 @@ export class ExecutionCoordinator {
 
   private async finish(
     active: ActiveAssignment,
-    state: CoreState,
     completion: {
       outcome: BackendOutcome;
       cleanup: CleanupReceipt;
@@ -1098,8 +1106,9 @@ export class ExecutionCoordinator {
     // A recovery may prove cleanup after an interrupted result was already delivered.
     // Preserve that immutable result and its stable completion notification.
     const key = assignmentKey(ref);
-    if (Object.hasOwn(state.results, key)) return;
-    const failedFinalization = assignmentEffects(state, key)
+    if (this.host.read((state) => Object.hasOwn(state.results, key))) return;
+    const failedFinalization = this.host
+      .read((state) => assignmentEffects(state, key))
       .filter(
         (entry) =>
           (entry.effect.kind === "checkpoint" || entry.effect.kind === "capture") &&
@@ -1112,7 +1121,7 @@ export class ExecutionCoordinator {
     // Attempts and usage are sealed by the outcome and cleanup. Cancellation
     // can still arrive while publishing the result. It only changes once.
     for (;;) {
-      const cancelled = Object.hasOwn(state.cancelled, key);
+      const cancelled = this.host.read((state) => Object.hasOwn(state.cancelled, key));
       const reason =
         completion.cleanup.status === "unconfirmed"
           ? "interrupted"
@@ -1138,7 +1147,7 @@ export class ExecutionCoordinator {
           ...completion.cleanup.evidence,
           ...(completion.capture?.snapshot ? [completion.capture.snapshot] : []),
         ]),
-        usage: assignmentUsage(state, ref),
+        usage: this.host.read((state) => assignmentUsage(state, ref)),
         ...(completion.outcome.report ? { report: completion.outcome.report } : {}),
         ...(completion.outcome.reportingError
           ? { reportingError: completion.outcome.reportingError }
@@ -1149,7 +1158,7 @@ export class ExecutionCoordinator {
         ...(active.prepared?.worktree ? { worktree: active.prepared.worktree } : {}),
       };
       const resultArtifact = await this.host.artifacts.put(Buffer.from(canonicalJson(result)));
-      state = await this.host.recordAll((current) => {
+      await this.host.recordAll((current) => {
         if (
           Object.hasOwn(current.cancelled, key) !== cancelled ||
           Object.hasOwn(current.results, key)
@@ -1164,7 +1173,7 @@ export class ExecutionCoordinator {
           },
         ];
       });
-      if (Object.hasOwn(state.results, key)) return;
+      if (this.host.read((state) => Object.hasOwn(state.results, key))) return;
     }
   }
 

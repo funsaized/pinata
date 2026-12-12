@@ -195,10 +195,9 @@ export class Runtime {
           commit: (transition, identity) => this.commit(requestFor(transition, identity)),
         }),
       );
-    const recordAll: ExecutionHost["recordAll"] = async (plan) => {
-      await this.record((state) => plan(state).map((transition) => requestFor(transition)));
-      return this.state;
-    };
+    const recordAll: ExecutionHost["recordAll"] = (plan) =>
+      this.record((state) => plan(state).map((transition) => requestFor(transition)));
+    const read: ExecutionHost["read"] = (select) => select(this.state);
     const artifacts = {
       put: (bytes: Uint8Array) => store.putArtifact(bytes),
       read: (artifact: ArtifactRef) => store.readArtifact(artifact),
@@ -216,7 +215,7 @@ export class Runtime {
       );
     if (options.notifications)
       this.delivery = new CompletionDelivery(
-        { transaction, recordAll, artifacts, assertOwner: () => store.assertOwner() },
+        { transaction, recordAll, read, artifacts, assertOwner: () => store.assertOwner() },
         options.notifications,
         this.state.outbox,
       );
@@ -232,6 +231,7 @@ export class Runtime {
               return transition ? [requestFor(transition, identity)] : [];
             }),
           recordAll,
+          read,
           transaction,
           assertOwner: () => store.assertOwner(),
           activity: (ref, observation) => this.publishActivity(ref, observation),

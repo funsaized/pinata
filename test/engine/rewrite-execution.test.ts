@@ -30,6 +30,7 @@ import {
   type CommandReceipt,
   type Transition,
 } from "../../engine/contracts/lifecycle.ts";
+import { initialState, reduce, type CoreState } from "../../engine/core/state.ts";
 import { digestValue } from "../../engine/contracts/digest.ts";
 import { Runtime, type NotificationPort, type WorkerResolver } from "../../engine/runtime/index.ts";
 import type { FaultHook } from "../../engine/storage/io.ts";
@@ -2321,6 +2322,11 @@ test(
       ),
     );
     await entered.promise;
+    const duringSync: CoreState[] = [];
+    const leave = fixture.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "snapshot") duringSync.push(event.snapshot);
+    });
+    leave();
     assert.equal(writes, 4);
     assert.equal(syncs, 2);
     assert.deepEqual(revisions, [1]);
@@ -2328,6 +2334,14 @@ test(
     release.resolve();
     await fixture.backend.waitStarted(ref("grouped"));
     assert.deepEqual(revisions.slice(0, 4), [1, 2, 3, 4]);
+    assert.equal(duringSync.length, 1);
+    assert.equal(duringSync[0].revision, 1);
+    assert.deepEqual(duringSync[0].attempts, {});
+    assert.deepEqual(duringSync[0].effects, {});
+    assert.equal(
+      duringSync[0].assignments[assignmentKey(ref("grouped"))].execution.phase,
+      "queued",
+    );
     await fixture.backend.complete(ref("grouped"));
     assert.equal((await fixture.runtime.wait({}, caller)).status, "settled");
     unsubscribe();
@@ -2855,3 +2869,49 @@ test(
     );
   },
 );
+
+test("reentrant subscription snapshots keep every published revision across later writes", async (t) => {
+  const { runtime, backend } = await world(t);
+  const snapshots: CoreState[] = [];
+  const transitions: Transition[] = [];
+  const unsubscribe = runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind !== "committed") return;
+    transitions.push(event.transition);
+    const leave = runtime.subscribe({}, caller, (view) => {
+      if (view.kind === "snapshot") snapshots.push(view.snapshot);
+    });
+    leave();
+  });
+  t.after(unsubscribe);
+  accepted(
+    await runtime.execute(
+      {
+        requestId: "create",
+        command: { kind: "create", workers: [worker("one"), worker("two")] },
+      },
+      caller,
+    ),
+  );
+  const one = await backend.waitStarted(ref("one"));
+  await backend.waitStarted(ref("two"));
+  await Promise.all(
+    (["started", "completed"] as const).map((status) =>
+      one.observe({
+        kind: "response",
+        attemptId: one.launch.attemptId,
+        responseId: "__proto__",
+        status,
+      }),
+    ),
+  );
+  await Promise.all([backend.complete(ref("two")), backend.complete(ref("one"))]);
+  assert.equal((await runtime.wait({}, caller)).status, "settled");
+  assert.equal(snapshots.length, transitions.length);
+  assert.deepEqual(runtime.diagnostics(), []);
+  let expected = initialState(caller.run);
+  for (const [index, transition] of transitions.entries()) {
+    expected = reduce(expected, transition, index + 1);
+    assert.deepEqual(snapshots[index], expected);
+    assert(Object.isFrozen(snapshots[index].attempts));
+  }
+});

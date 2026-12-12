@@ -31,7 +31,10 @@ export type NotificationPort = {
 
 export type NotificationDelivery = { id: string; state: "delivered" | "consumed" | "uncertain" };
 
-type DeliveryHost = Pick<ExecutionHost, "transaction" | "recordAll" | "artifacts" | "assertOwner">;
+type DeliveryHost = Pick<
+  ExecutionHost,
+  "transaction" | "recordAll" | "read" | "artifacts" | "assertOwner"
+>;
 type Outbox = CoreState["outbox"];
 
 function deliverable(record: Outbox[string]): boolean {
@@ -145,13 +148,16 @@ export class CompletionDelivery {
       // A transport exception cannot prove that the parent did not record it.
       // Preserve uncertainty; the stable ID makes an explicit retry deduplicable.
     }
-    const saved = await this.host.recordAll((current) => {
+    await this.host.recordAll((current) => {
       if (current.outbox[notice.id].state === "consumed") return [];
       return [{ kind: "outbox_state", notificationId: notice.id, attemptId, state }];
     });
     return {
       id: notice.id,
-      state: saved.outbox[notice.id].state === "consumed" ? "consumed" : state,
+      state:
+        this.host.read((current) => current.outbox[notice.id].state) === "consumed"
+          ? "consumed"
+          : state,
     };
   }
 
