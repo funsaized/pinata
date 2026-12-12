@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 
 // Object member ordering is not part of a command's identity. Array ordering is.
 export function canonicalJson(value: unknown): string {
@@ -8,15 +8,18 @@ export function canonicalJson(value: unknown): string {
     return encoded;
   }
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  return `{${Object.keys(value)
-    .sort()
-    .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
-    .map(
-      (key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`,
-    )
-    .join(",")}}`;
+  const fields = value as Record<string, unknown>;
+  let json = "{";
+  let separator = "";
+  for (const key of Object.keys(fields).sort()) {
+    const field = fields[key];
+    if (field === undefined) continue;
+    json += separator + JSON.stringify(key) + ":" + canonicalJson(field);
+    separator = ",";
+  }
+  return json + "}";
 }
 
 export function digestValue(value: unknown): string {
-  return createHash("sha256").update(canonicalJson(value)).digest("hex");
+  return hash("sha256", canonicalJson(value));
 }

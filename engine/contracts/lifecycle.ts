@@ -540,7 +540,7 @@ export function transitionArtifacts(transition: Transition): z.infer<typeof arti
     case "effect_observed":
     case "assignment_state":
     case "capacity_changed":
-      break;
+      return [];
   }
   const unique = new Map<string, z.infer<typeof artifactRefSchema>>();
   for (const artifact of artifacts)

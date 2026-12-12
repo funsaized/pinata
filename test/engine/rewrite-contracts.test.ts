@@ -6,6 +6,7 @@ import type { TSchema } from "typebox";
 import { validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import {
   assignmentKey,
+  canonicalJson,
   commandEnvelopeSchema,
   configSchema,
   definitionSchema,
@@ -734,4 +735,57 @@ test("the compact coordinator schema preserves every run command and distinct ad
     ]),
   });
   assert.deepEqual(piParameters(changed, run.name), piParameters(changed));
+});
+
+test("v1 canonical bytes retain lexical keys, omitted fields, array order and escaped Unicode", () => {
+  const value = {
+    "2": '\u0000"\\\ud800',
+    "10": { b: undefined, alpha: "🪅e\u0301", list: [-0, 1e-7, false, null] },
+    ["__proto__"]: { z: 1, a: 2 },
+  };
+  assert.equal(
+    canonicalJson(value),
+    '{"10":{"alpha":"🪅e\u0301","list":[0,1e-7,false,null]},"2":"\\u0000\\"\\\\\\ud800","__proto__":{"a":2,"z":1}}',
+  );
+  assert.equal(
+    digestValue(value),
+    "fd8ab4f1653c236111e30fb096de0dbded847f91f1cbb3d3bcd8b6969541aea1",
+  );
+  assert.equal(digestValue(value), digestValue(JSON.parse(canonicalJson(value))));
+  assert.throws(() => canonicalJson([undefined]), /not JSON data/);
+  assert.throws(() => canonicalJson({ field: () => undefined }), /not JSON data/);
+});
+
+test("wide journal audits distinguish repeated references, missing bytes and conflicting sizes", () => {
+  const evidence = Array.from({ length: 512 }, (_, size) => ({ size, digest: digestValue(size) }));
+  const record = {
+    schemaVersion: 1,
+    revision: 1,
+    requestId: "enroll",
+    payloadDigest: digestValue("enroll"),
+    previousDigest: "",
+    transition: {
+      kind: "backend_enrolled",
+      attemptId: "attempt",
+      identity: { kind: "in-process", id: "local", ownerEpoch: "epoch" },
+      evidence: [...evidence, evidence[0]],
+    },
+    artifacts: [evidence[0], ...evidence.toReversed()],
+  };
+  assert.equal(journalRecordSchema.parse(record).artifacts.length, 513);
+  const absent = journalRecordSchema.safeParse({ ...record, artifacts: record.artifacts.slice(2) });
+  assert(!absent.success);
+  assert.deepEqual(
+    absent.error.issues.map((issue) => issue.message),
+    ["Missing referenced artifact " + evidence[511].digest],
+  );
+  const conflict = journalRecordSchema.safeParse({
+    ...record,
+    artifacts: [...record.artifacts, { ...evidence[0], size: 1 }],
+  });
+  assert(!conflict.success);
+  assert.deepEqual(
+    conflict.error.issues.map((issue) => issue.message),
+    ["Conflicting sizes for artifact " + evidence[0].digest],
+  );
 });
