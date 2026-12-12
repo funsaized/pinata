@@ -841,13 +841,98 @@ queries directly. It excludes RPC, runtime scheduling and provider work.
       in the first durable trial. This is a file edit. A separate step appends
       a new Pi message containing one character. Check compaction, branching
       and a same-size edit near the beginning. The profile includes the oracle.
-- [ ] Test parsing only new lines behind a rehashed prefix. Compare tree
+- [x] Test parsing only new lines behind a rehashed prefix. Compare tree
       validation with a bounded decoded chunk cache, batched I/O and slicing
       after verification. Aim to remove at least half the traversal time.
       Verify numbers, nested keys, cross-chunk references and every read.
-- [ ] Reuse only matching text layouts. Compare by position and by text.
+- [x] Reuse only matching text layouts. Compare by position and by text.
       Target 10× faster composition on a one-byte edit. Check theme, controls,
       tool completion, Unicode and all rows after resize and reordering.
-- [ ] Compare full pagination with resuming at the last verified shared
+- [x] Compare full pagination with resuming at the last verified shared
       chunk after refresh. Target two queries for a one-byte edit at 10k.
       Keep fresh verification, signed cursors, fallback and full public pages.
+
+### Following a growing transcript
+
+- `session-variants1/` compares two runs per design. Checking the private
+  JSON tree in place cut the edit's direct traversal from 349 to 99 ms.
+  Preserve Zod's exact handling of overflow, deep nesting and special
+  keys. A decoded cache shared too much state and had to clone results.
+  Parsing slices saved little and complicates validation of other
+  lines. Publishing in groups of eight cut the first save from 280 to
+  126 ms. Finish each group before publishing the manifest. Rehash the
+  prefix through the penultimate Pi record before reusing its validated
+  IDs. A failed extension discards the index.
+- In `session-variants2/` two trials each put edit composition at 20 ms
+  using text lookups and 9 ms by position. Keep only matching text and
+  user card layouts for the most recent view, with the same style, width
+  and display options. Pair tools and suppress repeated inputs anew.
+  `session-surface1/` adds immutable copying and surface validation.
+- In three trials each at 10k, `session-resume1/` took 205 ms to query
+  all pages after the edit, 47 with a private process-local map, 42
+  with an extra embedded cursor and 44 with a compact signature. The
+  local map did not cross a process boundary. Use two signed offsets
+  within the existing opaque cursor format. An ordinary request still
+  returns the next 100 entries. A viewer that already has every entry
+  of the exact previous artifact can request the first changed chunk.
+  Both signatures bind the assignment, source, artifact and offset.
+  A foreign cursor, eviction or mismatched prior view falls back to
+  ordinary paging. Invalid signatures fail at the source.
+- `session-verify1/` compares a single prefix with retaining ID and
+  parent links per digest, including header and entry-count checks.
+  Use four reads at a time. Median verification of a same-size edit
+  in the first chunk took 7.7 ms vs 36 ms for a single prefix with eight
+  readers. These two-run diagnostics include a disk usage scan near the
+  end. Recheck on clean hosts. Every fresh load still hashes every chunk
+  and checks every parent in order. Checkpoint indexes retain IDs for
+  files up to 16 MiB. Verification also limits link reuse to 100k entries.
+  Larger files follow the full path without losing content.
+- `check/follow2-tests.log` covers 149 checks on Node 26, with 84 each on
+  Node 22 and 24. Test changed counts, special keys, cross-chunk parents,
+  publication failure, damaged files, wrong runtimes, cursor evictions,
+  earlier edits, delayed tool output and Unicode at three widths.
+
+`session-follow-pairs/paired.txt` compares `7458376` with the base. Run
+`node --expose-gc --import ./engine/typescript.mjs bench/session.ts NEW_DIRECTORY 10000 durable surface`.
+Five alternating pairs per cell, new process for each trial. The table
+shows elapsed ms from save through display (range), median paired gain
+(range) and median CPU ms. Each trial sums only its own disjoint phases.
+The surface mode adds the runtime's immutable copy and wire validation.
+The process port uses the process backend's artifact functions locally.
+
+| Entries, port and update   | Base             | Candidate     | Paired gain       | CPU        |
+| -------------------------- | ---------------- | ------------- | ----------------- | ---------- |
+| 10k durable, first display | 1119 (1070–1229) | 693 (676–754) | 1.63× (1.54–1.73) | 1241 → 928 |
+| 10k durable, unchanged     | 778 (737–863)    | 39 (35–44)    | 20.2× (16.6–23.3) | 841 → 60   |
+| 10k durable, one byte      | 798 (693–934)    | 50 (46–69)    | 14.0× (13.5–18.0) | 842 → 74   |
+| 10k durable, new message   | 814 (709–905)    | 41 (40–45)    | 19.5× (17.4–20.6) | 865 → 48   |
+| 10k durable, early edit    | 801 (774–851)    | 245 (238–249) | 3.22× (3.16–3.58) | 871 → 285  |
+| 10k process, one byte      | 767 (745–801)    | 57 (49–61)    | 13.2× (12.6–15.8) | 812 → 128  |
+| 1k durable, one byte       | 98 (89–104)      | 20 (17–21)    | 4.73× (4.56–5.88) | 107 → 19   |
+
+At 128 entries one byte took 20 vs 15 ms. At 10k the durable edit used
+100 vs two queries, 30,384 vs 518 returned cursor bytes, 335 vs 162
+artifact reads, 12,587,220 vs 6,008,049 logical bytes. All 80 puts
+remained. Peak descriptors rose from 22 to 29, settled heap from 86.4 to
+87.0 MB. Host peak RSS fell from 521 to 459 MiB. Including setup, fresh
+oracle renders and shutdown, overall host wall fell from 9059 to 4060 ms
+(2.28× paired), CPU from 10,480 to 5235 ms.
+
+The first complete layout still costs 310 ms and first query 221 ms.
+Removing either alone cannot achieve a tenfold cold gain. Try serving
+the visible tail before rendering the rest only if scroll position, search,
+tool pairing and time through a complete usable transcript hold up.
+
+## Second workspace experiments
+
+- [ ] Exercise the owning store as well as process artifacts. Count
+      startup, command service, file observations and publication separately.
+      Preserve ancestor, symlink and file identity checks, both full scans
+      and every promised sync. Try fewer supervised repository commands and
+      fewer duplicate path probes. Target 10% lower small-operation time.
+- [ ] Compare repeated independent freezes with one base captured for a
+      single coordinator command. Preserve unique destinations and setup,
+      observe edits and changed inclusions on later commands, keep child
+      roots separate and discard failed decisions. Predict a near-linear
+      gain with workers for the capture portion. Check actual host receipts,
+      application and cancellation before keeping it.
