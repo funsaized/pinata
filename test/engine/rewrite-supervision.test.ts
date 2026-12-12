@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -22,6 +23,7 @@ import {
   type SupervisorIdentity,
 } from "../../engine/backends/supervision/index.ts";
 import { supervisorIdentitySchema } from "../../engine/backends/supervision/contracts.ts";
+import { observeProcesses } from "../../engine/backends/supervision/processes.ts";
 import { ControlClient } from "../../engine/backends/supervision/client.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
 
@@ -261,6 +263,43 @@ for (const disconnectedStops of [1, 2])
       }
     },
   );
+
+test(
+  "Linux identifies one process without enumerating the host and keeps full scans for membership",
+  { skip: process.platform !== "linux" },
+  async () => {
+    const children: ChildProcess[] = [];
+    const collect = (event: unknown) => {
+      if (
+        event &&
+        typeof event === "object" &&
+        "process" in event &&
+        event.process instanceof ChildProcess
+      )
+        children.push(event.process);
+    };
+    const launches = channel("child_process");
+    launches.subscribe(collect);
+    try {
+      const current = await observeProcess(process.pid);
+      assert(current);
+      assert.match(current.startIdentity, /^linux:[^:]+:\d+$/);
+      assert.deepEqual(
+        children.map((child) => child.spawnargs.slice(0, 3)),
+        [["ps", "-p", String(process.pid)]],
+      );
+      const all = await observeProcesses();
+      const self = all.find((identity) => identity.pid === process.pid);
+      assert(self);
+      assert.equal(current.parent, self.parent);
+      assert.equal(current.group, self.group);
+      assert.equal(children.at(-1)?.spawnargs[1], "-axo");
+      assert.equal(await observeProcess(2_147_483_647), undefined);
+    } finally {
+      launches.unsubscribe(collect);
+    }
+  },
+);
 
 test(
   "rewrite supervisor: Linux PID stat disappearance is absent while other observation errors propagate",

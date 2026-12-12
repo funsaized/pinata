@@ -6,10 +6,14 @@ import { observeWindowsProcess } from "./windows-helper.ts";
 
 const executeFile = promisify(execFile);
 
-export async function observeProcesses(): Promise<ProcessIdentity[]> {
+export function observeProcesses(): Promise<ProcessIdentity[]> {
+  return processRows(["-axo"]);
+}
+
+async function processRows(selection: string[]): Promise<ProcessIdentity[]> {
   if (process.platform !== "linux" && process.platform !== "darwin")
     throw new Error(`POSIX process observation is unavailable on ${process.platform}`);
-  const { stdout } = await executeFile("ps", ["-axo", "pid=,ppid=,pgid=,stat=,lstart="], {
+  const { stdout } = await executeFile("ps", [...selection, "pid=,ppid=,pgid=,stat=,lstart="], {
     maxBuffer: 16 * 1024 * 1024,
     timeout: 5000,
   });
@@ -33,7 +37,21 @@ export async function observeProcesses(): Promise<ProcessIdentity[]> {
 
 export async function observeProcess(pid: number): Promise<ProcessIdentity | undefined> {
   if (process.platform === "win32") return observeWindowsProcess(pid);
-  const observed = (await observeProcesses()).find((identity) => identity.pid === pid);
+  // Only direct identity checks can select one PID. Enrollment and cleanup
+  // still need the full table to find descendants and escaped processes.
+  let rows: ProcessIdentity[];
+  if (process.platform === "linux" && Number.isSafeInteger(pid) && pid > 0) {
+    try {
+      rows = await processRows(["-p", String(pid), "-o"]);
+    } catch (error) {
+      // ps may exit nonzero when the process has disappeared or selection
+      // is unsupported. Confirm absence with the ordinary scan.
+      if (!(error instanceof Error && "code" in error && typeof error.code === "number"))
+        throw error;
+      rows = await observeProcesses();
+    }
+  } else rows = await observeProcesses();
+  const observed = rows.find((identity) => identity.pid === pid);
   if (!observed) return undefined;
   if (process.platform === "linux") {
     const [stat, boot] = await Promise.all([
