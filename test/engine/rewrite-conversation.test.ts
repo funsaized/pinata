@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -138,6 +138,48 @@ test("replacement conversations refuse corrupt or unknown session formats", () =
     () => validateConversation(Buffer.from(JSON.stringify(header) + "\n{bad}\n")),
     /cannot be restored/,
   );
+});
+
+test("repeated checkpoints recheck the file, isolate failed extensions and detect changes across the prefix", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-prefix-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifacts = artifactPort();
+  const path = join(directory, "session.jsonl");
+  const manager = {
+    getSessionFile: () => path,
+    getLeafId: () => "m128",
+    getSessionId: () => "session",
+  };
+  const header = { type: "session", version: 3, id: "session", timestamp: "now", cwd: directory };
+  const rows = Array.from({ length: 130 }, (_, i) =>
+    JSON.stringify({
+      type: "message",
+      timestamp: "now",
+      id: "m" + i,
+      parentId: i ? "m" + (i - 1) : null,
+    }),
+  );
+  const original = [JSON.stringify(header), ...rows].join("\n") + "\n";
+  const save = async (text: string) => {
+    await writeFile(path, text);
+    const saved = await checkpointConversation(manager, worker.id, artifacts);
+    assert.deepEqual(await materializeConversation(saved.artifact, artifacts), Buffer.from(text));
+  };
+  await save(original);
+  const branch = JSON.stringify({ type: "label", timestamp: "now", id: "branch", parentId: "m3" });
+  await assert.rejects(save(original + branch + "\n" + rows[4] + "\n"), /duplicate/);
+  await save(original + branch + "\n");
+  await assert.rejects(save(original + branch.replace("m3", "xx") + "\n"), /broken/);
+  await save(original);
+  await assert.rejects(save(original.replace("m129", "m105")), /duplicate/);
+  await save(original);
+  await assert.rejects(save(original.replace("m20", "x20")), /broken/);
+  await save(original);
+  await assert.rejects(save(original.replace('"id":"session"', '"id":"another"')), /identity/);
+  await save(original);
+  await assert.rejects(save(original.slice(0, -1)), /incomplete/);
+  await save(original.slice(0, -(rows[129].length + 1)));
+  await save(original.replace("now", "new"));
 });
 
 test("chunk publication stays bounded and drains in-flight writes before reporting failure", async () => {
