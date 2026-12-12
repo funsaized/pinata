@@ -156,6 +156,20 @@ function requestFor(
 
 type Plan = (state: ReturnType<typeof initialState>) => readonly AppendRequest[];
 type WriteGroup = { plans: Plan[]; result: Promise<Map<number, unknown>> };
+type PendingInput = { request: CommandEnvelope; caller: CallerAuthority };
+type InputGroup = {
+  inputs: PendingInput[];
+  units: number;
+  result?: Promise<CommandReceipt[] | undefined>;
+};
+
+function canSplit(error: unknown): boolean {
+  return (
+    error instanceof DomainError ||
+    error instanceof ZodError ||
+    (error instanceof StorageError && error.code === "conflict")
+  );
+}
 
 export class Runtime {
   private readonly store: DurableStore;
@@ -166,6 +180,7 @@ export class Runtime {
   private writer?: ProjectionWriter;
   private pending: Promise<void> = Promise.resolve();
   private collecting?: WriteGroup;
+  private steering?: InputGroup;
   private closing = false;
   private checkpointAttemptRevision = 0;
   private checkpointPending = Promise.resolve();
@@ -268,6 +283,7 @@ export class Runtime {
     // Any intervening transaction seals the preceding group. A later writer
     // must never cross a command, query, cancellation or shutdown.
     this.collecting = undefined;
+    this.steering = undefined;
     const pending = this.pending.then(operation);
     // A failed command is returned to its caller; subsequent commands still get a
     // turn so the caller can inspect the run or perform explicit reconciliation.
@@ -330,7 +346,7 @@ export class Runtime {
         return this.rejection(request.requestId, error);
       }
     }
-    return this.serialize(async () => {
+    const execute = async () => {
       try {
         this.authorize(caller, true);
         await this.store.assertOwner();
@@ -357,7 +373,76 @@ export class Runtime {
       } catch (error) {
         return this.rejection(request.requestId, error);
       }
+    };
+    const { command, requestId } = request;
+    if (command.kind !== "send" && command.kind !== "steer") return this.serialize(execute);
+    const units =
+      command.text.length +
+      (command.messageId ?? requestId).length +
+      requestId.length +
+      caller.id.length;
+    return this.enqueueInput({ request, caller }, units, execute);
+  }
+
+  private enqueueInput(
+    input: PendingInput,
+    units: number,
+    execute: () => Promise<CommandReceipt>,
+  ): Promise<CommandReceipt> {
+    // Let the first caller proceed alone. A bounded tail of inputs already
+    // waiting at the start of that turn can share the next journal sync.
+    const group = this.steering;
+    if (!group || group.units + units > 256 * 1024) {
+      const tail: InputGroup = { inputs: [], units: 0 };
+      const first = this.serialize(() => {
+        if (this.steering === tail) this.steering = undefined;
+        return execute();
+      });
+      this.steering = tail;
+      return first;
+    }
+    const index = group.inputs.push(input) - 1;
+    group.units += units;
+    const pending = this.serialize(async () => {
+      if (group.inputs.length === 1) return execute();
+      const receipts = await (group.result ??= this.trySteering(group.inputs));
+      // Keep individual turns for retries, conflicts and follow-ups. An
+      // earlier reply must never wait for a later conversation restore.
+      return receipts ? receipts[index] : execute();
     });
+    if (group.inputs.length < 16) this.steering = group;
+    return pending;
+  }
+
+  private async trySteering(
+    inputs: readonly PendingInput[],
+  ): Promise<CommandReceipt[] | undefined> {
+    const before = this.state;
+    try {
+      const plans: Plan[] = [];
+      for (const { request, caller } of inputs) {
+        this.authorize(caller, true);
+        if (Object.hasOwn(before.receipts, request.requestId)) return;
+        // Steering adds messages without changing the active assignment.
+        // Validate identity, grants and expected revision on each staged state.
+        const command = resolveCommand(before, request);
+        if (command.kind !== "steer") return;
+        await this.execution?.validateCommand(command, before);
+        plans.push((state) => {
+          const transition = prepareCommand(state, request, caller);
+          return [requestFor(transition, transition)];
+        });
+      }
+      const checks = await Promise.allSettled(inputs.map(() => this.store.assertOwner()));
+      for (const check of checks) if (check.status === "rejected") throw check.reason;
+      await this.commitBatch(plans);
+      return inputs.map(({ request }) =>
+        this.snapshots.receipt(this.state.receipts[request.requestId]),
+      );
+    } catch (error) {
+      if (this.state === before && canSplit(error)) return;
+      return inputs.map(({ request }) => this.rejection(request.requestId, error));
+    }
   }
 
   private async prepare(
@@ -601,16 +686,7 @@ export class Runtime {
       // Invalid evidence from one backend must not reject independent work.
       // Only validation and pre-write conflicts are safe to split. Uncertain
       // writes and ownership failures always fail the group together.
-      if (
-        plans.length === 1 ||
-        this.state !== before ||
-        !(
-          error instanceof DomainError ||
-          error instanceof ZodError ||
-          (error instanceof StorageError && error.code === "conflict")
-        )
-      )
-        throw error;
+      if (plans.length === 1 || this.state !== before || !canSplit(error)) throw error;
       for (const [index, plan] of plans.entries()) {
         try {
           await this.commitBatch([plan]);

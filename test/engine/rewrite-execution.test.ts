@@ -491,6 +491,249 @@ for (const cancel of [false, true]) {
 }
 
 test(
+  "adjacent inputs share sync and publish each revision in order up to a query",
+  { timeout: 10_000 },
+  async (t) => {
+    const syncing = deferred<void>();
+    const release = deferred<void>();
+    let armed = false;
+    let barriers = 0;
+    const f = await world(t, {
+      execution: false,
+      async fault(point) {
+        if (!armed || point !== "journal.sync.before") return;
+        barriers++;
+        if (barriers !== 2) return;
+        syncing.resolve();
+        await release.promise;
+      },
+    });
+    accepted(await f.runtime.execute(createBase, caller));
+    const published: number[] = [];
+    function inspect() {
+      f.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "snapshot") published.push(event.snapshot.revision);
+      })();
+    }
+    const stop = f.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "committed") inspect();
+    });
+    const replies: number[] = [];
+    const submit = async (index: number) => {
+      const receipt = await f.runtime.execute(
+        { ...sendInput("input-" + index), expectedRevision: index + 1 },
+        caller,
+      );
+      accepted(receipt);
+      replies.push(receipt.revision);
+    };
+    armed = true;
+    const first = Array.from({ length: 18 }, (_, i) => submit(i));
+    const status = f.status();
+    const rest = [submit(18), submit(19), submit(20)];
+    try {
+      await syncing.promise;
+      assert.deepEqual(replies, [2]);
+      assert.deepEqual(published, [2]);
+      inspect();
+      assert.deepEqual(published, [2, 2]);
+    } finally {
+      release.resolve();
+    }
+    await Promise.all([...first, ...rest]);
+    stop();
+    const revisions = Array.from({ length: 21 }, (_, i) => i + 2);
+    assert.deepEqual(replies, revisions);
+    assert.deepEqual(published, [2, ...revisions]);
+    assert.equal((await status).revision, 19);
+    assert.equal(barriers, 5);
+  },
+);
+
+test("large input text keeps its own turn without truncation", async (t) => {
+  const batches: number[] = [];
+  let writes = 0;
+  const f = await world(t, {
+    execution: false,
+    fault(point) {
+      if (point === "journal.write.after") writes++;
+      if (point === "journal.directory-sync.after") {
+        batches.push(writes);
+        writes = 0;
+      }
+    },
+  });
+  accepted(await f.runtime.execute(createBase, caller));
+  const requests = ["first", "10", "2", "large", "__proto__", "last"].map(sendInput);
+  const text = "🍬".repeat(128 * 1024);
+  requests[3].command.text = text;
+  for (const receipt of await Promise.all(
+    requests.map((input) => f.runtime.execute(input, caller)),
+  ))
+    accepted(receipt);
+  assert.deepEqual(batches, [1, 1, 2, 1, 2]);
+  const state = await f.status();
+  assert.equal(state.inbox.large.text, text);
+  for (const { requestId } of requests) assert(Object.hasOwn(state.receipts, requestId));
+});
+
+test("a failed steering plan preserves exact retries, individual errors and cancellation order", async (t) => {
+  const f = await world(t, { execution: false });
+  accepted(await f.runtime.execute(createBase, caller));
+  const first = sendInput("first");
+  const inputs = [
+    sendInput("lead"),
+    first,
+    { ...sendInput("stale"), expectedRevision: 2 },
+    first,
+    { ...sendInput("changed"), requestId: "first" },
+    { ...first, requestId: "duplicate" },
+    { ...sendInput("next"), expectedRevision: 3 },
+    { requestId: "cancel", command: { kind: "cancel", scope: "run" } },
+    sendInput("late"),
+    sendInput("later"),
+  ];
+  const replies = await Promise.all(inputs.map((input) => f.runtime.execute(input, caller)));
+  assert.deepEqual(
+    replies.map((r) => [r.revision, r.status === "accepted" ? r.status : r.error.code]),
+    [
+      [2, "accepted"],
+      [3, "accepted"],
+      [3, "conflict"],
+      [3, "accepted"],
+      [3, "conflict"],
+      [3, "conflict"],
+      [4, "accepted"],
+      [5, "accepted"],
+      [5, "conflict"],
+      [5, "conflict"],
+    ],
+  );
+  assert.deepEqual(replies[3], replies[1]);
+  assert.deepEqual(Object.keys((await f.status()).inbox), [
+    "create/base/initial",
+    "lead",
+    "first",
+    "next",
+  ]);
+});
+
+test(
+  "only authorized sends steer the new assignment after a follow-up",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = await world(t);
+    accepted(await f.runtime.execute(createBase, caller));
+    await f.backend.complete(ref("base"));
+    await f.runtime.wait({}, caller);
+    const unknown = sendInput("unknown");
+    unknown.command.worker = "unknown";
+    const [ignored, follow, next] = await Promise.all([
+      f.runtime.execute(unknown, caller),
+      f.runtime.execute(sendInput("follow"), caller),
+      f.runtime.execute(sendInput("next"), caller),
+    ]);
+    assert.equal(ignored.status, "rejected");
+    accepted(follow);
+    accepted(next);
+    assert.equal(follow.messageAction, "follow_up");
+    assert.equal(next.messageAction, "steer");
+    const second = ref("base", 2);
+    assert.deepEqual(next.assignments, [second]);
+    const run = await f.backend.waitStarted(second);
+    assert(run.launch.initialMessages.some((message) => message.id === "next"));
+    const [lead, denied, ok] = await Promise.all([
+      f.runtime.execute(sendInput("lead"), caller),
+      f.runtime.execute(sendInput("wrong-run"), { ...caller, run: "other" }),
+      f.runtime.execute(sendInput("__proto__"), caller),
+    ]);
+    accepted(lead);
+    assert.equal(denied.status, "rejected");
+    assert.equal(denied.error.code, "capability_denied");
+    accepted(ok);
+    await f.backend.waitInput("__proto__");
+    assert(!Object.hasOwn((await f.status()).inbox, "wrong-run"));
+    await f.backend.complete(second);
+    await f.runtime.wait({}, caller);
+  },
+);
+
+for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
+  test("uncertain steering at " + point + " fences the whole group without retry", async (t) => {
+    let armed = false;
+    let written = 0;
+    const f = await world(t, {
+      execution: false,
+      expectFence: true,
+      fault(at) {
+        if (!armed) return;
+        if (at === "journal.write.after") written++;
+        if (at === point && written >= 2) throw new Error("Injected steering failure");
+      },
+    });
+    accepted(await f.runtime.execute(createBase, caller));
+    let published = 0;
+    f.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "committed") {
+        published++;
+        armed = true;
+      }
+    });
+    const inputs = ["a", "b", "c"].map(sendInput);
+    const [first, ...replies] = await Promise.all(
+      [sendInput("first"), ...inputs].map((input) => f.runtime.execute(input, caller)),
+    );
+    accepted(first);
+    for (const receipt of replies) {
+      assert.equal(receipt.status, "rejected");
+      assert.equal(receipt.error.code, "commit_unknown");
+      assert.equal(receipt.revision, 2);
+    }
+    assert.equal(published, 1);
+    await assert.rejects(f.runtime.close(), { code: "commit_unknown" });
+    const inspection = await inspectStore(f.directory);
+    assert(inspection.owner);
+    assert.equal(written, point === "journal.write.after" ? 2 : 3);
+    assert.deepEqual(
+      inspection.frames.slice(2).map((frame) => frame.record.requestId),
+      inputs.slice(0, written).map((input) => input.requestId),
+    );
+  });
+}
+
+test(
+  "a burst of live inputs reaches the backend in order with independent consumption evidence",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = await world(t);
+    accepted(await f.runtime.execute(createBase, caller));
+    const active = await f.backend.waitStarted(ref("base"));
+    const ids = Array.from({ length: 19 }, (_, i) => "burst-" + i);
+    const receipts = await Promise.all(
+      ids.map((id, i) => {
+        const request = sendInput(id);
+        if (i % 2) request.command.kind = "steer";
+        return f.runtime.execute(request, caller);
+      }),
+    );
+    for (const receipt of receipts) accepted(receipt);
+    await Promise.all(ids.map((id) => f.backend.waitInput(id)));
+    assert.deepEqual(active.messages.slice(-ids.length), ids);
+    const state = await f.status();
+    for (const id of ids) {
+      assert.equal(state.inbox[id].state, "consumed");
+      assert.equal(
+        state.inbox[id].attempts.filter((entry) => entry.state === "dispatch_intent").length,
+        1,
+      );
+      assert(state.inbox[id].attempts.at(-1)?.checkpoint);
+    }
+    await f.backend.complete(ref("base"));
+    await f.runtime.wait({}, caller);
+  },
+);
+
+test(
   "scripted execution retains outcome and checkpoint before cleanup and releases dependencies after settlement",
   { timeout: 10_000 },
   async (t) => {
