@@ -96,6 +96,24 @@ function lines(bytes: Buffer): unknown[] {
     .map((line) => JSON.parse(line));
 }
 
+// Only called on private JSON.parse results. Check the tree in place so a
+// page doesn't clone each record again. Defer overflow, deep nesting and
+// keys that Zod removes to the schema for exactly its normalization/errors.
+function isPlainEntry(value: unknown, depth = 0): value is JsonValue {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object" || depth > 128) return false;
+  if (Array.isArray(value)) {
+    for (const child of value) if (!isPlainEntry(child, depth + 1)) return false;
+  } else {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key) || key === "__proto__") return false;
+      if (!isPlainEntry(Reflect.get(value, key), depth + 1)) return false;
+    }
+  }
+  return true;
+}
+
 function chunkEntries(manifest: ConversationManifest, index: number, bytes: Buffer): JsonValue[] {
   const values = lines(bytes);
   if (manifest.metadata.kind === "pi" && index === 0) {
@@ -105,7 +123,7 @@ function chunkEntries(manifest: ConversationManifest, index: number, bytes: Buff
   }
   if (values.length !== manifest.chunks[index].entries)
     throw new DomainError("context_unavailable", "Conversation chunk entry count changed");
-  return values.map((value) => jsonValueSchema.parse(value));
+  return values.map((value) => (isPlainEntry(value) ? value : jsonValueSchema.parse(value)));
 }
 
 export async function verifyConversation(

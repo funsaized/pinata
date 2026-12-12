@@ -43,10 +43,11 @@ type CachedConversation = { bytes: number } & (
 );
 const cachedSnapshotLimit = 8;
 const cachedSourceByteLimit = 16 * 1024 * 1024;
+const jsonValueSchema = z.json();
 const transcriptSchema = z.looseObject({
   schemaVersion: z.literal(1),
   ref: assignmentRefSchema,
-  entries: z.array(z.json()),
+  entries: z.array(jsonValueSchema),
 });
 const checkpointHeaderSchema = z.looseObject({
   type: z.literal("session"),
@@ -96,7 +97,7 @@ function readEntries(
     if (ids.has(entry.id) || (entry.parentId !== null && !ids.has(entry.parentId)))
       throw new DomainError("context_unavailable", "Saved conversation has a broken entry chain");
     ids.add(entry.id);
-    return z.json().parse(value);
+    return jsonValueSchema.parse(value);
   });
 }
 

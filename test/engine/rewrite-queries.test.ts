@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { z } from "zod";
 import {
   canonicalJson,
   definitionSchema,
@@ -321,6 +322,38 @@ test("conversation cache bounds retained source bytes and still pages oversized 
   assert.deepEqual(last.entries, [99]);
   assert.equal(last.complete, true);
   assert.equal(reads.length, 2, "Oversized snapshots remain readable but are not retained in RAM");
+});
+
+test("freshly parsed conversation chunks preserve JSON schema normalization and errors", async () => {
+  const { artifacts } = conversationArtifacts();
+  const ref = { run: "read", worker: "worker", assignment: 1 };
+  const metadata = {
+    kind: "assignment" as const,
+    ref,
+    session: "one",
+    fromEntry: null,
+    throughEntry: "last",
+  };
+  const special = [
+    '["\\u0000",null,true,-0,1e100,{"constructor":{"nested":false}}]',
+    '{"__proto__":1,"value":[{"\\u005f_proto__":{"removed":true},"safe":0}]}',
+    "[".repeat(135) + "1" + "]".repeat(135),
+    '{"nested":{"own":1,"own":2},"__proto__":1e999}',
+  ];
+  const query = async (last: string) => {
+    const bytes = Buffer.from(special.join("\n") + "\n" + "null\n".repeat(150) + last + "\n");
+    const artifact = await storeConversation(bytes, metadata, artifacts);
+    return new ConversationQueries(artifacts).query(
+      { kind: "conversation", ref },
+      { source: "assignment", artifact },
+    );
+  };
+  const page = await query("false");
+  assert.deepEqual(
+    page.entries.slice(0, special.length),
+    special.map((line) => z.json().parse(JSON.parse(line))),
+  );
+  await assert.rejects(query('{"usage":[{"cost":1e999}]}'), /cannot be read/);
 });
 
 test("checkpoint pagination validates the full entry chain before serving cached pages", async () => {
