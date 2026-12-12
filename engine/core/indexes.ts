@@ -112,6 +112,26 @@ function condition(state: CoreState, key: string, entry: Entry): ReadinessReason
   return "ready";
 }
 
+// Accumulate an entire batch before copying any existing adjacency list.
+// A single predecessor can release thousands of assignments at once.
+function linkDependents(entries: Map<string, Entry>, previous: Buckets): void {
+  const additions = new Map<string, string[]>();
+  for (const [key, entry] of entries) {
+    for (const dependency of entry.dependencies) {
+      const children = additions.get(dependency);
+      if (children) children.push(key);
+      else additions.set(dependency, [key]);
+    }
+  }
+  for (const [key, children] of additions) {
+    const parent = entries.get(key) ?? entryAt(previous, key);
+    entries.set(key, {
+      ...parent,
+      dependents: parent.dependents.length ? [...parent.dependents, ...children] : children,
+    });
+  }
+}
+
 function rebuild(state: CoreState): Indexes {
   const entries = new Map<string, Entry>();
   const ordered = Object.keys(state.assignments).sort(
@@ -125,11 +145,7 @@ function rebuild(state: CoreState): Indexes {
       blocked: dependencies.filter((id) => !completed(state.assignments[id])).length,
     });
   }
-  for (const [key, entry] of entries)
-    for (const dependency of entry.dependencies) {
-      const parent = entries.get(dependency) ?? empty;
-      entries.set(dependency, { ...parent, dependents: [...parent.dependents, key] });
-    }
+  linkDependents(entries, emptyBuckets);
   for (const [id, attempt] of Object.entries(state.attempts)) {
     const key = assignmentKey(attempt.attempt.ref);
     const entry = entries.get(key) ?? empty;
@@ -202,30 +218,35 @@ function position(keys: readonly string[], state: CoreState, key: string): numbe
 function membership(
   keys: readonly string[],
   state: CoreState,
-  key: string,
-  present: boolean,
+  affected: Set<string>,
+  present: (key: string) => boolean,
 ): readonly string[] {
-  const index = position(keys, state, key);
-  const exists = keys[index] === key;
-  if (exists === present) return keys;
-  const next = [...keys];
-  if (present) next.splice(index, 0, key);
-  else next.splice(index, 1);
-  return Object.freeze(next);
+  // Copy a projection at most once, even for a wide release or run-wide cancel.
+  let next: string[] | undefined;
+  for (const key of affected) {
+    const members = next ?? keys;
+    const index = position(members, state, key);
+    const include = present(key);
+    if ((members[index] === key) === include) continue;
+    next ??= [...keys];
+    if (include) next.splice(index, 0, key);
+    else next.splice(index, 1);
+  }
+  return next ? Object.freeze(next) : keys;
 }
 
 // Derived data is local to each immutable projection. It is deliberately omitted
 // by JSON and structuredClone; snapshots and checkpoints rebuild it from state.
 export function indexTransition(state: CoreState, next: CoreState, input: Transition): CoreState {
   const previous = indexes(state);
-  let value = previous;
+  let ordered = previous.ordered;
   const transition = input.kind === "schedule_occurrence" ? input.acceptance : input;
   const changes = new Map<string, Entry>();
   const affected = new Set<string>();
   const read = (key: string) => changes.get(key) ?? entryAt(previous.entries, key);
   if (transition?.kind === "accepted") {
     const added = transition.assignments.map((assignment) => assignmentKey(assignment.ref));
-    value = { ...value, ordered: Object.freeze([...value.ordered, ...added]) };
+    if (added.length) ordered = Object.freeze([...ordered, ...added]);
     for (const key of added) {
       const dependencies = next.assignments[key].after.map(assignmentKey);
       changes.set(key, {
@@ -234,11 +255,8 @@ export function indexTransition(state: CoreState, next: CoreState, input: Transi
         blocked: dependencies.filter((id) => !completed(next.assignments[id])).length,
       });
       affected.add(key);
-      for (const dependency of dependencies) {
-        const parent = read(dependency);
-        changes.set(dependency, { ...parent, dependents: [...parent.dependents, key] });
-      }
     }
+    linkDependents(changes, previous.entries);
   }
   if (transition?.kind === "attempt_started") {
     const key = assignmentKey(transition.attempt.ref);
@@ -282,26 +300,36 @@ export function indexTransition(state: CoreState, next: CoreState, input: Transi
       for (const key of read(changed).dependents) {
         const entry = read(key);
         changes.set(key, { ...entry, blocked: entry.blocked + difference });
-        affected.add(key);
+        if (entry.blocked === 0 || entry.blocked + difference === 0) affected.add(key);
       }
   }
-  for (const key of affected) {
-    const assignment = next.assignments[key];
-    const queued = assignment.execution.phase === "queued";
-    value = {
-      ...value,
-      ready: membership(value.ready, next, key, condition(next, key, read(key)) === "ready"),
-      queued: membership(value.queued, next, key, queued),
-      occupied: membership(value.occupied, next, key, occupied(assignment)),
-      cancelled: membership(
-        value.cancelled,
-        next,
-        key,
-        queued && Object.hasOwn(next.cancelled, key),
-      ),
-    };
-  }
-  value = Object.freeze({ ...value, entries: updateBuckets(previous.entries, changes) });
+  if (!affected.size && !changes.size) return indexedProjection(next, previous);
+  const value = Object.freeze({
+    ordered,
+    entries: updateBuckets(previous.entries, changes),
+    ready: membership(
+      previous.ready,
+      next,
+      affected,
+      (key) => condition(next, key, read(key)) === "ready",
+    ),
+    queued: membership(
+      previous.queued,
+      next,
+      affected,
+      (key) => next.assignments[key].execution.phase === "queued",
+    ),
+    occupied: membership(previous.occupied, next, affected, (key) =>
+      occupied(next.assignments[key]),
+    ),
+    cancelled: membership(
+      previous.cancelled,
+      next,
+      affected,
+      (key) =>
+        next.assignments[key].execution.phase === "queued" && Object.hasOwn(next.cancelled, key),
+    ),
+  });
   return indexedProjection(next, value);
 }
 

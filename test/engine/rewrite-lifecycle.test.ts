@@ -31,6 +31,8 @@ import {
 import {
   assignmentAttempts,
   assignmentEffects,
+  dependentAssignments,
+  indexSnapshot,
   occupiedCount,
   queuedAssignments,
 } from "../../engine/core/indexes.ts";
@@ -762,6 +764,39 @@ function scannedReadiness(state: CoreState): Record<string, ReadinessReason> {
   }
   return reasons;
 }
+
+test("wide forward and reverse dependency lists preserve release order and old snapshots", () => {
+  const leaves = Array.from({ length: 512 }, (_, index) => "leaf-" + index);
+  const world = fixture([
+    { id: "join", after: leaves },
+    ...leaves.map((id) => ({ id, after: ["root"] })),
+    { id: "root" },
+    { id: "independent" },
+  ]);
+  const old = world.state;
+  const children = (state: CoreState) =>
+    dependentAssignments(state, assignmentKey(ref("root"))).map((item) => item.ref.worker);
+  assert.deepEqual(children(old), leaves);
+  assert.deepEqual(children(indexSnapshot(structuredClone(old))), leaves);
+  world.start(ref("root"));
+  world.outcome(ref("root"));
+  world.cleanup(ref("root"));
+  world.settle(ref("root"));
+  const released = world.state;
+  assert.deepEqual(
+    readyAssignments(released).map((item) => item.ref.worker),
+    [...leaves, "independent"],
+  );
+  assert.deepEqual(
+    readyAssignments(old).map((item) => item.ref.worker),
+    ["root", "independent"],
+  );
+  world.command("stop", { kind: "cancel", scope: "run" });
+  assert.equal(readyAssignments(world.state).length, 0);
+  assert.deepEqual(queuedAssignments(world.state, true), queuedAssignments(released));
+  assert.deepEqual(queuedAssignments(released, true), []);
+  assert.deepEqual(readiness(world.state), scannedReadiness(world.state));
+});
 
 test("assignment indexes match scans across generated histories, cancellation and cleanup recovery", () => {
   let seed = 1701;
