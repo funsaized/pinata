@@ -188,7 +188,8 @@ try {
       .slice(1)
       .map((line) => JSON.parse(line));
     assert.deepEqual(page.entries, expected);
-    // A new view and entries force a full layout after each update.
+    // Fresh entries prevent reuse. Reading both scroll limits also checks
+    // heights outside the visible window.
     const oracle = new ScreenRouter(source, { now: () => 1000 });
     try {
       oracle.screen = "conversation";

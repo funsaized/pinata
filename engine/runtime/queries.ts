@@ -20,12 +20,15 @@ import {
 import { digestValue } from "../contracts/digest.ts";
 import { cursorLimit, cursorPayload, resumeSchema } from "../contracts/conversation-cursor.ts";
 import { digestBytes } from "../storage/io.ts";
-import type {
-  ConversationPreview,
-  ConversationQueryResult,
-  RuntimeQuery,
+import {
+  conversationQueryResultSchema,
+  type ConversationPreview,
+  type ConversationQueryResult,
+  type QueryResult,
+  type RuntimeQuery,
 } from "../contracts/runtime.ts";
 import type { CoreState } from "../contracts/lifecycle.ts";
+import { freezeOwned } from "./immutable.ts";
 import { readConversationPreview } from "./preview.ts";
 
 type ConversationRequest = Extract<RuntimeQuery, { kind: "conversation" }>;
@@ -66,6 +69,29 @@ function sharedEntries(current: ConversationManifest, prior: ConversationManifes
 const cachedSnapshotLimit = 8;
 const cachedSourceByteLimit = 16 * 1024 * 1024;
 const jsonValueSchema = z.json();
+type Entry = z.infer<typeof jsonValueSchema>;
+const published = new WeakSet<QueryResult>();
+
+function copyEntry(value: Entry): Entry {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(copyEntry);
+  const copy = { ...value };
+  for (const name of Object.keys(copy)) {
+    const child = copy[name];
+    if (child && typeof child === "object") copy[name] = copyEntry(child);
+  }
+  return copy;
+}
+
+// Only these exact frozen pages have already passed JSON validation at
+// the artifact boundary. A service adapter or a wire copy needs a full parse.
+export function copyPublishedConversation(value: QueryResult): ConversationQueryResult | undefined {
+  if (!published.has(value) || value.kind !== "conversation") return;
+  const page = conversationQueryResultSchema.parse({ ...value, entries: [] });
+  page.entries = value.entries.map(copyEntry);
+  return page;
+}
+
 const transcriptSchema = z.looseObject({
   schemaVersion: z.literal(1),
   ref: assignmentRefSchema,
@@ -162,16 +188,28 @@ export class ConversationQueries {
   async query(
     request: ConversationRequest,
     snapshot?: ConversationSnapshot,
+    publication: "editable" | "frozen" = "editable",
   ): Promise<ConversationQueryResult> {
+    const page = await this.readPage(request, snapshot);
+    if (publication === "editable") return page;
+    published.add(freezeOwned(page));
+    return page;
+  }
+
+  private async readPage(
+    request: ConversationRequest,
+    snapshot?: ConversationSnapshot,
+  ): Promise<ConversationQueryResult> {
+    const ref = { ...request.ref };
     const cursor = request.cursor
-      ? this.decode(request.cursor, request.ref)
+      ? this.decode(request.cursor, ref)
       : snapshot
-        ? { ...snapshot, ref: request.ref, offset: 0 }
+        ? { ...snapshot, artifact: { ...snapshot.artifact }, ref, offset: 0 }
         : undefined;
     if (!cursor)
       return {
         kind: "conversation",
-        ref: request.ref,
+        ref,
         source: "unavailable",
         entries: [],
         complete: true,
@@ -192,7 +230,7 @@ export class ConversationQueries {
       const offset = cursor.offset + entries.length;
       return {
         kind: "conversation",
-        ref: request.ref,
+        ref,
         source: cursor.source,
         artifact: cursor.artifact,
         entries,
@@ -239,7 +277,7 @@ export class ConversationQueries {
     // already validated snapshot, even when a newer checkpoint is available.
     this.evict(key);
     const loading = (async () => {
-      const bytes = await this.artifacts.read(cursor.artifact);
+      const bytes = await this.artifacts.read({ ...cursor.artifact });
       const manifest = parseConversationManifest(bytes);
       let snapshot: CachedConversation;
       if (manifest) {

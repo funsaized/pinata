@@ -75,6 +75,11 @@ test("conversation pagination binds an immutable snapshot to its assignment and 
   assert.equal(first.entries.length, 100);
   assert.equal(first.complete, false);
   assert(first.cursor);
+  assert(first.artifact);
+  first.ref.worker = "caller-edit";
+  first.artifact.size = 0;
+  assert.equal(ref.worker, "worker");
+  assert(artifact.size > 0);
   const replacement = await artifacts.put(
     Buffer.from(canonicalJson({ schemaVersion: 1, ref, entries: [] })),
   );
@@ -360,6 +365,48 @@ test("freshly parsed conversation chunks preserve JSON schema normalization and 
   await assert.rejects(query('{"usage":[{"cost":1e999}]}'), /cannot be read/);
 });
 
+test("only the exact published conversation can reuse JSON validation in a bound source", async (t) => {
+  const world = await piFixture(t, async () => fauxAssistantMessage("unused"));
+  const source = bindRuntime(world.runtime, world.caller);
+  const ref = { run: source.run, worker: "worker", assignment: 1 };
+  const input = { kind: "conversation" as const, ref };
+  const request = { method: "query", input };
+  const { artifacts } = conversationArtifacts();
+  const bytes = Buffer.from(
+    `{"schemaVersion":1,"ref":${JSON.stringify(ref)},"entries":[{"__proto__":1,"child":[-0,{"constructor":"own"}]}]}`,
+  );
+  const artifact = await artifacts.put(bytes);
+  const page = await new ConversationQueries(artifacts).query(
+    input,
+    { source: "assignment", artifact },
+    "frozen",
+  );
+  assert(Object.isFrozen(page));
+  assert(Object.isFrozen(page.entries[0]));
+  assert(!Object.isFrozen(ref));
+  assert(!Object.isFrozen(artifact));
+  let reply = page;
+  t.mock.method(world.runtime, "query", async () => reply);
+  const first = await source.request(request);
+  assert(first.status === "ok" && first.response.method === "query");
+  const copy = first.response.result;
+  assert(copy.kind === "conversation");
+  assert.deepEqual(copy, queryResultSchema.parse(page));
+  const row = copy.entries[0];
+  assert(row && typeof row === "object" && !Array.isArray(row) && Array.isArray(row.child));
+  row.child.splice(0);
+  assert.deepEqual(page.entries, [{ child: [-0, { constructor: "own" }] }]);
+  assert.deepEqual(await source.request(request), {
+    status: "ok",
+    response: { method: "query", result: page },
+  });
+
+  reply = Object.freeze({ ...page, entries: [{ invalid: Number.POSITIVE_INFINITY }] });
+  await assert.rejects(source.request(request), z.ZodError);
+  reply = Object.freeze({ ...page, artifact: { ...artifact, size: -1 } });
+  await assert.rejects(source.request(request), z.ZodError);
+});
+
 test("checkpoint pagination validates the full entry chain before serving cached pages", async () => {
   const { artifacts, reads } = conversationArtifacts();
   const queries = new ConversationQueries(artifacts);
@@ -566,7 +613,19 @@ test(
     const saved = await openSavedSource(world.storeDirectory);
     const direct = bindRuntime(world.runtime, { ...world.caller, kind: "viewer" });
     const request = { method: "query", input: { kind: "conversation", ref } };
-    assert.deepEqual(await saved.request(request), await direct.request(request));
+    const retained = await saved.request(request);
+    const attached = await direct.request(request);
+    assert.deepEqual(retained, attached);
+    for (const reply of [retained, attached]) {
+      assert(reply.status === "ok" && reply.response.method === "query");
+      const page = reply.response.result;
+      assert(page.kind === "conversation" && page.artifact);
+      page.artifact.size = 0;
+      page.entries.length = 0;
+    }
+    const expected = { status: "ok", response: { method: "query", result: first } };
+    assert.deepEqual(await saved.request(request), expected);
+    assert.deepEqual(await direct.request(request), expected);
     for (const [assignment, text] of [
       [1, "Scripted reply 1"],
       [2, "Scripted reply 2"],

@@ -761,7 +761,7 @@ export class Runtime {
         return savedConversation(this.state, request.ref);
       });
       if (request.kind === "conversation" && (request.cursor || saved))
-        return immutable(await this.conversations.query(request, saved));
+        return this.conversations.query(request, saved, "frozen");
       if (request.kind === "conversation_preview" && saved)
         return immutable(await this.conversations.preview(request.ref, saved));
       // Backend checkpointing may flush observations through the runtime queue.
@@ -777,7 +777,7 @@ export class Runtime {
         : await this.serialize(async () => savedConversation(this.state, request.ref));
       if (request.kind === "conversation_preview")
         return immutable(await this.conversations.preview(request.ref, snapshot));
-      return immutable(await this.conversations.query(request, snapshot));
+      return this.conversations.query(request, snapshot, "frozen");
     }
     return this.serialize(async () => {
       this.authorize(caller, false);
