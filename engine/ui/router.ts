@@ -391,8 +391,11 @@ export class ScreenRouter {
       this.receive(this.source.snapshot());
       return;
     }
+    // Single additions can reuse the cursor's private assignment table.
+    // The sequence counter still advances on every admission.
+    const added = previous.nextSequence !== this.viewState.nextSequence;
     const assignmentsChanged =
-      edited !== undefined || previous.assignments !== this.viewState.assignments;
+      added || edited !== undefined || previous.assignments !== this.viewState.assignments;
     if (assignmentsChanged || event.kind === "snapshot") this.refreshFleetRows(edited);
     if (event.kind === "committed" && !this.affectsView(event.transition, previous)) return;
     if (event.kind === "committed" && this.source.capabilities.live && this.connectionAvailable)
@@ -420,7 +423,8 @@ export class ScreenRouter {
       const changed = edited
         ? (edited.execution.phase === "ended") !==
           (this.viewState.assignments[assignmentKey(edited.ref)].execution.phase === "ended")
-        : Object.keys(previous.assignments).length !==
+        : added ||
+          Object.keys(previous.assignments).length !==
             Object.keys(this.viewState.assignments).length ||
           Object.entries(previous.assignments).some(
             ([key, assignment]) =>

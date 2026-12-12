@@ -9,6 +9,7 @@ import {
   type Transition,
 } from "../../engine/contracts/index.ts";
 import { reduce } from "../../engine/core/state.ts";
+import { prepareCommand } from "../../engine/core/accept.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
 import { renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
@@ -222,6 +223,29 @@ test("private response batches fork tables only across retained viewer revisions
   );
   assert.deepEqual(router.state, source.state);
   assert(!Object.hasOwn(retained.attempts["worker-2"].responses, "later"));
+});
+
+test("Fleet includes consecutive follow-ups and closes a stop menu with an outdated scope", async (t) => {
+  const source = new CountedSource(uiState(1));
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const worker = "worker-1";
+  const grants = source.state.workers[worker].grants;
+  for (const text of ["second", "third", "fourth"]) {
+    const follow = prepareCommand(
+      source.state,
+      { requestId: text, command: { kind: "follow_up", worker, text, messageId: text, after: [] } },
+      { kind: "coordinator", id: "coordinator", run: source.run, grants },
+    );
+    router.actions = true;
+    await source.emit(source.commit(follow));
+    assert.deepEqual(router.fleetAssignments(), Object.values(source.state.assignments));
+    assert.deepEqual(router.matchingAssignments(), router.fleetAssignments());
+    assert.equal(router.actions, false);
+    assert.match(router.notice, /Reopen actions/);
+  }
 });
 
 test("a visible lifecycle change leaves unrelated finished rows untouched", async (t) => {
