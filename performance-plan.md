@@ -2239,3 +2239,110 @@ case by passing its name from `diff.txt` to
   prerequisite outstanding until 169. In the candidate the last
   prerequisite settled at 166, so the older diamond took the next slot.
   Each selected the earliest eligible assignment in its actual state.
+
+## Control traffic and the remaining launch delay
+
+Check what happens while a coordinator types, stops a queue or asks a
+parent to wait. Keep each scripted workload local. The variants below
+use disposable source trees. The main comparison remains `4f0109f`
+against the real implementation. Measure incremental wins against
+`8f88012` as well.
+
+- [ ] Open a Pi address menu with 8, 1024 and 4096 queued workers.
+      Narrow four times including the initial `@`. Repeat with a commit
+      between keystrokes. Use the installed Pi completion provider, real
+      definition discovery and a second assignment behind the last
+      worker. Complete the address, send the message and retry it. Require
+      identical suggestions, selection, task, receipt and one discovery.
+      Expect more than 10× at 1024 by replacing one full assignment scan
+      per suggestion with one pass per run. Compare direct single-task
+      lookup, a per-menu map, the live scheduling lists and reuse of
+      labels on proven frozen snapshots or rows. Reject stale labels,
+      especially on a mutable adapter or after ASCII mode changes.
+- [ ] Hold the only slot and measure 48 sends and exact retries, both
+      active and queued. Measure follow-ups and individual additions
+      separately. Try skipping irrelevant effect checks and updating
+      individual receipts and inputs through the existing projection
+      writer. Require receipt identity, exact numeric and special key
+      ordering, detached snapshots and the same delivery evidence.
+- [ ] Cancel the queue with and without concurrent retries. Compare
+      publication under the command queue, independent publication
+      followed by a new turn, and sharing the observation writer.
+      Predict at least 2× lower time from receipt to last result with
+      groups of 8–16. Protect the active stop, first result and p95
+      controls. Keep every artifact sync, notification and revision,
+      including zero usage for assignments that never ran.
+- [ ] A parent in the only slot asks for the whole child team, the next
+      completion and the last child. Compare a chain, independent work,
+      a shared predecessor and a final dependency on the running parent.
+      Repeated traversal can take quadratic time even with one edge per
+      child. Compare one visited set, a single backward walk and the
+      reverse index. Seek at least 10× faster waits on a 1024-child chain.
+      Check status, exact retry, authority, last-child blocking, close
+      and reopen. Separately measure the cost of unrelated workers.
+- [ ] Replay the original groups for 8, 64 and 1000 assignments. Isolate
+      copying and validation from file and directory waits. Compare
+      validation once inside a private ownership boundary, changing
+      the store reply, a specialized copier and preparing a full
+      record before chaining. Keep the exact bytes, every event and
+      the final projection. A CPU saving alone does not justify a new
+      trusted path. Require 10% on a relevant production boundary.
+- [ ] Widen reservations after observed progress or low queue delay.
+      Compare reserving in an existing observation group. Trace the
+      same worker from queue selection through workspace, enrollment,
+      instructions, tool and session setup, prompt, input consumption
+      and ordinary provider work. Count tool launches and time blocked
+      on process startup. Protect the first worker, first settlement,
+      cancellation, loop p99, configured capacity and cleanup.
+
+`control-dry1/` through `control-dry3/` and `blocked-valid1/` through
+`blocked-valid2/` check the small cases. Use `control-spec1/direct.txt`
+for the seven named tests on the prototype. The first sandboxed runner
+only reported three test files. The direct run exercised the actual
+assertions. Pausing artifact publication allowed an exact retry while
+a journal sync held back all results. Interruptions at artifact sync,
+the second journal write and journal directory sync retained 0, 2 and 4
+frames respectively, with no premature observation or lost claim.
+`transfer-dry1/` checked seven in-memory pipelines on the same eight
+workers. `start-valid1/` found an ambiguous marker in the launch probe.
+`start-valid2/` narrows it to selection and checks three alternatives
+against six cancellation, durability, steering and capacity tests each.
+These are correctness checks only.
+
+### From a busy slot through 128 isolated plans
+
+Run `node --expose-gc --import ./engine/typescript.mjs bench/worktree-team.ts NEW_DIRECTORY 128 cancel committed`
+on both revisions. `team-pairs128/table.txt` compares five alternating
+pairs of `4f0109f` and `dd3490e`. Each process creates a fresh 201-file
+repository and opens the host. One scripted request occupies the sole
+slot while the coordinator adds 128 worktree assignments, repeats the
+command, adds one more, checks the plans, cancels and waits. The outer
+timer also includes startup, close, preserving the user's edit and index,
+and inspecting the journal. Times in ms are medians and full ranges.
+The last column uses ratios within pairs.
+
+| Boundary                         | Before                    | After               | Paired speedup              |
+| -------------------------------- | ------------------------- | ------------------- | --------------------------- |
+| Team receipt                     | 481,066 (436,502–517,326) | 1,190 (1,046–1,332) | **420.64×** (327.80–460.11) |
+| Later single plan                | 3,818 (2,988–5,916)       | 500 (497–629)       | 6.86× (5.83–11.91)          |
+| Cancel command                   | 27.6 (17.7–30.6)          | 14.4 (12.9–18.7)    | 1.52× (1.23–2.37)           |
+| After cancel through settlements | 754 (569–1,773)           | 639 (542–1,029)     | 1.27× (0.68–1.72)           |
+| Whole process                    | 491,351 (445,916–527,208) | 3,731 (3,027–4,388) | **132.61×** (106.23–162.30) |
+
+Median CPU including children fell from 397.3 to 3.46 seconds, sampled
+peak RSS from 453 to 376 MiB and peak descriptors from 117 to 108.
+The team used one common base artifact in place of 128. All 129 isolated
+destinations were distinct. Retained files fell from 54.04 to 1.52 MB.
+All ten runs finished at revision 158 with one provider call, an exact
+retry, confirmed cleanup and no sampled child surviving exit. One
+settlement interval rose from 621 to 919 ms. Only the slot holder
+reached the model. This measures issuing and withdrawing a large team
+on a fixed checkout. Per-worker preparation, edits and capture would
+add work if the team ran.
+
+These are local observations with a warm OS cache and a separate Node
+compile cache per revision. No other timed cohort ran alongside them.
+Low-priority correctness probes, including a differential run on tmpfs,
+overlapped parts of this long batch. A search traversed the results
+directory for about 15 seconds during the fourth baseline. Check the
+result again with the final cancellation implementation.
