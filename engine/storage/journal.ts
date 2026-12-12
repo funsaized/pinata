@@ -66,7 +66,7 @@ function corruptFrame(start: number, cause: unknown): StorageError {
 }
 
 type Reference = { artifact: ArtifactRef; start: number };
-type JournalRead = { hash: Hash; references: Reference[] };
+type JournalRead = { hash: Hash; requests: Set<string>; size: number; references: Reference[] };
 
 async function verifyReferences(
   directory: string,
@@ -143,7 +143,7 @@ export async function verifyArtifactBytes(
 // large frame that spans many blocks.
 async function* journalBlocks(
   path: string,
-  options?: { reuseBlock: boolean },
+  options?: { reuseThrough: number },
 ): AsyncGenerator<Buffer> {
   const file = await open(path, "r").catch((error) => {
     if (!isMissing(error)) throw error;
@@ -156,10 +156,14 @@ async function* journalBlocks(
     const { size } = info;
     let position = 0;
     const blockSize = Math.min(size, 1024 * 1024);
-    const scratch = options?.reuseBlock ? Buffer.allocUnsafe(blockSize) : undefined;
+    // Stop exactly at the previously verified boundary. The hash consumes
+    // each prefix block immediately. A partial new line can span blocks.
+    const reuseThrough = Math.min(size, options?.reuseThrough ?? 0);
+    const scratch = reuseThrough ? Buffer.allocUnsafe(blockSize) : undefined;
     while (position < size) {
-      const length = Math.min(size - position, blockSize);
-      const block = scratch ?? Buffer.allocUnsafe(length);
+      const end = position < reuseThrough ? reuseThrough : size;
+      const length = Math.min(end - position, blockSize);
+      const block = scratch && position < reuseThrough ? scratch : Buffer.allocUnsafe(length);
       const { bytesRead } = await file.read(block, 0, length, position);
       if (!bytesRead) throw new StorageError("conflict", "Journal truncated during inspection");
       yield block.subarray(0, bytesRead);
@@ -177,17 +181,25 @@ export function readJournal(directory: string): Promise<{ frames: JournalFrame[]
 async function scanJournal(
   directory: string,
   capture?: JournalRead,
+  prefix?: { check: SavedCheck; verified: Set<string>; blocks: AsyncIterable<Buffer> },
 ): Promise<{ frames: JournalFrame[]; tail: Buffer }> {
   const pieces: Buffer[] = [];
   const frames: JournalFrame[] = [];
-  let start = 0;
-  let previousDigest = "";
-  const requests = new Set<string>();
-  const verified = new Set<string>();
+  let start = prefix?.check.size ?? 0;
+  let previousDigest = prefix?.check.previousDigest ?? "";
+  const priorRevisions = prefix?.check.requests.size ?? 0;
+  const requests = capture?.requests ?? new Set<string>();
+  const verified = prefix?.verified ?? new Set<string>();
   const referenced = new Set<string>();
+  if (prefix)
+    for (const { artifact } of prefix.check.references)
+      referenced.add(`${artifact.digest}/${artifact.size}`);
   const pending: Reference[] = [];
-  for await (const bytes of journalBlocks(join(directory, "journal.jsonl"))) {
-    capture?.hash.update(bytes);
+  for await (const bytes of prefix?.blocks ?? journalBlocks(join(directory, "journal.jsonl"))) {
+    if (capture) {
+      capture.hash.update(bytes);
+      capture.size += bytes.length;
+    }
     let offset = 0;
     while (offset < bytes.length) {
       const newline = bytes.indexOf(10, offset);
@@ -207,7 +219,8 @@ async function scanJournal(
         if (
           frame.digest !== digestValue(frame.record) ||
           frame.record.previousDigest !== previousDigest ||
-          frame.record.revision !== frames.length + 1 ||
+          frame.record.revision !== priorRevisions + frames.length + 1 ||
+          prefix?.check.requests.has(frame.record.requestId) ||
           requests.has(frame.record.requestId)
         ) {
           throw new Error("Broken digest, revision, or request identity chain");
@@ -271,6 +284,9 @@ export type SavedCheck = {
   directory: string;
   manifest: Manifest;
   digest: string;
+  size: number;
+  requests: ReadonlySet<string>;
+  previousDigest: string;
   references: Reference[];
 };
 
@@ -279,7 +295,12 @@ export type SavedCheck = {
 export async function inspectSavedStore(
   directory: string,
 ): Promise<StoreInspection & { check: SavedCheck }> {
-  const capture: JournalRead = { hash: createHash("sha256"), references: [] };
+  const capture: JournalRead = {
+    hash: createHash("sha256"),
+    references: [],
+    size: 0,
+    requests: new Set(),
+  };
   const inspection = await inspect(directory, capture);
   return {
     ...inspection,
@@ -287,22 +308,58 @@ export async function inspectSavedStore(
       directory,
       manifest: inspection.manifest,
       digest: capture.hash.digest("hex"),
+      requests: capture.requests,
+      size: capture.size,
+      previousDigest: inspection.frames.at(-1)?.digest ?? "",
       references: capture.references,
     },
   };
 }
 
+// Recheck and read the suffix from a single open file, through the size
+// observed at open. A changed or shorter prefix requires a fresh inspection.
 export async function recheckSavedStore(
   check: SavedCheck,
-): Promise<{ owner?: OwnerClaim } | undefined> {
+): Promise<(StoreInspection & { check: SavedCheck }) | undefined> {
   const { directory } = check;
   const manifest = await readManifest(directory);
   if (digestValue(manifest) !== digestValue(check.manifest)) return undefined;
   const hash = createHash("sha256");
-  for await (const block of journalBlocks(join(directory, "journal.jsonl"), { reuseBlock: true }))
-    hash.update(block);
-  if (hash.digest("hex") !== check.digest) return undefined;
-  // Artifacts and ownership can change independently of the journal.
-  await verifyReferences(directory, check.references, new Set());
-  return { owner: await readOwner(directory) };
+  const blocks = journalBlocks(join(directory, "journal.jsonl"), { reuseThrough: check.size });
+  try {
+    let remaining = check.size;
+    while (remaining > 0) {
+      const block = await blocks.next();
+      if (block.done) return undefined;
+      hash.update(block.value);
+      remaining -= block.value.length;
+    }
+    if (hash.copy().digest("hex") !== check.digest) return undefined;
+    // Artifacts and ownership can change independently of the journal.
+    const verified = new Set<string>();
+    await verifyReferences(directory, check.references, verified);
+    const capture: JournalRead = { hash, references: [], requests: new Set(), size: check.size };
+    const journal = await scanJournal(directory, capture, { check, verified, blocks });
+    const owner = await readOwner(directory);
+    const frame = journal.frames.at(-1);
+    if (!frame) return { manifest, owner, ...journal, check };
+    const requests = new Set(check.requests);
+    for (const id of capture.requests) requests.add(id);
+    return {
+      manifest,
+      owner,
+      ...journal,
+      check: {
+        directory,
+        manifest,
+        requests,
+        size: capture.size,
+        digest: hash.digest("hex"),
+        previousDigest: frame.digest,
+        references: check.references.concat(capture.references),
+      },
+    };
+  } finally {
+    await blocks.return(undefined);
+  }
 }

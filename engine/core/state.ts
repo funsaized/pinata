@@ -93,6 +93,27 @@ export function replayTransitions(
   return state;
 }
 
+// The starting projection may still have readers. Copy each table only
+// on its first change, including response tables nested inside attempts.
+export function replayTail(
+  previous: CoreState,
+  frames: readonly { record: { revision: number; transition: Transition } }[],
+): CoreState {
+  const owned = new WeakSet<object>();
+  const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+    const next = owned.has(table) ? table : { ...table };
+    owned.add(next);
+    return setOwned(next, key, value);
+  };
+  let state = previous;
+  for (const { record } of frames) {
+    state = indexTransition(state, record.transition, () =>
+      reduceTransition(state, record.transition, record.revision, update),
+    );
+  }
+  return state;
+}
+
 // The runtime owns two private projections. Planning changes only the draft.
 // Each successful publication repeats just the entry replacements on the
 // committed tables. No validation, planning or IO runs a second time.

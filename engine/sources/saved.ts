@@ -13,7 +13,7 @@ import {
   type RuntimeEvent,
   type SurfaceReply,
 } from "../contracts/index.ts";
-import { replayTransitions } from "../core/state.ts";
+import { replayTransitions, replayTail } from "../core/state.ts";
 import { queryMessages } from "../core/messages.ts";
 import {
   inspectSavedStore,
@@ -28,33 +28,46 @@ import { readChanges } from "../runtime/changes.ts";
 import { surfaceError, type RuntimeSource, type SnapshotEvent } from "./runtime.ts";
 
 type SavedView = {
-  check: SavedCheck;
+  workspace: string;
   state: CoreState;
+  snapshot?: CoreState;
   history: Array<{ digest: string; transition: Transition }>;
 };
 
 // A second reader can reuse the most recent verified projection while its
 // source is still alive. Never share a reader, its cursors or its authority.
 let recent: WeakRef<SavedView> | undefined;
+const checks = new WeakMap<SavedView, SavedCheck>();
 
 async function readView(directory: string): Promise<{ view: SavedView; owner?: Owner }> {
   const prior = recent?.deref();
-  if (prior?.check.directory === directory) {
-    const checked = await recheckSavedStore(prior.check);
-    if (checked) return { view: prior, owner: checked.owner };
-  }
-  const inspected = await inspectSavedStore(directory);
+  const previous = prior && checks.get(prior);
+  const suffix = previous?.directory === directory ? await recheckSavedStore(previous) : undefined;
+  const inspected = suffix ?? (await inspectSavedStore(directory));
   if (inspected.tail.length)
     throw new StorageError(
       "conflict",
       "Saved run has an unresolved journal tail; retain and reconcile it before viewing a complete snapshot",
     );
-  const state = replayTransitions(inspected.manifest.run, inspected.frames);
+  if (prior && suffix && !suffix.frames.length) return { view: prior, owner: suffix.owner };
+  const state =
+    prior && suffix
+      ? replayTail(prior.state, suffix.frames)
+      : replayTransitions(inspected.manifest.run, inspected.frames);
   const history = inspected.frames.map(({ digest, record }) => ({
     digest,
     transition: record.transition,
   }));
-  const view = { check: inspected.check, state, history };
+  const view = {
+    workspace: inspected.manifest.workspace,
+    state,
+    history: prior && suffix ? prior.history.concat(history) : history,
+  };
+  // Retain one set of request IDs for duplicate detection. Readers of an
+  // older snapshot need only their own projection and event history.
+  const replaced = recent?.deref();
+  if (replaced) checks.delete(replaced);
+  checks.set(view, inspected.check);
   recent = new WeakRef(view);
   return { view, owner: inspected.owner };
 }
@@ -67,13 +80,13 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
   // public object and freeze it only when a full snapshot is requested.
   let snapshot: SnapshotEvent | undefined;
   function current(): SnapshotEvent {
-    return (snapshot ??= freezeOwned<SnapshotEvent>({
+    return (snapshot ??= Object.freeze<SnapshotEvent>({
       schemaVersion: 1,
       kind: "snapshot",
       id: `${state.run}/saved/${state.revision}`,
       revision: state.revision,
       ownerEpoch,
-      snapshot: { ...state },
+      snapshot: (view.snapshot ??= freezeOwned({ ...state })),
     }));
   }
 
@@ -99,7 +112,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
   });
   const source: RuntimeSource = {
     run: state.run,
-    location: { workspace: view.check.manifest.workspace, directory },
+    location: { workspace: view.workspace, directory },
     capabilities: {
       live: false,
       control: false,

@@ -105,9 +105,54 @@ test("a new saved reader verifies the journal, manifest and current owner before
   const appended = await openSavedSource(directory);
   assert.equal(appended.snapshot().revision, 2);
   assert.equal(appended.snapshot().snapshot.maxConcurrent, 4);
+  assert.equal(appended.snapshot().snapshot.workers, replacement.snapshot().snapshot.workers);
   assert.equal(replacement.snapshot().revision, 1);
   await appendFile(path, "{");
   await assert.rejects(openSavedSource(directory), /unresolved journal tail/);
+});
+
+test("verified journal prefixes retain exact request, digest and revision checks across blocks", async (t) => {
+  const root = await temporary(t);
+  const directory = await save(root, "journal-tail");
+  const empty = await openSavedSource(directory);
+  const store = await DurableStore.open({ directory });
+  const prior = await store.append(capacity(3));
+  const last = await store.append({ ...capacity(4), requestId: "🍭".repeat(262147) });
+  await store.close();
+  const prefix = await openSavedSource(directory);
+  assert.equal(empty.snapshot().revision, 0);
+  assert.equal(prefix.snapshot().revision, 2);
+  const path = join(directory, "journal.jsonl");
+  const original = await readFile(path);
+  const record = { ...last.record, ...capacity(5), previousDigest: last.digest, revision: 3 };
+  const encode = (value: typeof record) =>
+    JSON.stringify({
+      record: value,
+      digest: digestValue(value),
+      commit: "pinata.commit.v1",
+    }) + "\n";
+  for (const invalid of [
+    { ...record, requestId: prior.record.requestId },
+    { ...record, previousDigest: prior.digest },
+    { ...record, revision: 4 },
+  ]) {
+    await appendFile(path, encode(invalid));
+    await assert.rejects(
+      openSavedSource(directory),
+      new RegExp(`frame at byte ${original.length}`),
+    );
+    await writeFile(path, original);
+    assert.equal(prefix.snapshot().snapshot.maxConcurrent, 4);
+  }
+  await appendFile(path, encode({ ...record, requestId: "界".repeat(350000) }));
+  const [a, b] = await Promise.all([openSavedSource(directory), openSavedSource(directory)]);
+  assert.deepEqual(a.snapshot(), b.snapshot());
+  assert.equal(a.snapshot().revision, 3);
+  assert.equal(a.snapshot().snapshot.maxConcurrent, 5);
+  await writeFile(path, original);
+  const restored = await openSavedSource(directory);
+  assert.deepEqual(restored.snapshot(), prefix.snapshot());
+  assert.equal(b.snapshot().revision, 3);
 });
 
 test("saved readers recheck direct artifacts and conversation chunks after a verified replay", async (t) => {

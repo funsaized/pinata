@@ -24,6 +24,7 @@ import {
   initialState,
   ProjectionWriter,
   reduce,
+  replayTail,
   replayTransitions,
 } from "../../engine/core/state.ts";
 import {
@@ -960,6 +961,14 @@ test("assignment indexes match scans across generated histories, cancellation an
   const reopened = replayTransitions("run", frames);
   assert.deepEqual(reopened, world.state);
   assert.deepEqual(readiness(reopened), readiness(world.state));
+  for (const cut of [0, 1, Math.floor(frames.length / 2), frames.length - 1, frames.length]) {
+    const prefix = replayTransitions("run", frames, { through: cut });
+    const saved = structuredClone(prefix);
+    const continued = replayTail(prefix, frames.slice(cut));
+    assert.deepEqual(continued, reopened);
+    assert.deepEqual(readiness(continued), readiness(reopened));
+    assert.deepEqual(prefix, saved);
+  }
   for (const key of Object.keys(world.state.assignments)) {
     assert.deepEqual(assignmentAttempts(reopened, key), assignmentAttempts(world.state, key));
     assert.deepEqual(assignmentEffects(reopened, key), assignmentEffects(world.state, key));
@@ -995,6 +1004,12 @@ test("private replay isolates caller records and previous checkpoints through er
   const checkpoint = replayTransitions("run", frames, { through: before.revision });
   assert.deepEqual(checkpoint, before);
   const reopened = replayTransitions("run", frames, { from: checkpoint });
+  const continued = replayTail(checkpoint, frames.slice(checkpoint.revision));
+  assert.deepEqual(continued, reopened);
+  assert.notEqual(
+    continued.attempts[attemptId].responses,
+    checkpoint.attempts[attemptId].responses,
+  );
   assert.deepEqual(reopened, world.state);
   assert.deepEqual(readiness(reopened), readiness(world.state));
   const invalid = {
@@ -1005,6 +1020,10 @@ test("private replay isolates caller records and previous checkpoints through er
   };
   assert.throws(
     () => replayTransitions("run", [...frames, invalid], { from: checkpoint }),
+    /settle|ended|outcome/i,
+  );
+  assert.throws(
+    () => replayTail(checkpoint, [...frames.slice(checkpoint.revision), invalid]),
     /settle|ended|outcome/i,
   );
   reopened.attempts[attemptId].attempt.ownerEpoch = "changed";
