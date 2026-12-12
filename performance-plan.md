@@ -2125,3 +2125,117 @@ numbers and edits to both sources.
 (1.59–2.22). Whole process 1505→1341 ms, 1.10× (1.08–1.22), CPU
 1968→1777 ms and peak 249→252 MiB. Use `PRIOR=125a79a bash "$R/lab/long2.sh" new-tag 5 owner-10000`
 and `python3 -I "$R/lab/long-stats.py" new-tag` for this comparison.
+
+### Decoding the overlap between pages
+
+Most chunks hold 128 entries but logical pages contain 100. Adjacent
+pages often read the same chunk. Rehashing is necessary to detect an
+edit between calls. Decoding every other entry again is avoidable.
+Keep one bounded set of links per verifier. Record whether every
+entry in a chunk passed the JSON check without normalization. The
+digest, interpretation, header identity and entry count must match
+after a fresh read. Otherwise validate the entire chunk. Retain no
+extra transcript content. The four-row test crosses two chunks,
+counts two reads and four parses and rejects changes to either file.
+
+- `chunk-design1/` rotates ten strategies three times on the same
+  10k-entry owning runtime. First load took 177 ms. Assuming all
+  rows already validated took 133 ms, rechecking every selected
+  value took 143 and parsing a combined array took 140. Reading the
+  overlapping files concurrently took 136 with selected rows. Removing
+  the consumer's second hash of each disk read as well gave 128. Keep
+  the integrity check for arbitrary ports. These are lower-work
+  experiments on known input, not production measurements.
+- `reply-design2/` also tried retaining all parsed entries, 129 ms,
+  and writing 100 records per chunk, 134 ms. Neither includes the
+  cost of filling a long-lived cache or writing more files. Avoid
+  those changes to the memory and storage model.
+- `chunk-pairs1/` compares `570dd3d` against `dd3490e`, five pairs.
+  First display fell from 198 to 178 ms on the owner and 189 to 147
+  saved. Second display fell from 116 to 87 and 109 to 69. Whole
+  process ratios were 1.03× (0.98–1.10) and 1.06× (1.00–1.17).
+  A directory size check overlapped the later saved runs. Use the
+  independent runs below for the overall result.
+
+`long-pairs2/results.txt` compares `4f0109f` with `dd3490e`. Use
+`bash "$R/lab/long2.sh" new-tag 7 owner-10000 saved-10000`.
+Seven pairs per host. Each display includes loading and composing
+the full conversation's last screen. Unchanged read is just
+`loadConversation`. Its subsequent composition took 264→0.44 ms
+on the owner and 252→0.39 ms saved. Adding those two phases within
+each trial gives 729→15 ms for a full unchanged refresh on the owner,
+46.54× (40.84–59.18), and 578→9.54 ms saved, 61.20× (57.61–66.99).
+
+| Host and boundary    | Base ms | Candidate ms | Paired speedup (range) |
+| -------------------- | ------: | -----------: | ---------------------: |
+| Owner first display  |     883 |          158 |      5.37× (4.61–6.92) |
+| Owner second router  |     727 |           82 |     8.87× (8.21–10.76) |
+| Owner unchanged read |     466 |         14.6 |   31.19× (26.68–40.39) |
+| Owner process        |    4108 |         1063 |      3.72× (3.33–4.02) |
+| Saved first display  |     695 |          138 |      5.01× (4.29–5.57) |
+| Saved second router  |     604 |           58 |     9.72× (9.17–11.24) |
+| Saved unchanged read |     327 |          9.2 |   36.29× (34.71–39.93) |
+| Saved process        |    3344 |          978 |      3.43× (3.36–3.60) |
+
+CPU 5014→1406 ms and 4100→1291, peak 364→245 and 350→244 MiB.
+First exact height cost 0.04→6.02 and 0.07→4.60 ms, included in
+the process totals. First load alone still took 134 and 110 ms.
+A 10× first display would need to beat even those numbers including
+composition. The current protocol verifies the entire chain and returns
+all 100 editable pages before replacing the previous view.
+
+## Comparing behavior with the base
+
+The local harness in `cross-verified2/` uses the base's scripted backend,
+workspace, caller and nested grants in both trees. It writes stores on
+tmpfs and archives them in `stores.tar.gz`. These are correctness
+checks with no timing claims. The two implementations get the same
+commands, seeded graphs, backend responses and fault points. Replay a
+case by passing its name from `diff.txt` to
+`bash "$R/lab/cross-run.sh" new-tag dag-3-16` in this checkout.
+
+- `cross-pilot1/` caught two harness assumptions. A settled result
+  can precede the end of workspace release. Check both. An uncertain
+  close retains ownership. Check that a live claim blocks reconciliation.
+  Let the failed process exit, confirm the stale claim still blocks a new
+  open and reconcile from a fresh process using
+  the exact retained identity. Compare the archived claim and all
+  recovered states. `cross-pilot2/` waited for a legacy capture that
+  ordinary new assignments never request. Use a checkpoint barrier
+  for these, keeping legacy capture coverage in the execution suite.
+- `cross-pilot3/` separates controlled releases from races.
+  `cross-verified1/` misread four hyphenated fault names. The assertion
+  that every intended fault fires caught all four. After correcting
+  argument parsing, all 43 cases in `cross-verified2/` passed. Per tree,
+  235 command replies, 278 accepted assignments, 257 actual launches,
+  264 results, 5568 committed revisions. The 14 storage-only cases
+  exercise admission and cancellation with execution disabled. Five
+  unacknowledged complete journal frames survived those faults and
+  returned the exact receipt on retry. None was visible before failure.
+- Exercise ten DAGs through 29 initial vertices, repeated source
+  observations, simultaneous controls, pinned dependencies, active
+  and queued messages, retries including after reopen, and continuation.
+  Include parent capacity blocking, descendant cancellation and denied
+  sibling access. Interrupt during prepare, launch, enrollment, execution,
+  checkpoint, stop and release. Fail before and after artifact write,
+  sync, publish and directory sync, and journal write and both syncs.
+- Check each visible event against the original frame, digest and revision,
+  including replay and an additional subscriber with pending promises.
+  Compare live and saved state, history, messages and exact result queries.
+  Normalize temporary store names and owner epochs and recompute the
+  corresponding names of content-addressed artifacts after verifying the
+  originals. Compare grants, messages, outcomes, usage, effects, release,
+  resource ownership, state and receipts. All 33 serial cases matched
+  in order.
+- Across ten concurrent cases compare the command stream and each
+  assignment's event order. Retain the original global order too. Verify
+  wait ordering against the initial target order and later settlements.
+  At each reservation independently scan every pending assignment
+  for sequence, capacity, cancellation, worker FIFO and released edges.
+  The four controlled releases and two parallel nested cases gave the
+  same reservation order. All four simultaneous release cases gave
+  different orders for independent work. For example, in `cross-pilot1/`
+  the base reserved a follow-up at revision 166 with the last diamond
+  prerequisite outstanding until 169. In the candidate the last
+  prerequisite settled at 166, so the older diamond took the next slot.
+  Each selected the earliest eligible assignment in its actual state.
