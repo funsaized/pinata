@@ -14,7 +14,7 @@ import {
   type Manifest,
   type Transition,
 } from "../contracts/index.ts";
-import { initialState, reduce } from "../core/state.ts";
+import { replayTransitions } from "../core/state.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
 import {
   digestBytes,
@@ -142,11 +142,11 @@ export class DurableStore {
         if (checkpoint.projection === "core") {
           const saved = checkpoint.snapshot;
           if (!saved) throw new Error("Checkpoint projection is missing its snapshot");
-          let expected = initialState(manifest.run);
           // A checksum binds bytes to a revision, not their meaning. Preserve
           // semantic corruption detection before using a rebuildable projection.
-          for (const frame of inspection.frames.slice(0, checkpoint.revision))
-            expected = reduce(expected, frame.record.transition, frame.record.revision);
+          const expected = replayTransitions(manifest.run, inspection.frames, {
+            through: checkpoint.revision,
+          });
           if (digestValue(saved) !== digestValue(expected))
             throw new Error("Checkpoint state does not match journal");
           projection = expected;

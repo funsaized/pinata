@@ -20,7 +20,7 @@ import {
 } from "../../engine/contracts/index.ts";
 import { prepareCommand } from "../../engine/core/accept.ts";
 import { prepareControl } from "../../engine/core/control.ts";
-import { initialState, reduce } from "../../engine/core/state.ts";
+import { initialState, reduce, replayTransitions } from "../../engine/core/state.ts";
 import {
   occupiedAssignments,
   readiness,
@@ -933,5 +933,60 @@ test("assignment indexes match scans across generated histories, cancellation an
     );
     replay = next;
   }
+  const frames = world.history.map((transition, index) => ({
+    record: { revision: index + 1, transition },
+  }));
+  const reopened = replayTransitions("run", frames);
+  assert.deepEqual(reopened, world.state);
+  assert.deepEqual(readiness(reopened), readiness(world.state));
+  for (const key of Object.keys(world.state.assignments)) {
+    assert.deepEqual(assignmentAttempts(reopened, key), assignmentAttempts(world.state, key));
+    assert.deepEqual(assignmentEffects(reopened, key), assignmentEffects(world.state, key));
+    assert.deepEqual(assignmentInputs(reopened, key), assignmentInputs(world.state, key));
+  }
   assert.deepEqual(replay, world.state);
+});
+
+test("private replay isolates caller records and previous checkpoints through errors", () => {
+  const world = fixture([{ id: "one" }, { id: "two", after: ["one"] }]);
+  const first = ref("one");
+  const attemptId = world.start(first);
+  world.commit({
+    kind: "response_observed",
+    attemptId,
+    responseId: "__proto__",
+    status: "started",
+  });
+  const before = world.state;
+  world.commit({
+    kind: "response_observed",
+    attemptId,
+    responseId: "__proto__",
+    status: "completed",
+  });
+  world.outcome(first);
+  world.cleanup(first);
+  world.settle(first);
+  const frames = world.history.map((transition, index) => ({
+    record: { revision: index + 1, transition },
+  }));
+  const original = structuredClone(frames);
+  const checkpoint = replayTransitions("run", frames, { through: before.revision });
+  assert.deepEqual(checkpoint, before);
+  const reopened = replayTransitions("run", frames, { from: checkpoint });
+  assert.deepEqual(reopened, world.state);
+  assert.deepEqual(readiness(reopened), readiness(world.state));
+  const invalid = {
+    record: {
+      revision: world.state.revision + 1,
+      transition: world.history.at(-1) ?? world.history[0],
+    },
+  };
+  assert.throws(
+    () => replayTransitions("run", [...frames, invalid], { from: checkpoint }),
+    /settle|ended|outcome/i,
+  );
+  reopened.attempts[attemptId].attempt.ownerEpoch = "changed";
+  assert.deepEqual(frames, original);
+  assert.deepEqual(checkpoint, before);
 });

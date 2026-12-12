@@ -263,10 +263,26 @@ function membership(
 
 // Derived data is local to each immutable projection. It is deliberately omitted
 // by JSON and structuredClone; snapshots and checkpoints rebuild it from state.
-export function indexTransition(state: CoreState, next: CoreState, input: Transition): CoreState {
+export function indexTransition(
+  state: CoreState,
+  input: Transition,
+  apply: () => CoreState,
+): CoreState {
   const previous = indexes(state);
   let ordered = previous.ordered;
   const transition = input.kind === "schedule_occurrence" ? input.acceptance : input;
+  // Capture dependency state before the reducer edits a private replay table.
+  const changed =
+    transition?.kind === "assignment_state"
+      ? assignmentKey(transition.ref)
+      : transition?.kind === "settled"
+        ? assignmentKey(transition.result.ref)
+        : transition?.kind === "cleanup_observed" &&
+            Object.hasOwn(state.attempts, transition.attemptId)
+          ? assignmentKey(state.attempts[transition.attemptId].attempt.ref)
+          : undefined;
+  const wasComplete = changed !== undefined && completed(state.assignments[changed]);
+  const next = apply();
   const changes = new Map<string, Entry>();
   const affected = new Set<string>();
   const read = (key: string) => changes.get(key) ?? entryAt(previous.entries, key);
@@ -317,18 +333,9 @@ export function indexTransition(state: CoreState, next: CoreState, input: Transi
   }
   if (transition?.kind === "control_accepted" && transition.action.kind === "cancel")
     for (const ref of transition.action.targets) affected.add(assignmentKey(ref));
-  const changed =
-    transition?.kind === "assignment_state"
-      ? assignmentKey(transition.ref)
-      : transition?.kind === "settled"
-        ? assignmentKey(transition.result.ref)
-        : transition?.kind === "cleanup_observed"
-          ? assignmentKey(next.attempts[transition.attemptId].attempt.ref)
-          : undefined;
   if (changed) {
     affected.add(changed);
-    const difference =
-      Number(completed(state.assignments[changed])) - Number(completed(next.assignments[changed]));
+    const difference = Number(wasComplete) - Number(completed(next.assignments[changed]));
     if (difference)
       for (const key of read(changed).dependents) {
         const entry = read(key);

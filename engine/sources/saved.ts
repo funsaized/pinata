@@ -10,7 +10,7 @@ import {
   type RuntimeEvent,
   type SurfaceReply,
 } from "../contracts/index.ts";
-import { initialState, reduce } from "../core/state.ts";
+import { replayTransitions } from "../core/state.ts";
 import { queryMessages } from "../core/messages.ts";
 import { inspectStore } from "../storage/journal.ts";
 import { StorageError } from "../storage/io.ts";
@@ -26,9 +26,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
       "conflict",
       "Saved run has an unresolved journal tail; retain and reconcile it before viewing a complete snapshot",
     );
-  let state = initialState(inspected.manifest.run);
-  for (const frame of inspected.frames)
-    state = reduce(state, frame.record.transition, frame.record.revision);
+  const state = replayTransitions(inspected.manifest.run, inspected.frames);
   const ownerEpoch =
     inspected.owner?.epoch ?? `saved/${inspected.frames.at(-1)?.digest ?? "empty"}`;
   const current: SnapshotEvent = {

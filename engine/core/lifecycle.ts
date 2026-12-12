@@ -33,10 +33,19 @@ function attemptState(state: CoreState, id: string): AttemptState {
   return state.attempts[id];
 }
 
+// Public reductions copy changed tables. During private replay the caller
+// owns those tables and can replace a single entry without copying its peers.
+export type UpdateEntry = <T>(
+  record: Record<string, T>,
+  key: string,
+  value: NoInfer<T>,
+) => Record<string, T>;
+
 export function reduceLifecycle(
   state: CoreState,
   transition: LifecycleTransition,
   revision: number,
+  update: UpdateEntry,
 ): CoreState {
   const next = { ...state, revision };
   switch (transition.kind) {
@@ -104,10 +113,12 @@ export function reduceLifecycle(
         previous.some((entry) => entry.cleanup?.status !== "stopped" || !entry.outcome)
       )
         throw new DomainError("conflict", "Attempt identity or predecessor cleanup is invalid");
-      next.attempts = {
-        ...state.attempts,
-        [attempt.id]: { attempt, enrollmentEvidence: [], usageObservations: [], responses: {} },
-      };
+      next.attempts = update(state.attempts, attempt.id, {
+        attempt,
+        enrollmentEvidence: [],
+        usageObservations: [],
+        responses: {},
+      });
       return next;
     }
     case "backend_enrolled": {
@@ -120,14 +131,11 @@ export function reduceLifecycle(
         (entry.identity && digestValue(entry.identity) !== digestValue(transition.identity))
       )
         throw new DomainError("conflict", "Backend enrollment does not match its live attempt");
-      next.attempts = {
-        ...state.attempts,
-        [transition.attemptId]: {
-          ...entry,
-          identity: transition.identity,
-          enrollmentEvidence: transition.evidence,
-        },
-      };
+      next.attempts = update(state.attempts, transition.attemptId, {
+        ...entry,
+        identity: transition.identity,
+        enrollmentEvidence: transition.evidence,
+      });
       return next;
     }
     case "workspace_prepared": {
@@ -141,10 +149,10 @@ export function reduceLifecycle(
         (assignment.execution.phase !== "preparing" && assignment.execution.phase !== "stopping")
       )
         throw new DomainError("conflict", "Workspace preparation is already retained or finished");
-      next.attempts = {
-        ...state.attempts,
-        [transition.attemptId]: { ...entry, prepared: transition.prepared },
-      };
+      next.attempts = update(state.attempts, transition.attemptId, {
+        ...entry,
+        prepared: transition.prepared,
+      });
       return next;
     }
     case "workspace_recovered": {
@@ -164,20 +172,17 @@ export function reduceLifecycle(
           "conflict",
           "Preparation recovery cannot relocate the retained workspace",
         );
-      next.attempts = {
-        ...state.attempts,
-        [transition.attemptId]: {
-          ...entry,
-          prepared: {
-            ...transition.prepared,
-            artifacts: [
-              ...(entry.prepared?.artifacts ?? []),
-              ...transition.prepared.artifacts,
-              ...transition.evidence,
-            ],
-          },
+      next.attempts = update(state.attempts, transition.attemptId, {
+        ...entry,
+        prepared: {
+          ...transition.prepared,
+          artifacts: [
+            ...(entry.prepared?.artifacts ?? []),
+            ...transition.prepared.artifacts,
+            ...transition.evidence,
+          ],
         },
-      };
+      });
       return next;
     }
     case "workspace_captured": {
@@ -187,10 +192,10 @@ export function reduceLifecycle(
           "conflict",
           "Workspace capture requires confirmed stopped preparation",
         );
-      next.attempts = {
-        ...state.attempts,
-        [transition.attemptId]: { ...entry, capture: transition.capture },
-      };
+      next.attempts = update(state.attempts, transition.attemptId, {
+        ...entry,
+        capture: transition.capture,
+      });
       return next;
     }
     case "attempt_outcome": {
@@ -203,14 +208,11 @@ export function reduceLifecycle(
         transition.outcome.session.worker !== entry.attempt.ref.worker
       )
         throw new DomainError("conflict", "Outcome session belongs to another worker");
-      next.attempts = {
-        ...state.attempts,
-        [transition.attemptId]: {
-          ...entry,
-          outcome: transition.outcome,
-          outcomeArtifact: transition.artifact,
-        },
-      };
+      next.attempts = update(state.attempts, transition.attemptId, {
+        ...entry,
+        outcome: transition.outcome,
+        outcomeArtifact: transition.artifact,
+      });
       return next;
     }
     case "cleanup_observed": {
@@ -227,7 +229,7 @@ export function reduceLifecycle(
           "conflict",
           "Confirmed backend cleanup requires retained ownership evidence",
         );
-      next.attempts = { ...state.attempts, [transition.attemptId]: { ...entry, cleanup: receipt } };
+      next.attempts = update(state.attempts, transition.attemptId, { ...entry, cleanup: receipt });
       const key = assignmentKey(entry.attempt.ref);
       const assignment = state.assignments[key];
       if (
@@ -247,7 +249,7 @@ export function reduceLifecycle(
         transition.checkpoint.worker !== transition.worker
       )
         throw new DomainError("conflict", "Session checkpoint names an unknown worker");
-      next.sessions = { ...state.sessions, [transition.worker]: transition.checkpoint };
+      next.sessions = update(state.sessions, transition.worker, transition.checkpoint);
       return next;
     }
     case "inbox_not_delivered": {
@@ -270,10 +272,10 @@ export function reduceLifecycle(
       const entry = attemptState(state, transition.attemptId);
       if (entry.outcome || !entry.identity)
         throw new DomainError("conflict", "Model observation is outside an enrolled live attempt");
-      next.attempts = {
-        ...state.attempts,
-        [transition.attemptId]: { ...entry, model: transition.model },
-      };
+      next.attempts = update(state.attempts, transition.attemptId, {
+        ...entry,
+        model: transition.model,
+      });
       return next;
     }
     case "usage_observed": {
@@ -282,13 +284,10 @@ export function reduceLifecycle(
         throw new DomainError("conflict", "Usage observation is outside an enrolled live attempt");
       if (transition.observation.attempt !== transition.attemptId)
         throw new DomainError("conflict", "Usage observation names a different attempt");
-      next.attempts = {
-        ...state.attempts,
-        [transition.attemptId]: {
-          ...entry,
-          usageObservations: [...entry.usageObservations, transition.observation],
-        },
-      };
+      next.attempts = update(state.attempts, transition.attemptId, {
+        ...entry,
+        usageObservations: [...entry.usageObservations, transition.observation],
+      });
       return next;
     }
     case "response_observed": {
@@ -306,21 +305,19 @@ export function reduceLifecycle(
         (transition.status !== "started" && previous !== "started")
       )
         throw new DomainError("conflict", "Response lifecycle is not ordered");
-      next.attempts = {
-        ...state.attempts,
-        [transition.attemptId]: {
-          ...entry,
-          responses: { ...entry.responses, [transition.responseId]: transition.status },
-        },
-      };
+      next.attempts = update(state.attempts, transition.attemptId, {
+        ...entry,
+        responses: update(entry.responses, transition.responseId, transition.status),
+      });
       return next;
     }
     case "context_observed": {
       const entry = attemptState(state, transition.attemptId);
-      next.contextUsage = {
-        ...state.contextUsage,
-        [assignmentKey(entry.attempt.ref)]: transition.context,
-      };
+      next.contextUsage = update(
+        state.contextUsage,
+        assignmentKey(entry.attempt.ref),
+        transition.context,
+      );
       return next;
     }
     case "notification_acknowledged": {
@@ -336,17 +333,14 @@ export function reduceLifecycle(
           "conflict",
           "Notification acknowledgment requires its exact unacknowledged delivery",
         );
-      next.outbox = {
-        ...state.outbox,
-        [transition.notificationId]: {
-          ...notice,
-          acknowledgment: {
-            recipient: transition.recipient,
-            revision,
-            deliveryState: notice.state,
-          },
+      next.outbox = update(state.outbox, transition.notificationId, {
+        ...notice,
+        acknowledgment: {
+          recipient: transition.recipient,
+          revision,
+          deliveryState: notice.state,
         },
-      };
+      });
       return next;
     }
     case "outbox_state": {
@@ -368,21 +362,18 @@ export function reduceLifecycle(
         notice.attempts.at(-1)?.id !== transition.attemptId
       )
         throw new DomainError("conflict", "Outbox observation names a different delivery attempt");
-      next.outbox = {
-        ...state.outbox,
-        [transition.notificationId]: {
-          ...notice,
-          state: transition.state,
-          attempts: [
-            ...notice.attempts,
-            {
-              id: transition.attemptId,
-              state: transition.state,
-              ...(transition.checkpoint ? { checkpoint: transition.checkpoint } : {}),
-            },
-          ],
-        },
-      };
+      next.outbox = update(state.outbox, transition.notificationId, {
+        ...notice,
+        state: transition.state,
+        attempts: [
+          ...notice.attempts,
+          {
+            id: transition.attemptId,
+            state: transition.state,
+            ...(transition.checkpoint ? { checkpoint: transition.checkpoint } : {}),
+          },
+        ],
+      });
       return next;
     }
   }
