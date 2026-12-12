@@ -66,6 +66,12 @@ export type ExecutionHost = {
   directory: string;
   ownerEpoch: string;
   artifacts: ArtifactPort;
+  // A planner reads private staged state and must be pure. It may run again if
+  // another worker's plan is rejected before the durability barrier.
+  record(
+    plan: (state: CoreState) => Transition | undefined,
+    identity?: { requestId: string; payloadDigest: string },
+  ): Promise<void>;
   transaction<T>(operation: (transaction: ExecutionTransaction) => Promise<T>): Promise<T>;
   assertOwner(): Promise<void>;
   activity(
@@ -647,7 +653,7 @@ export class ExecutionCoordinator {
   }
 
   private async record(transition: Transition): Promise<void> {
-    await this.host.transaction(async (transaction) => transaction.commit(transition));
+    await this.host.record(() => transition);
   }
 
   private async run(active: ActiveAssignment, selectedInputs: SelectedInput[]): Promise<void> {
@@ -1201,16 +1207,13 @@ export class ExecutionCoordinator {
         "invalid_input",
         "Recovered backend observations require stable source identities",
       );
-    await this.host.transaction(async (transaction) => {
-      const state = transaction.state();
-      const identity = source
-        ? {
-            requestId: `backend/${JSON.stringify([active.attemptId, source.sourceId, source.ordinal])}`,
-            payloadDigest: digestValue({ source, observation }),
-          }
-        : undefined;
-      const commit = (transition: Transition): Promise<void> =>
-        transaction.commit(transition, identity);
+    const identity = source
+      ? {
+          requestId: `backend/${JSON.stringify([active.attemptId, source.sourceId, source.ordinal])}`,
+          payloadDigest: digestValue({ source, observation }),
+        }
+      : undefined;
+    await this.host.record((state) => {
       switch (observation.kind) {
         case "enrolled":
           if (
@@ -1221,13 +1224,12 @@ export class ExecutionCoordinator {
               "capability_denied",
               "Backend enrollment does not match this attempt",
             );
-          await commit({
+          return {
             kind: "backend_enrolled",
             attemptId: active.attemptId,
             identity: observation.identity,
             evidence: observation.evidence,
-          });
-          return;
+          };
         case "input_consumed": {
           const message = Object.hasOwn(state.inbox, observation.messageId)
             ? state.inbox[observation.messageId]
@@ -1238,14 +1240,13 @@ export class ExecutionCoordinator {
               "Backend consumption references another assignment",
             );
           if (message.state === "consumed" && !source) return;
-          await commit({
+          return {
             kind: "inbox_state",
             messageId: message.id,
             state: "consumed",
             attemptId: `${active.attemptId}/input/${message.id}`,
             checkpoint: observation.checkpoint,
-          });
-          return;
+          };
         }
         case "model":
           if (observation.attemptId !== active.attemptId)
@@ -1253,45 +1254,41 @@ export class ExecutionCoordinator {
               "capability_denied",
               "Model observation belongs to another attempt",
             );
-          await commit({
+          return {
             kind: "model_observed",
             attemptId: active.attemptId,
             model: observation.model,
-          });
-          return;
+          };
         case "usage":
           if (observation.attemptId !== active.attemptId)
             throw new DomainError("capability_denied", "Usage belongs to another attempt");
-          await commit({
+          return {
             kind: "usage_observed",
             attemptId: active.attemptId,
             observation: observation.observation,
-          });
-          return;
+          };
         case "response":
           if (observation.attemptId !== active.attemptId)
             throw new DomainError("capability_denied", "Response belongs to another attempt");
-          await commit({
+          return {
             kind: "response_observed",
             attemptId: active.attemptId,
             responseId: observation.responseId,
             status: observation.status,
-          });
-          return;
+          };
         case "context":
           if (observation.attemptId !== active.attemptId)
             throw new DomainError(
               "capability_denied",
               "Context observation belongs to another attempt",
             );
-          await commit({
+          return {
             kind: "context_observed",
             attemptId: active.attemptId,
             context: observation.context,
-          });
-          return;
+          };
       }
-    });
+    }, identity);
   }
 
   private stop(active: ActiveAssignment, reason: string): Promise<StopReceipt> {

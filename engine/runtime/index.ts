@@ -1,5 +1,6 @@
 import type { LaunchInfo } from "../contracts/runtime.ts";
 import { randomUUID } from "node:crypto";
+import { ZodError } from "zod";
 import type { BackendObservation, SessionCheckpoint } from "../contracts/backend.ts";
 import {
   assignmentKey,
@@ -54,7 +55,7 @@ import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
 import { initialState, reduce } from "../core/state.ts";
 import { artifactReader } from "../storage/journal.ts";
-import { DurableStore } from "../storage/index.ts";
+import { DurableStore, type AppendRequest } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
 import { RuntimeApplications, type RuntimeApplicationPort } from "./application.ts";
 import { readChanges } from "./changes.ts";
@@ -140,12 +141,16 @@ export type RuntimeOptions = {
   onDiagnostic?: (diagnostic: RuntimeDiagnostic) => void;
 };
 
+type Plan = (state: ReturnType<typeof initialState>) => AppendRequest | undefined;
+type WriteGroup = { plans: Plan[]; result: Promise<Map<number, unknown>> };
+
 export class Runtime {
   private readonly store: DurableStore;
   private readonly options: RuntimeOptions;
   private state: ReturnType<typeof initialState>;
   private publicState?: ReturnType<typeof initialState>;
   private pending: Promise<void> = Promise.resolve();
+  private collecting?: WriteGroup;
   private closing = false;
   private checkpointAttemptRevision = 0;
   private readonly subscribers = new Set<Subscriber>();
@@ -227,6 +232,16 @@ export class Runtime {
           directory: store.directory,
           ownerEpoch: store.owner.epoch,
           artifacts: { ...artifacts, read: artifactReader(store.directory) },
+          record: (plan, identity) =>
+            this.record((state) => {
+              const transition = plan(state);
+              if (!transition) return;
+              return {
+                requestId: identity?.requestId ?? randomUUID(),
+                payloadDigest: identity?.payloadDigest ?? digestValue(transition),
+                transition,
+              };
+            }),
           transaction,
           assertOwner: () => store.assertOwner(),
           activity: (ref, observation) => this.publishActivity(ref, observation),
@@ -254,6 +269,9 @@ export class Runtime {
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    // Any intervening transaction seals the preceding group. A later writer
+    // must never cross a command, query, cancellation or shutdown.
+    this.collecting = undefined;
     const pending = this.pending.then(operation);
     // A failed command is returned to its caller; subsequent commands still get a
     // turn so the caller can inspect the run or perform explicit reconciliation.
@@ -560,23 +578,59 @@ export class Runtime {
     });
   }
 
-  private async commit(input: {
-    requestId: string;
-    payloadDigest: string;
-    transition: Transition;
-    artifacts?: ArtifactRef[];
-  }): Promise<void> {
+  private async record(plan: Plan): Promise<void> {
+    // Drain only observations already waiting when this turn starts. No timer
+    // delays a lone observation. Bound the work ahead of urgent controls.
+    if (!this.collecting) {
+      const plans: Plan[] = [];
+      const result = this.serialize(() => {
+        if (this.collecting?.plans === plans) this.collecting = undefined;
+        return this.flush(plans);
+      });
+      this.collecting = { plans, result };
+    }
+    const { plans, result } = this.collecting;
+    const index = plans.push(plan) - 1;
+    if (plans.length >= 32) this.collecting = undefined;
+    const errors = await result;
+    if (errors.has(index)) throw errors.get(index);
+  }
+
+  private async flush(plans: Plan[]): Promise<Map<number, unknown>> {
+    const errors = new Map<number, unknown>();
+    const before = this.state;
+    try {
+      await this.commitBatch(plans);
+    } catch (error) {
+      // Invalid evidence from one backend must not reject independent work.
+      // Only validation and pre-write conflicts are safe to split. Uncertain
+      // writes and ownership failures always fail the group together.
+      if (
+        plans.length === 1 ||
+        this.state !== before ||
+        !(
+          error instanceof DomainError ||
+          error instanceof ZodError ||
+          (error instanceof StorageError && error.code === "conflict")
+        )
+      )
+        throw error;
+      for (const [index, plan] of plans.entries()) {
+        try {
+          await this.commitBatch([plan]);
+        } catch (cause) {
+          errors.set(index, cause);
+        }
+      }
+    }
+    return errors;
+  }
+
+  private async commit(input: AppendRequest): Promise<void> {
     await this.commitBatch([input]);
   }
 
-  private async commitBatch(
-    inputs: readonly {
-      requestId: string;
-      payloadDigest: string;
-      transition: Transition;
-      artifacts?: ArtifactRef[];
-    }[],
-  ): Promise<void> {
+  private async commitBatch(inputs: readonly (AppendRequest | Plan)[]): Promise<void> {
     let next = this.state;
     const staged = new Map<
       string,
@@ -591,7 +645,9 @@ export class Runtime {
         transitionDigest: string;
       }
     >();
-    for (const input of inputs) {
+    for (const operation of inputs) {
+      const input = typeof operation === "function" ? operation(next) : operation;
+      if (!input) continue;
       const transition = transitionSchema.parse(input.transition);
       const transitionDigest = digestValue(transition);
       const pending = staged.get(input.requestId);
