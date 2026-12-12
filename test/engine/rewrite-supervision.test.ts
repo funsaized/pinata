@@ -6,7 +6,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { cleanupReceiptSchema } from "../../engine/contracts/backend.ts";
@@ -111,6 +111,60 @@ function output(events: SupervisorEvent[], stream: "stdout" | "stderr" = "stdout
     )
     .join("");
 }
+
+test(
+  "a durable wake bypasses the display timer and a final flush drains in-flight work",
+  { skip: !supported, timeout: 15_000 },
+  async (t) => {
+    const { handle } = await launch(t, "hold");
+    const publisher = new ProcessSignals(handle.identity, "worker");
+    const observer = new ProcessSignals(handle.identity, "coordinator");
+    await Promise.all([publisher.connect(), observer.connect()]);
+    const relayed: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const request = ControlClient.prototype.request;
+    const mocked = t.mock.method(
+      ControlClient.prototype,
+      "request",
+      async function (this: ControlClient, command: Parameters<ControlClient["request"]>[0]) {
+        if (command.action === "relay") {
+          relayed.push(command.topic);
+          if (relayed.length === 1) await held;
+        }
+        return request.call(this, command);
+      },
+    );
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      publisher.publishActivity({ kind: "activity", source: "test", ordinal: 1, text: "one" });
+      publisher.notify();
+      publisher.notify();
+      await setImmediate();
+      assert.deepEqual(relayed, ["worker"]);
+      t.mock.timers.tick(15);
+      publisher.publishActivity({ kind: "activity", source: "test", ordinal: 2, text: " two" });
+      publisher.notify();
+      const flushed = publisher.flush();
+      await setImmediate();
+      assert.deepEqual(relayed, ["worker"]);
+      release();
+      await flushed;
+      assert.deepEqual(relayed, ["worker", "activity", "worker"]);
+      t.mock.timers.reset();
+      await until(() => observer.activity?.ordinal === 2, "final snapshot");
+      assert.equal(observer.activity?.text, "one two");
+    } finally {
+      release();
+      t.mock.timers.reset();
+      mocked.mock.restore();
+      publisher.close();
+      observer.close();
+    }
+  },
+);
 
 test(
   "supervisor relay coalesces activity and supplies a bounded snapshot after reconnect",
@@ -271,9 +325,11 @@ test(
   { skip: !supported, timeout: 15_000 },
   async (t) => {
     const { handle, events } = await launch(t, "stdin-eof");
+    assert.equal((await handle.observedStatus()).phase, "running");
     await handle.writeInput("one\0two\n");
     await handle.closeInput();
     assert.deepEqual(await handle.exit, { code: 0, signal: null });
+    assert.deepEqual((await handle.observedStatus()).exit, { code: 0, signal: null });
     await handle.outputDrained;
     assert.equal(output(events), "one\0two\n");
     assert.equal((await handle.stop({ graceMs: 10 })).status, "stopped");

@@ -317,7 +317,12 @@ export class ProcessHandle implements BackendHandle {
           return response;
         }
         if (performance.now() >= inspectAt) {
-          const status = await this.supervisor.inspect();
+          // Check for exit immediately. Monitoring and slow commands still
+          // refresh enrollment. Only a matching durable response can succeed.
+          const status =
+            inspectAt === 0
+              ? await this.supervisor.observedStatus()
+              : await this.supervisor.inspect();
           inspectAt = performance.now() + 1000;
           if (status.exit || status.phase === "failed") {
             if (

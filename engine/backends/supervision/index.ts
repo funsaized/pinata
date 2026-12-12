@@ -231,7 +231,7 @@ export class SupervisedProcess {
       };
       if (canonicalJson(observed) !== canonicalJson(expected))
         throw new Error("Live guardian identity differs from the retained enrollment");
-      const status = statusSchema.parse(await client.request({ action: "observe" }));
+      const status = await handle.observedStatus();
       if (status.exit) handle.resolveExit(status.exit);
       if (status.outputDrained)
         handle.resolveOutputDrained({ stdout: status.stdout, stderr: status.stderr });
@@ -289,6 +289,14 @@ export class SupervisedProcess {
     if (!this.client) throw new Error("Supervisor is disconnected");
     if (this.cleanup) throw new Error("Supervisor is stopping");
     await this.client.request({ action: "input_end" });
+  }
+
+  // The authenticated connection is already an observer after connect.
+  // Repeating this request reads live payload status without refreshing
+  // process membership. Only inspect or stop can supply fresh enrollment.
+  async observedStatus(): Promise<SupervisorStatus> {
+    if (!this.client) throw new Error("Supervisor is disconnected");
+    return statusSchema.parse(await this.client.request({ action: "observe" }));
   }
 
   async inspect(): Promise<SupervisorStatus> {
