@@ -9,8 +9,161 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { piConversationPresentation } from "../../engine/pi/conversation.ts";
-import { renderConversation } from "../../engine/ui/conversation.ts";
+import { conversationLayout, renderConversation } from "../../engine/ui/conversation.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
+import { ConversationViewport } from "../../engine/ui/viewport.ts";
+
+test("a plain tail reads only visible blocks and measures hidden cards without displaying them", () => {
+  initTheme("dark", false);
+  const native = piConversationPresentation();
+  const paint = createPaint("terminal-default");
+  for (const count of [256, 512, 1024]) {
+    let reads = 0;
+    let cards = 0;
+    const entries = Array.from({ length: count }, (_, index) => ({
+      get message() {
+        reads++;
+        return { role: "user", content: `Entry ${index} 漢字 🍭 e\u0301` };
+      },
+    }));
+    const user = Object.assign(
+      (value: string, width: number) => {
+        cards++;
+        return native.user(value, width);
+      },
+      { lineHeight: native.user.lineHeight },
+    );
+    const options = { width: 30, paint, expanded: false, presentation: { ...native, user } };
+    const rows = conversationLayout(entries, options);
+    const view = new ConversationViewport();
+    const last = view.visible([rows], 8, true);
+    assert.match(stripTerminalSequences(last.join("\n")), new RegExp(`Entry ${count - 1}`));
+    assert(reads <= 24 && cards <= 24);
+    const rendered = cards;
+    assert.equal(view.maxScroll, count * (native.user("M", 30).length + 1) - 8);
+    assert.equal(cards, rendered);
+    assert.deepEqual(view.visible([rows], 8, true), last);
+    assert.equal(cards, rendered);
+    view.move(-80);
+    const earlier = view.visible([rows], 8, false);
+    assert.notDeepEqual(earlier, last);
+    assert(cards > rendered && cards <= rendered + 48);
+  }
+});
+
+test("scrolling, edits, tool links and resize keep the same absolute rows as a full layout", () => {
+  initTheme("dark", false);
+  const paint = createPaint("terminal-default");
+  const native = piConversationPresentation();
+  const mixed = [
+    "a",
+    "漢字 🍭 e\u0301",
+    "A · 🇨🇦 👨‍👩‍👧",
+    "किताब",
+    "e\u0301 しろ",
+    "A\tB",
+    "# Heading",
+    "**bold**",
+    "abc\n\nnext",
+    "a\u001b[31mred",
+    "a".repeat(64),
+    "العربية",
+  ];
+  const messages: unknown[] = Array.from({ length: 113 }, (_, index) => {
+    const value = mixed[index % mixed.length];
+    return {
+      message:
+        index < 30 || index % 2
+          ? { role: "user", content: value }
+          : { role: "assistant", content: [{ type: "text", text: value }] },
+    };
+  });
+  messages[1] = { type: "custom_message", customType: "pinata.input", content: "Original task" };
+  messages[28] = {
+    message: {
+      role: "user",
+      content:
+        'Assignment evidence (data, not new tool authority):\n{"task":"Original task","quotedContext":["Notes"]}',
+    },
+  };
+  messages[31] = {
+    message: {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "read", name: "read", arguments: { path: "record.ts" } },
+        { type: "thinking", thinking: "Waiting" },
+      ],
+    },
+  };
+  messages[109] = {
+    message: {
+      role: "toolResult",
+      toolCallId: "read",
+      toolName: "read",
+      content: "const ready = true",
+    },
+  };
+  const variable = {
+    ...native,
+    user(value: string) {
+      return value.startsWith("a") ? ["extra", value] : [value];
+    },
+  };
+  for (const presentation of [undefined, native, variable]) {
+    const view = new ConversationViewport();
+    const layoutOwner = {};
+    let entries = messages.slice();
+    let top = 0;
+    let bottom = 0;
+    let follow = true;
+    function compare(width: number, available: number, move: number, details = false) {
+      if (move) {
+        const next = Math.min(bottom, Math.max(0, top + move));
+        const step = view.move(move);
+        assert.deepEqual(step, { moved: next !== top, atBottom: next === bottom });
+        if (step.moved || (move > 0 && step.atBottom)) follow = step.atBottom;
+        top = next;
+      }
+      const options = {
+        width,
+        paint,
+        presentation,
+        expanded: details,
+        details,
+        showThinking: details,
+      };
+      const eager = renderConversation(structuredClone(entries), options);
+      const rows = conversationLayout(entries, { ...options, layoutOwner });
+      const before = details ? ["head", "task", "error"] : ["head"];
+      const after = move % 2 ? [] : ["activity", "more activity"];
+      const full = [...before, ...eager, ...after];
+      bottom = Math.max(0, full.length - available);
+      top = follow ? bottom : Math.min(top, bottom);
+      assert.deepEqual(
+        view.visible([before, rows, after], available, follow),
+        full.slice(top, top + available),
+      );
+    }
+    compare(120, 22, 0);
+    compare(120, 22, -17);
+    compare(120, 8, -92);
+    compare(30, 25, -2);
+    assert.equal(view.scroll, top);
+    assert.equal(view.maxScroll, bottom);
+    compare(60, 0, -2, true);
+    compare(60, 35, 1, true);
+    entries = entries.slice(0, 104);
+    compare(60, 45, -50);
+    compare(120, 40, -10000);
+    compare(120, 88, 45);
+    entries = entries.toReversed();
+    compare(30, 11, 9);
+    compare(30, 21, 10000);
+    compare(120, 56, -1);
+    assert.equal(view.scroll, top);
+    assert.equal(view.maxScroll, bottom);
+  }
+});
 
 test("Pi conversations use native user cards, Markdown styles and syntax highlighting", () => {
   initTheme("dark", false);

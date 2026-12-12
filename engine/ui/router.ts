@@ -49,21 +49,19 @@ import {
 import { type PaletteName } from "./palette.ts";
 import { buildTree, type TreeNode } from "./tree.ts";
 import { CompletionRows } from "./completion.ts";
+import { ConversationViewport } from "./viewport.ts";
 
 export type ScreenName = "main" | "fleet" | "conversation";
 export type MessageAction = "send" | "steer" | "follow_up" | "continue";
 export type { DependencyGroup, DependencyRow };
-export type ConversationView = {
+export class ConversationView extends ConversationViewport {
   page?: ConversationQueryResult;
-  loading: boolean;
+  loading = false;
   error?: string;
-  scroll: number;
-  maxScroll?: number;
   refreshPending?: boolean;
-
   follow?: boolean;
   newOutput?: boolean;
-};
+}
 type PendingMessage = {
   text: string;
   action: MessageAction;
@@ -1243,11 +1241,12 @@ export class ScreenRouter {
     this.changed();
   }
   conversation(ref = this.selected): ConversationView {
-    if (!ref) return { loading: false, scroll: 0 };
+    if (!ref) return new ConversationView();
     const key = assignmentKey(ref);
     let view = this.conversations.get(key);
     if (!view) {
-      view = { loading: false, scroll: 0, follow: true };
+      view = new ConversationView();
+      view.follow = true;
       this.conversations.set(key, view);
     }
     return view;
@@ -1383,13 +1382,11 @@ export class ScreenRouter {
       return;
     }
     const view = this.conversation();
-    const next = Math.min(view.maxScroll ?? Infinity, Math.max(0, view.scroll + lines));
-    const atBottom = view.maxScroll !== undefined && next >= view.maxScroll;
+    const { moved, atBottom } = view.move(lines);
     const resume = !view.follow && lines > 0 && atBottom;
-    if (next === view.scroll && !resume) return;
+    if (!moved && !resume) return;
     view.follow = atBottom;
     this.updateTicker();
-    view.scroll = next;
     if (resume) {
       view.newOutput = false;
       void this.loadConversation().catch((error: unknown) => this.fail(error));

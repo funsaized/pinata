@@ -1,6 +1,7 @@
 import { currentAction, renderFleet, type FleetRegions } from "./fleet.ts";
 import { actionsPanel, helpPanel } from "./panels.ts";
-import { renderConversation, type ConversationPresentation } from "./conversation.ts";
+import { conversationLayout, type ConversationPresentation } from "./conversation.ts";
+import { TranscriptRows } from "./viewport.ts";
 import { resolveConversationKeys, type ConversationKeys } from "./keys.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import {
@@ -480,7 +481,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
           : []),
         ...(view.page
           ? [
-              renderConversation(view.page.entries, {
+              conversationLayout(view.page.entries, {
                 width,
                 paint,
                 layoutOwner: router,
@@ -514,26 +515,14 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
         assignmentKey(recovery.ref) === assignmentKey(assignment.ref)
           ? [recoveryDetails(recovery, width, paint)]
           : []),
-      ].map((line) => (Array.isArray(line) ? line : conversationLines(view, line, width)));
+      ].map((line) =>
+        line instanceof TranscriptRows || Array.isArray(line)
+          ? line
+          : conversationLines(view, line, width),
+      );
       // Reserve the focus, feedback and shortcut rows even when feedback is empty.
       const available = Math.max(0, height - output.length - 3);
-      // A cached transcript can contain thousands of rows. Slice its visible
-      // portion before joining it to headers, transient output and controls.
-      const rowCount = body.reduce((total, block) => total + block.length, 0);
-      view.maxScroll = Math.max(0, rowCount - available);
-      if (view.follow) view.scroll = view.maxScroll;
-      view.scroll = Math.min(view.scroll, view.maxScroll);
-      const visible: string[] = [];
-      let skip = view.scroll;
-      for (const block of body) {
-        if (skip >= block.length) {
-          skip -= block.length;
-          continue;
-        }
-        visible.push(...block.slice(skip, skip + available - visible.length));
-        if (visible.length === available) break;
-        skip = 0;
-      }
+      const visible = view.visible(body, available, !!view.follow);
       output.push(...Array.from({ length: available - visible.length }, () => ""), ...visible);
       footer.push(
         fit(
