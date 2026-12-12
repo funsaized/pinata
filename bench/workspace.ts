@@ -17,6 +17,7 @@ import {
   type WorkspaceRequest,
 } from "../engine/contracts/index.ts";
 import { worktreePreviews } from "../engine/host/patch.ts";
+import { DurableStore } from "../engine/storage/store.ts";
 import { WorkspaceLayer } from "../engine/workspace/index.ts";
 import { uiState, UiSource } from "../test/engine/rewrite-ui-fixture.ts";
 
@@ -24,8 +25,10 @@ const directory = resolve(process.argv[2]);
 const count = Number(process.argv[3] ?? 1000);
 const basis = process.argv[4] ?? "dirty";
 const withSetup = process.argv[5] === "setup";
+const port = process.argv[6] ?? "process";
 assert(Number.isSafeInteger(count) && count >= 8);
 assert(basis === "dirty" || basis === "committed");
+assert(port === "process" || port === "durable");
 await mkdir(directory);
 const root = join(await realpath(directory), "repo");
 const storeDirectory = join(directory, "store");
@@ -65,9 +68,29 @@ const head = await git("rev-parse", "HEAD");
 const index = await readFile(join(root, ".git", "index"));
 await writeFile(join(root, files[1]), "unrelated user edit\n");
 await writeFile(join(root, "untracked.txt"), "untracked\n");
-const artifacts = processArtifacts(storeDirectory);
 const state = uiState(1);
 const { ref } = Object.values(state.assignments)[0];
+const owner =
+  port === "durable"
+    ? await measure("ownerOpen", () =>
+        DurableStore.open({
+          directory: storeDirectory,
+          manifest: {
+            schemaVersion: 1,
+            run: ref.run,
+            store: storeDirectory,
+            workspace: root,
+            createdAt: new Date().toISOString(),
+          },
+        }),
+      )
+    : undefined;
+const artifacts = owner
+  ? {
+      put: (bytes: Uint8Array) => owner.putArtifact(bytes),
+      read: owner.readArtifact.bind(owner),
+    }
+  : processArtifacts(storeDirectory);
 const worker = state.workers[ref.worker];
 worker.definition = await artifacts.put(
   Buffer.from(
@@ -111,6 +134,7 @@ async function measure<T>(phase: string, operation: () => Promise<T>): Promise<T
       count,
       basis,
       withSetup,
+      port,
       phase,
       elapsedMs,
       cpuMs: (used.user + used.system) / 1000,
@@ -202,4 +226,5 @@ try {
 assert.deepEqual(await readFile(join(worktree.gitDirectory, "index")), isolatedIndex);
 assert.deepEqual(await readFile(join(root, ".git", "index")), index);
 assert.equal(await git("rev-parse", "HEAD"), head);
-console.log(JSON.stringify({ passed: true, count, basis, withSetup }));
+if (owner) await measure("ownerClose", () => owner.close());
+console.log(JSON.stringify({ passed: true, count, basis, withSetup, port }));
