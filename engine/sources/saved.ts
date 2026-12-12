@@ -7,29 +7,62 @@ import {
   runtimeQuerySchema,
   queryResultSchema,
   surfaceCallSchema,
+  type CoreState,
+  type Owner,
+  type Transition,
   type RuntimeEvent,
   type SurfaceReply,
 } from "../contracts/index.ts";
 import { replayTransitions } from "../core/state.ts";
 import { queryMessages } from "../core/messages.ts";
-import { inspectStore } from "../storage/journal.ts";
+import {
+  inspectSavedStore,
+  recheckSavedStore,
+  verifyArtifactBytes,
+  type SavedCheck,
+} from "../storage/journal.ts";
 import { StorageError } from "../storage/io.ts";
-import { verifyArtifactBytes } from "../storage/journal.ts";
 import { freezeOwned } from "../runtime/immutable.ts";
 import { ConversationQueries, savedConversation } from "../runtime/queries.ts";
 import { readChanges } from "../runtime/changes.ts";
 import { surfaceError, type RuntimeSource, type SnapshotEvent } from "./runtime.ts";
 
-export async function openSavedSource(directory: string): Promise<RuntimeSource> {
-  const inspected = await inspectStore(directory);
+type SavedView = {
+  check: SavedCheck;
+  state: CoreState;
+  history: Array<{ digest: string; transition: Transition }>;
+};
+
+// A second reader can reuse the most recent verified projection while its
+// source is still alive. Never share a reader, its cursors or its authority.
+let recent: WeakRef<SavedView> | undefined;
+
+async function readView(directory: string): Promise<{ view: SavedView; owner?: Owner }> {
+  const prior = recent?.deref();
+  if (prior?.check.directory === directory) {
+    const checked = await recheckSavedStore(prior.check);
+    if (checked) return { view: prior, owner: checked.owner };
+  }
+  const inspected = await inspectSavedStore(directory);
   if (inspected.tail.length)
     throw new StorageError(
       "conflict",
       "Saved run has an unresolved journal tail; retain and reconcile it before viewing a complete snapshot",
     );
   const state = replayTransitions(inspected.manifest.run, inspected.frames);
-  const ownerEpoch =
-    inspected.owner?.epoch ?? `saved/${inspected.frames.at(-1)?.digest ?? "empty"}`;
+  const history = inspected.frames.map(({ digest, record }) => ({
+    digest,
+    transition: record.transition,
+  }));
+  const view = { check: inspected.check, state, history };
+  recent = new WeakRef(view);
+  return { view, owner: inspected.owner };
+}
+
+export async function openSavedSource(directory: string): Promise<RuntimeSource> {
+  const { view, owner } = await readView(directory);
+  const { state } = view;
+  const ownerEpoch = owner?.epoch ?? `saved/${view.history.at(-1)?.digest ?? "empty"}`;
   // A saved projection never changes. Keep its private indexes out of the
   // public object and freeze it only when a full snapshot is requested.
   let snapshot: SnapshotEvent | undefined;
@@ -46,13 +79,9 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
 
   // The journal has already proved contiguous revisions. Keep only what
   // a future events query needs and construct IDs for its requested suffix.
-  const history = inspected.frames.map(({ digest, record }) => ({
-    digest,
-    transition: record.transition,
-  }));
   function eventsSince(since: number): RuntimeEvent[] {
     return freezeOwned(
-      history.slice(since).map<RuntimeEvent>(({ digest, transition }, offset) => {
+      view.history.slice(since).map<RuntimeEvent>(({ digest, transition }, offset) => {
         const revision = since + 1 + offset;
         return {
           schemaVersion: 1,
@@ -70,7 +99,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
   });
   const source: RuntimeSource = {
     run: state.run,
-    location: { workspace: inspected.manifest.workspace, directory },
+    location: { workspace: view.check.manifest.workspace, directory },
     capabilities: {
       live: false,
       control: false,

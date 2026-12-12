@@ -1,3 +1,4 @@
+import { createHash, type Hash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ArtifactPort } from "../contracts/backend.ts";
@@ -65,6 +66,7 @@ function corruptFrame(start: number, cause: unknown): StorageError {
 }
 
 type Reference = { artifact: ArtifactRef; start: number };
+type JournalRead = { hash: Hash; references: Reference[] };
 
 async function verifyReferences(
   directory: string,
@@ -139,7 +141,10 @@ export async function verifyArtifactBytes(
 // Read through the size observed on open, even while a live run appends.
 // Never hold the whole journal for an empty tail, or repeatedly copy a
 // large frame that spans many blocks.
-async function* journalBlocks(path: string): AsyncGenerator<Buffer> {
+async function* journalBlocks(
+  path: string,
+  options?: { reuseBlock: boolean },
+): AsyncGenerator<Buffer> {
   const file = await open(path, "r").catch((error) => {
     if (!isMissing(error)) throw error;
     return undefined;
@@ -150,9 +155,12 @@ async function* journalBlocks(path: string): AsyncGenerator<Buffer> {
     if (!info.isFile()) throw new StorageError("conflict", "Journal is not a file");
     const { size } = info;
     let position = 0;
+    const blockSize = Math.min(size, 1024 * 1024);
+    const scratch = options?.reuseBlock ? Buffer.allocUnsafe(blockSize) : undefined;
     while (position < size) {
-      const block = Buffer.allocUnsafe(Math.min(size - position, 1024 * 1024));
-      const { bytesRead } = await file.read(block, 0, block.length, position);
+      const length = Math.min(size - position, blockSize);
+      const block = scratch ?? Buffer.allocUnsafe(length);
+      const { bytesRead } = await file.read(block, 0, length, position);
       if (!bytesRead) throw new StorageError("conflict", "Journal truncated during inspection");
       yield block.subarray(0, bytesRead);
       position += bytesRead;
@@ -162,8 +170,13 @@ async function* journalBlocks(path: string): AsyncGenerator<Buffer> {
   }
 }
 
-export async function readJournal(
+export function readJournal(directory: string): Promise<{ frames: JournalFrame[]; tail: Buffer }> {
+  return scanJournal(directory);
+}
+
+async function scanJournal(
   directory: string,
+  capture?: JournalRead,
 ): Promise<{ frames: JournalFrame[]; tail: Buffer }> {
   const pieces: Buffer[] = [];
   const frames: JournalFrame[] = [];
@@ -174,6 +187,7 @@ export async function readJournal(
   const referenced = new Set<string>();
   const pending: Reference[] = [];
   for await (const bytes of journalBlocks(join(directory, "journal.jsonl"))) {
+    capture?.hash.update(bytes);
     let offset = 0;
     while (offset < bytes.length) {
       const newline = bytes.indexOf(10, offset);
@@ -206,7 +220,9 @@ export async function readJournal(
         const key = `${artifact.digest}/${artifact.size}`;
         if (referenced.has(key)) continue;
         referenced.add(key);
-        pending.push({ artifact, start });
+        const reference = { artifact, start };
+        pending.push(reference);
+        capture?.references.push(reference);
         if (pending.length === verificationWidth) {
           await verifyReferences(directory, pending, verified);
           pending.length = 0;
@@ -232,16 +248,61 @@ export async function readJournal(
   return { frames, tail };
 }
 
-export async function inspectStore(directory: string): Promise<StoreInspection> {
-  let manifest: Manifest;
+async function readManifest(directory: string): Promise<Manifest> {
   try {
-    manifest = manifestSchema.parse(
-      JSON.parse(await readFile(join(directory, "run.json"), "utf8")),
-    );
+    return manifestSchema.parse(JSON.parse(await readFile(join(directory, "run.json"), "utf8")));
   } catch (cause) {
     throw new StorageError("conflict", "Missing, corrupt, or unsupported run manifest", { cause });
   }
-  const journal = await readJournal(directory);
+}
+
+export function inspectStore(directory: string): Promise<StoreInspection> {
+  return inspect(directory);
+}
+
+async function inspect(directory: string, capture?: JournalRead): Promise<StoreInspection> {
+  const manifest = await readManifest(directory);
+  const journal = await scanJournal(directory, capture);
   const owner = await readOwner(directory);
   return { manifest, ...journal, ...(owner ? { owner } : {}) };
+}
+
+export type SavedCheck = {
+  directory: string;
+  manifest: Manifest;
+  digest: string;
+  references: Reference[];
+};
+
+// Capture the exact blocks parsed during inspection. Only a successful
+// semantic replay in this process can associate the check with a saved view.
+export async function inspectSavedStore(
+  directory: string,
+): Promise<StoreInspection & { check: SavedCheck }> {
+  const capture: JournalRead = { hash: createHash("sha256"), references: [] };
+  const inspection = await inspect(directory, capture);
+  return {
+    ...inspection,
+    check: {
+      directory,
+      manifest: inspection.manifest,
+      digest: capture.hash.digest("hex"),
+      references: capture.references,
+    },
+  };
+}
+
+export async function recheckSavedStore(
+  check: SavedCheck,
+): Promise<{ owner?: OwnerClaim } | undefined> {
+  const { directory } = check;
+  const manifest = await readManifest(directory);
+  if (digestValue(manifest) !== digestValue(check.manifest)) return undefined;
+  const hash = createHash("sha256");
+  for await (const block of journalBlocks(join(directory, "journal.jsonl"), { reuseBlock: true }))
+    hash.update(block);
+  if (hash.digest("hex") !== check.digest) return undefined;
+  // Artifacts and ownership can change independently of the journal.
+  await verifyReferences(directory, check.references, new Set());
+  return { owner: await readOwner(directory) };
 }
