@@ -233,13 +233,14 @@ export class ExecutionCoordinator {
         }
       }
     }
+    if (command.kind !== "steer" || backend.capabilities.steer) return;
     const inputsFrozen = Object.values(state.effects).some(
       (entry) =>
         entry.effect.kind === "launch" &&
         entry.effect.ref.worker === worker.id &&
         state.assignments[assignmentKey(entry.effect.ref)].execution.phase !== "ended",
     );
-    if (command.kind === "steer" && inputsFrozen && !backend.capabilities.steer)
+    if (inputsFrozen)
       throw new DomainError(
         "unsupported",
         `Backend ${worker.backend} does not support steering active work`,

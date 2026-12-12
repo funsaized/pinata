@@ -144,6 +144,11 @@ function linkDependents(entries: Map<string, Entry>, previous: Buckets): void {
   }
 }
 
+function isArrayIndex(id: string): boolean {
+  const value = Number(id);
+  return Number.isInteger(value) && value >= 0 && value < 2 ** 32 - 1 && String(value) === id;
+}
+
 function addInputs(entries: Map<string, Entry>, previous: Buckets, messages: InboxMessage[]): void {
   const additions = new Map<string, string[]>();
   for (const message of messages) {
@@ -154,11 +159,10 @@ function addInputs(entries: Map<string, Entry>, previous: Buckets, messages: Inb
   }
   for (const [key, ids] of additions) {
     const entry = entries.get(key) ?? entryAt(previous, key);
-    // Preserve Object.values(inbox) order, including integer-like message IDs.
-    const inbox =
-      entry.inbox.length || ids.length > 1
-        ? Object.keys(Object.fromEntries([...entry.inbox, ...ids].map((id) => [id, true])))
-        : ids;
+    // Only a new array index can precede existing keys in Object.values(inbox).
+    let inbox = entry.inbox.length ? [...entry.inbox, ...ids] : ids;
+    if (inbox.length > 1 && ids.some(isArrayIndex))
+      inbox = Object.keys(Object.fromEntries(inbox.map((id) => [id, true])));
     entries.set(key, { ...entry, inbox });
   }
 }

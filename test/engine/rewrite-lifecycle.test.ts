@@ -39,6 +39,7 @@ import {
   assignmentAttempts,
   assignmentEffects,
   assignmentInputs,
+  assignmentOrder,
   childCompletionId,
   dependentAssignments,
   indexSnapshot,
@@ -1279,5 +1280,66 @@ test("steering follows active work, queued ordinals and cleanup through replay",
       assert.deepEqual(steerTarget(copy, "idle"), ref("idle"));
       assert.equal(steerTarget(copy, "unknown"), undefined);
     }
+  }
+});
+
+test("staging messages leaves committed tables untouched and preserves inbox and receipt order", () => {
+  const world = fixture([{ id: "listener" }, { id: "peer" }]);
+  const committed = structuredClone(world.state);
+  const before = structuredClone(committed);
+  const writer = new ProjectionWriter(committed);
+  const retained = new ProjectionCursor(before);
+  const entries = [];
+  for (const id of ["2", "a", "0", "__proto__", "003", "4294967294", "4294967295", "constructor"]) {
+    world.command(id, { kind: "steer", worker: "listener", messageId: id, text: id });
+    const transition = world.history.at(-1);
+    assert(transition);
+    const publish = writer.stage(transition);
+    assert.deepEqual(committed, before);
+    assert.equal(writer.current.workers, committed.workers);
+    assert.equal(writer.current.assignments, committed.assignments);
+    assert.equal(writer.current.latest, committed.latest);
+    retained.advance(transition, world.state.revision);
+    entries.push({ publish, expected: world.state, snapshot: retained.retain() });
+  }
+  for (const { publish, expected, snapshot } of entries) {
+    const current = publish();
+    assert.deepEqual(current, expected);
+    assert.deepEqual(snapshot, expected);
+    const key = assignmentKey(ref("listener"));
+    assert.deepEqual(
+      assignmentInputs(current, key),
+      Object.values(expected.inbox).filter((message) => assignmentKey(message.target) === key),
+    );
+  }
+  assert.deepEqual(
+    replayTail(
+      before,
+      world.history.slice(1).map((transition, i) => ({
+        record: { transition, revision: i + 2 },
+      })),
+    ),
+    world.state,
+  );
+  assert.equal(before.revision, 1);
+  assert.equal(Object.keys(before.receipts).length, 1);
+});
+
+test("a rejected follow-up restores the cursor's private edits before a retry", () => {
+  const world = fixture([{ id: "listener" }]);
+  const cursor = new ProjectionCursor(world.state);
+  for (const id of ["second", "third"]) {
+    world.command(id, { kind: "follow_up", worker: "listener", messageId: id, text: id });
+    const transition = world.history.at(-1);
+    assert(transition?.kind === "accepted");
+    const before = structuredClone(cursor.current);
+    assert.throws(
+      () => cursor.advance({ ...transition, maxConcurrent: 3 }, world.state.revision),
+      /Initial capacity is already frozen/,
+    );
+    assert.deepEqual(cursor.current, before);
+    cursor.advance(transition, world.state.revision);
+    assert.deepEqual(cursor.current, world.state);
+    assert.deepEqual(assignmentOrder(cursor.current), Object.keys(world.state.assignments));
   }
 });

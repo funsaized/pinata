@@ -253,15 +253,25 @@ function reduceTransition(
           next.messages[decisionId] = { ...state.messages[decisionId], answer: { text, revision } };
         }
       }
-      next.workers = { ...state.workers };
-      next.assignments = { ...state.assignments };
-      next.latest = { ...state.latest };
-      next.inbox = { ...state.inbox };
-      next.receipts = { ...state.receipts };
+      // Single additions and sends use the writer's point updates. Copy
+      // each affected table once for a batch, even in the public reducer.
+      const batch =
+        transition.workers.length > 1 ||
+        transition.assignments.length > 1 ||
+        transition.messages.length > 1;
+      const insert = batch ? setOwned : update;
+      if (batch) {
+        if (transition.workers.length) next.workers = { ...state.workers };
+        if (transition.assignments.length) {
+          next.assignments = { ...state.assignments };
+          next.latest = { ...state.latest };
+        }
+        if (transition.messages.length) next.inbox = { ...state.inbox };
+      }
       for (const worker of transition.workers) {
         if (Object.hasOwn(next.workers, worker.id))
           throw new DomainError("conflict", `Worker already accepted: ${worker.id}`);
-        next.workers[worker.id] = worker;
+        next.workers = insert(next.workers, worker.id, worker);
       }
       for (const assignment of transition.assignments) {
         const key = assignmentKey(assignment.ref);
@@ -276,17 +286,17 @@ function reduceTransition(
           assignment.sequence !== next.nextSequence
         )
           throw new DomainError("conflict", `Invalid accepted assignment: ${key}`);
-        next.assignments[key] = assignment;
-        next.latest[assignment.ref.worker] = assignment.ref.assignment;
+        next.assignments = insert(next.assignments, key, assignment);
+        next.latest = insert(next.latest, assignment.ref.worker, assignment.ref.assignment);
         next.nextSequence += 1;
       }
       for (const message of transition.messages) {
         if (Object.hasOwn(next.inbox, message.id))
           throw new DomainError("conflict", `Message already accepted: ${message.id}`);
         requireAssignment(next, assignmentKey(message.target));
-        setEntry(next.inbox, message.id, message);
+        next.inbox = insert(next.inbox, message.id, message);
       }
-      setEntry(next.receipts, transition.requestId, {
+      next.receipts = update(state.receipts, transition.requestId, {
         payloadDigest: transition.payloadDigest,
         receipt: transition.receipt,
       });
