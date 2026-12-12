@@ -1,17 +1,21 @@
 import {
   assignmentKey,
+  sameModel,
   type Assignment,
   type AssignmentRef,
   type CoreState,
   type ExecutionState,
   type DefinitionSummary,
+  type FrozenWorker,
+  type ModelRef,
   type StoredWorkerMessage,
 } from "../contracts/index.ts";
 import { steerTarget } from "../core/accept.ts";
-import { dependentAssignments } from "../core/indexes.ts";
+import { assignmentAttempts, dependentAssignments } from "../core/indexes.ts";
 import { isOpenDecision } from "../core/messages.ts";
 import { readinessFor } from "../core/readiness.ts";
 import { assignmentUsage } from "../core/usage.ts";
+import { safeLabel } from "../sources/preview.ts";
 
 export function assignments(state: CoreState): Assignment[] {
   return Object.values(state.assignments).sort((left, right) => left.sequence - right.sequence);
@@ -33,6 +37,51 @@ export function contextLabel(state: CoreState, ref: AssignmentRef, ascii = false
   return `context ${usage.tokens ?? "?"}/${usage.window ?? "?"} tokens (${usage.percent === null ? "?" : usage.percent.toFixed(1)}%) ${ascii ? "|" : "·"} ${usage.source} ${ascii ? "|" : "·"} ${new Date(usage.timestamp).toISOString()}`;
 }
 export type DetailGroup = { title: string; fields: [label: string, value: string][] };
+
+function modelSource(worker: FrozenWorker): string | undefined {
+  const source = worker.modelSource;
+  if (!source) return;
+  const parent = worker.parentAssignment;
+  const caller = parent ? `${parent.worker}/${parent.assignment}` : "coordinator";
+  const layer = source.layer ? source.layer + " " : "";
+  switch (source.kind) {
+    case "task":
+      return "requested by " + caller;
+    case "agent-config":
+      return layer + "models." + worker.agent;
+    case "definition":
+      return `@${worker.agent} definition`;
+    case "default-config":
+      return layer + "models.default";
+    case "parent":
+      return "inherited from " + caller;
+    case "fallback":
+      return layer + "fallback" + (source.index ? ` #${source.index}` : "");
+  }
+}
+
+function modelLabel(model: ModelRef, ascii: boolean): string {
+  const name = `${safeLabel(model.provider)}/${safeLabel(model.id)}`;
+  return name + (ascii ? " | " : " · ") + model.thinking;
+}
+
+export function modelSelection(
+  worker: FrozenWorker,
+  ascii = false,
+): { model?: string; source?: string } {
+  if (!worker.model) return {};
+  return { model: modelLabel(worker.model, ascii), source: modelSource(worker) };
+}
+
+export function modelDiscrepancy(
+  state: CoreState,
+  assignment: Assignment,
+  ascii = false,
+): string | undefined {
+  const selected = state.workers[assignment.ref.worker].model;
+  const observed = assignmentAttempts(state, assignmentKey(assignment.ref)).at(-1)?.model;
+  if (observed && (!selected || !sameModel(observed, selected))) return modelLabel(observed, ascii);
+}
 
 export function assignmentDetails(
   state: CoreState,
@@ -57,17 +106,17 @@ export function assignmentDetails(
   const context = state.contextUsage[key];
   const usage = result?.usage ?? assignmentUsage(state, assignment.ref);
   const totals = usage.total ?? usage.observedTotal;
-  const execution: DetailGroup = {
-    title: "Execution",
-    fields: [
-      ["Backend", `${worker.backend}${sep}${worker.lifetime}`],
-      ["Workspace", `${worker.workspace}${sep}${worker.access} access`],
-      [
-        "Cleanup",
-        assignment.execution.phase === "ended" ? assignment.execution.cleanup : "pending",
-      ],
-    ],
-  };
+  const { model, source } = modelSelection(worker, ascii);
+  const observed = modelDiscrepancy(state, assignment, ascii);
+  const execution: DetailGroup = { title: "Execution", fields: [] };
+  if (model) execution.fields.push(["Model", model]);
+  if (source) execution.fields.push(["Source", source]);
+  if (observed) execution.fields.push(["Observed", observed]);
+  execution.fields.push(
+    ["Backend", `${worker.backend}${sep}${worker.lifetime}`],
+    ["Workspace", `${worker.workspace}${sep}${worker.access} access`],
+    ["Cleanup", assignment.execution.phase === "ended" ? assignment.execution.cleanup : "pending"],
+  );
   if (worker.parentAssignment)
     execution.fields.push([
       "Parent",

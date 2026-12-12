@@ -14,6 +14,7 @@ import {
   fleetFilters,
   matchesFleetFilter,
   queueLabel,
+  modelSelection,
   type FleetFilter,
 } from "./projection.ts";
 import { agentAccent, type Paint } from "./palette.ts";
@@ -197,6 +198,15 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
   const sectionLimit = Math.max(1, Math.floor((height - 8) / 2));
   const markdown = (value: string) => conversationMarkdown(value, width, paint, presentation);
   const waiting = assignmentDecisions(router.state, ref)?.open[0]?.decision === "wait";
+  const agent = worker.agent === worker.id ? "" : worker.agent;
+  const { model, source } = modelSelection(worker, ascii);
+  let caption = [agent, model].filter(Boolean).join(sep);
+  if (source && !router.details && visibleWidth(caption + sep + source) <= width)
+    caption += sep + source;
+  if (worker.model && visibleWidth(caption) > width)
+    caption = [agent, safePreview(worker.model.id), worker.model.thinking]
+      .filter(Boolean)
+      .join(sep);
   const header = [
     paint(
       router.inspectorFocus ? "focus" : "strong",
@@ -209,19 +219,7 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
       ) + (elapsed === undefined ? "" : paint("muted", sep + "Observed here " + duration(elapsed))),
       width,
     ),
-    paint(
-      "muted",
-      ellipsis(
-        [
-          worker.agent === worker.id ? "" : worker.agent,
-          worker.model ? safePreview(worker.model.id) : "",
-          worker.model?.thinking,
-        ]
-          .filter(Boolean)
-          .join(sep),
-        width,
-      ),
-    ),
+    paint("muted", ellipsis(caption, width, ascii)),
   ];
   const content: string[] = [];
   if (router.recovery && assignmentKey(router.recovery.ref) === assignmentKey(ref))
