@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import {
   createWorkerResolver,
   findDefinition,
@@ -22,6 +23,7 @@ import {
   type WorkerResolverOptions,
 } from "../../engine/definitions/index.ts";
 import {
+  DomainError,
   workerRequestSchema,
   type ArtifactPort,
   type BackendCapabilities,
@@ -428,4 +430,110 @@ test("batch resolution captures definitions once, deduplicates artifacts, and se
   assert.equal(writes.length, new Set(writes).size);
   const later = await resolver([requests[1]], caller, storage);
   assert.notDeepEqual(later[0].definition, workers[0].definition);
+});
+
+test("shared plans may finish out of order while model selection and receipts stay ordered", async (t) => {
+  const f = await fixture(t);
+  const ids = ["first", "second", "third"];
+  const selected: string[] = [];
+  const finished: string[] = [];
+  const resolver = createWorkerResolver({
+    ...f.options,
+    modelAvailable(candidate) {
+      selected.push(candidate.id);
+      return true;
+    },
+    async freezeWorker(worker, request, _caller, artifacts) {
+      for (let i = ids.indexOf(worker.id); i < ids.length; i++) await setImmediate();
+      finished.push(worker.id);
+      return { ...worker, workspacePlan: await artifacts.put(Buffer.from(request.id)) };
+    },
+  });
+  const requests = ids.map((id) =>
+    workerRequestSchema.parse({ id, agent: "reader", task: "Read", model: model(id) }),
+  );
+  const workers = await resolver(requests, caller, { putArtifact: f.artifacts.put });
+  assert.deepEqual(selected, ids);
+  assert.deepEqual(finished, [...ids].reverse());
+  assert.deepEqual(
+    workers.map((worker) => worker.id),
+    ids,
+  );
+  for (const worker of workers) {
+    assert.deepEqual(worker.model, model(worker.id));
+    assert.deepEqual(worker.modelSource, { kind: "task" });
+    assert(worker.workspacePlan);
+    assert.equal((await f.artifacts.read(worker.workspacePlan)).toString(), worker.id);
+  }
+});
+
+test("an earlier plan failure wins over a later resolution error after all writes drain", async (t) => {
+  const f = await fixture(t);
+  const finished: string[] = [];
+  const resolver = createWorkerResolver({
+    ...f.options,
+    modelAvailable: (candidate) => candidate.id !== "denied",
+    async freezeWorker(worker) {
+      if (worker.id !== "second") await setImmediate();
+      if (worker.id === "last") await setImmediate();
+      finished.push(worker.id);
+      if (worker.id !== "last") throw new DomainError("conflict", "Plan changed", "workspace");
+      return worker;
+    },
+  });
+  const requests = ["first", "second", "last", "denied"].map((id) =>
+    workerRequestSchema.parse({ id, agent: "reader", task: "Read", model: model(id) }),
+  );
+  await assert.rejects(resolver(requests, caller, { putArtifact: f.artifacts.put }), (error) => {
+    assert(error instanceof DomainError && error.cause instanceof DomainError);
+    assert.deepEqual(error.toJSON(), {
+      code: "conflict",
+      field: "workspace",
+      message: "Worker first: Plan changed",
+    });
+    return true;
+  });
+  assert.deepEqual(finished, ["second", "first", "last"]);
+});
+
+test("worktree and parent context capture stay serial between shared groups", async (t) => {
+  const f = await fixture(t);
+  const events: string[] = [];
+  const resolver = createWorkerResolver({
+    ...f.options,
+    async parentContext(request) {
+      events.push("capture " + request.id);
+      return f.artifacts.put(Buffer.from("parent"));
+    },
+    async freezeWorker(worker) {
+      events.push("start " + worker.id);
+      await setImmediate();
+      events.push("finish " + worker.id);
+      return worker;
+    },
+  });
+  const requests = [
+    { id: "a" },
+    { id: "b", workspace: "worktree" },
+    { id: "c", workspace: "worktree" },
+    { id: "d" },
+    { id: "e", inheritContext: "parent" },
+    { id: "f" },
+  ].map((request) => workerRequestSchema.parse({ agent: "reader", task: "Read", ...request }));
+  await resolver(requests, caller, { putArtifact: f.artifacts.put });
+  assert.deepEqual(events, [
+    "start a",
+    "finish a",
+    "start b",
+    "finish b",
+    "start c",
+    "finish c",
+    "start d",
+    "finish d",
+    "capture e",
+    "start e",
+    "finish e",
+    "start f",
+    "finish f",
+  ]);
 });
