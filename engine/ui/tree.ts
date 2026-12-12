@@ -121,51 +121,75 @@ export function assignmentTree(
         )
       : chosen.slice(0, options.limit);
   }
-  const included = new Set(chosen.map((assignment) => assignmentKey(assignment.ref)));
-  for (const assignment of chosen) {
-    let parent = state.workers[assignment.ref.worker].parentAssignment;
-    const visited = new Set<string>();
-    while (parent) {
-      const key = assignmentKey(parent);
-      if (visited.has(key) || !state.assignments[key]) break;
-      visited.add(key);
-      included.add(key);
-      parent = state.workers[parent.worker]?.parentAssignment;
-    }
+  return buildTree(state, chosen, options);
+}
+// Both callers supply unique rows in sequence order. A filter may omit
+// parents, but the path back to the first matching child must remain visible.
+export function buildTree(
+  state: CoreState,
+  chosen: Assignment[],
+  options: { ascii?: boolean; trailing?: boolean },
+): TreeNode[] {
+  const branch = options.ascii ? "|- " : "├─ ";
+  const corner = options.ascii ? "`- " : "└─ ";
+  const rail = options.ascii ? "|  " : "│  ";
+  const isLastRoot = (index: number, count: number) => index === count - 1 && !options.trailing;
+  function parentOf(assignment: Assignment): Assignment | undefined {
+    const ref = state.workers[assignment.ref.worker]?.parentAssignment;
+    return ref && state.assignments[assignmentKey(ref)];
   }
-  const children = new Map<string, Assignment[]>();
+  if (!chosen.some(parentOf)) {
+    return chosen.map((assignment, index) => {
+      const last = isLastRoot(index, chosen.length);
+      return {
+        assignment,
+        prefix: last ? corner : branch,
+        continuation: last ? "   " : rail,
+        hasChildren: false,
+      };
+    });
+  }
+
+  // Set iteration also visits inserted ancestors. Walk each path once,
+  // including when many siblings share the same missing parents.
+  const members = new Set(chosen);
+  for (const assignment of members) {
+    const parent = parentOf(assignment);
+    if (parent) members.add(parent);
+  }
+  const ordered =
+    members.size === chosen.length ? chosen : [...members].sort((a, b) => a.sequence - b.sequence);
+  const children = new Map<Assignment, Assignment[]>();
   const roots: Assignment[] = [];
-  for (const assignment of all) {
-    if (!included.has(assignmentKey(assignment.ref))) continue;
-    const parent = state.workers[assignment.ref.worker].parentAssignment;
-    const key = parent ? assignmentKey(parent) : undefined;
-    if (key && included.has(key) && key !== assignmentKey(assignment.ref)) {
-      const siblings = children.get(key) ?? [];
-      siblings.push(assignment);
-      children.set(key, siblings);
-    } else roots.push(assignment);
+  for (const assignment of ordered) {
+    const parent = parentOf(assignment);
+    if (!parent || parent === assignment) {
+      roots.push(assignment);
+      continue;
+    }
+    const siblings = children.get(parent) ?? [];
+    siblings.push(assignment);
+    children.set(parent, siblings);
   }
   const result: TreeNode[] = [];
   const stack = roots
     .map((assignment, index) => ({
       assignment,
       ancestors: "",
-      last: index === roots.length - 1 && !options.trailing,
+      last: isLastRoot(index, roots.length),
     }))
     .reverse();
-  const seen = new Set<string>();
+  const seen = new Set<Assignment>();
   while (stack.length) {
     const entry = stack.pop();
     if (!entry) continue;
-    const key = assignmentKey(entry.assignment.ref);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const descendants = children.get(key) ?? [];
-    const branch = entry.last ? (options.ascii ? "`- " : "└─ ") : options.ascii ? "|- " : "├─ ";
-    const continuation = entry.ancestors + (entry.last ? "   " : options.ascii ? "|  " : "│  ");
+    if (seen.has(entry.assignment)) continue;
+    seen.add(entry.assignment);
+    const descendants = children.get(entry.assignment) ?? [];
+    const continuation = entry.ancestors + (entry.last ? "   " : rail);
     result.push({
       assignment: entry.assignment,
-      prefix: entry.ancestors + branch,
+      prefix: entry.ancestors + (entry.last ? corner : branch),
       continuation,
       hasChildren: descendants.length > 0,
     });

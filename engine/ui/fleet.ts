@@ -347,17 +347,43 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
   return [...header, ...visibleLines].slice(0, height);
 }
 
-function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): string {
-  const { width, paint } = options;
-  const matched = router.matchingAssignments();
+// A match array belongs to one assignment and worker snapshot. Only
+// attention can change without replacing it, e.g. when a question closes.
+const countsByMatch = new WeakMap<
+  Assignment[],
+  {
+    messages: CoreState["messages"];
+    cancelled: CoreState["cancelled"];
+    latest: CoreState["latest"];
+    counts: Record<FleetFilter, number>;
+  }
+>();
+function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilter, number> {
+  const { messages, cancelled, latest } = state;
+  const cached = countsByMatch.get(matched);
+  if (
+    cached &&
+    cached.messages === messages &&
+    cached.cancelled === cancelled &&
+    cached.latest === latest
+  )
+    return cached.counts;
   const counts = { unfinished: 0, working: 0, queued: 0, attention: 0, finished: 0 };
   for (const assignment of matched) {
-    if (matchesFleetFilter(router.state, assignment, "finished")) counts.finished++;
+    if (matchesFleetFilter(state, assignment, "finished")) counts.finished++;
     else counts.unfinished++;
     if (assignment.execution.phase === "queued") counts.queued++;
     else if (assignment.execution.phase !== "ended") counts.working++;
-    if (matchesFleetFilter(router.state, assignment, "attention")) counts.attention++;
+    if (matchesFleetFilter(state, assignment, "attention")) counts.attention++;
   }
+
+  countsByMatch.set(matched, { messages, cancelled, latest, counts });
+  return counts;
+}
+function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): string {
+  const { width, paint } = options;
+  const matched = router.matchingAssignments();
+  const counts = filterCounts(router.state, matched);
   const labels = fleetFilters.map((filter) => ({
     filter,
     text: `${filterLabels[filter]} ${counts[filter]}`,
@@ -495,11 +521,27 @@ function activityLabel(
   }
 }
 
+type FleetNodes = ReturnType<ScreenRouter["fleetNodes"]>;
+const widths = new WeakMap<FleetNodes, number>();
+function widestName(nodes: FleetNodes): number {
+  const prior = widths.get(nodes);
+  if (prior !== undefined) return prior;
+  let width = 6;
+  for (const { assignment, prefix } of nodes) {
+    const ref = assignment.ref;
+    width = Math.max(
+      width,
+      Math.max(0, prefix.length - 3) + visibleWidth(ref.worker) + 1 + String(ref.assignment).length,
+    );
+  }
+  widths.set(nodes, width);
+  return width;
+}
 function list(
   router: ScreenRouter,
   pane: Pane,
   options: FleetOptions,
-  nodes: ReturnType<ScreenRouter["fleetNodes"]>,
+  nodes: FleetNodes,
   dependencies: DependencyRow[],
 ): string[] {
   const { paint, ascii } = options;
@@ -512,17 +554,7 @@ function list(
   const identityWidth = compact
     ? Math.max(1, width - statusWidth - 1)
     : Math.min(
-        Math.max(
-          nameColumn + 6,
-          ...nodes.map(
-            ({ assignment, prefix }) =>
-              nameColumn +
-              Math.max(0, prefix.length - 3) +
-              visibleWidth(assignment.ref.worker) +
-              1 +
-              String(assignment.ref.assignment).length,
-          ),
-        ),
+        nameColumn + widestName(nodes),
         Math.min(40, Math.max(nameColumn + 6, Math.floor(width * 0.45))),
       );
   const infoWidth = width - identityWidth - statusWidth - 3;
@@ -534,7 +566,7 @@ function list(
   const output =
     !nodes.length || compact || height < 3 ? [] : [fit(paint("muted", heading), width)];
   const selection = router.selected && assignmentKey(router.selected);
-  const anchor = nodes.findIndex((node) => assignmentKey(node.assignment.ref) === selection);
+  const anchor = router.fleetIndex(router.selected, nodes);
   const dependencyCount = anchor < 0 ? 0 : dependencies.length;
   const rowCount = nodes.length + dependencyCount;
   const room = height - output.length;
@@ -717,7 +749,7 @@ export function renderFleet(router: ScreenRouter, options: FleetOptions): string
       width,
     ),
   ];
-  if (!Object.keys(router.state.assignments).length && !router.searching && !router.search) {
+  if (!router.searching && !router.search && !router.matchingAssignments().length) {
     router.completions.end();
     return [...output, "", ...welcome(router, width, height - 2, paint, Boolean(ascii))].slice(
       0,

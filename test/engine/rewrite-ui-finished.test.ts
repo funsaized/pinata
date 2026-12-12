@@ -258,3 +258,104 @@ test("hidden finished workers do not affect active model labels or worker naviga
   router.cycleWorker(1);
   assert.equal(router.selected?.worker, "worker-3");
 });
+
+test("moving at the end of the Fleet keeps the off-screen history out of each frame", (t) => {
+  for (const size of [128, 256]) {
+    const source = new UiSource(uiState(size));
+    for (const assignment of Object.values(source.state.assignments))
+      assignment.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+    const router = new ScreenRouter(source, { ui: { motion: "off" } });
+    t.after(() => router.dispose());
+    let reads = 0;
+    for (const row of Object.values(router.state.assignments).slice(0, size / 2)) {
+      const { ref, execution } = row;
+      Object.defineProperties(row, {
+        ref: {
+          get() {
+            reads++;
+            return ref;
+          },
+        },
+        execution: {
+          get() {
+            reads++;
+            return execution;
+          },
+        },
+      });
+    }
+    router.navigate("fleet", ref(size));
+    assert.match(fleet(router), new RegExp("Finished " + size));
+    assert(reads > 0);
+    reads = 0;
+    for (const direction of [-1, 1]) {
+      router.moveFleetSelection(direction);
+      const target = direction < 0 ? size - 1 : size;
+      assert.deepEqual(router.selected, ref(target));
+      assert(fleet(router).includes("worker-" + target + "/1"));
+    }
+    assert.equal(reads, 0);
+  }
+});
+
+test("Fleet search narrows after case folding and restores earlier matches on edits", (t) => {
+  const source = new UiSource(uiState(4));
+  const rows = Object.values(source.state.assignments);
+  rows[0].task = "ΟΣ";
+  rows[1].task = "ΟΣΑ";
+  rows[2].task = "🍭 e\u0301";
+  rows[3].task = "🍭 e\u0301 and more";
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  router.navigate("fleet");
+  let reads = 0;
+  const first = router.state.assignments[assignmentKey(ref())];
+  const task = first.task;
+  Object.defineProperty(first, "task", {
+    get() {
+      reads++;
+      return task;
+    },
+  });
+  function results(search: string) {
+    router.search = search;
+    router.refreshView();
+    return router.fleetAssignments().map((row) => row.ref);
+  }
+  assert.deepEqual(results("🍭"), [ref(3), ref(4)]);
+  assert(reads > 0);
+  reads = 0;
+  const nodes = router.fleetNodes();
+  assert.deepEqual(results("🍭 e\u0301"), [ref(3), ref(4)]);
+  assert.equal(router.fleetNodes(), nodes);
+  assert.deepEqual(results("🍭 e\u0301 and"), [ref(4)]);
+  assert.equal(reads, 0);
+  assert.deepEqual(results("🍭"), [ref(3), ref(4)]);
+  assert.deepEqual(results("ΟΣ"), [ref()]);
+  assert.deepEqual(results("ΟΣΑ"), [ref(2)]);
+  assert.deepEqual(results(""), [ref(), ref(2), ref(3), ref(4)]);
+});
+
+test("search preserves the exact ancestor chain, branch order and a collapsed selection", (t) => {
+  const state = uiState(6);
+  state.workers["worker-3"].parentAssignment = ref(1);
+  state.workers["worker-4"].parentAssignment = ref(2);
+  for (const index of [5, 6]) state.workers["worker-" + index].parentAssignment = ref(3);
+  for (const index of [4, 5, 6]) state.assignments[assignmentKey(ref(index))].task = "needle";
+  const router = new ScreenRouter(new UiSource(state));
+  t.after(() => router.dispose());
+  router.search = "needle";
+  router.navigate("fleet", ref(3));
+  const order = () => router.fleetNodes().map((node) => node.assignment.ref);
+  assert.deepEqual(order(), [ref(1), ref(3), ref(5), ref(6), ref(2), ref(4)]);
+  assert.equal(router.fleetNodes(true)[2].prefix, "|     |- ");
+  router.collapse(true);
+  assert.deepEqual(order(), [ref(1), ref(3), ref(2), ref(4)]);
+  assert.deepEqual(router.selected, ref(3));
+  router.collapse(false);
+  router.moveFleetBranch("right");
+  assert.deepEqual(router.selected, ref(5));
+  router.moveFleetBranch("left");
+  assert.deepEqual(router.selected, ref(3));
+  assert(router.selectedBranchCollapsed);
+});

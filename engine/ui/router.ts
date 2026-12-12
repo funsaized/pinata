@@ -12,6 +12,7 @@ import { resumeConversation } from "../contracts/conversation-cursor.ts";
 import {
   assignmentKey,
   commandEnvelopeSchema,
+  type Assignment,
   type AssignmentProgress,
   type AssignmentRef,
   type CommandEnvelope,
@@ -39,7 +40,7 @@ import {
   type FleetFilter,
 } from "./projection.ts";
 import { type PaletteName } from "./palette.ts";
-import { assignmentTree } from "./tree.ts";
+import { buildTree, type TreeNode } from "./tree.ts";
 import { CompletionRows } from "./completion.ts";
 
 export type ScreenName = "main" | "fleet" | "conversation";
@@ -119,19 +120,24 @@ export class ScreenRouter {
   private readonly dependencyHistory: FleetLocation[] = [];
   private conversationFleetLocation?: FleetLocation;
   private restoredExpandedGroups?: ReadonlySet<DependencyGroup>;
+  private readonly positions = new WeakMap<TreeNode[], Map<Assignment, number>>();
   private fleetCache?: {
-    state: CoreState;
-    search: string;
+    messages: CoreState["messages"];
+    cancelled: CoreState["cancelled"];
+    latest: CoreState["latest"];
+    matched: Assignment[];
     filter: FleetFilter;
     ascii: boolean;
     completing: number;
     revealed?: AssignmentRef;
-    nodes: ReturnType<typeof assignmentTree>;
+    nodes: TreeNode[];
   };
   private searchCache?: {
-    state: CoreState;
+    workers: CoreState["workers"];
+    assignments: CoreState["assignments"];
     search: string;
-    matched: ReturnType<typeof assignments>;
+    all: Assignment[];
+    matched: Assignment[];
   };
   actions = false;
   actionIndex = 0;
@@ -191,7 +197,7 @@ export class ScreenRouter {
     this.mode = options.mode ?? "lean";
     this.motion = options.ui?.motion ?? "full";
     this.keys = { ...options.ui?.keys };
-    this.selected = assignments(this.state)[0]?.ref;
+    this.selected = this.matchingAssignments()[0]?.ref;
   }
 
   get notice(): string {
@@ -397,13 +403,7 @@ export class ScreenRouter {
     if (!this.selected && !this.definition) this.selected = assignments(this.state)[0]?.ref;
     const previousSelection = this.selected && assignmentKey(this.selected);
     if (this.screen === "fleet") {
-      const rows = this.fleetAssignments();
-      if (
-        !rows.some(
-          (row) => this.selected && assignmentKey(row.ref) === assignmentKey(this.selected),
-        )
-      )
-        this.selected = this.preferredSelection(rows);
+      this.selectVisible();
       if (previousSelection !== (this.selected && assignmentKey(this.selected))) {
         this.cancelWorkspaceFocus();
         this.cancelPatch();
@@ -597,10 +597,8 @@ export class ScreenRouter {
     }
   }
   get selectedHasChildren(): boolean {
-    const key = this.selected && assignmentKey(this.selected);
-    return this.fleetNodes().some(
-      (node) => assignmentKey(node.assignment.ref) === key && node.hasChildren,
-    );
+    const nodes = this.fleetNodes(this.fleetCache?.ascii);
+    return nodes[this.fleetIndex(this.selected, nodes)]?.hasChildren ?? false;
   }
   moveFleetBranch(direction: "left" | "right"): void {
     if (!this.selected) return;
@@ -611,18 +609,12 @@ export class ScreenRouter {
         if (focused)
           this.dependencyDisclosure.set(this.disclosureKey(this.selected, focused.group), false);
         this.focusDependency();
-      } else if (
-        parent &&
-        this.fleetNodes().some(
-          (node) => assignmentKey(node.assignment.ref) === assignmentKey(parent),
-        )
-      ) {
+      } else if (parent && this.fleetIndex(parent) >= 0) {
         this.revealedAssignment = undefined;
         const key = assignmentKey(parent);
         this.collapsed.add(key);
         this.fleetCache = undefined;
-        if (!this.fleetNodes().some((node) => assignmentKey(node.assignment.ref) === key))
-          this.revealedAssignment = parent;
+        if (this.fleetIndex(parent) < 0) this.revealedAssignment = parent;
         this.navigate("fleet", parent);
       } else if (
         !this.selectedBranchCollapsed &&
@@ -744,40 +736,25 @@ export class ScreenRouter {
     }
     if (screen === "fleet") {
       if (!this.openedFleet) {
-        const rows = assignments(this.state);
+        const rows = this.matchingAssignments();
         if (!this.search && this.filter === "unfinished" && rows.length && rows.every(isFinished))
           this.filter = "finished";
         this.openedFleet = true;
       }
       if (location) {
-        const originKey = assignmentKey(location.ref);
         this.revealedAssignment = location.revealedAssignment;
-        if (!this.fleetNodes().some((node) => assignmentKey(node.assignment.ref) === originKey))
-          this.revealedAssignment = location.ref;
+        if (this.fleetIndex(location.ref) < 0) this.revealedAssignment = location.ref;
       } else if (
         ref &&
         this.revealedAssignment &&
         assignmentKey(ref) !== assignmentKey(this.revealedAssignment)
       ) {
-        const key = assignmentKey(ref);
-        const wasVisible = this.fleetNodes().some(
-          (row) => assignmentKey(row.assignment.ref) === key,
-        );
+        const wasVisible = this.fleetIndex(ref) >= 0;
         this.revealedAssignment = undefined;
-        if (
-          wasVisible &&
-          !this.fleetNodes().some((row) => assignmentKey(row.assignment.ref) === key)
-        )
-          this.revealedAssignment = ref;
+        if (wasVisible && this.fleetIndex(ref) < 0) this.revealedAssignment = ref;
       }
       this.definition = undefined;
-      const rows = this.fleetAssignments();
-      if (
-        !rows.some(
-          (row) => this.selected && assignmentKey(row.ref) === assignmentKey(this.selected),
-        )
-      )
-        this.selected = this.preferredSelection(rows);
+      this.selectVisible();
     }
     if (this.screen !== screen) this.completions.clear();
     this.screen = screen;
@@ -838,63 +815,97 @@ export class ScreenRouter {
       history[(current + direction + history.length) % history.length]?.ref,
     );
   }
-  fleetAssignments(): ReturnType<typeof assignments> {
-    return this.fleetNodes().map((node) => node.assignment);
+  // A reveal, collapse or filter creates new nodes. Within that projection
+  // the same lookup drives navigation, selection and the visible row window.
+  fleetIndex(
+    ref: AssignmentRef | undefined,
+    nodes = this.fleetNodes(this.fleetCache?.ascii),
+  ): number {
+    if (!ref) return -1;
+    const assignment = this.state.assignments[assignmentKey(ref)];
+    if (!assignment) return -1;
+    let positions = this.positions.get(nodes);
+    if (!positions) {
+      positions = new Map();
+      for (let i = 0; i < nodes.length; i++) positions.set(nodes[i].assignment, i);
+      this.positions.set(nodes, positions);
+    }
+    return positions.get(assignment) ?? -1;
   }
-  fleetNodes(ascii = false, showCompletions = false): ReturnType<typeof assignmentTree> {
+  private selectVisible(): void {
+    const nodes = this.fleetNodes(this.fleetCache?.ascii);
+    if (this.fleetIndex(this.selected, nodes) >= 0) return;
+    // Ancestors are included for context, prefer an actual match.
+    const matches = this.search ? new Set(this.matchingAssignments()) : undefined;
+    const first = nodes.find(
+      ({ assignment }) =>
+        (!matches || matches.has(assignment)) &&
+        matchesFleetFilter(this.state, assignment, this.filter),
+    );
+    this.selected = (first ?? nodes[0])?.assignment.ref;
+  }
+  fleetAssignments(): Assignment[] {
+    return this.fleetNodes(this.fleetCache?.ascii).map((node) => node.assignment);
+  }
+  fleetNodes(ascii = false, showCompletions = false): TreeNode[] {
     const completing = showCompletions ? this.completions.size : 0;
+    const matched = this.matchingAssignments();
     const cached = this.fleetCache;
+    const { messages, cancelled, latest } = this.state;
     if (
-      cached?.state.assignments === this.state.assignments &&
-      cached.state.workers === this.state.workers &&
+      cached?.matched === matched &&
       (this.filter !== "attention" ||
-        (cached.state.messages === this.state.messages &&
-          cached.state.cancelled === this.state.cancelled)) &&
+        (cached.messages === messages &&
+          cached.cancelled === cancelled &&
+          cached.latest === latest)) &&
       cached.completing === completing &&
       cached.filter === this.filter &&
-      cached.search === this.search &&
       cached.revealed === this.revealedAssignment &&
       cached.ascii === ascii
     )
       return cached.nodes;
-    const include = new Set(
-      this.matchingAssignments()
-        .filter(
-          (assignment) =>
-            matchesFleetFilter(this.state, assignment, this.filter) ||
-            (completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
-        )
-        .map((assignment) => assignmentKey(assignment.ref)),
+    const include = matched.filter(
+      (assignment) =>
+        matchesFleetFilter(this.state, assignment, this.filter) ||
+        (completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
     );
     const revealedPath = new Set<string>();
     let revealed = this.revealedAssignment;
-    if (revealed) include.add(assignmentKey(revealed));
+    if (revealed) {
+      const extra = this.state.assignments[assignmentKey(revealed)];
+      if (extra && !include.includes(extra)) {
+        include.push(extra);
+        include.sort((a, b) => a.sequence - b.sequence);
+      }
+    }
     while (revealed) {
       const key = assignmentKey(revealed);
       if (revealedPath.has(key)) break;
       revealedPath.add(key);
       revealed = this.state.workers[revealed.worker]?.parentAssignment;
     }
-    const nodes = assignmentTree(this.state, {
-      ascii,
-      include,
-    });
+    const nodes = buildTree(this.state, include, { ascii });
     const hidden = new Set<string>();
-    const visible = nodes.filter((node) => {
-      const assignment = node.assignment;
-      const key = assignmentKey(assignment.ref);
-      const worker = this.state.workers[assignment.ref.worker];
-      const parent = worker.parentAssignment ? assignmentKey(worker.parentAssignment) : undefined;
-      if (parent && !revealedPath.has(key) && (hidden.has(parent) || this.collapsed.has(parent))) {
-        hidden.add(key);
-        return false;
-      }
-      return true;
-    });
+    const visible = this.collapsed.size
+      ? nodes.filter((node) => {
+          const assignment = node.assignment;
+          const parent = this.state.workers[assignment.ref.worker].parentAssignment;
+          if (!parent) return true;
+          const key = assignmentKey(assignment.ref);
+          const parentKey = assignmentKey(parent);
+          if (!revealedPath.has(key) && (hidden.has(parentKey) || this.collapsed.has(parentKey))) {
+            hidden.add(key);
+            return false;
+          }
+          return true;
+        })
+      : nodes;
     this.fleetCache = {
       completing,
-      state: this.state,
-      search: this.search,
+      messages,
+      cancelled,
+      latest,
+      matched,
       filter: this.filter,
       ascii,
       revealed: this.revealedAssignment,
@@ -910,28 +921,37 @@ export class ScreenRouter {
       if (next) return this.focusDependency(next.key);
       if (index >= 0 && amount < 0) return this.focusDependency();
     }
-    const rows = this.fleetNodes();
-    const selected = this.selected && assignmentKey(this.selected);
-    const index = rows.findIndex((row) => assignmentKey(row.assignment.ref) === selected);
+    const rows = this.fleetNodes(this.fleetCache?.ascii);
+    const index = this.fleetIndex(this.selected, rows);
     const next = rows[index < 0 ? 0 : index + amount];
     if (next) this.navigate("fleet", next.assignment.ref);
   }
-  matchingAssignments(): ReturnType<typeof assignments> {
-    if (
-      this.searchCache?.state.assignments === this.state.assignments &&
-      this.searchCache.state.workers === this.state.workers &&
-      this.searchCache.search === this.search
-    )
-      return this.searchCache.matched;
-    const query = this.search.toLowerCase();
-    const all = assignments(this.state);
-    const matched = query
-      ? all.filter((assignment) => {
+  matchingAssignments(): Assignment[] {
+    const previous = this.searchCache;
+    const cached =
+      previous?.assignments === this.state.assignments && previous.workers === this.state.workers
+        ? previous
+        : undefined;
+    const search = this.search.toLowerCase();
+    if (cached?.search === search) return cached.matched;
+    const all = cached?.all ?? assignments(this.state);
+    // Only a prefix extension after case folding can narrow the last result.
+    // Reuse its identity when all rows match so typing keeps the same tree.
+    const source = cached && search.startsWith(cached.search) ? cached.matched : all;
+    const filtered = search
+      ? source.filter((assignment) => {
           const worker = this.state.workers[assignment.ref.worker];
-          return `${worker.id} ${worker.agent} ${assignment.task}`.toLowerCase().includes(query);
+          return `${worker.id} ${worker.agent} ${assignment.task}`.toLowerCase().includes(search);
         })
       : all;
-    this.searchCache = { state: this.state, search: this.search, matched };
+    const matched = filtered.length === source.length ? source : filtered;
+    this.searchCache = {
+      assignments: this.state.assignments,
+      workers: this.state.workers,
+      search,
+      matched,
+      all,
+    };
     return matched;
   }
   setFilter(filter: FleetFilter): void {
@@ -943,14 +963,6 @@ export class ScreenRouter {
     this.inspectorScroll = 0;
     this.refreshView();
   }
-  private preferredSelection(rows: ReturnType<typeof assignments>): AssignmentRef | undefined {
-    const matches = new Set(
-      this.matchingAssignments()
-        .filter((assignment) => matchesFleetFilter(this.state, assignment, this.filter))
-        .map((assignment) => assignmentKey(assignment.ref)),
-    );
-    return (rows.find((assignment) => matches.has(assignmentKey(assignment.ref))) ?? rows[0])?.ref;
-  }
   cycleFilter(): void {
     this.filterReturn = undefined;
     this.setFilter(fleetFilters[(fleetFilters.indexOf(this.filter) + 1) % fleetFilters.length]);
@@ -961,13 +973,7 @@ export class ScreenRouter {
       this.filterReturn = undefined;
       this.setFilter(previous?.filter ?? "unfinished");
       const selected = previous?.selected;
-      if (
-        selected &&
-        this.fleetAssignments().some(
-          (assignment) => assignmentKey(assignment.ref) === assignmentKey(selected),
-        )
-      )
-        this.navigate("fleet", selected);
+      if (selected && this.fleetIndex(selected) >= 0) this.navigate("fleet", selected);
       return;
     }
     this.filterReturn = { filter: this.filter, selected: this.selected };
@@ -976,11 +982,7 @@ export class ScreenRouter {
   refreshView(): void {
     this.focusedDependency = undefined;
     const previous = this.selected && assignmentKey(this.selected);
-    const rows = this.fleetAssignments();
-    if (
-      !rows.some((row) => this.selected && assignmentKey(row.ref) === assignmentKey(this.selected))
-    )
-      this.selected = this.preferredSelection(rows);
+    this.selectVisible();
     if (previous !== (this.selected && assignmentKey(this.selected))) {
       this.inspectorScroll = 0;
       this.restoredExpandedGroups = undefined;

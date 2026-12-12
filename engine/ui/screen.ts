@@ -304,13 +304,7 @@ export class PinataScreen implements Component, Focusable {
         this.router.search += data;
       this.router.refreshView();
       const previous = this.router.searchSelected;
-      if (
-        matchesKey(data, "escape") &&
-        previous &&
-        this.router
-          .fleetAssignments()
-          .some((row) => assignmentKey(row.ref) === assignmentKey(previous))
-      )
+      if (matchesKey(data, "escape") && previous && this.router.fleetIndex(previous) >= 0)
         this.router.navigate("fleet", previous);
       return;
     }
