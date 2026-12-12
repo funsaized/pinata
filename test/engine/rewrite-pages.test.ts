@@ -1,5 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  type FileHandle,
+  mkdtemp,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+  truncate,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -138,6 +150,71 @@ test("file-backed cursors verify beyond the page even after replacement with res
   const other = toolPageSchema.parse(JSON.parse(await wrapped.format({ text: "é".repeat(50000) })));
   assert(other.nextCursor);
   await assert.rejects(wrapped.read(other.nextCursor), { code: "context_unavailable" });
+});
+
+test("file-backed cursors verify short reads through EOF with independent, reusable blocks", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-page-block-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const port = processArtifacts(directory);
+  const pages = new ToolPages({ artifacts: port, scope: "blocks" });
+  const first = toolPageSchema.parse(
+    JSON.parse(await pages.format({ text: "🍬ß".repeat(200000) })),
+  );
+  const cursor = first.nextCursor;
+  assert(cursor);
+  const second = await pages.read(cursor);
+  const path = join(directory, "artifacts", first.digest);
+  const original = await readFile(path);
+  const probe = await open(path, "r");
+  const prototype = Object.getPrototypeOf(probe);
+  const read = probe.read;
+  await probe.close();
+  const blocks = new Set<Buffer>();
+  const active = new Set<Buffer>();
+  let bytes = 0;
+  const short = t.mock.method(
+    prototype,
+    "read",
+    async function (
+      this: FileHandle,
+      block: Buffer,
+      offset: number,
+      length: number,
+      position: null,
+    ) {
+      assert(!active.has(block));
+      active.add(block);
+      blocks.add(block);
+      try {
+        const result = await Reflect.apply(read, this, [
+          block,
+          offset,
+          Math.min(length, 8191),
+          position,
+        ]);
+        bytes += result.bytesRead;
+        return result;
+      } finally {
+        active.delete(block);
+      }
+    },
+  );
+  try {
+    for (let index = 0; index < 2; index++) assert.deepEqual(await pages.read(cursor), second);
+    assert.equal(blocks.size, 1);
+    for (const block of blocks) assert(block.length <= 512 * 1024);
+    assert.deepEqual(await Promise.all([pages.read(cursor), pages.read(cursor)]), [second, second]);
+    assert.equal(bytes, 4 * original.length);
+    assert.equal(active.size, 0);
+  } finally {
+    short.mock.restore();
+  }
+  await appendFile(path, "x");
+  await assert.rejects(pages.read(cursor), { code: "context_unavailable" });
+  await truncate(path, original.length - 1);
+  await assert.rejects(pages.read(cursor), { code: "context_unavailable" });
+  await writeFile(path, original);
+  assert.deepEqual(await pages.read(cursor), second);
 });
 
 test("paging failures provide bounded recovery queries for receipts, results and unknown output", async (t) => {

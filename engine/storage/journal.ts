@@ -110,21 +110,64 @@ export function artifactReader(directory: string): ArtifactPort["read"] {
 export async function readForVerification(
   port: ArtifactPort,
   ref: ArtifactRef,
+  previous?: FileComparison,
 ): Promise<{ bytes: Uint8Array; fromFile: boolean }> {
   const read = port.read;
   const directory = fileReaders.get(read);
   if (directory === undefined) return { bytes: await read.call(port, ref), fromFile: false };
-  return { bytes: await readBytes(directory, ref), fromFile: true };
+  return { bytes: await readBytes(directory, ref, previous), fromFile: true };
 }
 
-async function readBytes(directory: string, artifact: ArtifactRef): Promise<Buffer> {
+// A cursor cannot pin the path or trust a timestamp. Reopen it for every
+// page and compare through EOF, including short reads and appended bytes.
+export class FileComparison {
+  readonly bytes: Buffer;
+  readonly blockSize: number;
+  private block?: Buffer;
+
+  constructor(bytes: Buffer) {
+    this.bytes = bytes;
+    this.blockSize = Math.min(bytes.length, 512 * 1024);
+  }
+
+  async matches(path: string): Promise<boolean> {
+    const { bytes } = this;
+    const block = this.block ?? Buffer.allocUnsafe(this.blockSize);
+    // Concurrent cursors need separate storage until each read has drained.
+    this.block = undefined;
+    const file = await open(path, "r");
+    try {
+      let offset = 0;
+      for (;;) {
+        const { bytesRead } = await file.read(block, 0, block.length, null);
+        if (!bytesRead) return offset === bytes.length;
+        const end = offset + bytesRead;
+        if (end > bytes.length || block.compare(bytes, offset, end, 0, bytesRead) !== 0)
+          return false;
+        offset = end;
+      }
+    } finally {
+      this.block = block;
+      await file.close();
+    }
+  }
+}
+
+async function readBytes(
+  directory: string,
+  artifact: ArtifactRef,
+  previous?: FileComparison,
+): Promise<Buffer> {
   try {
-    return await readFile(join(directory, "artifacts", artifact.digest));
+    const path = join(directory, "artifacts", artifact.digest);
+    if (!previous || previous.bytes.length !== artifact.size) return await readFile(path);
+    if (await previous.matches(path)) return previous.bytes;
   } catch (cause) {
     throw new StorageError("conflict", `Referenced artifact is unavailable: ${artifact.digest}`, {
       cause,
     });
   }
+  throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);
 }
 
 export async function verifyArtifactBytes(

@@ -1,9 +1,9 @@
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef } from "../contracts/common.ts";
-import { readForVerification } from "./journal.ts";
+import { FileComparison, readForVerification } from "./journal.ts";
 import { digestBytes, StorageError } from "./io.ts";
 
-type Snapshot<T> = { bytes: Buffer; value: T };
+type Snapshot<T> = { bytes: Buffer; value: T; file?: FileComparison };
 type Entry<T> = { size: number; readers: WeakMap<ArtifactPort, Snapshot<T>> };
 const byteLimit = 16 * 1024 * 1024;
 
@@ -21,7 +21,12 @@ export class VerifiedPages<T> {
 
   async read(artifacts: ArtifactPort, reference: ArtifactRef): Promise<T> {
     const { digest, size } = reference;
-    const { bytes: input, fromFile } = await readForVerification(artifacts, { digest, size });
+    const previous = this.entries.get(digest)?.readers.get(artifacts);
+    const { bytes: input, fromFile } = await readForVerification(
+      artifacts,
+      { digest, size },
+      previous?.file,
+    );
     const entry = this.entries.get(digest);
     const cached = entry?.readers.get(artifacts);
     if (entry && cached && cached.bytes.length === size && cached.bytes.equals(input)) {
@@ -36,15 +41,20 @@ export class VerifiedPages<T> {
       throw new DomainError("context_unavailable", "Retained artifact integrity failure");
     }
     const { value, decodedBytes } = this.decode(bytes);
-    const cost = bytes.length + decodedBytes;
-    if (cost <= byteLimit && size >= 12_000) {
+    // Reserve space for one reusable block. A one-page reader never allocates it.
+    const content = bytes.length + decodedBytes;
+    if (content <= byteLimit && size >= 12_000) {
+      const comparison = fromFile ? new FileComparison(bytes) : undefined;
+      const file =
+        comparison && content + comparison.blockSize <= byteLimit ? comparison : undefined;
+      const cost = content + (file?.blockSize ?? 0);
       if (entry) this.evict(digest);
       while (this.entries.size >= 32 || this.retained + cost > byteLimit) {
         const oldest = this.entries.keys().next().value;
         if (oldest === undefined) break;
         this.evict(oldest);
       }
-      const readers = new WeakMap([[artifacts, { bytes, value }]]);
+      const readers = new WeakMap([[artifacts, { bytes, value, file }]]);
       this.entries.set(digest, { size: cost, readers });
       this.retained += cost;
     }
