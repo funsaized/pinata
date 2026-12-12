@@ -2,7 +2,7 @@ import type { Api, JsonObject, JsonValue, Model, Message } from "@earendil-works
 import {
   buildSessionProjection,
   parseSessionEntries,
-  type SessionManager,
+  SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { validateConversation } from "../agent/conversation.ts";
 import { type ArtifactPort, type SessionCheckpoint } from "../contracts/backend.ts";
@@ -15,7 +15,7 @@ import {
 } from "../contracts/context.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { materializeConversation } from "../storage/conversation.ts";
-import { digestBytes } from "../storage/io.ts";
+import { digestBytes, syncDirectory, writeSynced } from "../storage/io.ts";
 
 const privateKey =
   /^(?:api[-_]?key|access[-_]?token|refresh[-_]?token|authorization|cookie|password|secret|credentials?|delegation[-_]?token|host[-_]?token)$/i;
@@ -247,13 +247,54 @@ export async function readConversationSeed(
   }
 }
 
+type SeedModel = Pick<Model<Api>, "api" | "provider" | "id">;
+
+export async function initializeConversationSeed(
+  manager: SessionManager,
+  options: { ref: ArtifactRef; artifacts: ArtifactPort; model: SeedModel },
+): Promise<SessionManager> {
+  const seed = await readConversationSeed(options.ref, options.artifacts);
+  const path = manager.getSessionFile();
+  const header = manager.getHeader();
+  // Pi persists each appended message synchronously. Stage long imports in
+  // a fresh Pi manager, limiting the extra serialized copy for large inputs.
+  if (
+    !path ||
+    !header ||
+    manager.getEntryCount() ||
+    seed.messages.length < 256 ||
+    options.ref.size > 8 * 1024 * 1024
+  ) {
+    appendSeed(manager, seed, options.model);
+    return manager;
+  }
+  const staged = SessionManager.inMemory(manager.getCwd());
+  appendSeed(staged, seed, options.model);
+  const records = [header, ...staged.getEntries()].map((entry) => JSON.stringify(entry));
+  const directory = manager.getSessionDir();
+  await writeSynced(path, Buffer.from(records.join("\n") + "\n"), "session-seed");
+  await syncDirectory(directory);
+  const restored = SessionManager.open(path, directory, manager.getCwd());
+  const entries = [restored.getHeader(), ...restored.getEntries()];
+  if (
+    restored.getLeafId() !== staged.getLeafId() ||
+    entries.length !== records.length ||
+    entries.some((entry, index) => JSON.stringify(entry) !== records[index])
+  )
+    throw new DomainError("context_unavailable", "Imported parent session changed on disk");
+  return restored;
+}
+
 export function importConversationSeed(
   manager: SessionManager,
   seed: ConversationSeed,
-  model: Pick<Model<Api>, "api" | "provider" | "id">,
+  model: SeedModel,
 ): void {
-  const parsed = validateSeed(seed);
-  for (const item of parsed.messages) {
+  appendSeed(manager, validateSeed(seed), model);
+}
+
+function appendSeed(manager: SessionManager, seed: ConversationSeed, model: SeedModel): void {
+  for (const item of seed.messages) {
     let message: Message;
     const timestamp = Date.now();
     switch (item.role) {

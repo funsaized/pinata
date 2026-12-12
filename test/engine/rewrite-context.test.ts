@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { readFileSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -12,6 +13,7 @@ import {
   childContextForCommand,
   freezeConversationSeed,
   importConversationSeed,
+  initializeConversationSeed,
   readConversationSeed,
 } from "../../engine/context/conversation.ts";
 import {
@@ -278,6 +280,59 @@ test("parent context matches unique tool IDs and names within one contiguous res
     );
     assert.equal(target.getEntryCount(), 0);
   }
+});
+
+test("staged inheritance preserves the fresh Pi identity, every entry and the next parent link", async (t) => {
+  const f = await fixture(t);
+  const source = SessionManager.inMemory(f.workspace);
+  for (let i = 0; i < 300; i++)
+    source.appendMessage({ role: "user", content: "Review 🍬 " + i, timestamp: i + 1 });
+  source.appendMessage(fauxAssistantMessage("Observed"));
+  const { artifact: ref } = await freezeConversationSeed({
+    checkpoint: await f.checkpoint(source),
+    artifacts: f.artifacts,
+  });
+  const options = {
+    ref,
+    artifacts: f.artifacts,
+    model: { api: "openai-responses", provider: "local", id: "child" } as const,
+  };
+  const create = () => SessionManager.create(f.workspace, join(f.directory, "sessions"));
+  const fresh = create();
+  const imported = await initializeConversationSeed(fresh, options);
+  assert.notEqual(imported, fresh);
+  assert.notEqual(imported.getSessionId(), source.getSessionId());
+  assert.equal(imported.getSessionFile(), fresh.getSessionFile());
+  assert.equal(imported.getSessionId(), fresh.getSessionId());
+  assert.equal(imported.getEntryCount(), 301);
+  const messages = imported.buildSessionProjection().messages;
+  assert.equal(messages.length, 301);
+  const last = messages.at(-1);
+  assert(last?.role === "assistant");
+  assert.equal(last.model, "child");
+  assert.equal(last.usage.totalTokens, 0);
+  const parentId = imported.getLeafId();
+  const childId = imported.appendMessage({ role: "user", content: "Continue", timestamp: 302 });
+  const path = imported.getSessionFile();
+  assert(path);
+  const reopened = SessionManager.open(path);
+  assert.equal(reopened.getEntryCount(), 302);
+  assert.equal(reopened.getEntry(childId)?.parentId, parentId);
+  assert.deepEqual(reopened.getEntries(), imported.getEntries());
+
+  const occupied = create();
+  const occupiedPath = occupied.getSessionFile();
+  assert(occupiedPath);
+  await writeFile(occupiedPath, "keep me");
+  await assert.rejects(initializeConversationSeed(occupied, options), { code: "EEXIST" });
+  assert.equal(await readFile(occupiedPath, "utf8"), "keep me");
+
+  const open = SessionManager.open.bind(SessionManager);
+  t.mock.method(SessionManager, "open", (path: string, dir: string, cwd: string) => {
+    writeFileSync(path, readFileSync(path, "utf8").replace("Review 🍬 27", "Edited 🍬 27"));
+    return open(path, dir, cwd);
+  });
+  await assert.rejects(initializeConversationSeed(create(), options), /changed on disk/);
 });
 
 test("parent seeds keep selected completed pairs and omit control, credential and unfinished data", async (t) => {

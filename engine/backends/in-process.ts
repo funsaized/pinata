@@ -55,7 +55,7 @@ import { ToolPages } from "../sources/pages.ts";
 import type { ChildPort } from "../contracts/delegation.ts";
 import { materializeSkills, readLoadout, verifyProviders } from "../definitions/resources.ts";
 import { freezeInstructions } from "../context/instructions.ts";
-import { importConversationSeed, readConversationSeed } from "../context/conversation.ts";
+import { initializeConversationSeed } from "../context/conversation.ts";
 import { trustedOutputSchema, type TrustedBootstrap } from "../definitions/typed.ts";
 
 export type SessionProcesses = {
@@ -144,13 +144,15 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
     let ui: InteractiveMode | undefined;
     try {
       processes = this.options.createProcesses?.(launch);
-      const manager = await openConversation(launch);
-      if (launch.worker.context && !launch.continuation)
-        importConversationSeed(
-          manager,
-          await readConversationSeed(launch.worker.context, launch.artifacts),
-          model,
-        );
+      const opened = await openConversation(launch);
+      const manager =
+        launch.worker.context && !launch.continuation
+          ? await initializeConversationSeed(opened, {
+              ref: launch.worker.context,
+              artifacts: launch.artifacts,
+              model,
+            })
+          : opened;
       const initialEntryCount = manager.getEntryCount();
       const initialBranch = manager.getLeafId();
       let isFinished = false;
