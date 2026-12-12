@@ -294,15 +294,24 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         // Consumption names the full Pi session. Only previews and results
         // need a separate assignment excerpt.
         const saved = await checkpointConversation(manager, launch.worker.id, launch.artifacts);
-        for (const [messageId, item] of ready) {
-          await observe({
-            kind: "input_consumed",
-            messageId,
-            checkpoint: saved.artifact,
-            entryId: item.entryId,
-          });
-          consumed.add(messageId);
-          pendingInputs.delete(messageId);
+        // These inputs already appear in the same checkpoint. Submit one
+        // writer group in order and drain it before retrying any lost receipt.
+        const groupSize = 32;
+        for (let offset = 0; offset < ready.length; offset += groupSize) {
+          const group = ready.slice(offset, offset + groupSize);
+          const results = await Promise.allSettled(
+            group.map(async ([messageId, item]) => {
+              await observe({
+                kind: "input_consumed",
+                messageId,
+                checkpoint: saved.artifact,
+                entryId: item.entryId,
+              });
+              consumed.add(messageId);
+              pendingInputs.delete(messageId);
+            }),
+          );
+          for (const result of results) if (result.status === "rejected") throw result.reason;
         }
       };
       const extension = workerExtension({

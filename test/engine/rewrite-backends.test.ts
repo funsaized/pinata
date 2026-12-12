@@ -8,7 +8,11 @@ import { piFixture } from "./rewrite-pi-fixture.ts";
 import { supervisedSessionProcesses } from "../../engine/agent/processes.ts";
 import { materializeConversation } from "../../engine/storage/conversation.ts";
 import { verifyArtifact } from "../../engine/storage/index.ts";
-import { assignmentKey, type WorkerProgress } from "../../engine/contracts/index.ts";
+import {
+  assignmentKey,
+  type InboxMessage,
+  type WorkerProgress,
+} from "../../engine/contracts/index.ts";
 import { bindRuntime } from "../../engine/sources/runtime.ts";
 
 test(
@@ -426,6 +430,113 @@ test(
     ).toString("utf8");
     assert.match(saved, /"messageId":"live-input"/);
     assert.match(saved, /Distinct live instruction/);
+  },
+);
+
+test(
+  "Pi drains a group of consumed inputs before retrying a lost receipt at shutdown",
+  { timeout: 20_000 },
+  async (t) => {
+    let enter = (): void => {};
+    let resume = (): void => {};
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const world = await piFixture(t, async (_context, _options, state) => {
+      if (state.callCount === 1) {
+        enter();
+        await release;
+      }
+      return fauxAssistantMessage("Received");
+    });
+    t.after(resume);
+    const ids = Array.from({ length: 40 }, (_, i) => "live-" + i);
+    const pending = new Set(ids);
+    const attempts: string[] = [];
+    let active = 0,
+      peak = 0,
+      receiptLost = false;
+    const start = world.backend.start.bind(world.backend);
+    const loseReceipt: typeof world.backend.start = (launch, observe, signal) =>
+      start(
+        launch,
+        async (event) => {
+          if (event.kind !== "input_consumed") return observe(event);
+          attempts.push(event.messageId);
+          peak = Math.max(peak, ++active);
+          try {
+            await observe(event);
+            if (event.messageId === ids[3] && !receiptLost) {
+              receiptLost = true;
+              throw new Error("Lost consumption receipt");
+            }
+          } finally {
+            active--;
+          }
+        },
+        signal,
+      );
+    t.mock.method(world.backend, "start", loseReceipt);
+    t.after(
+      world.runtime.subscribe({}, world.caller, (event) => {
+        if (event.kind !== "committed" || event.transition.kind !== "inbox_state") return;
+        if (event.transition.state !== "transport_queued") return;
+        pending.delete(event.transition.messageId);
+        if (!pending.size) resume();
+      }),
+    );
+    const accepted = await world.runtime.execute(
+      {
+        requestId: "launch",
+        command: {
+          kind: "create",
+          workers: [{ id: "worker", agent: "fixture", task: "Receive a burst" }],
+        },
+      },
+      world.caller,
+    );
+    assert.equal(accepted.status, "accepted");
+    await entered;
+    await Promise.all(
+      ids.map(async (messageId) => {
+        const sent = await world.runtime.execute(
+          {
+            requestId: messageId,
+            command: { kind: "steer", worker: "worker", messageId, text: messageId },
+          },
+          world.caller,
+        );
+        assert.equal(sent.status, "accepted");
+      }),
+    );
+    const ended = await world.runtime.wait({}, world.caller, AbortSignal.timeout(15_000));
+    assert.equal(ended.status, "settled", JSON.stringify(world.runtime.diagnostics()));
+    assert.deepEqual(ended.results[0].execution, {
+      phase: "ended",
+      reason: "failed",
+      cleanup: "confirmed",
+    });
+    assert(receiptLost);
+    assert.equal(active, 0);
+    assert.equal(peak, 32);
+    assert.deepEqual(attempts, [
+      "launch/worker/initial",
+      ...ids.slice(0, 31),
+      ids[3],
+      ...ids.slice(31),
+    ]);
+    const status = await world.runtime.query({ kind: "status" }, world.caller);
+    assert(status.kind === "status");
+    for (const id of ids) {
+      const message: InboxMessage = status.state.inbox[id];
+      assert.equal(message.state, "consumed");
+      assert.equal(message.attempts.filter((a) => a.state === "dispatch_intent").length, 1);
+      assert.equal(message.attempts.filter((a) => a.state === "consumed").length, 1);
+      assert(message.attempts.at(-1)?.checkpoint);
+    }
   },
 );
 
