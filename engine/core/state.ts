@@ -13,7 +13,7 @@ import { reduceApplication } from "./application.ts";
 import { validateAcceptance } from "./invariants.ts";
 import { reduceLifecycle, type UpdateEntry } from "./lifecycle.ts";
 import { validateExecutionTransition, validateSettlement } from "./execution.ts";
-import { isValidatedTransition } from "./snapshot.ts";
+import { isValidatedTransition, type StateSnapshots } from "./snapshot.ts";
 import { childCompletionId, indexPublished, indexSnapshot, indexTransition } from "./indexes.ts";
 
 export type { CoreState, EffectState } from "../contracts/index.ts";
@@ -170,10 +170,12 @@ export class ProjectionCursor {
 // Readers must detach snapshots. Discard the writer after any failed group.
 export class ProjectionWriter {
   private readonly committed = new WeakMap<object, object>();
+  private readonly snapshots?: StateSnapshots;
   private draft: CoreState;
 
-  constructor(owned: CoreState) {
+  constructor(owned: CoreState, snapshots?: StateSnapshots) {
     this.draft = owned;
+    this.snapshots = snapshots;
   }
 
   get current(): CoreState {
@@ -206,7 +208,10 @@ export class ProjectionWriter {
       const draft = committed ? table : { ...table };
       if (!committed) this.committed.set(draft, destination);
       const published = this.forPublication(value);
-      edits.push(() => setEntry(destination, key, published));
+      edits.push(() => {
+        this.snapshots?.changed(destination);
+        setEntry(destination, key, published);
+      });
       return setOwned(draft, key, value);
     };
     const state = this.draft;
@@ -216,6 +221,7 @@ export class ProjectionWriter {
     const projection = indexPublished(this.forPublication(this.draft), this.draft);
     return () => {
       for (const edit of edits) edit();
+      this.snapshots?.published(projection, transition);
       return projection;
     };
   }

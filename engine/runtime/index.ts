@@ -628,7 +628,7 @@ export class Runtime {
   private async commitBatch(inputs: readonly (AppendRequest | Plan)[]): Promise<void> {
     // Reuse the draft only after publishing every revision in order. A
     // failed plan or write leaves the next group starting from committed state.
-    const writer = this.writer ?? new ProjectionWriter(this.state);
+    const writer = this.writer ?? new ProjectionWriter(this.state, this.snapshots);
     this.writer = undefined;
     const staged = new Map<
       string,

@@ -28,6 +28,7 @@ import {
   replayTail,
   replayTransitions,
 } from "../../engine/core/state.ts";
+import { StateSnapshots } from "../../engine/core/snapshot.ts";
 import {
   occupiedAssignments,
   readiness,
@@ -1084,19 +1085,25 @@ test("assignment indexes match scans across generated histories, cancellation an
     record: { revision: index + 1, transition },
   }));
   let committed = initialState("run");
-  const writer = new ProjectionWriter(committed);
+  const snapshots = new StateSnapshots();
+  const writer = new ProjectionWriter(committed, snapshots);
   let expected = initialState("run");
   for (let offset = 0; offset < world.history.length; offset += 19) {
     const batch = world.history.slice(offset, offset + 19);
+    const prior = snapshots.capture(committed);
+    const atStart = expected;
     const publications = batch.map((transition) => writer.stage(transition));
     assert.deepEqual(committed, expected, "staging a group cannot affect committed state");
+    assert.deepEqual(snapshots.capture(committed), expected);
     assert.deepEqual(readiness(committed), readiness(expected));
     for (const [index, publish] of publications.entries()) {
       committed = publish();
       expected = reduce(expected, batch[index], expected.revision + 1);
       assert.deepEqual(committed, expected);
+      assert.deepEqual(snapshots.capture(committed), expected);
       assert.deepEqual(readiness(committed), readiness(expected));
     }
+    assert.deepEqual(prior, atStart);
     assert.deepEqual(writer.current, expected);
   }
   const reopened = replayTransitions("run", frames);

@@ -22,8 +22,7 @@ export function isValidatedTransition(value: unknown): value is Transition {
 }
 
 // The reducer replaces a row on every edit, including the enclosing
-// attempt when a response changes. The private tables themselves can
-// change between publications, so never key a snapshot by table identity.
+// attempt when a response changes. The writer can edit tables in place.
 export const snapshotTables = [
   "workers",
   "assignments",
@@ -43,6 +42,10 @@ export const snapshotTables = [
 
 const snapshots = new WeakSet<CoreState>();
 const tables = new Set<string>(snapshotTables);
+
+function isRowTable(name: string): name is (typeof snapshotTables)[number] {
+  return tables.has(name);
+}
 
 export function isFrozenSnapshot(state: CoreState): boolean {
   return snapshots.has(state);
@@ -65,6 +68,27 @@ function copyFrozen(value: object, copies: WeakMap<object, object>): object {
 
 export class StateSnapshots {
   private readonly rows = new WeakMap<object, object>();
+  private readonly tableCopies = new WeakMap<object, object>();
+  private publication?: CoreState;
+
+  changed(table: object): void {
+    this.tableCopies.delete(table);
+  }
+
+  published(state: CoreState, transition: Transition): void {
+    this.publication = state;
+    // The reducer retains these exact, detached rows. Do not extend this
+    // shortcut to replayed input or to an arbitrary frozen object.
+    if (!isValidatedTransition(transition)) return;
+    if ("requestId" in transition && "receipt" in transition) {
+      const row = state.receipts[transition.requestId];
+      if (row?.receipt === transition.receipt) this.rows.set(row, Object.freeze({ ...row }));
+    }
+    if (transition.kind !== "accepted") return;
+    for (const worker of transition.workers) this.rows.set(worker, worker);
+    for (const assignment of transition.assignments) this.rows.set(assignment, assignment);
+    for (const message of transition.messages) this.rows.set(message, message);
+  }
 
   private captureRow<T extends object>(row: T, copies?: WeakMap<object, object>): T {
     let captured = this.rows.get(row);
@@ -81,16 +105,22 @@ export class StateSnapshots {
   }
 
   capture(state: CoreState): CoreState {
+    // Only this writer's current projection reports every in-place edit.
+    const reusable = state === this.publication ? this.tableCopies : undefined;
     const copies = new WeakMap<object, object>();
     const snapshot = { ...state };
     for (const [name, value] of Object.entries(state)) {
-      if (!tables.has(name) && value && typeof value === "object")
-        Object.assign(snapshot, { [name]: copyFrozen(value, copies) });
-    }
-    for (const name of snapshotTables) {
-      const table: Record<string, object> = { ...state[name] };
-      for (const key of Object.keys(table)) table[key] = this.captureRow(table[key], copies);
-      Object.assign(snapshot, { [name]: Object.freeze(table) });
+      if (!value || typeof value !== "object") continue;
+      let captured = reusable?.get(value);
+      if (!captured) {
+        if (isRowTable(name)) {
+          const table: Record<string, object> = { ...state[name] };
+          for (const key of Object.keys(table)) table[key] = this.captureRow(table[key], copies);
+          captured = Object.freeze(table);
+        } else captured = copyFrozen(value, copies);
+        reusable?.set(value, captured);
+      }
+      Object.assign(snapshot, { [name]: captured });
     }
     Object.freeze(snapshot);
     snapshots.add(snapshot);

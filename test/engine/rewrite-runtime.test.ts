@@ -843,6 +843,10 @@ test("readers share immutable snapshots until the next published revision", asyn
   const next = await runtime.query({ kind: "status" }, caller);
   assert(next.kind === "status");
   assert.notEqual(next.state, first.state);
+  assert.equal(next.state.workers, first.state.workers);
+  assert.equal(next.state.assignments, first.state.assignments);
+  assert.equal(next.state.latest, first.state.latest);
+  assert.equal(next.state.inbox, first.state.inbox);
   assert.equal(next.state.workers.base, first.state.workers.base);
   assert.equal(next.state.receipts.create, first.state.receipts.create);
   assert.notEqual(next.state.receipts, first.state.receipts);
@@ -850,6 +854,25 @@ test("readers share immutable snapshots until the next published revision", asyn
   assert(!Object.hasOwn(first.state.receipts, "limit"));
   assert.equal(first.state.revision, 1);
   assert.equal(next.state.revision, 2);
+  accepted(
+    await runtime.execute(
+      {
+        requestId: "follow",
+        command: { kind: "follow_up", worker: "base", messageId: "message", text: "Continue" },
+      },
+      caller,
+    ),
+  );
+  const changed = await runtime.query({ kind: "status" }, caller);
+  assert(changed.kind === "status");
+  assert.equal(changed.state.workers, next.state.workers);
+  assert.notEqual(changed.state.assignments, next.state.assignments);
+  assert.notEqual(changed.state.latest, next.state.latest);
+  assert.notEqual(changed.state.inbox, next.state.inbox);
+  assert.equal(changed.state.latest.base, 2);
+  assert.equal(next.state.latest.base, 1);
+  assert(!Object.hasOwn(next.state.inbox, "message"));
+  assert(Object.isFrozen(changed.state.inbox.message.target));
 });
 
 test("only the exact published snapshot shares private scheduling indexes", async (t) => {
