@@ -23,7 +23,11 @@ import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
 import { captureManifest, readManifest, writeTree } from "../../engine/workspace/capture.ts";
 import { manifestAtTree } from "../../engine/workspace/tree.ts";
-import { discoverWorkspaceStore, workspaceStore } from "../../engine/workspace/location.ts";
+import {
+  discoverWorkspaceStore,
+  repository,
+  workspaceStore,
+} from "../../engine/workspace/location.ts";
 import { validateManifestPath, workspacePath } from "../../engine/workspace/paths.ts";
 
 const posix = process.platform !== "win32";
@@ -72,6 +76,39 @@ async function fixture(t: TestContext, gitRepository = true) {
   }
   return { directory, root, artifacts, git, setup };
 }
+
+test("checkout observation combines repository facts and falls back for ambiguous records", async (t) => {
+  const { root, directory, git, setup } = await fixture(t);
+  const commands: string[] = [];
+  const run = git.run.bind(git);
+  git.run = async (cwd, args, options) => {
+    commands.push(args[0]);
+    return run(cwd, args, options);
+  };
+  const main = await repository(root, git);
+  assert(main);
+  assert.deepEqual(commands, ["rev-parse", "symbolic-ref"]);
+  assert.equal(main.root, root);
+  assert.equal(main.head, await setup("rev-parse", "HEAD"));
+  assert.equal(main.branch, await setup("symbolic-ref", "HEAD"));
+  assert.equal(main.indexDigest, digestBytes(await readFile(join(root, ".git", "index"))));
+  const other = join(directory, posix ? "linked\ncheckout" : "linked checkout");
+  await setup("worktree", "add", "--detach", other, "HEAD");
+  const linked = await repository(other, git);
+  assert(linked);
+  assert.equal(linked.root, other);
+  assert.equal(linked.head, main.head);
+  assert.equal(linked.branch, null);
+  assert.equal(linked.commonDirectory, main.commonDirectory);
+  assert.notEqual(linked.gitDirectory, main.gitDirectory);
+  const empty = join(directory, "empty");
+  await setup("init", "--quiet", empty);
+  const unborn = await repository(empty, git);
+  assert(unborn);
+  assert.equal(unborn.head, null);
+  assert.equal(unborn.indexDigest, null);
+  assert(unborn.branch);
+});
 
 test("concurrent shared plans keep distinct identities and recheck a replaced root", async (t) => {
   const { root, directory, artifacts } = await fixture(t, false);
