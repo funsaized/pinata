@@ -8,6 +8,7 @@ import {
 } from "./dependencies.ts";
 import { deliveryFeedback, recoverySummary, type Delivery } from "./feedback.ts";
 import { randomUUID } from "node:crypto";
+import { resumeConversation } from "../contracts/conversation-cursor.ts";
 import {
   assignmentKey,
   commandEnvelopeSchema,
@@ -1238,7 +1239,7 @@ export class ScreenRouter {
     try {
       // Keep the displayed transcript stable while collecting immutable pages.
       let cursor = more ? view.page?.cursor : undefined;
-      const entries = more ? [...(view.page?.entries ?? [])] : [];
+      let entries = more ? [...(view.page?.entries ?? [])] : [];
       let page: ConversationQueryResult;
       do {
         const reply = await this.source.request({
@@ -1283,6 +1284,14 @@ export class ScreenRouter {
           view.newOutput = false;
           view.error = undefined;
           return;
+        }
+        if (!cursor && view.follow && view.page) {
+          const resume = resumeConversation(view.page, page);
+          if (resume) {
+            entries = view.page.entries.slice(0, resume.offset);
+            cursor = resume.cursor;
+            continue;
+          }
         }
         for (const entry of page.entries) entries.push(entry);
         cursor = page.cursor;

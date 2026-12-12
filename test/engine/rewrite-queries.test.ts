@@ -10,6 +10,8 @@ import {
   definitionSchema,
   DomainError,
   queryResultSchema,
+  runtimeQuerySchema,
+  surfaceCallSchema,
   type ArtifactPort,
   type AssignmentRef,
   type ArtifactRef,
@@ -22,7 +24,9 @@ import { openSavedSource } from "../../engine/sources/saved.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 import { DurableStore } from "../../engine/storage/index.ts";
+import { ScreenRouter } from "../../engine/ui/router.ts";
 import { piFixture } from "./rewrite-pi-fixture.ts";
+import { UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 function deferred() {
   let resolve: () => void = () => {};
@@ -641,6 +645,91 @@ test("large chunked conversations page only overlapping chunks after cache evict
     }),
     /invalid for this runtime/,
   );
+});
+
+test("following a verified transcript skips only shared chunks with an independently signed cursor", async (t) => {
+  const { artifacts, values, reads } = conversationArtifacts();
+  const queries = new ConversationQueries(artifacts);
+  const source = new UiSource(uiState(1));
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  const ref = router.selected;
+  assert(ref);
+  const rows = Array.from({ length: 650 }, (_, i) => ({
+    message: { role: "user", content: "🍭" + i },
+  }));
+  const store = () =>
+    storeConversation(
+      Buffer.from(rows.map((row) => JSON.stringify(row) + "\n").join("")),
+      { kind: "assignment", ref, session: "one", fromEntry: null, throughEntry: "last" },
+      artifacts,
+    );
+  const snapshot = { source: "assignment" as const, artifact: await store() };
+  let first: string | undefined;
+  let resumed: string | undefined;
+  source.respond = async (input) => {
+    const call = surfaceCallSchema.parse(input);
+    assert(call.method === "query");
+    const request = runtimeQuerySchema.parse(call.input);
+    assert(request.kind === "conversation");
+    const result = await queries.query(request, snapshot);
+    if (!request.cursor) first = result.cursor;
+    else resumed = request.cursor;
+    return { status: "ok", response: { method: "query", result: structuredClone(result) } };
+  };
+  async function refresh(calls: number) {
+    source.calls.length = 0;
+    await router.loadConversation();
+    const view = router.conversation();
+    assert(!view.error, view.error);
+    assert(view.page?.complete);
+    assert.deepEqual(view.page.entries, rows);
+    assert.equal(source.calls.length, calls);
+  }
+  await refresh(7);
+  rows[649].message.content += "x";
+  snapshot.artifact = await store();
+  const manifest = parseConversationManifest(await artifacts.read(snapshot.artifact));
+  assert(manifest);
+  reads.length = 0;
+  await refresh(2);
+  for (const chunk of manifest.chunks) assert(reads.includes(chunk.artifact.digest));
+  assert(first && resumed && first !== resumed);
+  const page = (cursor: string) => ({ kind: "conversation" as const, ref, cursor });
+  assert.deepEqual((await queries.query(page(first))).entries, rows.slice(100, 200));
+  assert.deepEqual((await queries.query(page(resumed))).entries, rows.slice(640));
+  await assert.rejects(queries.query(page(resumed + "!")), /invalid for this runtime/);
+  await assert.rejects(
+    queries.query(page(resumed.slice(0, -8) + "modified")),
+    /invalid for this runtime/,
+  );
+  await assert.rejects(
+    queries.query({ ...page(resumed), ref: { ...ref, assignment: 2 } }),
+    /invalid for this runtime/,
+  );
+  await assert.rejects(
+    new ConversationQueries(artifacts).query(page(resumed)),
+    /invalid for this runtime/,
+  );
+  const end = manifest.chunks.at(-1);
+  assert(end);
+  const damaged = end.artifact.digest;
+  const retained = values.get(damaged);
+  assert(retained);
+  values.set(damaged, Buffer.alloc(retained.length));
+  await assert.rejects(queries.query(page(resumed)), /cannot be read/);
+  values.set(damaged, retained);
+  await refresh(1);
+  rows[0].message.content = "other";
+  snapshot.artifact = await store();
+  await refresh(7);
+  rows[649].message.content += "y";
+  snapshot.artifact = await store();
+  queries.clear();
+  await refresh(7);
+  rows[257].message.content = "middle";
+  snapshot.artifact = await store();
+  await refresh(5);
 });
 
 test("chunked first pages validate Pi parent links beyond the requested page", async () => {

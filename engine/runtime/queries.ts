@@ -5,6 +5,7 @@ import {
   artifactRefSchema,
   assignmentKey,
   assignmentRefSchema,
+  digestSchema,
   DomainError,
   revisionSchema,
   type ArtifactRef,
@@ -16,7 +17,9 @@ import {
   verifyConversation,
   type ConversationManifest,
 } from "../storage/conversation.ts";
-import { canonicalJson } from "../contracts/digest.ts";
+import { digestValue } from "../contracts/digest.ts";
+import { cursorLimit, cursorPayload, resumeSchema } from "../contracts/conversation-cursor.ts";
+import { digestBytes } from "../storage/io.ts";
 import type {
   ConversationPreview,
   ConversationQueryResult,
@@ -37,10 +40,29 @@ const cursorSchema = z.strictObject({
   offset: revisionSchema,
 });
 type ConversationCursor = z.infer<typeof cursorSchema>;
+const signedCursorSchema = cursorSchema.extend({
+  prefix: digestSchema.optional(),
+  resume: resumeSchema.optional(),
+});
 type CachedConversation = { bytes: number } & (
   | { kind: "entries"; entries: ConversationQueryResult["entries"] }
-  | { kind: "chunks"; manifest: ConversationManifest }
+  | { kind: "chunks"; manifest: ConversationManifest; verified?: { key: string; digest: string } }
 );
+function sharedEntries(current: ConversationManifest, prior: ConversationManifest): number {
+  let offset = 0;
+  for (const [index, chunk] of current.chunks.entries()) {
+    const old = prior.chunks[index];
+    if (
+      old?.artifact.digest !== chunk.artifact.digest ||
+      old.artifact.size !== chunk.artifact.size ||
+      old.entries !== chunk.entries
+    )
+      break;
+    offset += chunk.entries;
+  }
+  return offset;
+}
+
 const cachedSnapshotLimit = 8;
 const cachedSourceByteLimit = 16 * 1024 * 1024;
 const jsonValueSchema = z.json();
@@ -175,7 +197,9 @@ export class ConversationQueries {
         artifact: cursor.artifact,
         entries,
         complete: offset === length,
-        ...(offset < length ? { cursor: this.encode({ ...cursor, offset }) } : {}),
+        ...(offset < length
+          ? { cursor: this.encode({ ...cursor, offset }, request.cursor ? undefined : saved) }
+          : {}),
       };
     } catch (cause) {
       if (cause instanceof DomainError) throw cause;
@@ -220,6 +244,11 @@ export class ConversationQueries {
       let snapshot: CachedConversation;
       if (manifest) {
         if (
+          bytes.byteLength !== cursor.artifact.size ||
+          digestBytes(bytes) !== cursor.artifact.digest
+        )
+          throw new DomainError("context_unavailable", "Conversation manifest content changed");
+        if (
           manifest.metadata.kind !== cursor.source &&
           !(manifest.metadata.kind === "pi" && cursor.source === "checkpoint")
         )
@@ -244,7 +273,14 @@ export class ConversationQueries {
             this.artifacts,
             generation === this.generation ? this.verification : {},
           );
-        snapshot = { kind: "chunks", manifest, bytes: bytes.byteLength };
+        snapshot = {
+          kind: "chunks",
+          manifest,
+          bytes: bytes.byteLength,
+          verified: refresh
+            ? { key: assignmentKey(cursor.ref), digest: cursor.artifact.digest }
+            : undefined,
+        };
       } else
         snapshot = {
           kind: "entries",
@@ -289,24 +325,55 @@ export class ConversationQueries {
     this.previews.clear();
   }
 
-  private encode(cursor: ConversationCursor): string {
-    const payload = Buffer.from(canonicalJson(cursor)).toString("base64url");
-    const signature = createHmac("sha256", this.secret).update(payload).digest("base64url");
-    return `${payload}.${signature}`;
+  private sign(payload: string): string {
+    return createHmac("sha256", this.secret).update(payload).digest("base64url");
+  }
+
+  private encode(cursor: ConversationCursor, first?: CachedConversation): string {
+    // A viewer with the previous complete transcript can request the first
+    // changed chunk directly. Bind both offsets to this exact new snapshot.
+    if (first?.kind === "chunks" && first.verified) {
+      for (const saved of Array.from(this.snapshots.values()).reverse()) {
+        if (
+          saved.kind !== "chunks" ||
+          !saved.verified ||
+          saved === first ||
+          saved.verified.key !== first.verified.key ||
+          saved.manifest.metadata.kind !== first.manifest.metadata.kind
+        )
+          continue;
+        const offset = sharedEntries(first.manifest, saved.manifest);
+        if (offset <= cursor.offset || offset >= first.manifest.entries) break;
+        const prefix = digestValue([saved.verified.digest, first.verified.digest]);
+        const signature = this.sign(cursorPayload({ ...cursor, offset, prefix }));
+        const payload = cursorPayload({ ...cursor, resume: { prefix, offset, signature } });
+        const value = `${payload}.${this.sign(payload)}`;
+        if (value.length <= cursorLimit) return value;
+        break;
+      }
+    }
+    const payload = cursorPayload(cursor);
+    return `${payload}.${this.sign(payload)}`;
   }
 
   private decode(value: string, ref: AssignmentRef): ConversationCursor {
     try {
-      if (value.length > 8192) throw new Error("Cursor is too large");
+      if (value.length > cursorLimit) throw new Error("Cursor is too large");
       const parts = value.split(".");
       if (parts.length !== 2) throw new Error("Invalid cursor framing");
       const expected = createHmac("sha256", this.secret).update(parts[0]).digest();
       const supplied = Buffer.from(parts[1], "base64url");
-      if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
+      if (
+        supplied.length !== expected.length ||
+        supplied.toString("base64url") !== parts[1] ||
+        !timingSafeEqual(supplied, expected)
+      )
         throw new Error("Cursor expired or changed");
-      const cursor = cursorSchema.parse(
-        JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")),
-      );
+      const {
+        prefix: _prefix,
+        resume: _resume,
+        ...cursor
+      } = signedCursorSchema.parse(JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")));
       if (assignmentKey(cursor.ref) !== assignmentKey(ref))
         throw new Error("Cursor target changed");
       return cursor;
