@@ -3,6 +3,7 @@ import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
@@ -16,6 +17,7 @@ import {
   type BackendLaunch,
 } from "../../engine/contracts/index.ts";
 import {
+  isConversationManifest,
   materializeConversation,
   parseConversationManifest,
   storeConversation,
@@ -136,6 +138,53 @@ test("replacement conversations refuse corrupt or unknown session formats", () =
     () => validateConversation(Buffer.from(JSON.stringify(header) + "\n{bad}\n")),
     /cannot be restored/,
   );
+});
+
+test("chunk publication stays bounded and drains in-flight writes before reporting failure", async () => {
+  const artifacts = artifactPort();
+  const metadata = { kind: "pi" as const, session: "session" };
+  const input = Buffer.from(
+    [
+      JSON.stringify({ type: "session", id: "session" }),
+      ...Array.from({ length: 1300 }, (_, i) => String(i)),
+    ].join("\n") + "\n",
+  );
+  for (const fail of [true, false]) {
+    let writing = 0;
+    let peak = 0;
+    let chunks = 0;
+    let manifests = 0;
+    const saved = storeConversation(input, metadata, {
+      ...artifacts,
+      async put(bytes) {
+        if (isConversationManifest(Buffer.from(bytes))) {
+          assert.equal(writing, 0);
+          manifests++;
+          return artifacts.put(bytes);
+        }
+        const index = chunks++;
+        peak = Math.max(peak, ++writing);
+        try {
+          if (index % 2 === 0) await setImmediate();
+          if (fail && index < 2) throw new Error("Failed chunk " + index);
+          return await artifacts.put(bytes);
+        } finally {
+          writing--;
+        }
+      },
+    });
+    if (fail) {
+      await assert.rejects(saved, /Failed chunk 0/);
+      assert.equal(manifests, 0);
+      assert.equal(chunks, 8);
+    } else {
+      assert.deepEqual(await materializeConversation(await saved, artifacts), input);
+      assert.equal(manifests, 1);
+      assert.equal(chunks, 11);
+    }
+    assert(peak > 1 && peak <= 8);
+    assert.equal(writing, 0);
+  }
 });
 
 test("chunked Pi checkpoints share immutable prefixes and restore exact bytes through branching and compaction", async (t) => {

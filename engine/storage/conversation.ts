@@ -9,6 +9,7 @@ import {
 } from "../contracts/common.ts";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { canonicalJson } from "../contracts/digest.ts";
+import { fileBatches, mapFileBatch } from "./file-batches.ts";
 import { digestBytes } from "./io.ts";
 
 // A byte prefix distinguishes storage manifests from arbitrary user JSON and Pi
@@ -218,7 +219,7 @@ export async function storeConversation(
   // existing single-artifact formats for short conversations and transcripts.
   if (input.length <= 256 * 1024) {
     let records = 0;
-    for (const byte of input) if (byte === 10) records++;
+    for (let end = input.indexOf(10); end >= 0; end = input.indexOf(10, end + 1)) records++;
     const entries = records - (metadata.kind === "pi" ? 1 : 0);
     if (entries <= 128) {
       if (metadata.kind === "pi") return artifacts.put(input);
@@ -228,7 +229,7 @@ export async function storeConversation(
       );
     }
   }
-  const chunks: ConversationManifest["chunks"] = [];
+  const pieces: { offset: number; firstEntry: number; entries: number; bytes: Buffer }[] = [];
   let start = 0;
   let offset = 0;
   let entryCount = 0;
@@ -242,8 +243,8 @@ export async function storeConversation(
     if (header) header = false;
     else entryCount++;
     if (entryCount < 128 && offset - start < 256 * 1024 && offset < input.length) continue;
-    chunks.push({
-      artifact: await artifacts.put(input.subarray(start, offset)),
+    pieces.push({
+      bytes: input.subarray(start, offset),
       offset: start,
       firstEntry,
       entries: entryCount,
@@ -251,6 +252,16 @@ export async function storeConversation(
     firstEntry += entryCount;
     entryCount = 0;
     start = offset;
+  }
+  // The durable writer can publish independent chunks together. Drain each
+  // bounded batch in order and publish the manifest only after all succeed.
+  const chunks: ConversationManifest["chunks"] = [];
+  for (const batch of fileBatches(pieces, { maxFiles: 8, sizeOf: (piece) => piece.bytes.length })) {
+    const saved = await mapFileBatch(batch, async ({ bytes, ...position }) => ({
+      ...position,
+      artifact: await artifacts.put(bytes),
+    }));
+    chunks.push(...saved);
   }
   const manifest = manifestSchema.parse({
     schemaVersion: 1,
