@@ -19,6 +19,7 @@ import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { canonicalJson, type ArtifactPort } from "../../engine/contracts/index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
 import { captureManifest, readManifest, writeTree } from "../../engine/workspace/capture.ts";
 import { manifestAtTree } from "../../engine/workspace/tree.ts";
@@ -71,6 +72,27 @@ async function fixture(t: TestContext, gitRepository = true) {
   }
   return { directory, root, artifacts, git, setup };
 }
+
+test("concurrent shared plans keep distinct identities and recheck a replaced root", async (t) => {
+  const { root, directory, artifacts } = await fixture(t, false);
+  const layer = new WorkspaceLayer({ root, storeDirectory: directory });
+  const plans = () =>
+    ["first", "second"].map((worker) =>
+      layer.freeze({ run: "fixture", worker, mode: "shared" }, artifacts),
+    );
+  const refs = await Promise.all(plans());
+  assert.notDeepEqual(refs[0], refs[1]);
+  await rm(root, { recursive: true });
+  await writeFile(root, "replaced");
+  const failed = await Promise.allSettled(plans());
+  for (const plan of failed) {
+    assert(plan.status === "rejected");
+    assert.match(plan.reason.message, /must be a directory/);
+  }
+  await rm(root);
+  await mkdir(root);
+  assert.deepEqual(await Promise.all(plans()), refs);
+});
 
 test(
   "supervised Git scopes retain every fast stdout and stderr record under concurrent filesystem activity",

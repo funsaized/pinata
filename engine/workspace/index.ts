@@ -94,6 +94,7 @@ function emptyManifest(current: WorkspaceManifest): WorkspaceManifest {
 
 export class WorkspaceLayer implements WorkspacePort {
   private readonly options: WorkspaceOptions;
+  private sharedRoot?: { path: string; lookup: Promise<string> };
   constructor(options: WorkspaceOptions) {
     this.options = options;
   }
@@ -128,13 +129,25 @@ export class WorkspaceLayer implements WorkspacePort {
     });
   }
 
+  private sharedWorkspace(): Promise<string> {
+    const path = this.options.root;
+    if (this.sharedRoot?.path === path) return this.sharedRoot.lookup;
+    // Only overlap the in-flight lookup. Even the next group must see a
+    // changed root, and a failed lookup must never poison a retry.
+    const lookup = canonicalWorkspace(path).finally(() => {
+      if (this.sharedRoot?.lookup === lookup) this.sharedRoot = undefined;
+    });
+    this.sharedRoot = { path, lookup };
+    return lookup;
+  }
+
   async freeze(
     request: { run: string; worker: string; mode: "shared" | "worktree" },
     artifacts: ArtifactPort,
     signal?: AbortSignal,
   ): Promise<ArtifactRef> {
-    const root = await canonicalWorkspace(this.options.root);
-    if (request.mode === "shared")
+    if (request.mode === "shared") {
+      const root = await this.sharedWorkspace();
       return artifacts.put(
         Buffer.from(
           canonicalJson(
@@ -149,6 +162,8 @@ export class WorkspaceLayer implements WorkspacePort {
           ),
         ),
       );
+    }
+    const root = await canonicalWorkspace(this.options.root);
     const git = this.scope(artifacts, `freeze-${randomUUID()}`);
     try {
       const repo = await repository(root, git, signal);
