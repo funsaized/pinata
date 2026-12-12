@@ -662,3 +662,123 @@ closed cleanly.
       process wall including controls and cleanup was 1780–1981 ms vs
       1491–1695 ms. Reject preloading. It would shift latency to another
       interval and retain an expensive idle worker.
+
+### Counting startup from outside the process
+
+`startup-cache/` separates imports from creating a worker. In a fresh
+process, the SDK alone took 604–646 ms with an empty compile cache.
+Two subsequent imports with the same cache still took 379–426 ms.
+The first call to an ordinary provider also needs a session, enrollment,
+a workspace and a model. An import-only improvement cannot buy 10×
+on that path.
+
+- [x] Let Node reuse native TypeScript compilation where supported. Keep
+      the scoped hook for disabled stripping and packages installed under
+      `node_modules`. Bun still loads its own TypeScript. Check both
+      paths with Node 22.19, 24.19 and 26.14, a path with spaces, a cold,
+      warm, unavailable or disabled cache and a neighboring source file.
+      The native cache costs space. For example, one cold live host cache
+      grew from 4.40 to 5.38 MB on disk, counting logical bytes.
+- [x] In `startup-variants/` a lazy root wrapper broke the identity of
+      `openHost` across public entries. Reject it. In `startup-host/` the
+      host itself loads the optional Pi peers at open. The installed
+      package test imports the root, runtime and host before linking
+      peers. Plain help uses the same text as the parser. Additional
+      arguments still go through option validation. Check output failure,
+      API and reference generation and a real tarball install with five
+      scripted Pi assignments (`check/pkg-early.log`).
+
+`startup-pairs/` measures five alternating pairs per row with Node 26
+from process creation through exit. Each pair uses empty compile caches
+and then reuses them in fresh processes. File data can be in the OS
+cache throughout. The open trial creates a host with an empty workspace,
+local agent directory and new store, checks grants and closes it.
+Latest and result read the same 1,000-revision fixed journal. CLI bytes
+and exported names must match. Times in ms show medians and ranges.
+CPU includes reaped children. Memory is median sampled peak RSS in MiB
+at 20 ms intervals, which can miss the peak of short commands.
+
+| Operation           |          Base |     Candidate | Ratio |         CPU |       RSS |
+| ------------------- | ------------: | ------------: | ----: | ----------: | --------: |
+| Cold help           | 177 (172–181) |    24 (23–31) | 7.54× |    273 → 25 |  105 → 53 |
+| Warm help           | 150 (146–158) |    24 (22–26) | 6.15× |    246 → 25 |  100 → 50 |
+| Cold import root    | 792 (778–823) | 241 (225–259) | 3.29× |  1026 → 385 | 174 → 112 |
+| Warm import root    | 561 (524–606) | 122 (117–128) | 4.59× |   800 → 164 |  178 → 85 |
+| Cold open and close | 857 (818–880) | 863 (849–982) | 0.99× | 1083 → 1100 | 176 → 181 |
+| Warm open and close | 621 (603–655) | 551 (529–572) | 1.13× |   855 → 697 | 181 → 164 |
+| Cold latest         | 230 (221–240) | 251 (229–254) | 0.91× |   351 → 377 | 115 → 114 |
+| Warm latest         | 203 (194–210) | 154 (141–168) | 1.32× |   327 → 214 |  116 → 95 |
+| Cold result         | 256 (213–272) | 291 (236–305) | 0.88× |   399 → 445 | 115 → 126 |
+| Warm result         | 239 (199–267) | 187 (164–205) | 1.28× |   383 → 284 | 115 → 104 |
+
+Run `bash "$R/lab/api-startup.sh" NEW_NAME 5 help root host open runtime schema latest exact`.
+`startup-installed/` repeats six cases under a physical
+`node_modules/pi-pinata` with the same dependencies. Set `INSTALLED=1`
+to repeat. Cold root imports fell from 844 to 266 ms. Cold live open
+was 954 vs 966 ms. Warm result regressed from 202 to 215 ms. Investigate
+the startup cost of small saved reads independently of long-run replay.
+
+### Control latency with handoff
+
+`control-final/` at `58c69d3` covers five alternating pairs with the
+first pair cold and the rest sharing each side's compile cache. Median
+first scripted turn marker from backend start fell from 1000 (824–1032)
+to 877 (735–911) ms. The marker can precede the ready acknowledgment.
+The median of six input latencies per run fell from 37.8 (37.5–42.1)
+to 7.2 (5.1–8.0) ms. Checkpoint fell from 38.0 to 8.0 ms and handoff
+from 39.5 to 6.0 ms. Exact retry was 0.2 ms on both. Reattachment was
+6.6 vs 6.1 ms. All runs retained 14 commands with stopped cleanup.
+
+Overall host wall fell from 2169 (1958–2263) to 1618 (1388–1659) ms.
+Median CPU fell from 2661 to 2002 ms and sampled aggregate RSS from
+412 to 358 MiB including children. No sampled children remained.
+Host CPU during 150 ms just after the first turn rose from 1.1 to
+2.4 ms. Repeat with a longer settled interval. Cancel through cleanup
+took 291 vs 282 ms. The candidate's last stop took 304 ms. Check
+control disconnect as a wake-up hint before the final process scan
+and keep the grace interval, armed stop artifact and independent
+confirmation.
+
+### Choosing the next storage and process changes
+
+- [x] `ownership1/` rotates six implementations through the same
+      519 artifacts, 2177 journal frames and 114 original append batches.
+      Every file digest and the entire resulting journal must match.
+      Change the claim, remove it and add a fence before closing.
+      In three trials, 1500 consecutive owner checks took 72 ms originally,
+      55 ms using the callback for the usually missing fence, 56 ms also
+      using callbacks for file reads and 53 ms also using one-shot hashing.
+      Synchronous reads took 39 ms but blocked the host for 40 ms.
+      A dedicated Node worker took 85 ms, added 18 ms to open and used
+      about 11 MiB more RSS. Keep the smaller asynchronous change that
+      also removes duplicate code. `check/optional-stat1-tests.log`
+      covers 108 tests, including an empty fence and an invalid parent.
+- [x] `ownership-live/` repeats the file trial and two scripted runs
+      per size and design. The original and callback medians were 2963
+      and 3319 ms at 64 workers, 588 and 582 ms at eight. A design
+      delaying parent creation to the first missing path took 2937
+      and 567 ms. A slow combined trial took 5633 ms. No stable
+      end-to-end advantage. Recheck in the final cohort.
+- [x] `stop-variants/` mixed up two filenames after its first control.
+      `stop-variants2/` uses distinct paths for five rotated rounds.
+      The host can wait for the socket to close before starting
+      independent confirmation. This cut median observed descendants
+      from 13 to 10 but stop took 271 vs 270 ms. Waiting only during
+      grace took 281 ms. Keep the existing confirmation loop for now.
+      The 100 ms grace interval alone exceeds a tenth of total stop.
+      Do not shorten the interval for a timing target.
+- [x] `cli-profile1/` instruments small saved reads. In three cold
+      pairs the time from CLI setup to inspection was 153 vs 154 ms.
+      Inspection through journal and owner validation was 50 vs 59 ms,
+      replay 7 ms on both. All six exact replies matched byte for byte.
+      The CPU samples put module loading and validation ahead of actual
+      result selection. Check the added inspection cost on short histories.
+- [ ] `reopen-proto/` estimates what a reader can reuse while a previous
+      source remains reachable. Expect at least 10× at 100k revisions.
+      A mixed open spent 1291 ms in inspection and 571 ms in replay.
+      A separate indexing pass took 37 ms. Reading and hashing the file
+      again and verifying all 3001 direct artifacts took 61 ms combined.
+      A production version must hash the exact blocks parsed on the first
+      pass and recheck both the manifest and owner. Reject a persistent
+      checksum, any skipped chunk verification, a reused cursor scope,
+      stale state after append or extra strong references to old sessions.
