@@ -7,6 +7,68 @@ dependencies. Paths below are relative to `bench/results/perf-20261212/` unless
 specified. Keep raw attempts there, including failures. The supplied brief,
 results and probes remain in `bench/results/performance-prompt-20261212-105552/`.
 
+## Progress at the pause
+
+Work paused on December 12 at the user's request. The last implementation
+commit is `06e8ebb`.
+The branch contains the changes and regression tests described below.
+The measurements span several commits. Each section gives the code or
+probe used at that stage. The final comparison against one frozen revision,
+full suite and acceptance review remain open.
+
+### Results worth reproducing first
+
+These are local scripted comparisons against `4f0109f`. Times are medians.
+The last two columns give the median of paired ratios with its full range
+and the evidence directory. Each pair uses a fresh process on each side.
+The sections below report CPU, memory, counts and setup costs.
+
+| Work measured                                                          | Pairs |   Before |  After |         Speedup (range) | Evidence                    |
+| ---------------------------------------------------------------------- | ----: | -------: | -----: | ----------------------: | --------------------------- |
+| Accept 128 committed worktree plans on 201 files                       |     5 | 481.07 s | 1.19 s | 420.64× (327.80–460.11) | `team-pairs128/`            |
+| Same process, including retry, cancellation and close                  |     5 | 491.35 s | 3.73 s | 132.61× (106.23–162.30) | `team-pairs128/`            |
+| Apply a patch in a dirty 1,000-file checkout                           |     5 |  16.75 s | 1.01 s |    16.71× (15.16–17.50) | `workspace-durable-pairs1/` |
+| Complete mixed Unicode dependency traversal on disk                    |     7 |   387 ms |  34 ms |     11.10× (9.46–15.97) | `read-pairs2/`              |
+| Second verified catalog open at 100k revisions                         |     5 |  14.67 s |  65 ms |          229× (185–261) | `history-pairs-saved1/`     |
+| Process a fixed Fleet event burst with 32k older assignments           |    10 |  35.57 s | 249 ms |  135.83× (39.42–188.57) | `fleet-32k-repeat/`         |
+| Attached Pi, eight streams, workload through cleanup                   |     5 |   3.14 s | 2.55 s |       1.22× (1.08–1.28) | `tui-pairs1/`               |
+| 16 delegated children, eight slots, 512 messages, direct, full process |     5 |   3.17 s | 2.02 s |       1.57× (1.52–1.61) | `nested-pairs1/`            |
+
+The 128-worker case keeps the only slot occupied. It measures issuing and
+withdrawing a real team on one common base. Only the slot holder called a
+provider. All 129 worktree destinations, including the later addition,
+were distinct. The second saved open rechecks bytes while the first reader
+is reachable. The first open took 14.86 → 1.94 s. The Fleet comparison
+starts with the fixture ready. Including setup and the reference checks
+reduced the whole process from 46.05 to 11.87 s.
+
+### Where to resume
+
+1. Recheck delayed controls at startup. In `host-steer-pairs1/` with 64
+   workers and eight inputs the reply p95 rose from 53 to 94 ms. The
+   provider saw those inputs after 646 vs 417 ms. Keep simultaneous
+   streaming and initial launch contention separate. Ordinary 64-worker
+   launch still misses 550 ms p95. The control in `paths-pace3/` took
+   2107 ms. Wider waves increased event-loop stalls. Avoid claiming
+   10× across fan-out, process startup or whole teams.
+2. Freeze a candidate and repeat the original v1, startup, history,
+   scale, process, steering, viewer and worktree comparisons. Include
+   10k-file durable handoff and the 128-plan case with the late
+   cancellation fix. Keep the named budgets, CI tolerance and all
+   failures. The final CLI and replay experiments below remain drafts.
+3. Repeat the differential and fault tests, then run the full `npm test`
+   including the separate apply and rollback matrices. Repeat static,
+   API, reference, installed package and scripted Pi checks. Review
+   the entire diff, final PTY captures and user documentation.
+   Linux results cannot establish native Windows or macOS behavior.
+
+At this checkpoint `npm run check`, the API and reference checks and
+391 focused tests passed on the latest code. Earlier runs cover 43
+differential cases, a real installed Pi launcher with a scripted provider
+and the installed tarball. After the late cancellation fix all 23
+interruption points passed. Four earlier failed stores were recovered on
+copies. No paid model calls or remote publication.
+
 ## What blocks a worker
 
 Pi tools, RPC and embedded commands reach Runtime.execute. Admission serializes
@@ -131,6 +193,10 @@ reservation wait alone would still leave about 869 ms.
 with a separate 64-worker cancellation during first preparation. The first four
 times are command to workload request in ms. Cancel is time to receipt in the
 controlled fixture. Peak RSS is MiB. Use these runs to choose experiments only.
+`lab/wave-plot.svg` aligns the request times with both costs.
+`lab/wave-plot.html` compares any of the four timings against
+each cost. Rebuild both locally with `python3 -I lab/wave-plot.py`
+from the evidence directory.
 
 | Wave | Shared sync | First |  p50 |  p95 | Last | Wall | Cancel | RSS | Journal syncs |
 | ---: | :---------- | ----: | ---: | ---: | ---: | ---: | -----: | --: | ------------: |
@@ -2287,7 +2353,7 @@ against the real implementation. Measure incremental wins against
       record before chaining. Keep the exact bytes, every event and
       the final projection. A CPU saving alone does not justify a new
       trusted path. Require 10% on a relevant production boundary.
-- [ ] Widen reservations after observed progress or low queue delay.
+- [x] Widen reservations after observed progress or low queue delay.
       Compare reserving in an existing observation group. Trace the
       same worker from queue selection through workspace, enrollment,
       instructions, tool and session setup, prompt, input consumption
@@ -2933,7 +2999,7 @@ the other end of the same interface.
 
 ### Overlapping inputs
 
-- [ ] Group only existing adjacent steering requests. Compare
+- [x] Group only existing adjacent steering requests. Compare
       4, 16 and 32 per barrier with independent and combined owner
       reads. Predict at least 3× lower p95 reply latency for a burst
       of 128 small sends. Preserve the time to a lone reply and
@@ -3058,3 +3124,741 @@ the fallback viewer working. See `check/only-session-prior.log`
 and `check/only-session1-tests.log`. The 264 passing tests included
 real Pi with local responses, process supervision, reattachment
 and Herdr. Seven Windows tests were skipped on Linux.
+
+### Steering tests against the shipping code paths
+
+In `steering-verify1/` all four jobs passed. `-live` runs 256
+steering commands on a live scripted backend with eight workers
+queued. `-queued` repeats the size tests at the bound coordinator
+source. Both compare with `b20807c`. `-count` wraps the relevant
+functions separately. At width 128, for 128 messages the store saw
+257 → 145 journal appends, 128 → 128 artifact puts and 1284 → 948
+owner reads. One input selection sufficed in both cases. Each command
+still checked the owner. There were 112 fewer journal groups, each
+with three store checks.
+
+Five alternating disk pairs per row. Each row gives median ms, the
+paired reply ratio with range, process CPU and peak RSS. Live loop
+times include backend consumption and an exact retry per message.
+
+| Concurrent sends | Reply p95   | Paired speedup     | Consumption p95 | Loop        | Process CPU | Peak MiB  |
+| ---------------- | ----------- | ------------------ | --------------- | ----------- | ----------- | --------- |
+| 1                | 5.29 → 6.03 | 0.98× (0.61–1.21)  | 15.4 → 15.0     | 2495 → 2544 | 2192 → 2294 | 126 → 125 |
+| 8                | 20.0 → 9.77 | 2.09× (1.51–14.22) | 66.9 → 48.8     | 2065 → 1455 | 1815 → 1569 | 125 → 125 |
+| 128              | 244 → 69.7  | 3.61× (2.93–4.00)  | 860 → 737       | 1760 → 1544 | 1906 → 1681 | 126 → 127 |
+
+The one-at-a-time loop ratio was 0.97× (0.90–1.14). The width
+eight baseline had a large outlier. At 128 the loop improved 1.29×
+(0.97–1.34). The p99 interval between timer samples rose from 6.3
+to 8.6 ms. The worst gap fell from 17.8 to 16.0 ms. At width eight
+the worst gap grew from 11.1 to 13.9 ms.
+
+`steering-verify1-queued/` checks the first reply in a group and
+the p99 gap on a 2 ms timer. With 128 short inputs at once, first
+reply took 9.7 → 9.6 ms, loop 288 → 80 ms and gap 3.0 → 4.7 ms.
+With eight at a time first reply p95 was 6.1 → 7.3 ms. At width 16
+the 64 KiB case took 209 → 144 ms for the loop, paired 1.50×
+(1.40–1.57). At 256 KiB first reply p95 stayed near 21 ms, gap
+near 10 ms and the 32-message loop ratio was 0.95× (0.82–1.11).
+
+`steering-verify1-base/` compares the full branch with `4f0109f`.
+The loop includes a fresh live snapshot after each burst. The
+process includes startup, creation, follow-up, snapshots, close,
+reopen and exact state comparison. Each size had identical journal
+and final checkpoint bytes on both sides.
+
+| Workers, sends, width | Loop ms    | Paired loop ratio    | Reply p95 ms | First p95 ms | Reopen ms   | Process ms   | Paired process ratio | Process CPU ms | Peak MiB  |
+| --------------------- | ---------- | -------------------- | ------------ | ------------ | ----------- | ------------ | -------------------- | -------------- | --------- |
+| 8, 128, 8             | 391 → 125  | 3.09× (2.38–6.00)    | 23.5 → 13.8  | 10.8 → 8.2   | 52 → 49     | 1658 → 1039  | 1.32× (1.25–2.09)    | 1595 → 1154    | 213 → 188 |
+| 1024, 256, 128        | 1115 → 160 | 6.84× (6.06–8.31)    | 482 → 75.7   | 9.4 → 8.9    | 765 → 248   | 3408 → 1483  | 2.26× (2.07–2.42)    | 4094 → 2009    | 303 → 243 |
+| 4096, 128, 16         | 2084 → 152 | 14.59× (12.03–16.19) | 158 → 21.1   | 23.0 → 9.9   | 4892 → 1081 | 12981 → 3315 | 3.77× (3.55–4.15)    | 14861 → 4816   | 619 → 487 |
+
+### Real Pi sessions during steering
+
+`pi-steer-dry1/` first checked a transcript using only its first
+100 entries. At 64 messages the first page did not include every
+input. `pi-steer-dry2/` and `pi-steer-pairs1/` follow every cursor.
+Use `lab/pi-steer.sh` with a fresh tag, 5 and `1-off 8-off 64-off
+8-on 64-on 128-on`. The script uses the original real Pi fixture
+and a local faux provider, with no network model. It holds the
+first response until every steering command reaches durable transport.
+The hold is part of the elapsed time. Every message must appear in
+the final model context, the exact consumption checkpoint and the
+reopened assignment history in order. Replay must match live state.
+Each case has one initial request plus one per input. The 64-input
+cases made 65 calls and retained 537 revisions. The 128-input case
+made 129 calls and retained 1049 revisions.
+
+Five pairs against the base. Transport p95 is time from burst start
+to committed transport observation. Settlement starts at release.
+The process includes verification of the reopened transcript.
+
+| Inputs and `codemode` | Reply p95 ms | Paired speedup    | Transport p95 ms | Settlement ms | Process ms  | CPU ms      | Peak MiB  |
+| --------------------- | ------------ | ----------------- | ---------------- | ------------- | ----------- | ----------- | --------- |
+| 1 off                 | 5.81 → 5.03  | 1.11× (0.98–2.40) | 9.1 → 8.4        | 66 → 75       | 1119 → 978  | 1505 → 1251 | 192 → 167 |
+| 8 off                 | 22.4 → 10.7  | 2.34× (1.59–2.51) | 42.5 → 26.1      | 163 → 146     | 1179 → 1062 | 1578 → 1307 | 200 → 175 |
+| 64 off                | 141 → 33.1   | 4.14× (3.31–4.73) | 263 → 143        | 649 → 661     | 1887 → 1628 | 2154 → 1752 | 229 → 204 |
+| 64 on                 | 147 → 34.6   | 4.17× (3.77–4.75) | 271 → 144        | 763 → 728     | 2043 → 1725 | 2156 → 1725 | 232 → 208 |
+| 128 on                | 278 → 67.2   | 4.03× (3.59–4.87) | 549 → 311        | 1451 → 1344   | 3080 → 2490 | 3183 → 2291 | 248 → 224 |
+
+At 128, elapsed from create to close was 2122 → 1761 ms,
+paired 1.25× (1.09–1.26). Full process 1.22× (1.12–1.27).
+On the candidate, median release to last request took 157 ms,
+last request to first durable consumption 920 ms and first to last
+consumption 225 ms. These are different endpoints. All 128 refer
+to one exact session checkpoint in this workload.
+
+- [x] Check the first caller and later replies under overlapping
+      sends. Keep the individual path for oversized inputs and for
+      follow-ups or invalid groups.
+- [x] Compare processing independent consumption records in groups
+      of 8, 32 and 128. A single referenced session should need much
+      less than 225 ms for those observations. Keep every entry and
+      recover a valid prefix on failure. Measure paired usage and
+      response writes separately and challenge the failure behavior.
+- [x] Exercise a live host while peers stream, including the time
+      from sending to the next provider request that sees that input.
+- [x] Compare bounded reference verification across an append,
+      simultaneous descriptor and path reads, and a single sync
+      for a validated terminal outcome and its session. Charge
+      failure splitting, drain and validation. Check full workload
+      against the isolated stage results.
+
+### Many inputs in the same Pi checkpoint
+
+`pi-split1/` rotates seven implementations on the same checkout
+(`a91f7a2`), three rounds, in fresh processes with a shared compile
+cache. `COUNT=1` records append groups. These are diagnostics, not
+release comparisons. With `codemode` on and 64 messages there were
+always 537 revisions and 65 calls. A single group of 128 submissions
+still uses the writer's existing limit of 32 plans.
+
+| Consumption group | Appends | First to last consumption ms | Release to settlement ms | Process ms |
+| ----------------- | ------- | ---------------------------- | ------------------------ | ---------- |
+| 1                 | 412     | 108.4                        | 693                      | 1674       |
+| 8                 | 356     | 24.3                         | 571                      | 1532       |
+| 32                | 350     | 12.5                         | 532                      | 1536       |
+| 128               | 350     | 13.3                         | 573                      | 1540       |
+
+At 128 messages, groups of 32 cut appends from 804 to 680
+and the interval from 199 to 26 ms. Median process time was
+2501 vs 2528 ms. Releasing usage and response completion together
+cut that workload's appends to 675 without grouping consumption.
+That prototype could close a response after rejecting its usage.
+Keep both checks and the original order. Context still samples
+after those observations.
+
+`5b73783` groups up to 32 inputs that already have entries in
+the same durable session. Submit them in order. Wait for all to
+finish, forget only the ones acknowledged and report the first
+failure. The process adapter still chains its writes by ordinal.
+`check/consumeGroup1-tests.log` covers 265 passing tests and seven
+Windows skips, including the interrupted group matrix. The first
+type check caught an extra parameter in the test observer.
+`check/consumeGroup2.log` and `check/consumeGroup2-tests.log` cover
+the correction. Drop receipt four after committing a group in a
+real Pi session. Shutdown retries just that input before the
+remaining nine. The assignment fails with confirmed cleanup and
+every input retains one dispatch and one consumption record.
+
+### Sending while the rest of the team streams
+
+Run `node --expose-gc --import ./engine/typescript.mjs bench/steering.ts NEW_DIRECTORY 8 64 on`.
+`host-steer-pairs1/` copies this probe to the base and compares it to
+`5b73783`. Five alternating pairs on btrfs. Each fresh host uses
+the same Pi SDK, a scripted provider, real sessions and an active
+subscription. Send when the lead request and first peer activity
+are both visible. Hold the lead until every message reaches the
+transport journal. Include the hold in the run. Reconstruct each
+referenced conversation after closing. A saved message, transport
+receipt, next ordinary request containing that message, and saved
+consumption are four different observations.
+
+Median per-run p95 ms from the individual send. Columns give worker
+count, input count and `codemode`. Each input has its own caller timer.
+The paired ratios show median and full range.
+
+| Workload    | Reply     | Paired reply ratio | Transport   | Seen by provider | Consumption |
+| ----------- | --------- | ------------------ | ----------- | ---------------- | ----------- |
+| 1 / 1 off   | 5.3 → 5.5 | 0.96× (0.34–2.03)  | 9.7 → 9.6   | 13.7 → 13.9      | 52 → 46     |
+| 1 / 64 on   | 125 → 37  | 3.51× (3.09–3.55)  | 248 → 153   | 364 → 282        | 863 → 623   |
+| 8 / 8 on    | 57 → 15   | 3.69× (3.33–4.41)  | 124 → 39    | 143 → 62         | 353 → 146   |
+| 8 / 64 on   | 193 → 47  | 4.08× (3.48–5.55)  | 697 → 180   | 839 → 330        | 1473 → 814  |
+| 64 / 8 on   | 53 → 94   | 0.61× (0.51–0.68)  | 402 → 621   | 417 → 646        | 3774 → 1188 |
+| 64 / 64 off | 169 → 105 | 1.61× (1.41–2.15)  | 4121 → 1241 | 4293 → 1341      | 4922 → 1704 |
+
+The run spans create through close, including settlement, the original
+receipt retry and cleanup. Process time includes imports, fixture
+setup, reopening and proof verification. Sample peak RSS every 20 ms.
+Each eight-worker run carried 798 peer events, each 64-worker run 7182.
+Calls were always workers plus inputs. No sampled children remained.
+
+| Workload    | Revisions | Run ms      | Paired ratio      | Process ms  | CPU ms      | Peak MiB  |
+| ----------- | --------- | ----------- | ----------------- | ----------- | ----------- | --------- |
+| 1 / 1 off   | 33        | 211 → 224   | 0.94× (0.73–0.96) | 1026 → 1033 | 1332 → 1125 | 197 → 178 |
+| 1 / 64 on   | 537       | 1036 → 855  | 1.25× (0.27–1.37) | 1909 → 1588 | 2150 → 1628 | 225 → 202 |
+| 8 / 8 on    | 257       | 822 → 611   | 1.48× (1.31–1.61) | 1658 → 1325 | 1929 → 1465 | 219 → 198 |
+| 8 / 64 on   | 705       | 1837 → 1066 | 1.60× (1.45–1.83) | 2836 → 1838 | 2979 → 2071 | 227 → 206 |
+| 64 / 8 on   | 1601      | 4983 → 1650 | 2.89× (2.63–3.44) | 5964 → 2535 | 5265 → 3203 | 265 → 233 |
+| 64 / 64 off | 2049      | 5444 → 2156 | 2.41× (2.31–2.77) | 6495 → 3021 | 5646 → 3514 | 272 → 237 |
+
+The second candidate with one worker and 64 inputs took 3839 ms.
+The final input was visible after 328 ms, but p95 consumption took
+3442 ms. Keep the outlier. A single input got no clear benefit.
+In the 64-worker, eight-input case, 1240 → 5426 peer events arrived
+during delivery. First request took 407 → 285 ms and sending began
+451 → 418 ms after launch. A faster run came with a slower reply
+and transport.
+
+- [x] Trace queue occupancy, publication delay and activity from the
+      first send to each transport receipt. Repeat with all peers
+      starting their stream together. Compare narrower reservations,
+      sharing an observation sync and overlap of metadata probes.
+      Preserve each durable intent, fresh ownership check and FIFO
+      delivery. Reject any design that holds up controls or hides
+      external calls in a separate warm-up.
+
+### Where an overlapping read helps
+
+`paths-ref1/` compares three rotations for 8 and 64 workers.
+`prior+ref` submits up to 16 file verifications across consecutive
+frames, with an 8 MiB expected working set or one large file.
+`prior+dual` reads path and descriptor metadata together after the
+owner check. `prior+meta` also overlaps ownership. `prior+finish`
+combines the outcome with its original checkpoint and the state
+change to finalizing when all three are available. At 64, p95 was
+2322 ms in the control, 1956 with shared reference checks, 2145
+with concurrent metadata reads, 2076 including the owner check and
+2059 combining the final records. The combined prototype took 1954.
+At eight all five increased p95 by 5–21 ms.
+
+That first comparison could hide an earlier invalid reference
+behind a malformed later request. Two damaged manifests could
+each initiate a full batch of child reads. A second design
+(`window.ts`) first stages requests, checks earlier references even
+if later validation fails, and limits overlap to metadata. Read any
+changed bytes and descend into manifests in the original order.
+`check/refwindow1.out` covers short groups, corrupt and missing files,
+a malformed frame and an empty journal after rejection.
+
+`verify-lanes1/` replays 519 files and 2177 frames in the original
+114 batches, five rotations. Each digest and the journal bytes match.
+Alter and remove the claim, then add a fence. Every invalid owner
+check must fail. Original append time was 313 ms, full overlap 283,
+metadata only 314 and also overlapping the claim 290. The original
+and full overlap used 289 and 263 ms CPU for appends. Peak RSS was
+136 and 134 MiB. These figures exclude setup, publication and close.
+
+`paths-ref2/` rechecks the full workload in five rotations each.
+Median p95, wall and event-loop p99 are in ms. Account for the
+original v1 per-frame fault boundaries even when several frames
+share a sync. The last two rows also let reservations widen from
+four to 32 once a handle exists.
+
+| Design             | 8 p95 | 8 wall | 64 first | 64 p95 | 64 last | 64 wall | 64 loop |
+| ------------------ | ----- | ------ | -------- | ------ | ------- | ------- | ------- |
+| `5b73783`          | 170   | 612    | 216      | 2010   | 2261    | 3042    | 55      |
+| Full overlap       | 179   | 577    | 242      | 2059   | 2322    | 3156    | 59      |
+| Metadata           | 179   | 622    | 214      | 1995   | 2172    | 2978    | 48      |
+| Metadata and owner | 166   | 552    | 223      | 2066   | 2168    | 2998    | 62      |
+| Wider reservations | 177   | 577    | 212      | 1519   | 1746    | 3136    | 84      |
+| Wider and metadata | 162   | 555    | 226      | 1536   | 1816    | 3098    | 70      |
+
+Keep the simpler ordered verification and the original fences.
+Even the favorable 30 ms isolated difference would account for
+under 1% of this wall time if it carried over intact. Combining
+terminal observations could suppress useful outcome evidence
+when a checkpoint fails. Keep them independent.
+
+### Queueing a send during launch
+
+`host-trace1/` and `host-trace2/` add runtime and store queue
+timestamps, every append, owner check and artifact group, and
+provider arrivals to the real host probe. Files ending in
+`.trace.txt` list each turn's request, entry and exit relative to
+the burst. Store time, publication time and time inside a runtime
+turn can overlap. Don't add them.
+
+In `host-trace1/cand-1-64-8-on.trace.txt`, eight peers had started
+when the first peer activity reached the subscriber. Waiting for
+previous turns took 71 ms. Writing the eight commands took another
+13 ms. One pending reservation, a group of observations, **eight
+empty transactions** and four launch receipts preceded the sends.
+Sharing transport syncs with any waiting observations took p95
+transport from 631 to 604 ms in two trials. Using groups of one
+for reservations took 271 ms but moved whole-run time from 1731
+to 2385 ms. Keep transport receipts ordered before the next call.
+
+`8ffd47f` checks for queued work before another reservation turn and
+for new inputs before placing a delivery on the writer. Recheck at
+commit. A message accepted during launch is still delivered after the
+backend returns its handle. Later messages already wake delivery.
+`check/emptyRed1.out` exposes an empty commit after ordinary startup.
+`check/emptyProve1.out` covers both arrival times, FIFO and cancellation.
+In `host-trace2/`, three runs per design, skipping idle turns reduced
+the queued count at burst start from ten to one and time spent in
+previous turns from 83 to 43 ms. Reply p95 was 98 → 78 ms. Checking
+only inside the transaction left ten queued and took 88 ms.
+
+`host-cohort1/` repeats the same workload with a barrier inside the
+scripted peer responses. Every peer enters the provider before anyone
+can stream. The lead still waits for each transport record. Keep the
+extra hold in elapsed time. In three diagnostic rotations, launch to
+send took 1846 → 1015 ms against `5b73783`. Reply p95 took 292 → 45 ms,
+and the next request containing the input took 2109 → 132 ms at p95.
+The paired request ratio ranged from 2.13× to 39.59×. This compares
+a coordinated stream burst with another coordinated burst. It doesn't
+predict steering while half the team is still starting.
+
+`paths-wide1/` and `paths-early1/` repeat the tool workload with
+several different triggers for widening. In the latter, three
+rotations, dropping empty turns alone took 3219 → 2928 ms wall,
+58 → 50 ms loop p99 and 2112 → 2125 ms p95 to first request.
+Reserving two and then 60 once a workspace was ready hit 887 ms
+at p95. But first rose from 213 to 338 ms, last still took 1507 ms
+and loop p99 rose to 177 ms. Widening from two to 40 after a handle
+arrived gave 182 ms first, 1498 ms p95, 3079 ms wall and 129 ms
+loop p99. Reject both as a default. `host-trace3/` also compares
+growing from two to four at 16 active workers and to eight at 24
+with narrower batches during delivery. Keep testing for a faster
+tail that preserves the first worker and control latency.
+
+### Reusing a read buffer without trusting the path
+
+The previous page reader copied the full file into a fresh buffer
+on each request, even for a hit on the decoded value. Expect a
+bounded block to save at least half the allocation traffic and
+20% of total disk traversal time on a large result. Keep the whole
+byte comparison. Test the cost of extra reads and a final EOF probe,
+including concurrent and abandoned cursors.
+
+`read-sizes1/` rotates six designs through the same traversals in
+five fresh processes each. For a 1.2 MB dependency, `5b73783` took
+74.5 ms. One large new buffer per read took 58.9 ms, vectored reads
+67.7 ms, reusable blocks of 512 KiB, 2 MiB and up to 8 MiB took
+40.8, 33.8 and 29.6 ms. At 4 MiB the tool took 307 → 147 ms with
+512 KiB and 139 ms with 2 MiB. Use the smaller block. It uses a
+quarter of the space at this size and bounds each synchronous
+comparison.
+
+`a32a0e5` reopens the file, compares each block against private
+verified bytes and checks for EOF. It uses the ordinary path for a
+wrapper, a cache miss or a value too large to retain with a block.
+Count one reusable block against the same 16 MiB cache limit.
+Concurrent cursors use separate temporary storage. The new test
+limits individual reads to 8191 bytes and checks concurrent reads,
+append, truncate and restoration. Earlier tests cover a same-size
+replacement with restored timestamps and a changed custom port.
+`check/idleBlock1-tests.log` passed 345 tests. The corresponding
+static, public API and reference checks passed.
+
+`read-pairs1/` compares the original base against `9c914e5`, five
+fresh process pairs. Traversal includes the first page and serialization.
+Tool timing includes publication. Check exact reconstruction and
+time a seek separately. Keep all original cursor offsets, output bytes and
+logical source reads. Median elapsed and CPU in ms, paired elapsed
+ratios with observed ranges.
+
+| Result           | Port   | Pages | First       | Seek        | Traversal  | Paired gain          | CPU        |
+| ---------------- | ------ | ----- | ----------- | ----------- | ---------- | -------------------- | ---------- |
+| Tool ASCII       | Disk   | 133   | 26.3 → 27.3 | 7.87 → 0.88 | 901 → 172  | 4.87× (4.62–5.62)    | 1290 → 171 |
+| Tool mixed       | Disk   | 305   | 33.2 → 28.3 | 8.10 → 1.32 | 2419 → 504 | 5.48× (4.48–6.86)    | 4371 → 483 |
+| Dependency ASCII | Disk   | 101   | 5.91 → 5.17 | 4.73 → 0.37 | 319 → 47.8 | 6.31× (5.64–10.75)   | 479 → 46.5 |
+| Dependency mixed | Disk   | 77    | 5.73 → 5.02 | 5.38 → 0.69 | 460 → 50.5 | 9.53× (7.84–13.82)   | 492 → 46.8 |
+| Tool ASCII       | Memory | 133   | 14.9 → 13.0 | 2.65 → 0.59 | 419 → 38.6 | 10.87× (9.23–12.18)  | 571 → 45.9 |
+| Tool mixed       | Memory | 305   | 28.0 → 31.7 | 7.77 → 0.61 | 1144 → 174 | 6.96× (5.96–7.54)    | 1562 → 179 |
+| Dependency ASCII | Memory | 101   | 1.40 → 1.67 | 2.19 → 0.08 | 189 → 9.88 | 20.80× (15.88–28.20) | 259 → 10.5 |
+| Dependency mixed | Memory | 77    | 3.54 → 3.82 | 3.98 → 0.12 | 347 → 14.4 | 24.29× (17.55–28.58) | 362 → 16.7 |
+
+The ASCII tool still read 553,677,300 bytes and the dependency
+121,222,321. Neither meets the stretch on bytes reread. The
+dependency does eliminate 100 of 101 full parses while resident.
+On disk, 48 simultaneous readers of nine mixed pages took 278 → 191
+ms for tools and 335 → 75 ms for dependencies. Immediate abandonment
+took 110 → 83 and 38 → 7.7 ms. Simultaneous midstream tool seeks
+regressed from 2.06 to 3.65 ms on the first reader. The mixed
+in-memory tool's first page slowed in all five trials, after the
+previous traversal. Separate first-page work from garbage collection
+and retained data before drawing a conclusion.
+
+The full process ran all sixteen cells and the verification steps.
+Elapsed fell from 8048 to 2131 ms, CPU from 11986 to 2726 ms and
+sampled peak RSS from 449 to 224 MiB. Both peaked at 68 sampled
+descriptors. The cache keeps some memory longer. After the ASCII
+tool cell, sampled array buffers with GC rose from 0.2 to 4.7 MiB.
+
+`page-cold1/` starts a fresh process per cell, eleven alternating
+pairs. After fixture setup and GC the first mixed tool page took
+35.9 → 33.5 ms in memory and 39.3 → 41.7 ms on disk. The paired
+median ratios were 1.06× (0.93–1.19) and 0.99× (0.83–1.10).
+For mixed dependencies in memory it was 10.4 → 10.9 ms. All six
+ranges include parity. Keep the slower result after other traversals
+separate from fresh page latency.
+
+`read-pairs-prior1/` swaps just the original reader back in using
+`git archive 8ffd47f engine` on the baseline side of seven pairs.
+With that reader the ASCII tool took 277 → 162 ms on disk and CPU
+535 → 172 ms. The paired elapsed ratio was 1.82× (1.45–2.11).
+The mixed case gave 949 → 407 ms, 2.03× (1.61–2.85). The ASCII
+dependency took 63 → 32 ms, 1.65× (1.25–2.46). But 48 readers of
+a short mixed dependency took 58 → 72 ms, 0.79× (0.72–0.97).
+Counting bytes wraps every explicit open and read. Check the
+crossover without wrapping either file API.
+
+### Where wider reservations move the wait
+
+`paths-pace1/` rotates ten designs through three tool runs each.
+`prior` is the current branch, one worker then groups of four.
+`grant` is a disposable probe. After authorization it yields to
+the event loop between groups of tool calls which may resolve an
+executable synchronously. This measures the effect of redistributing
+the calls. It keeps the same tools and all startup costs.
+
+| Approach                                    | First | p50  | p95  | Last | First result | Wall | Loop p99 |
+| ------------------------------------------- | ----- | ---- | ---- | ---- | ------------ | ---- | -------- |
+| Current                                     | 223   | 1275 | 2318 | 2423 | 2852         | 3306 | 56       |
+| Current, yield every three                  | 239   | 1406 | 2383 | 2518 | 2976         | 3377 | 52       |
+| Two to eight at 24 active                   | 193   | 1341 | 2178 | 2178 | 2662         | 3173 | 67       |
+| Two to 60 when prepared                     | 343   | 786  | 787  | 1358 | 2690         | 2922 | 172      |
+| Same, yield every three                     | 391   | 823  | 823  | 1418 | 2838         | 3032 | 39       |
+| Same, yield every six                       | 315   | 724  | 725  | 1369 | 2817         | 2996 | 72       |
+| Two to 40 after a handle, yield every three | 194   | 1170 | 1702 | 1702 | 2821         | 3130 | 47       |
+
+The best p95 in this screen hid another 644 ms for the last
+request. Yielding helps with loop delays but cannot recover the
+time the first worker spends waiting for other launches.
+
+### Cancellation while workers finish
+
+- [x] Interrupt a real scripted host on either side of preparation,
+      enrollment, the first provider call, response, input consumption,
+      cleanup and settlement. Check exact receipts on retry, cancelled
+      targets, cleanup and workspace releases, reopen and compare
+      the saved snapshot with the final projection.
+- [x] Investigate every unsettled wait before choosing reservation
+      widths. Require the same end state under a surviving owner and
+      after recovery. Keep failed attempts and their journals.
+
+`abort-dry1/` checked three interrupts and the control case
+in the local host probe. `abort-phases1/` checks fifteen interrupts
+for eight workers on each side. Four processes exited with
+unsettled waits. On both `4f0109f` and `9c914e5` this happened
+when cancellation started from the first cleanup event or the
+first settlement. The other thirteen pairs delivered exact receipts
+and replayed the final state with no remaining tasks or leases.
+
+In `prior-1-8-cleanup_observed-1-on/run/journal.jsonl`, revision
+152 accepted cancellation. Worker `w-2` reached finalization at 153. Its stop wrote `stopping` at 162, and cleanup was confirmed
+at 189. The confirmed result requires the finalizing state. Only
+seven results reached the journal. The baseline has the same
+sequence for `w-4` at 161, 165, 169 and 189.
+
+`check/lateCancelRed1.out` reproduces the hang with one worker.
+A subscriber requests cancellation as soon as finalization starts.
+The ten-second test timed out before `423dd4d`. Keep the cleanup
+intent, stop and evidence even if the interrupt reaches the writer
+during finalization. Don't put that worker back into stopping.
+The original validation of confirmed settlement still applies.
+The test now takes 31 ms and verifies a single stop, one notice,
+a retained completed outcome, a cancelled result, a confirmed
+receipt and an exact retry after reopening. `check/lateCancel1-tests.log`
+passed 315 tests, including process and Herdr supervision. Static,
+public API and reference checks passed.
+
+`abort-phases2/` passed all 23 interrupts. In these single
+diagnostic trials the acknowledgments during cleanup, finalization
+and first settlement took 13, 18 and 12 ms. The waits returned
+after 54, 96 and 59 ms. Keep receipt and drain latency separate.
+
+`abort-replay1/` replays all four failed journals in isolated
+copies, changing only the copy's manifest store path. Check that
+a second owner and a wrong token fail, then use the exact claim
+and the engine's dead-owner reconciliation. The replacement
+runtime has no backend and records workspace releases in a test
+port. The original journal stays a byte-identical prefix.
+All seven pending results reached settlement. All 32 results
+and notices survived. The saved projection matched the live one,
+and retrying recovery on the next reopen appended nothing.
+The original four failed runs still contain their original claims.
+
+### Protecting the first response under load
+
+`paths-pace2/` checks three more rotations. Starting with one,
+then two, then up to 16 once a backend returned a handle gave a
+168 ms first request, 1566 ms p95, 1643 ms last, 2550 ms first
+settlement and 2886 ms whole run. This variant also yielded
+between groups of four tool calls. Current behavior took 230,
+2456, 2479, 2919 and 3341 ms in the same screen. Loop p99 was
+49 → 52 ms, peak RSS 253 → 257 MiB. Widening to 56 as soon
+as a backend was invoked gave 978 ms p95 but a 303 ms first
+request and a 3601 ms wall time.
+
+`host-width1/` measures steering under the different reservation
+schedules. Three rotations, 64 workers and eight inputs, with
+all 1601 revisions, 72 calls and 7182 peer events. The suffix
+`head` gives the first three peers after the leader a turn
+together. This preserves the existing four-slot reservation
+test. Each wider group rechecks live capacity and readiness.
+
+| Widening after 1, 3, then 2 | First request | Reply p95 | Transport p95 | Model sees input p95 | Run  |
+| --------------------------- | ------------- | --------- | ------------- | -------------------- | ---- |
+| Control, 1 then 4           | 263           | 78        | 602           | 626                  | 1662 |
+| First handle, up to 16      | 236           | 86        | 610           | 629                  | 1558 |
+| Same, two during delivery   | 260           | 90        | 704           | 720                  | 1692 |
+| 16 active, up to 8          | 281           | 86        | 633           | 652                  | 1573 |
+| 24 active, up to 16         | 271           | 45        | 613           | 636                  | 1540 |
+| 32 active, up to 8          | 259           | 46        | 455           | 471                  | 1730 |
+
+The last case overlaps 2686 peer events with transport, versus
+5218 for the control. The timing of peer streams matters as much
+as how many workers are present. Try the same schedules during
+preparation, streaming and late provider entry. Check for a slower
+first settlement and increasing event-loop delay on the full tool
+workload before adopting a wider group.
+
+`abort-width1/` compares four of the schedules in a different
+64-worker scripted host. Three rotations, no failures. Start
+cancellation on each named event, even if some other workers
+have already finished. Each pair of times below gives command
+to acknowledgment and command to wait completion in ms.
+
+| Reservation            | First stream activity | Provider entry 32 | Workspace 16 prepared |
+| ---------------------- | --------------------- | ----------------- | --------------------- |
+| Current                | 79 / 351              | 113 / 682         | 70 / 320              |
+| First handle, up to 16 | 62 / 320              | 158 / 725         | 77 / 376              |
+| 24 active, up to 16    | 50 / 300              | 140 / 605         | 50 / 307              |
+| 32 active, up to 8     | 53 / 316              | 106 / 594         | 57 / 321              |
+
+The slowest time to acknowledge comes after many launches. On
+provider entry 32, the current run reached a median of 33 calls
+in total. Widening at 32 reached 44 calls, even with a faster
+acknowledgment. All attempted calls count, including ones
+interrupted before usage arrived.
+
+### The cost of a block when many readers ask for it
+
+`page-small1/` compares `8ffd47f` with `423dd4d` without counting
+wrappers. Seven pairs, 36 disk traversals per process. Vary the
+size of a mixed Unicode summary before JSON escaping, 48 through
+512 KiB. One reader of a 384 KiB dependency took 12.8 → 8.4 ms.
+For 48 concurrent readers it took 232 → 250 ms. At 128 KiB
+those 48 readers took 55 → 80 ms, slower in every pair.
+Short files need little scratch space and the explicit read
+loop competes with other file requests.
+
+`page-small2/` repeats four sizes with five rotations. Compare
+reusable blocks for every file, direct reads through one block,
+switching to a direct read on contention before opening or after
+opening, and a hybrid with a smaller threshold. The direct path
+keeps all validation. It still reopens the file per continuation.
+In these trials for 48 readers, switching only while a block was
+busy led to 3.49 ms for the first midstream dependency seek at
+128 KiB. Reusable blocks took 2.36 ms and direct reads 0.85 ms.
+Direct reads also reduced total time and CPU, 62 → 50 ms and
+111 → 90 ms. The paired elapsed ratio was 1.31× (1.02–1.46).
+For 48 tool readers at 384 KiB it was 610 → 522 ms,
+1.17× (1.01–1.34). The price is that the single 384 KiB
+dependency loses its extra improvement, 8.3 → 11.0 ms vs blocks.
+
+`06e8ebb` uses direct reads when the entire file fits in 512 KiB.
+This also saves the cache reservation for one block. The regression
+test exercises concurrent continuations of a file exactly that
+size and one byte larger, and checks both reject appended bytes.
+It failed on the previous code in `check/pageSmallRed1.out`.
+`check/pageSmall1-tests.log` passed 391 tests. Static, reference
+and public API checks passed.
+
+`read-pairs2/` repeats the 16 cells against `4f0109f`, seven
+alternating pairs at `06e8ebb`. Same publication, seek and
+verification boundaries as `read-pairs1/`. Times in ms.
+Ratios are medians of within-pair ratios with the observed range.
+
+| Port and content        | First       | Seek        | Full traversal | Paired gain          | CPU        |
+| ----------------------- | ----------- | ----------- | -------------- | -------------------- | ---------- |
+| Disk tool ASCII         | 25.7 → 23.5 | 6.06 → 0.81 | 897 → 141      | 6.10× (5.12–8.82)    | 1371 → 149 |
+| Disk tool mixed         | 35.4 → 27.5 | 7.38 → 1.22 | 2227 → 383     | 6.02× (5.07–7.32)    | 4188 → 398 |
+| Disk dependency ASCII   | 5.55 → 4.79 | 4.84 → 0.32 | 284 → 35       | 8.01× (6.00–12.04)   | 455 → 37   |
+| Disk dependency mixed   | 4.49 → 4.32 | 5.44 → 0.31 | 387 → 34       | 11.10× (9.46–15.97)  | 425 → 35   |
+| Memory tool ASCII       | 13.0 → 12.6 | 2.47 → 0.34 | 409 → 37.2     | 10.93× (9.65–15.15)  | 550 → 42.4 |
+| Memory tool mixed       | 23.3 → 25.8 | 3.44 → 0.66 | 1071 → 143     | 7.21× (6.34–9.27)    | 1521 → 149 |
+| Memory dependency ASCII | 1.37 → 1.38 | 2.06 → 0.06 | 175 → 7.54     | 21.96× (20.57–27.10) | 232 → 8.03 |
+| Memory dependency mixed | 3.18 → 3.74 | 3.52 → 0.09 | 285 → 13.9     | 19.57× (17.37–23.70) | 301 → 14.9 |
+
+For 48 readers on disk the mixed dependency took 273 → 52 ms
+(5.25×, 4.50–5.73), the mixed tool 238 → 147 ms (1.64×,
+1.36–1.76). Their first seeks took 1.25 → 0.70 and 1.51 →
+1.19 ms. For all sixteen cells including process startup and
+verification, elapsed was 7646 → 1726 ms (4.45×, 3.98–4.81),
+CPU 11787 → 2336 ms and sampled peak RSS 448 → 233 MiB.
+Both peaked at a median of 68 descriptors. Output and page
+positions matched. The logical byte counts are unchanged.
+
+### Moving blocking tool calls off the main thread
+
+- [x] Compare the normal SDK, a call through the same SDK tool
+      registered as an extension, and the identical tool definition
+      called from one or two Node workers. Keep ordinary authorization
+      in the session. Transfer only the approved search and directory.
+      Compare creating the thread at the command or on first use.
+      Charge every import and wait for every thread to close in the
+      timed region. Require clean shutdown, equal provider requests,
+      usage coverage, successful tool calls and valid results from
+      the same checked-in files. Predict at least 20% off first-request
+      p95 at 64 workers but higher memory and slower single-worker
+      tools. Reject a new process boundary if cleanup, input safety,
+      compatibility, time to the first result or resource costs suffer.
+
+`paths-pace3/` takes the yielding guard out of the comparison.
+Three rotations per cell. One then three, then up to 16 with any
+backend handle, took 180 ms first, 1322 p95, 1866 last, 2505 first
+settlement, 2805 wall and 125 ms of loop delay at p99. The current
+reservation schedule took 211, 2107, 2177, 2588, 2983 and 51 ms.
+The best simultaneous early steering and cancellation case from
+`host-width1/` and `abort-width1/`, widening to eight at 32, reached
+1971 ms p95, 2923 ms wall and 63 ms loop p99. Keep testing the
+source of the synchronous stalls. Faster requests at the cost of
+larger stalls are unsuitable for the interactive host.
+
+`search-dry1/` checks a single worker. Direct SDK calls took 200 ms
+through cleanup. Wrapping the same tool took 198 ms. Loading one
+thread alongside the command took 719 ms including import and
+shutdown. The thread reached readiness after 505 ms and took
+86 ms to close. All six searches succeeded. Consecutive searches
+can return different matches. The `rg` search stops at the first 20 and
+can visit different files in parallel. Check 20 distinct matches
+against the corresponding repository lines, check the exact
+limit and details and compare each individual returned result
+with the text in the session. Check all provider request keys
+and rounds, usage coverage and cleanup separately.
+
+`search-threads1/`, three rotations per case, passed all 2160
+searches and closed all helpers. At 64 workers creating a thread
+at the first search brought request p95 from 1982 to 1130 ms.
+Loop p99 went from 43 to 29 ms. But the first search returned
+at 1208 ms (247 ms with the extension on the main thread).
+First settlement slipped from 2413 to 2481 ms. Through cleanup,
+2808 → 2649 ms used 3190 → 4319 ms of CPU. The whole process
+took 6713 → 6689 ms with a sampled tree peak of 423 → 763 MiB.
+Many searches now ran at once. Starting one thread with the
+command yielded 1716 ms request p95, 2557 ms wall, 4143 ms CPU
+and 503 MiB peak. Two threads cost more at 1803 ms p95.
+For eight workers the stock path took 506 ms, early launch
+746 ms and lazy launch 893 ms. Keep the SDK on the main thread.
+Moving work off it would add a new ownership and shutdown
+boundary for a modest gain at high concurrency and a large
+regression at ordinary team sizes.
+
+### How much of a small saved query is startup?
+
+`startup-build-dry1/` checks seven loading paths.
+`startup-build1/` rotates them across seven samples each. For each
+command compare a fresh compile cache with a second process using
+the same cache. The OS may cache file data. Compare bytes on stdout
+to the original CLI and rehash the store. Median process times in ms,
+cold / warm, on the 1,000-revision fixed journal where applicable.
+
+| Loading path                  |    Latest | Exact result | Named schema |
+| ----------------------------- | --------: | -----------: | -----------: |
+| Original CLI                  | 292 / 255 |    284 / 253 |    221 / 201 |
+| Branch at `06e8ebb`           | 301 / 195 |    307 / 198 |    231 / 131 |
+| Strip types before use        | 229 / 186 |    235 / 185 |    163 / 123 |
+| Bundle with external packages | 197 / 169 |    187 / 163 |    136 / 108 |
+| Bundle including Zod          | 156 / 142 |    155 / 142 |      92 / 81 |
+
+`lab/startup-path.sh NAME 7 latest exact schema` also tests
+disabling the cache and forcing the scoped hook. The cold
+result at `06e8ebb` used 457 ms CPU and 123 MiB sampled peak,
+vs 433 and 114 on the original. The cache grew from 0.52 to
+0.94 MiB. The warm command used 278 ms CPU and 100 MiB vs
+395 and 113. The cold difference varies. The paired range
+was 0.86–1.04×. All seven warm pairs improved (1.12–1.52×).
+
+These builds measure an upper bound for moving TypeScript
+work out of the command. Pre-stripping cost 169 ms wall and 295 ms
+CPU once. A Bun build with external packages added 689,209 bytes
+and took 19 ms. With Zod it added 881,842 bytes, took 43 ms and
+cut cold result CPU to 213 ms. Discard these builds for delivery.
+In particular, bundling the validator can give a trusted bootstrap
+a different Zod constructor. The compiled entry also changes
+relative module and resource paths, adds a build dependency and
+would need packaging and parity work for all CLI operations.
+
+- [x] Try removing unused imports from saved and discovery commands
+      without a separate build. Seek 10% off process time. Check
+      the exported API, diagnostics, peer-free installation,
+      multiple Node versions, command output and load of bootstrap
+      definitions. Measure both source and installed layouts.
+
+`startup-build2/` rotates seven source layouts seven times.
+Loading the run catalog on demand cut cold schema time from
+281 to 233 ms. Separating the error formatter, Git output parser
+and bootstrap imports brought it to 217 ms (paired 1.24×,
+1.10–1.43). Warm schema time fell from 158 to 131 ms. The same
+variant took 207 vs 183 ms to read a warm exact result and 190
+vs 186 ms for warm latest. No clear cold saved-read gain.
+Leave this out. The installed comparison and compatibility checks
+for these prototypes remain open if the tradeoff improves.
+
+### What is left in a first semantic replay?
+
+`lab/replay-speed.sh NAME 3 100000-mixed 100000-fixed` reads
+the original generated histories in separate processes and
+checks the final projection and source file digests. Rotate
+variants with one compile cache each. `replay-fastdry1/` exposed
+a clock name collision in the instrumentation. `replay-loop1/`
+covers three rotations with the corrected timers. The mixed
+case spent about 201 ms decoding, 493 ms in schema validation,
+399 ms hashing, and 127 ms waiting at full verification groups.
+The scan took 1395 ms in total, then semantic replay took 588 ms.
+The counters themselves cost time. In separate runs without those
+counters, the median first open took 2100 ms.
+
+- [x] On full replay the starting projection is private. Test
+      changing capacity and response status without cloning a
+      tree or refreshing scheduling data. Aim for 10% off first
+      open. Compare flat copies with private in-place edits.
+      Retain the lifecycle checks and contiguous revision rules,
+      including on malformed sequences. Keep the ordinary reducer,
+      checkpoint and previous reader isolated. Compare resumed
+      work and all readiness indexes against full replay.
+
+The first combined in-place prototype took 1668 ms. Storing
+indexes in a weak map cost 2106 ms. Spelling out the canonical
+record fields took 1911 ms and duplicated the digest contract.
+Decoding a block of lines at once, joining them for one parse
+or grouping schema checks took 1936–1967 ms. A joined parse
+also risks accepting invalid frame boundaries. Keep parsing
+each record separately.
+
+`replay-loop2/`, five rotations of the mixed history, isolates
+work on four-field response events and changes in concurrency.
+Reusing the state wrapper and skipping an index update while
+keeping the general clone took 2215 ms vs 2259 ms. Removing that
+clone as well took 1913 ms. Avoiding the replacement of an
+attempt row as well took 1968 ms. Keep the ordinary row update
+and safe property definitions. Reusing identifiers, bypassing
+an empty loop and assigning to some keys directly were within
+4% of that result. Repeating the specialized hash on this
+prototype took 1834 ms. The small further gain does not warrant
+a second representation.
+
+`replay-loop3/`, five rotations per shape, tested a simpler
+copy for primitive fields and a single state wrapper across
+the two reducer functions. Median mixed first open rose from
+2209 to 2506 ms, with a wide 1787–2664 ms spread on the new
+path. The in-place variant with a flat copy took 1900 ms.
+
+`replay-fold1/` separates the reducer from reading, decoding and
+verifying the journal. Within each process rotate seven variants
+seven times over the same 100k verified frames. Collect garbage
+before each reduction and check the state digest afterward.
+Recheck the original journal and manifest at the end. Mixed
+reduction took 613 ms on the branch, 415 ms with the simple
+draft and 340 ms with in-place edits and a flat copy. The
+corresponding fixed-history times were 228, 98 and 14 ms.
+The draft passed the focused isolation and ordering checks.
+It reduced deep copies from 66 to one for a checkpoint and
+65 scalar events. See `check/flat-replay-{red,green}.out`.
+Leave both designs in the lab. Before adoption, compare fresh
+opens again, test all replay and recovery paths and confirm
+that no reader or scheduling index observes a private edit.
