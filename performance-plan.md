@@ -434,3 +434,70 @@ checkpoint validation and 2615 serializing projections. Compare a private
 batch draft with copying every revision and measure checkpoint encoding
 separately. Reject any version that changes a past snapshot, shares an
 uncommitted index, masks invalid state or delays control traffic.
+
+### Replacing whole-table copies
+
+- [x] `draft-proto2/` applies the actual 26,001 transitions in 5799
+      groups. Compare the final digest and, at each revision, the first
+      ready assignment, occupied capacity and queue presence. Copying
+      tables per entry took 6327 ms. Copying once per table per group took
+      3377 ms. Two full passes took 6442 ms. Rewinding a mutable live
+      projection took 454 ms but could expose speculative state. Private
+      replay alone took 450 ms without serving observers.
+- [x] `draft-mirror/` took 553 ms with both digests intact. Keep one
+      private draft, record the changed entries, then publish each
+      revision after the store returns. Discard the draft after errors.
+      Select inputs before awaiting I/O. Tests compare every callback
+      with the pure reducer, including snapshots during sync, failures
+      within a group and randomized readiness checks.
+- [x] `snapshots-proto/` holds 101 checkpoint positions fixed. Reusing
+      unchanged frozen rows cut cumulative capture from 5530 to 607 ms,
+      p95 from 88 to 9.7 ms and peak RSS from 533 to 272 MiB. First
+      capture rose from 30 to 40 ms. External ports still get independent
+      values. The runtime never hands out the writer's mutable tables.
+- [x] `checkpoint-proto/` validates and encodes those states. Starting
+      from 6107 ms, reusing validated objects took 2578 ms. Reusing
+      strings took 1401 ms and peaked at 740 MiB. Direct binary reuse on
+      mutable input took 715 ms but lacked an identity proof. Plain
+      `JSON.stringify` changed bytes. `checkpoints-final/` includes frozen
+      capture, caches only validated bytes by table, key and snapshot
+      identity and checks metadata every time. All 639,251,084 bytes
+      matched by digest. Cumulative time was 1270 ms, p95 18 ms and peak
+      RSS 315 MiB. First encode took 101 ms, up from 49 ms.
+
+| Profiled queue   | First ms | p95 s | Wall s | CPU s | Peak MiB | Loop p99 ms | Journal syncs |
+| ---------------- | -------: | ----: | -----: | ----: | -------: | ----------: | ------------: |
+| live-mirror      |     2768 | 39.52 |  42.39 | 48.56 |      499 |          62 |          5741 |
+| live-checkpoints |     2810 | 34.49 |  36.52 | 43.56 |      447 |          25 |          5613 |
+
+These are individual diagnostics. The traces include asynchronous I/O
+and overlapping workers. Treat the differences as guides for experiments.
+
+### Bytes, hashing and partial writes
+
+- [x] `hashing/` checks all recorded chain hashes. Median times for five
+      queue passes fell from 220 to 197 ms using one-shot hashing and
+      to 168 ms with a sorted loop. Caching arbitrary object keys took
+      147 ms but retained caller content. Writing the canonical encoding
+      directly would reorder records for another 28 ms over the whole run.
+      Keep existing bytes. At 100k fixed revisions the digest pass fell
+      from 341 to 240 ms in three trials.
+- [x] `audit-scale/` reverses the order of references. Checking membership
+      with a set took about 40 ms at 16,384 references, down from 780 ms
+      (four trials). The 1003-reference command already took about 29 ms.
+      `history-digest/` opened mixed history in 1.86 s saved and 2.28 s
+      as owner. Fixed history took 1.13 and 1.29 s.
+- [x] `vector-variants/` replays 160 groups of 605 total frames. In three
+      trials, separate writes took 247 ms, `writev` 219 ms and combined
+      buffers 217 ms. With 32 per group the times were 410, 299 and
+      299 ms. Keep combined writes bounded by count and expected bytes
+      (`vector-final/`). Preserve individual hooks on instrumented writes,
+      including v1. Expect no gain there. `check/combined1-tests.log`
+      includes every possible cut in a two-frame Unicode sequence and
+      an injected short write. Recovery kept the valid prefix and torn
+      bytes. No request received a premature acknowledgment.
+
+Next isolate shared plan resolution, publication syncs and launch costs.
+Try independent preparation within one definition, holding model checks
+in order. Require identical receipts, readable individual workspace plans
+and ordered failures, with no pending I/O after admission returns.
