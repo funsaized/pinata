@@ -344,7 +344,7 @@ export class Runtime {
               "Request ID already has a different accepted payload",
               "requestId",
             );
-          return immutable(previous.receipt);
+          return this.snapshots.receipt(previous);
         }
         const prepared = await this.prepare(request, caller, parentCheckpoint);
         await this.commit({
@@ -352,7 +352,7 @@ export class Runtime {
           payloadDigest,
           transition: prepared,
         });
-        return immutable(prepared.receipt);
+        return this.snapshots.receipt(this.state.receipts[request.requestId]);
       } catch (error) {
         return this.rejection(request.requestId, error);
       }
@@ -801,7 +801,10 @@ export class Runtime {
           const stored = Object.hasOwn(this.state.receipts, request.requestId)
             ? this.state.receipts[request.requestId]
             : undefined;
-          return immutable({ kind: "receipt", receipt: stored?.receipt ?? null });
+          return Object.freeze({
+            kind: "receipt",
+            receipt: stored ? this.snapshots.receipt(stored) : null,
+          });
         }
         case "result": {
           const stored = this.state.results[assignmentKey(request.ref)];

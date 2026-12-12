@@ -66,6 +66,20 @@ function copyFrozen(value: object, copies: WeakMap<object, object>): object {
 export class StateSnapshots {
   private readonly rows = new WeakMap<object, object>();
 
+  private captureRow<T extends object>(row: T, copies?: WeakMap<object, object>): T {
+    let captured = this.rows.get(row);
+    if (!captured) {
+      captured = copyFrozen(row, copies ?? new WeakMap());
+      this.rows.set(row, captured);
+    }
+    // Keys are exact reducer rows. A detached copy has the same JSON shape.
+    return captured as T;
+  }
+
+  receipt(row: CoreState["receipts"][string]): typeof row.receipt {
+    return this.captureRow(row).receipt;
+  }
+
   capture(state: CoreState): CoreState {
     const copies = new WeakMap<object, object>();
     const snapshot = { ...state };
@@ -75,15 +89,7 @@ export class StateSnapshots {
     }
     for (const name of snapshotTables) {
       const table: Record<string, object> = { ...state[name] };
-      for (const key of Object.keys(table)) {
-        const row = table[key];
-        let captured = this.rows.get(row);
-        if (!captured) {
-          captured = copyFrozen(row, copies);
-          this.rows.set(row, captured);
-        }
-        table[key] = captured;
-      }
+      for (const key of Object.keys(table)) table[key] = this.captureRow(table[key], copies);
       Object.assign(snapshot, { [name]: Object.freeze(table) });
     }
     Object.freeze(snapshot);

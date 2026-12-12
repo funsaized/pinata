@@ -185,6 +185,40 @@ test("replacement acceptance rejects missing exact dependencies without reservin
   );
 });
 
+test("an exact retry shares only the authorized immutable receipt of its run", async (t) => {
+  const world = await fixture(t);
+  const lookup = { kind: "receipt", requestId: create.requestId };
+  const receipt = await world.runtime.execute(create, caller);
+  accepted(receipt);
+  assert(Object.isFrozen(receipt.resolved[0].grants.tools));
+  assert.throws(() => receipt.resolved[0].grants.tools.pop(), TypeError);
+  const other = { ...caller, run: "different" };
+  const denied = await world.runtime.execute(create, other);
+  assert(denied.status === "rejected");
+  assert.equal(denied.error.code, "capability_denied");
+  await assert.rejects(world.runtime.query(lookup, other), { code: "capability_denied" });
+  const conflict = await world.runtime.execute({ ...create, expectedRevision: 0 }, caller);
+  assert(conflict.status === "rejected");
+  assert.equal(conflict.error.code, "conflict");
+  accepted(
+    await world.runtime.execute({ requestId: "detach", command: { kind: "background" } }, caller),
+  );
+  const { runtime } = world;
+  assert.equal(await runtime.execute(create, caller), receipt);
+  const query = await runtime.query(lookup, caller);
+  assert(query.kind === "receipt" && Object.isFrozen(query));
+  assert.equal(query.receipt, receipt);
+  const status = await runtime.query({ kind: "status" }, caller);
+  assert(status.kind === "status");
+  assert.equal(status.state.receipts.create.receipt, receipt);
+  await world.reopen();
+  const replay = await world.runtime.query(lookup, caller);
+  assert(replay.kind === "receipt");
+  assert.deepEqual(replay.receipt, receipt);
+  assert.notEqual(replay.receipt, receipt);
+  assert.equal(await world.runtime.execute(create, caller), replay.receipt);
+});
+
 test("lost acceptance replies and concurrent exact retries preserve one receipt and inbox message", async (t) => {
   const world = await fixture(t);
   accepted(await world.runtime.execute(create, caller));
