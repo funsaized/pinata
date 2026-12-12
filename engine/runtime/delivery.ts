@@ -48,6 +48,7 @@ export class CompletionDelivery {
   private readonly host: DeliveryHost;
   private readonly port: NotificationPort;
   private readonly inFlight = new Set<string>();
+  private readonly claims = new Set<Promise<unknown>>();
   private readonly pending = new Set<Promise<NotificationDelivery>>();
   private readonly controller = new AbortController();
 
@@ -81,7 +82,7 @@ export class CompletionDelivery {
   async deliver(notificationId?: string): Promise<NotificationDelivery[]> {
     if (this.controller.signal.aborted)
       throw new DomainError("conflict", "Notification delivery is closing");
-    const notices = await this.host.transaction(async (transaction) => {
+    const claim = this.host.transaction(async (transaction) => {
       const state = transaction.state();
       const claimed: Array<{ notice: NotificationNotice; attemptId: string }> = [];
       if (notificationId !== undefined && !Object.hasOwn(state.outbox, notificationId))
@@ -124,10 +125,18 @@ export class CompletionDelivery {
       for (const { notice } of claimed) this.inFlight.add(notice.id);
       return claimed;
     });
+    this.claims.add(claim);
+    let notices;
+    try {
+      notices = await claim;
+    } finally {
+      this.claims.delete(claim);
+    }
     const deliveries = notices.map(({ notice, attemptId }) => {
       const delivery = this.send(notice, attemptId).finally(() => {
         this.inFlight.delete(notice.id);
-        this.pending.delete(delivery);
+        // Close must still observe failures while it waits for other claims.
+        if (!this.controller.signal.aborted) this.pending.delete(delivery);
       });
       this.pending.add(delivery);
       return delivery;
@@ -139,6 +148,7 @@ export class CompletionDelivery {
     let state: "delivered" | "uncertain" = "uncertain";
     try {
       await this.host.assertOwner();
+      this.controller.signal.throwIfAborted();
       const receipt = await this.port.deliver(immutable(notice), {
         artifacts: this.host.artifacts,
         signal: this.controller.signal,
@@ -189,6 +199,11 @@ export class CompletionDelivery {
 
   async close(): Promise<void> {
     this.controller.abort(new Error("Runtime is closing"));
-    await Promise.all(this.pending);
+    // A durable intent can still be waiting for sync. Let its caller
+    // register the observation before draining sends and releasing ownership.
+    await Promise.allSettled(this.claims);
+    const results = await Promise.allSettled(this.pending);
+    this.pending.clear();
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
 }

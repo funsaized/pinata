@@ -1480,6 +1480,59 @@ test(
 );
 
 test(
+  "closing during a notification claim drains the intent before releasing the owner",
+  { timeout: 10_000 },
+  async (t) => {
+    const fixture = await world(t);
+    accepted(
+      await fixture.runtime.execute(
+        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
+        caller,
+      ),
+    );
+    await fixture.backend.complete(ref("base"));
+    await fixture.runtime.wait({}, caller);
+    await fixture.runtime.close();
+    const syncing = deferred<void>();
+    const release = deferred<void>();
+    const sent: string[] = [];
+    const notifications: NotificationPort = {
+      deduplicates: true,
+      async deliver(notice) {
+        sent.push(notice.id);
+        return { status: "delivered" };
+      },
+    };
+    // A host can open an existing run just to drain its outbox, without a backend.
+    const runtime = await Runtime.open({
+      directory: fixture.directory,
+      notifications,
+      fault: async (point) => {
+        if (point !== "journal.sync.before") return;
+        syncing.resolve();
+        await release.promise;
+      },
+    });
+    const delivery = runtime.deliverNotifications(caller);
+    await syncing.promise;
+    const closing = runtime.close();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release.resolve();
+    const [attempt, shutdown] = await Promise.allSettled([delivery, closing]);
+    const id = `${caller.run}/base/1/completed`;
+    assert.equal(shutdown.status, "fulfilled");
+    assert.deepEqual(sent, []);
+    assert.deepEqual(attempt, { status: "fulfilled", value: [{ id, state: "uncertain" }] });
+    await fixture.reopen({ notifications });
+    assert.equal((await fixture.status()).outbox[id].state, "uncertain");
+    assert.deepEqual(await fixture.runtime.deliverNotifications(caller), [
+      { id, state: "delivered" },
+    ]);
+    assert.deepEqual(sent, [id]);
+  },
+);
+
+test(
   "a lost parent transport receipt retries the same completion ID without claiming consumption",
   { timeout: 10_000 },
   async (t) => {
