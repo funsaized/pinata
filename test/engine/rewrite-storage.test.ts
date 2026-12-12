@@ -1409,6 +1409,91 @@ test("incremental checkpoints preserve validated v1 bytes across changed, shared
   assert.throws(() => encoder.capture(snapshots.capture(state)));
 });
 
+test("sliced checkpoints yield between batches and keep exact v1 bytes after edits", async (t) => {
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const state = initialState("storage-run");
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  for (let index = 0; index < 257; index++) {
+    state.effects[`key-"${index}🪅`] = {
+      effect: entry().transition.effect,
+      status: "intent",
+      detail: "é" + index,
+    };
+  }
+  const shared = state.effects['key-"63🪅'];
+  state.effects["3"] = shared;
+  state.effects["constructor"] = shared;
+  Object.defineProperty(state.effects, "__proto__", { value: shared, enumerable: true });
+  const first = snapshots.capture(state);
+  const expected = Buffer.from(
+    JSON.stringify({ ...header, snapshot: coreStateSchema.parse(first) }),
+  );
+  // Force every slice to reach its time limit without a timing assertion.
+  let clock = 0;
+  const now = t.mock.method(performance, "now", () => (clock += 10));
+  let yielded = false;
+  const turn = setImmediate(() => {
+    yielded = true;
+  });
+  try {
+    const pending = encoder.captureForWrite(first);
+    state.effects["3"] = { ...shared, status: "completed" };
+    delete state.effects['key-"128🪅'];
+    const saved = await pending;
+    assert(yielded);
+    assert.deepEqual(saved.encode(header), expected);
+    const changed = snapshots.capture(state);
+    const next = await encoder.captureForWrite(changed);
+    assert.deepEqual(
+      next.encode(header),
+      Buffer.from(JSON.stringify({ ...header, snapshot: coreStateSchema.parse(state) })),
+    );
+    assert.deepEqual(saved.encode(header), expected);
+    const bad = { ...shared };
+    Object.assign(bad, { status: "invalid" });
+    state.effects.last = bad;
+    await assert.rejects(encoder.captureForWrite(snapshots.capture(state)), /status/);
+  } finally {
+    clearImmediate(turn);
+    now.mock.restore();
+  }
+});
+
+test("the writer checks its claim after cooperative encoding before replacing the projection", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const path = join(directory, "owner", "claim.json");
+  const original = await readFile(path);
+  const claim = await retainedOwner(directory);
+  const capture = CheckpointEncoder.prototype.captureForWrite;
+  const swap = t.mock.method(
+    CheckpointEncoder.prototype,
+    "captureForWrite",
+    async function (this: CheckpointEncoder, state: ReturnType<typeof initialState>) {
+      const encoded = await capture.call(this, state);
+      await writeFile(path, JSON.stringify({ ...claim, token: randomUUID() }));
+      return encoded;
+    },
+  );
+  try {
+    const state = new StateSnapshots().capture(initialState("storage-run"));
+    await assert.rejects(store.checkpoint(state), { code: "owner_unconfirmed" });
+    await assert.rejects(readFile(join(directory, "checkpoints", "latest.json")), {
+      code: "ENOENT",
+    });
+  } finally {
+    swap.mock.restore();
+    await writeFile(path, original);
+    await store.close();
+  }
+});
+
 test("checkpoint caching never trusts mutable input or a shallow freeze", () => {
   const encoder = new CheckpointEncoder();
   const state = initialState("run");

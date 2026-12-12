@@ -43,7 +43,7 @@ export const snapshotTables = [
 const snapshots = new WeakSet<CoreState>();
 const tables = new Set<string>(snapshotTables);
 
-function isRowTable(name: string): name is (typeof snapshotTables)[number] {
+export function isRowTable(name: string): name is (typeof snapshotTables)[number] {
   return tables.has(name);
 }
 

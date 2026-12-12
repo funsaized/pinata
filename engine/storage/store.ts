@@ -15,7 +15,7 @@ import {
   type Transition,
 } from "../contracts/index.ts";
 import { replayTransitions } from "../core/state.ts";
-import { isValidatedTransition } from "../core/snapshot.ts";
+import { isFrozenSnapshot, isValidatedTransition } from "../core/snapshot.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
 import {
   digestBytes,
@@ -508,8 +508,12 @@ export class DurableStore {
   }
 
   checkpoint(state?: CoreState): Promise<void> {
-    const snapshot = state ? this.checkpoints.capture(state) : undefined;
+    // Raw input must be validated and detached before returning to its caller.
+    // A proven frozen snapshot can wait its turn and yield during encoding.
+    const frozen = state && isFrozenSnapshot(state) ? state : undefined;
+    const captured = state && !frozen ? this.checkpoints.capture(state) : undefined;
     return this.serialize(async () => {
+      const snapshot = frozen ? await this.checkpoints.captureForWrite(frozen) : captured;
       await this.assertOwner();
       if (
         snapshot &&

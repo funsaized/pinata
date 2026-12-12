@@ -818,6 +818,110 @@ test("reduced state checkpoints preserve replayed tails, exact receipts and sema
   assert.deepEqual(await world.runtime.query({ kind: "status" }, caller), expected);
 });
 
+for (const fail of [false, true]) {
+  test(
+    "reads and exact retries can pass a pending checkpoint but writes and close drain it, failure=" +
+      fail,
+    { timeout: 30_000 },
+    async (t) => {
+      let enter = () => {};
+      let resume = () => {};
+      let preparing = () => {};
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const release = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const adding = new Promise<void>((resolve) => {
+        preparing = resolve;
+      });
+      t.signal.addEventListener("abort", resume, { once: true });
+      const steps: string[] = [];
+      const diagnostics: string[] = [];
+      const world = await fixture(t, {
+        async resolveWorkers(...args) {
+          if (args[0][0].id === "next") preparing();
+          return resolveWorkers(...args);
+        },
+        async fault(point) {
+          if (point === "checkpoint.sync.before" && !steps.length) {
+            steps.push("blocked");
+            enter();
+            await release;
+            steps.push("resumed");
+            if (fail) throw new Error("Injected projection failure");
+          }
+          if (point === "checkpoint.directory-sync.after") steps.push("published");
+          if (point === "journal.write.before" && steps.length) steps.push("append");
+        },
+        onDiagnostic(diagnostic) {
+          diagnostics.push(diagnostic.message);
+        },
+      });
+      const { runtime } = world;
+      const first = await runtime.execute(create, caller);
+      accepted(first);
+      for (let index = 2; index < 256; index++) {
+        accepted(
+          await runtime.execute(
+            {
+              requestId: `cap-${index}`,
+              command: { kind: "capacity", maxConcurrent: 1 + (index % 3) },
+            },
+            caller,
+          ),
+        );
+      }
+      const boundary = runtime.execute(
+        { requestId: "checkpoint", command: { kind: "background" } },
+        caller,
+      );
+      try {
+        await entered;
+        const receipt = await boundary;
+        accepted(receipt);
+        assert.equal(receipt.revision, 256);
+        assert.equal(await runtime.execute(create, caller), first);
+        const status = await runtime.query({ kind: "status" }, caller);
+        assert(status.kind === "status" && status.state.revision === 256);
+        const next = runtime.execute(
+          {
+            requestId: "next",
+            command: { kind: "add", workers: [worker("next")] },
+          },
+          caller,
+        );
+        await adding;
+        const close = runtime.close();
+        assert(await readOwner(world.directory));
+        assert.deepEqual(steps, ["blocked"]);
+        resume();
+        accepted(await next);
+        assert.deepEqual(await close, { status: "closed", revision: 257 });
+        assert.deepEqual(steps, [
+          "blocked",
+          "resumed",
+          ...(fail ? [] : ["published"]),
+          "append",
+          "published",
+        ]);
+        assert.equal(diagnostics.length, fail ? 1 : 0);
+        if (fail) assert.match(diagnostics[0], /Injected projection failure/);
+        assert.equal(await readOwner(world.directory), undefined);
+        const saved = JSON.parse(
+          await readFile(join(world.directory, "checkpoints", "latest.json"), "utf8"),
+        );
+        assert.equal(saved.snapshot.revision, 257);
+        assert(saved.snapshot.workers.next);
+      } finally {
+        resume();
+        t.signal.removeEventListener("abort", resume);
+      }
+    },
+  );
+}
+
 test("readers share immutable snapshots until the next published revision", async (t) => {
   const world = await fixture(t);
   const { runtime } = world;

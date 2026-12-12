@@ -168,6 +168,7 @@ export class Runtime {
   private collecting?: WriteGroup;
   private closing = false;
   private checkpointAttemptRevision = 0;
+  private checkpointPending = Promise.resolve();
   private readonly subscribers = new Set<Subscriber>();
   private readonly progress = new Map<string, AssignmentProgress>();
   private readonly failures: RuntimeDiagnostic[] = [];
@@ -709,11 +710,14 @@ export class Runtime {
       this.execution?.committed(transition, this.state);
     }
     this.writer = writer;
-    await this.checkpoint();
+    // The journal is durable. Queue the rebuildable checkpoint before
+    // returning so no later writer can pass it. Reads and exact retries
+    // need only the committed projection.
+    if (this.state.revision - this.checkpointAttemptRevision >= 256)
+      this.checkpointPending = this.checkpoint();
   }
 
   private async checkpoint(force = false): Promise<void> {
-    if (!force && this.state.revision - this.checkpointAttemptRevision < 256) return;
     // Closing a short run needs only one encoding and no reusable snapshot.
     const once = force && !this.checkpointAttemptRevision;
     this.checkpointAttemptRevision = this.state.revision;
@@ -1262,6 +1266,7 @@ export class Runtime {
         for (const cancel of this.waitCancellations) cancel();
         for (const subscriber of this.subscribers) subscriber.active = false;
         this.subscribers.clear();
+        await this.checkpointPending;
         if (!confirmed || !applicationConfirmed) {
           await this.store.close({ retainOwner: true });
           return {
