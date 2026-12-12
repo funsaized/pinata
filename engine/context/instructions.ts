@@ -1,5 +1,7 @@
-import { readFile, stat } from "node:fs/promises";
+import { stat, type Stats } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import { type ArtifactPort } from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef } from "../contracts/common.ts";
@@ -21,11 +23,25 @@ function candidates(cwd: string, agentDir: string): string[] {
   return [...directories].flatMap((path) => filenames.map((name) => join(path, name)));
 }
 
+// Most probes miss. Resolve ENOENT without throwing through a promise for
+// each one. Missing and invalid parents must still be distinguishable.
+function statCandidate(path: string): Promise<Stats | undefined> {
+  return new Promise((resolve, reject) => {
+    stat(path, (error, file) => {
+      if (!error) resolve(file);
+      else if (isMissing(error)) resolve(undefined);
+      else reject(error);
+    });
+  });
+}
+
 async function discover(paths: readonly string[]): Promise<InstructionSnapshot["candidates"]> {
   return Promise.all(
     paths.map(async (path) => {
+      const file = await statCandidate(path);
+      if (!file) return { path, state: "missing" as const };
+      if (!file.isFile()) return { path, state: "other" as const };
       try {
-        if (!(await stat(path)).isFile()) return { path, state: "other" as const };
         return { path, state: "file" as const, digest: digestBytes(await readFile(path)) };
       } catch (error) {
         if (isMissing(error)) return { path, state: "missing" as const };
@@ -62,9 +78,8 @@ export async function freezeInstructions(options: {
     frozen.push({ path: file.path, artifact: await options.artifacts.put(bytes) });
   }
   if (
-    canonicalJson(before) !== canonicalJson(await discover(paths)) ||
-    canonicalJson(files) !==
-      canonicalJson(loadProjectContextFiles({ cwd, agentDir: options.agentDir }))
+    !isDeepStrictEqual(before, await discover(paths)) ||
+    !isDeepStrictEqual(files, loadProjectContextFiles({ cwd, agentDir: options.agentDir }))
   )
     throw new DomainError("conflict", "Project instruction discovery changed during capture");
   const snapshot = instructionSnapshotSchema.parse({

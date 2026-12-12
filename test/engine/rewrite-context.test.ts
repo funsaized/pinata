@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -121,6 +121,51 @@ test("assignment instructions retain Pi nested-worktree shadowing and fresh work
       (candidate) => candidate.path === join(f.workspace, "AGENTS.md"),
     ),
   );
+});
+
+test("instruction discovery distinguishes a missing candidate from an invalid parent", async (t) => {
+  const f = await fixture(t);
+  const file = join(f.agentDir, "file");
+  await writeFile(file, "not a directory");
+  const capture = () =>
+    freezeInstructions({ cwd: f.workspace, agentDir: file, artifacts: f.artifacts });
+  // Some filesystems report ENOENT when a parent is a regular file.
+  const path = join(file, "AGENTS.md");
+  const error: unknown = await stat(path).catch((cause: unknown) => cause);
+  assert(error instanceof Error && "code" in error);
+  if (error.code === "ENOENT") {
+    const { snapshot } = await capture();
+    assert.equal(
+      snapshot.candidates.find((candidate) => candidate.path === path)?.state,
+      "missing",
+    );
+  } else await assert.rejects(capture(), { code: error.code });
+});
+
+test("instruction discovery checks edits during publication and retries with fresh bytes", async (t) => {
+  const f = await fixture(t);
+  const file = join(f.workspace, "AGENTS.md");
+  await writeFile(file, "before");
+  let changed = false;
+  await assert.rejects(
+    freezeInstructions({
+      cwd: f.workspace,
+      agentDir: f.agentDir,
+      artifacts: {
+        async put(bytes) {
+          const ref = await f.artifacts.put(bytes);
+          if (!changed) {
+            changed = true;
+            await writeFile(file, "edited");
+          }
+          return ref;
+        },
+      },
+    }),
+    { code: "conflict" },
+  );
+  assert(changed);
+  assert.equal((await f.snapshot()).files.at(-1)?.content, "edited");
 });
 
 test("parent seeds keep selected completed pairs and omit control, credential and unfinished data", async (t) => {
