@@ -14,7 +14,7 @@ import {
   type WorkspaceManifest,
 } from "../contracts/index.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { isMissing, publishImmutable } from "../storage/io.ts";
+import { digestBytes, isMissing, publishImmutable } from "../storage/io.ts";
 import { GitCommands, gitLine, nulPaths } from "./git.ts";
 import { repository } from "./location.ts";
 import { validateManifestPath, workspacePath } from "./paths.ts";
@@ -130,7 +130,7 @@ async function readEntry(
 async function scan(
   root: string,
   git: GitCommands,
-  artifacts: ArtifactPort,
+  artifacts: ArtifactPort | undefined,
   options: {
     paths?: string[];
     excludePaths?: string[];
@@ -231,7 +231,9 @@ async function scan(
     }
     options.signal?.throwIfAborted();
     const bytes = content.bytes;
-    const blob = await artifacts.put(bytes);
+    const blob = artifacts
+      ? await artifacts.put(bytes)
+      : { digest: digestBytes(bytes), size: bytes.length };
     const mode = before.isSymbolicLink()
       ? "120000"
       : (before.mode & 0o111n) !== 0n
@@ -290,7 +292,9 @@ export async function captureManifest(
   } = {},
 ): Promise<WorkspaceManifest> {
   const startedAt = new Date().toISOString();
-  const first = await scan(root, git, artifacts, options);
+  // Only the second observation can become an artifact reference. Read and
+  // hash every byte twice, publishing only the content named in the manifest.
+  const first = await scan(root, git, undefined, options);
   await options.betweenScans?.();
   const second = await scan(root, git, artifacts, options);
   const fingerprint = digestValue({

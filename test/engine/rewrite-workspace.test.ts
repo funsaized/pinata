@@ -9,6 +9,8 @@ import {
   realpath,
   rm,
   symlink,
+  stat,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -618,5 +620,40 @@ test(
       { name: "AbortError" },
     );
     assert.equal(inspected, 1);
+  },
+);
+
+test(
+  "capture fingerprints both reads but retains only the final files, even with restored timestamps",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t, false);
+    const path = join(world.root, "changed.txt");
+    await writeFile(path, "same size A");
+    const before = await stat(path);
+    const retained: string[] = [];
+    const current = await captureManifest(
+      world.root,
+      world.git,
+      {
+        read: world.artifacts.read,
+        async put(bytes) {
+          retained.push(Buffer.from(bytes).toString());
+          return world.artifacts.put(bytes);
+        },
+      },
+      {
+        async betweenScans() {
+          assert.deepEqual(retained, []);
+          await writeFile(path, "same size B");
+          await utimes(path, before.atime, before.mtime);
+        },
+      },
+    );
+    assert.equal(current.observation.status, "unstable");
+    assert.deepEqual(retained, ["same size B"]);
+    const entry = current.entries[0];
+    assert(entry.mode !== "160000");
+    assert.equal(Buffer.from(await world.artifacts.read(entry.blob)).toString(), "same size B");
   },
 );
