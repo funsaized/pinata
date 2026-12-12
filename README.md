@@ -1348,6 +1348,11 @@ backends and workspace, application port, notifications and diagnostics.
 authority. `RuntimeSource` also reports run/capabilities.
 `openSavedSource(directory)` reads retained data without connecting to a live owner.
 
+Treat snapshots and events as read-only. The runtime can share frozen data
+between subscribers and across revisions. Use the journal revision to order
+changes. A subscriber joining during delivery gets a consistent prefix and
+then the remaining events in order.
+
 `new ToolPages({artifacts, scope})` binds a trusted `ArtifactPort` and run/worker
 scope. `format(value)` preserves small JSON and stores larger immutable replies;
 `read(cursor)` returns exact UTF-8 fragments. Cursors authorize only already-exposed
@@ -1605,10 +1610,12 @@ flowchart TD
 ```
 
 The journal records acceptance and effect intent before dispatch. Immutable artifacts
-sync before committed references. Checkpoints and projections speed reads while committed
-history stays authoritative. Long workspace and application operations stay outside
-command serialization. Recovery uses saved launch, session and cleanup evidence to
-reattach the original attempt or report uncertainty.
+sync before committed references. Several records can share a sync. Each keeps its
+own revision, and the runtime publishes them in order after the sync completes.
+Recovery checks the journal even when a checkpoint exists. Long workspace and
+application operations stay outside command serialization. Recovery uses saved
+launch, session and cleanup evidence to reattach the original attempt or report
+uncertainty.
 
 The source tree groups implementation by responsibility. Regression suites live in
 `test/engine/` alongside scripted fixtures.
@@ -1769,6 +1776,36 @@ Scale probes are `scale-queue-1000`, `scale-fanin-256`, `scale-batches-8`; selec
 Independent axes: `--mode lean|observe`, `--viewer attached|detached`,
 `--workspace shared|worktree`, `--backend in-process|process|herdr-pi`,
 `--lifetime attached|surviving`.
+
+<details>
+<summary>Reproduce the longer workflows from a source checkout</summary>
+
+The probes below use fresh directories for their fixtures and evidence.
+Keep the output from each run, including failures. The worktree probes
+create disposable Git repositories. Large teams and histories can take
+minutes and use substantial disk space.
+
+```sh
+mkdir -p bench/results
+out=$(mktemp -d bench/results/workflows.XXXXXXXX)
+node --expose-gc --import ./engine/typescript.mjs bench/steering.ts "$out/steer" 8 8 on launch
+node --expose-gc --import ./engine/typescript.mjs bench/nested.ts "$out/nested" 16 on 8 512 inherit
+node --expose-gc --import ./engine/typescript.mjs bench/worktree-team.ts "$out/team" 128 cancel committed
+node --expose-gc --import ./engine/typescript.mjs bench/workspace.ts "$out/patch" 1000 dirty setup durable
+node --expose-gc --import ./engine/typescript.mjs bench/history.ts create "$out/history" 10000 mixed
+node --expose-gc --import ./engine/typescript.mjs bench/history.ts saved "$out/history" 10000 mixed
+```
+
+Steering measures the reply, transport, the first request containing the input
+and checkpointed consumption separately. Use `together` in place of `launch`
+to hold peer streams until all workers reach the provider. The nested probe
+uses `codemode` and inherited context. The team probe holds the only slot
+while it admits and cancels queued workers. Use `finish` in place of
+`cancel` to run them. The patch probe includes setup, inspection, apply and
+rollback. See `performance-plan.md` for the comparison method, results and
+remaining limits.
+
+</details>
 
 <details>
 <summary>Measurement gates and interpretation</summary>
