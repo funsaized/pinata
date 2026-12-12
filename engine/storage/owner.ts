@@ -1,15 +1,15 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, readFile, rmdir, stat, unlink } from "node:fs/promises";
+import { mkdir, readFile, rmdir, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { ownerSchema, type Owner } from "../contracts/index.ts";
 import {
-  isMissing,
   publishImmutable,
   readOptional,
+  statOptional,
   StorageError,
   syncDirectory,
   type FaultHook,
@@ -80,13 +80,8 @@ export async function readOwner(directory: string): Promise<OwnerClaim | undefin
 }
 
 export async function assertNoReconciliation(directory: string): Promise<void> {
-  try {
-    // The directory itself is the atomic fence, including before its record exists.
-    await stat(join(directory, "reconciling"));
-  } catch (error) {
-    if (isMissing(error)) return;
-    throw error;
-  }
+  // The directory itself is the atomic fence, including before its record exists.
+  if (!(await statOptional(join(directory, "reconciling")))) return;
   throw new StorageError(
     "owner_unconfirmed",
     "Offline reconciliation is in progress or interrupted",

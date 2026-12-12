@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { stat, type Stats } from "node:fs";
 import { link, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,6 +26,18 @@ export function isMissing(error: unknown): boolean {
 
 export function isExisting(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "EEXIST";
+}
+
+// Most probes miss. Resolve ENOENT without throwing through a promise for
+// each one. Missing and invalid parents must still be distinguishable.
+export function statOptional(path: string): Promise<Stats | undefined> {
+  return new Promise((resolve, reject) => {
+    stat(path, (error, file) => {
+      if (!error) resolve(file);
+      else if (isMissing(error)) resolve(undefined);
+      else reject(error);
+    });
+  });
 }
 
 export async function readOptional(path: string): Promise<Buffer | undefined> {

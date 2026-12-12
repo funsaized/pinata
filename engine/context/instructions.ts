@@ -1,4 +1,3 @@
-import { stat, type Stats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -7,7 +6,7 @@ import { type ArtifactPort } from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef } from "../contracts/common.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { instructionSnapshotSchema, type InstructionSnapshot } from "../contracts/context.ts";
-import { digestBytes, isMissing } from "../storage/io.ts";
+import { digestBytes, isMissing, statOptional } from "../storage/io.ts";
 
 const filenames = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 
@@ -23,22 +22,10 @@ function candidates(cwd: string, agentDir: string): string[] {
   return [...directories].flatMap((path) => filenames.map((name) => join(path, name)));
 }
 
-// Most probes miss. Resolve ENOENT without throwing through a promise for
-// each one. Missing and invalid parents must still be distinguishable.
-function statCandidate(path: string): Promise<Stats | undefined> {
-  return new Promise((resolve, reject) => {
-    stat(path, (error, file) => {
-      if (!error) resolve(file);
-      else if (isMissing(error)) resolve(undefined);
-      else reject(error);
-    });
-  });
-}
-
 async function discover(paths: readonly string[]): Promise<InstructionSnapshot["candidates"]> {
   return Promise.all(
     paths.map(async (path) => {
-      const file = await statCandidate(path);
+      const file = await statOptional(path);
       if (!file) return { path, state: "missing" as const };
       if (!file.isFile()) return { path, state: "other" as const };
       try {

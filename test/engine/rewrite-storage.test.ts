@@ -3,6 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   appendFile,
+  mkdir,
   mkdtemp,
   open,
   type FileHandle,
@@ -26,6 +27,7 @@ import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import { initialState } from "../../engine/core/state.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { assertNoReconciliation } from "../../engine/storage/owner.ts";
 import { DurableStore, inspectStore, reconcileStore } from "../../engine/storage/index.ts";
 
 test("rewrite store: projection replacement retries Windows sharing errors and retains permanent failures", async (t) => {
@@ -387,6 +389,26 @@ test("rewrite store: artifact publication faults keep unaccepted bytes inspectab
     assert.equal((await inspectStore(directory)).frames.length, 0);
     if (boundary !== "artifact.write.before")
       assert((await readdir(join(directory, "artifacts"))).length > 0, boundary);
+  }
+});
+
+test("owner probes distinguish an empty reconciliation fence from a missing one", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const fence = join(directory, "reconciling");
+  await store.assertOwner();
+  await mkdir(fence);
+  try {
+    await assert.rejects(store.assertOwner(), { code: "owner_unconfirmed" });
+    await assert.rejects(store.append(entry()), { code: "owner_unconfirmed" });
+    assert.equal(store.frames.length, 0);
+    if (process.platform !== "win32")
+      await assert.rejects(assertNoReconciliation(join(directory, "run.json")), {
+        code: "ENOTDIR",
+      });
+  } finally {
+    await rename(fence, join(directory, "previous"));
+    await store.close();
   }
 });
 
