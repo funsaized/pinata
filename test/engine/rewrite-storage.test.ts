@@ -1143,3 +1143,54 @@ for (const fail of [false, true]) {
     },
   );
 }
+
+test("request identity and replay use the durable records across a checkpoint and a tail", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const capacity = (requestId: string, maxConcurrent: number) => {
+    const transition = { kind: "capacity_changed" as const, maxConcurrent };
+    return { requestId, payloadDigest: digestValue(requestId), transition };
+  };
+  const first = capacity("__proto__", 2);
+  const second = capacity("tail", 3);
+  try {
+    assert.equal(store.requestIdentity(first.requestId), undefined);
+    await store.append(first);
+    await store.checkpoint(store.restore().state);
+    const returned = await store.append(second);
+    returned.record.transition = first.transition;
+    assert.deepEqual(store.requestIdentity(second.requestId), {
+      payloadDigest: second.payloadDigest,
+      transitionDigest: digestValue(second.transition),
+    });
+  } finally {
+    await store.close();
+  }
+  const reopened = await DurableStore.open({ directory });
+  try {
+    const restored = reopened.restore();
+    assert.equal(restored.checkpointRevision, 1);
+    assert.equal(restored.state.revision, 2);
+    assert.equal(restored.state.maxConcurrent, 3);
+    restored.state.maxConcurrent = 100;
+    assert.equal(reopened.replayState?.maxConcurrent, 2);
+    assert.equal(reopened.restore().state.maxConcurrent, 3);
+    for (const input of [first, second]) {
+      const identity = reopened.requestIdentity(input.requestId);
+      assert(identity);
+      identity.transitionDigest = "edited";
+      assert.equal(
+        reopened.requestIdentity(input.requestId)?.transitionDigest,
+        digestValue(input.transition),
+      );
+      await assert.rejects(
+        reopened.append({ ...input, transition: { kind: "capacity_changed", maxConcurrent: 4 } }),
+        /different content/,
+      );
+      assert.deepEqual((await reopened.append(input)).record.transition, input.transition);
+    }
+    assert.equal(reopened.frames.length, 2);
+  } finally {
+    await reopened.close();
+  }
+});

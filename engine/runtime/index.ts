@@ -176,25 +176,13 @@ export class Runtime {
   private shutdown?: Promise<ShutdownReceipt>;
   private readonly decisionWaiters = new Set<() => void>();
   private readonly waitCancellations = new Set<() => void>();
-  private readonly committedRequests = new Map<
-    string,
-    { payloadDigest: string; transitionDigest: string }
-  >();
 
   private constructor(store: DurableStore, options: RuntimeOptions) {
     this.store = store;
     this.options = options;
     this.children = new ChildBindings(this, () => this.serialize(async () => this.snapshot()));
-    let state = store.replayState ?? initialState(store.manifest.run);
-    this.checkpointAttemptRevision = state.revision;
-    for (const frame of store.frames) {
-      if (frame.record.revision > state.revision)
-        state = reduce(state, frame.record.transition, frame.record.revision);
-      this.committedRequests.set(frame.record.requestId, {
-        payloadDigest: frame.record.payloadDigest,
-        transitionDigest: digestValue(frame.record.transition),
-      });
-    }
+    const { state, checkpointRevision } = store.restore();
+    this.checkpointAttemptRevision = checkpointRevision;
     this.state = state;
     const transaction = <T>(
       operation: (transaction: ExecutionTransaction) => Promise<T>,
@@ -644,25 +632,23 @@ export class Runtime {
           artifacts: ArtifactRef[];
         };
         state: ReturnType<typeof initialState>;
-        transitionDigest: string;
       }
     >();
     for (const operation of inputs) {
       const requests = typeof operation === "function" ? operation(next) : [operation];
       for (const input of requests) {
         const transition = transitionSchema.parse(input.transition);
-        const transitionDigest = digestValue(transition);
         const pending = staged.get(input.requestId);
         const previous = pending
           ? {
               payloadDigest: pending.input.payloadDigest,
-              transitionDigest: pending.transitionDigest,
+              transitionDigest: digestValue(pending.input.transition),
             }
-          : this.committedRequests.get(input.requestId);
+          : this.store.requestIdentity(input.requestId);
         if (previous) {
           if (
             previous.payloadDigest !== input.payloadDigest ||
-            previous.transitionDigest !== transitionDigest
+            previous.transitionDigest !== digestValue(transition)
           )
             throw new DomainError(
               "conflict",
@@ -682,7 +668,6 @@ export class Runtime {
         staged.set(input.requestId, {
           input: { ...input, transition, artifacts },
           state: next,
-          transitionDigest,
         });
       }
     }
@@ -699,10 +684,6 @@ export class Runtime {
       this.publicState = undefined;
       const transition = entry.input.transition;
       if (transition.kind === "settled") this.progress.delete(assignmentKey(transition.result.ref));
-      this.committedRequests.set(entry.input.requestId, {
-        payloadDigest: entry.input.payloadDigest,
-        transitionDigest: entry.transitionDigest,
-      });
       this.delivery?.committed(transition, this.state.outbox);
       // Store results are already detached from both the journal and state.
       if (this.subscribers.size) this.publish(freezeOwned(this.event(frames[index])));

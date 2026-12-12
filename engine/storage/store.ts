@@ -87,7 +87,8 @@ export class DurableStore {
     this.committed = options.frames;
     this.journal = options.journal;
     this.journalVersion = options.journalVersion;
-    this.requests = new Map(options.frames.map((frame) => [frame.record.requestId, frame]));
+    this.requests = new Map();
+    for (const frame of options.frames) this.requests.set(frame.record.requestId, frame);
     this.fault = options.fault;
     this.replayWarnings = Object.freeze(options.replayWarnings);
     this.projection = options.projection;
@@ -192,6 +193,28 @@ export class DurableStore {
 
   get replayState(): CoreState | undefined {
     return this.projection ? structuredClone(this.projection) : undefined;
+  }
+
+  // Resume from the verified projection in this store. No journal frame
+  // or mutable checkpoint table is exposed to the runtime.
+  restore(): { state: CoreState; checkpointRevision: number } {
+    return {
+      state: replayTransitions(this.manifest.run, this.committed, { from: this.projection }),
+      checkpointRevision: this.projection?.revision ?? 0,
+    };
+  }
+
+  // The durable writer already indexes every committed request. Compare
+  // transition content only when a caller reuses a request ID.
+  requestIdentity(
+    requestId: string,
+  ): { payloadDigest: string; transitionDigest: string } | undefined {
+    const prior = this.requests.get(requestId);
+    if (!prior) return undefined;
+    return {
+      payloadDigest: prior.record.payloadDigest,
+      transitionDigest: digestValue(prior.record.transition),
+    };
   }
 
   get frames(): readonly JournalFrame[] {
