@@ -53,6 +53,7 @@ import type { JournalFrame, Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
 import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
+import { StateSnapshots } from "../core/snapshot.ts";
 import { initialState, ProjectionWriter } from "../core/state.ts";
 import { artifactReader } from "../storage/journal.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
@@ -161,6 +162,7 @@ export class Runtime {
   private readonly options: RuntimeOptions;
   private state: ReturnType<typeof initialState>;
   private publicState?: ReturnType<typeof initialState>;
+  private readonly snapshots = new StateSnapshots();
   private writer?: ProjectionWriter;
   private pending: Promise<void> = Promise.resolve();
   private collecting?: WriteGroup;
@@ -256,7 +258,7 @@ export class Runtime {
   }
 
   private snapshot(): ReturnType<typeof initialState> {
-    return (this.publicState ??= immutable(this.state));
+    return (this.publicState ??= this.snapshots.capture(this.state));
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {

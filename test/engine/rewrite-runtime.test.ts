@@ -808,6 +808,11 @@ test("readers share immutable snapshots until the next published revision", asyn
   const next = await runtime.query({ kind: "status" }, caller);
   assert(next.kind === "status");
   assert.notEqual(next.state, first.state);
+  assert.equal(next.state.workers.base, first.state.workers.base);
+  assert.equal(next.state.receipts.create, first.state.receipts.create);
+  assert.notEqual(next.state.receipts, first.state.receipts);
+  assert(Object.isFrozen(next.state.receipts.limit));
+  assert(!Object.hasOwn(first.state.receipts, "limit"));
   assert.equal(first.state.revision, 1);
   assert.equal(next.state.revision, 2);
 });

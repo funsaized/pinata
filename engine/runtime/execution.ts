@@ -516,7 +516,7 @@ export class ExecutionCoordinator {
           ownerEpoch: entry.attempt.ownerEpoch,
           recovered: true,
           controller: new AbortController(),
-          prepared: entry.prepared,
+          prepared: structuredClone(entry.prepared),
           stopped,
           resolveStopped,
           sending: new Set(),
