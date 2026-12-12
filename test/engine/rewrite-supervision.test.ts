@@ -3,7 +3,9 @@ import { ChildProcess, execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
+import fs from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -26,6 +28,11 @@ import { supervisorIdentitySchema } from "../../engine/backends/supervision/cont
 import { observeProcesses } from "../../engine/backends/supervision/processes.ts";
 import { ControlClient } from "../../engine/backends/supervision/client.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
+import {
+  processCommandSchema,
+  readControlRecord,
+  writeRecord,
+} from "../../engine/backends/process-transport.ts";
 
 const fixtureFile = fileURLToPath(
   new URL("./fixtures/rewrite-supervision-child.ts", import.meta.url),
@@ -113,6 +120,84 @@ function output(events: SupervisorEvent[], stream: "stdout" | "stderr" = "stdout
     )
     .join("");
 }
+
+test(
+  "control file changes wake a reader without relay traffic and missing directories still allow relay",
+  { skip: !supported, timeout: 15_000 },
+  async (t) => {
+    const { handle } = await launch(t, "hold");
+    const incoming = await temporaryDirectory(t);
+    const reader = new ProcessSignals(handle.identity, "worker", incoming);
+    const publisher = new ProcessSignals(handle.identity, "coordinator", join(incoming, "missing"));
+    try {
+      assert(publisher.diagnostic);
+      const file = join(incoming, "0000000000000001.json");
+      const before = reader.version;
+      await writeFile(file, "{}");
+      await until(() => reader.version !== before, "incoming file");
+      await assert.rejects(readControlRecord(file, processCommandSchema));
+      await Promise.all([reader.connect(), publisher.connect()]);
+      const connected = publisher.version;
+      reader.notify();
+      await reader.flush();
+      await until(() => publisher.version !== connected, "relay without a directory");
+      const waiting = reader.wait(reader.version);
+      reader.close();
+      await waiting;
+      const closed = reader.version;
+      reader.close();
+      await writeFile(file, "{}");
+      await setImmediate();
+      assert.equal(reader.version, closed);
+    } finally {
+      publisher.close();
+      reader.close();
+    }
+  },
+);
+
+test(
+  "a visible control record must survive the reader's directory barrier",
+  { skip: !posix },
+  async (t) => {
+    const dir = await temporaryDirectory(t);
+    const path = join(dir, "0000000000000001.json");
+    const command = {
+      schemaVersion: 1,
+      id: "stop",
+      runtimeOwnerEpoch: "owner",
+      ordinal: 1,
+      command: { action: "stop", reason: "Cancel fixture" },
+    };
+    assert.equal(await readControlRecord(path, processCommandSchema), undefined);
+    await writeRecord(path, command);
+    const failure = new Error("Injected sync failure");
+    let closed = false;
+    const mock = t.mock.method(fs.promises, "open", async (target: string) => {
+      assert.equal(target, dir);
+      return {
+        async sync() {
+          throw failure;
+        },
+        async close() {
+          closed = true;
+        },
+      };
+    });
+    try {
+      syncBuiltinESMExports();
+      await assert.rejects(
+        readControlRecord(path, processCommandSchema),
+        (error) => error === failure,
+      );
+      assert(closed);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await readControlRecord(path, processCommandSchema), command);
+  },
+);
 
 test(
   "a durable wake bypasses the display timer and a final flush drains in-flight work",

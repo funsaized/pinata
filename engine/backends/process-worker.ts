@@ -24,6 +24,7 @@ import {
   processOutcomeSchema,
   processReadySchema,
   processResponseSchema,
+  readControlRecord,
   readRecord,
   writeRecord,
   type ProcessResponse,
@@ -37,8 +38,8 @@ async function runWorker(directory: string, interactive: boolean): Promise<void>
   if (!manifest) throw new Error("Worker launch manifest is missing");
   const enrollment = await readRecord(join(directory, "enrollment.json"), processEnrollmentSchema);
   if (!enrollment) throw new Error("Worker supervisor enrollment is missing");
-  const signals = new ProcessSignals(enrollment.supervisor, "worker");
   const release = interactive ? await attachPaneLifetime(directory) : undefined;
+  const signals = new ProcessSignals(enrollment.supervisor, "worker", join(directory, "commands"));
   try {
     await signals.connect();
     await runSession(directory, manifest, signals, interactive);
@@ -179,7 +180,7 @@ async function runSession(
   while (true) {
     const version = signals.version;
     if (outcomeFailure) throw outcomeFailure;
-    const command = await readRecord(
+    const command = await readControlRecord(
       numberedPath(directory, "commands", commandOrdinal),
       processCommandSchema,
     );

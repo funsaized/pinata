@@ -45,6 +45,7 @@ import {
   processResponseSchema,
   processStopSchema,
   readCommands,
+  readControlRecord,
   readRecord,
   writeRecord,
   type ProcessAction,
@@ -159,7 +160,11 @@ export class ProcessHandle implements BackendHandle {
     this.commandTimeoutMs = options.commandTimeoutMs;
     this.childPort = options.children;
     this.messagePort = options.messages;
-    this.signals = new ProcessSignals(this.supervisor.identity, "coordinator");
+    this.signals = new ProcessSignals(
+      this.supervisor.identity,
+      "coordinator",
+      join(this.directory, "responses"),
+    );
     this.removeSupervisorEvents = this.supervisor.events(() => this.signals.wake());
     this.done = new Promise((resolve, reject) => {
       this.resolveDone = resolve;
@@ -306,7 +311,7 @@ export class ProcessHandle implements BackendHandle {
       let inspectAt = 0;
       while (true) {
         const version = this.signals.version;
-        const response = await readRecord(
+        const response = await readControlRecord(
           numberedPath(this.directory, "responses", record.ordinal),
           processResponseSchema,
         );
@@ -540,6 +545,8 @@ export class ProcessBackend implements BackendPort {
       messaging: Boolean(this.messages),
       launch: { ...wire, initialMessages, brief },
     });
+    for (const stream of ["commands", "responses"])
+      await mkdir(join(directory, stream), { recursive: true, mode: 0o700 });
     await writeRecord(join(directory, "manifest.json"), manifest);
     await mkdir(this.options.agentDir, { recursive: true, mode: 0o700 });
     let supervisor: SupervisedProcess | undefined;

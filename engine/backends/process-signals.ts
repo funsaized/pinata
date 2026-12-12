@@ -1,3 +1,4 @@
+import { watch, type FSWatcher } from "node:fs";
 import { z } from "zod";
 import { identitySchema, revisionSchema } from "../contracts/common.ts";
 import {
@@ -31,6 +32,8 @@ export class ProcessSignals implements TransportSignals {
   private readonly topics: string[];
   private readonly waiters = new Set<() => void>();
   private readonly pending = new Map<string, RelayMessage["value"]>();
+  private readonly watcher?: FSWatcher;
+  private watchError?: Error;
   private client?: ControlClient;
   private connecting?: Promise<void>;
   private sending?: Promise<void>;
@@ -44,10 +47,27 @@ export class ProcessSignals implements TransportSignals {
   private offset = 0;
   private failure?: Error;
 
-  constructor(identity: SupervisorIdentity, side: "worker" | "coordinator") {
+  constructor(identity: SupervisorIdentity, side: "worker" | "coordinator", incoming?: string) {
     this.identity = identity;
     this.topic = side;
     this.topics = side === "worker" ? ["coordinator"] : ["worker", "activity", "progress"];
+    if (!incoming) return;
+    // A relay can miss a wake in either direction. A filename is only a
+    // hint to retry the next durable ordinal, never evidence of delivery.
+    try {
+      const watcher = watch(incoming, { persistent: false }, (_kind, name) => {
+        if (!name || name.endsWith(".json")) this.wake();
+      });
+      this.watcher = watcher;
+      watcher.on("error", (error) => {
+        this.watchError = error;
+        watcher.close();
+      });
+    } catch (error) {
+      // An older run can lack the directory. Both relay and polling work
+      // even if the filesystem or host cannot provide a watch.
+      this.watchError = error instanceof Error ? error : new Error(String(error));
+    }
   }
 
   get version(): number {
@@ -63,7 +83,7 @@ export class ProcessSignals implements TransportSignals {
   }
 
   get diagnostic(): string | undefined {
-    return this.failure?.message;
+    return (this.failure ?? this.watchError)?.message;
   }
 
   connect(): Promise<void> {
@@ -77,6 +97,7 @@ export class ProcessSignals implements TransportSignals {
           this.identity,
           () => {},
           (message) => {
+            if (this.closed) return;
             if (message.topic === "progress") {
               const progress = progressObservationSchema.parse(message.value);
               if (progress.ordinal > (this.latestProgress?.ordinal ?? -1))
@@ -115,6 +136,7 @@ export class ProcessSignals implements TransportSignals {
   }
 
   wake(): void {
+    if (this.closed) return;
     this.revision++;
     for (const resolve of this.waiters) resolve();
   }
@@ -218,11 +240,13 @@ export class ProcessSignals implements TransportSignals {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.wake();
     this.closed = true;
+    this.watcher?.close();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.pending.clear();
     this.client?.close();
-    this.wake();
   }
 }
