@@ -528,6 +528,67 @@ test(
 );
 
 test(
+  "Linux rechecks a missing process group before deciding membership or identity",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const leader = process.pid;
+    const child = leader + 1;
+    const row = (pid: number, group: number) =>
+      [pid, "(exiting)", "R", leader, group, ...Array(16).fill("0"), "123"].join(" ");
+    const exiting = [child, "(exiting)", "X", 0, -1, -1, ...Array(15).fill("0"), "123"].join(" ");
+    let retry = "gone";
+    let reads = 0;
+    const read = (path: string) => {
+      if (path === "/proc/sys/kernel/random/boot_id") return "boot";
+      if (path === "/proc/" + leader + "/stat") return row(leader, leader);
+      assert.equal(path, "/proc/" + child + "/stat");
+      reads++;
+      if (reads % 2 === 1 || retry === "missing") return exiting;
+      if (retry === "member") return row(child, leader);
+      if (retry === "escaped") return row(child, child);
+      const code = retry === "gone" ? "ENOENT" : retry;
+      throw Object.assign(new Error("Cannot read stat"), { code });
+    };
+    const names = t.mock.method(fs.promises, "readdir", async () => [
+      String(leader),
+      String(child),
+    ]);
+    const stats = t.mock.method(fs, "readFileSync", read);
+    const single = t.mock.method(fs.promises, "readFile", async (path: string) => read(path));
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(
+        (await observeProcesses()).map((row) => row.pid),
+        [leader],
+      );
+      retry = "ESRCH";
+      assert.equal(await observeProcess(child), undefined);
+      retry = "member";
+      assert.equal((await observeProcesses()).find((row) => row.pid === child)?.group, leader);
+      assert.equal((await observeProcess(child))?.group, leader);
+      retry = "escaped";
+      const scope = observeScope(await observeProcesses(), leader, []);
+      assert.deepEqual(
+        scope.escaped.map((row) => row.pid),
+        [child],
+      );
+      retry = "missing";
+      await assert.rejects(observeProcesses(), /group/);
+      await assert.rejects(observeProcess(child), /group/);
+      retry = "EIO";
+      await assert.rejects(observeProcesses(), { code: "EIO" });
+      await assert.rejects(observeProcess(child), { code: "EIO" });
+      assert.equal(reads, 18);
+    } finally {
+      single.mock.restore();
+      stats.mock.restore();
+      names.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+test(
   "rewrite supervisor: Linux PID stat disappearance is absent while other observation errors propagate",
   { skip: process.platform !== "linux", timeout: 15_000 },
   async () => {

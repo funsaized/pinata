@@ -20,7 +20,16 @@ function disappeared(error: unknown): boolean {
   );
 }
 
-function linuxProcess(pid: number, stat: string, boot: string): ProcessIdentity {
+async function linuxStat(pid: number): Promise<string | undefined> {
+  try {
+    return await readFile("/proc/" + pid + "/stat", "utf8");
+  } catch (error) {
+    if (disappeared(error)) return undefined;
+    throw error;
+  }
+}
+
+function linuxProcess(pid: number, stat: string, boot: string): ProcessIdentity | undefined {
   // comm can contain spaces, newlines and closing parentheses. The fields
   // after its final delimiter start with state (3) and include starttime (22).
   const end = stat.lastIndexOf(")");
@@ -28,6 +37,7 @@ function linuxProcess(pid: number, stat: string, boot: string): ProcessIdentity 
     throw new Error("Process observation contains an unrecognized row");
   const fields = stat.slice(end + 2).split(/\s+/, 20);
   if (!/^\d+$/.test(fields[19])) throw new Error("Process start identity is incomplete");
+  if (fields[2] === "-1") return undefined;
   return processIdentitySchema.parse({
     pid,
     parent: Number(fields[1]),
@@ -35,6 +45,19 @@ function linuxProcess(pid: number, stat: string, boot: string): ProcessIdentity 
     state: fields[0],
     startIdentity: "linux:" + boot + ":" + fields[19],
   });
+}
+
+// A task can lose its process group during a stat read. Reopen the file
+// once. Only a confirmed exit permits us to omit the PID from the scan.
+async function recheckLinuxProcess(
+  pid: number,
+  boot: string,
+): Promise<ProcessIdentity | undefined> {
+  const stat = await linuxStat(pid);
+  if (stat === undefined) return undefined;
+  const current = linuxProcess(pid, stat, boot);
+  if (!current) throw new Error(`Process group is unavailable for PID ${pid}`);
+  return current;
 }
 
 async function linuxProcesses(): Promise<ProcessIdentity[]> {
@@ -50,7 +73,8 @@ async function linuxProcesses(): Promise<ProcessIdentity[]> {
     if (index && index % 32 === 0) await setImmediate();
     try {
       const stat = readFileSync("/proc/" + pid + "/stat", "utf8");
-      processes.push(linuxProcess(pid, stat, boot));
+      const current = linuxProcess(pid, stat, boot) ?? (await recheckLinuxProcess(pid, boot));
+      if (current) processes.push(current);
     } catch (error) {
       if (!disappeared(error)) throw error;
     }
@@ -107,14 +131,9 @@ export async function observeProcess(pid: number): Promise<ProcessIdentity | und
   if (process.platform !== "linux")
     return (await observeProcesses()).find((identity) => identity.pid === pid);
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
-  const [stat, boot] = await Promise.all([
-    readFile("/proc/" + pid + "/stat", "utf8").catch((error: unknown) => {
-      if (disappeared(error)) return undefined;
-      throw error;
-    }),
-    linuxBootId(),
-  ]);
-  return stat === undefined ? undefined : linuxProcess(pid, stat, boot);
+  const [stat, boot] = await Promise.all([linuxStat(pid), linuxBootId()]);
+  if (stat === undefined) return undefined;
+  return linuxProcess(pid, stat, boot) ?? recheckLinuxProcess(pid, boot);
 }
 
 export function activeProcess(identity: ProcessIdentity): boolean {
