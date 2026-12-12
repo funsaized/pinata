@@ -578,7 +578,7 @@ export class ExecutionCoordinator {
           const execution = this.finalize(active, {
             outcome,
             cleanup,
-            capture: entry.capture,
+            retained: entry,
           }).finally(() => {
             this.active.delete(assignmentKey(ref));
             this.wake();
@@ -675,7 +675,7 @@ export class ExecutionCoordinator {
       }
       checkpoint ??= outcome.session;
     }
-    await this.finalize(active, { outcome, cleanup, checkpoint, capture: entry.capture });
+    await this.finalize(active, { outcome, cleanup, checkpoint, retained: entry });
   }
 
   private async record(transition: Transition): Promise<void> {
@@ -950,30 +950,23 @@ export class ExecutionCoordinator {
       outcome: BackendOutcome;
       cleanup?: CleanupReceipt;
       checkpoint?: SessionCheckpoint;
-      capture?: WorkspaceCapture;
+      retained?: AttemptState;
     },
   ): Promise<void> {
     const { ref } = active.assignment;
-    const { outcome } = completion;
-    let { cleanup, checkpoint, capture } = completion;
+    const { outcome, retained } = completion;
+    let { cleanup, checkpoint } = completion;
+    let capture = retained?.capture;
     const finalizationErrors: string[] = [];
-    let captureRequested = false;
-    await this.host.transaction(async (transaction) => {
-      const state = transaction.state();
-      const entry = state.attempts[active.attemptId];
-      // New assignments never capture the checkout. Retained intents from older
-      // hosts still own their recovery work and evidence.
-      captureRequested = Object.hasOwn(state.effects, `${active.attemptId}/capture`);
-      if (!entry.outcome) {
-        const artifact = await this.host.artifacts.put(Buffer.from(canonicalJson(outcome)));
-        await transaction.commit({
-          kind: "attempt_outcome",
-          attemptId: active.attemptId,
-          outcome,
-          artifact,
-        });
-      }
-    });
+    if (!retained?.outcome) {
+      const artifact = await this.host.artifacts.put(Buffer.from(canonicalJson(outcome)));
+      await this.record({
+        kind: "attempt_outcome",
+        attemptId: active.attemptId,
+        outcome,
+        artifact,
+      });
+    }
     if (checkpoint)
       await this.record({ kind: "session_checkpoint", worker: active.worker.id, checkpoint });
     if (!checkpoint && active.handle && !cleanup) {
@@ -989,14 +982,10 @@ export class ExecutionCoordinator {
         await this.recordEffectObservation(effectId, "failed", message);
       }
     }
-    await this.host.transaction(async (transaction) => {
-      const assignment = transaction.state().assignments[assignmentKey(ref)];
-      if (assignment.execution.phase !== "ended" && assignment.execution.phase !== "finalizing")
-        await transaction.commit({
-          kind: "assignment_state",
-          ref,
-          execution: { phase: "finalizing" },
-        });
+    await this.host.record((state) => {
+      const { phase } = state.assignments[assignmentKey(ref)].execution;
+      if (phase !== "ended" && phase !== "finalizing")
+        return { kind: "assignment_state", ref, execution: { phase: "finalizing" } };
     });
     if (!cleanup) {
       const stopped = active.handle
@@ -1008,15 +997,13 @@ export class ExecutionCoordinator {
         await this.record({ kind: "session_checkpoint", worker: active.worker.id, checkpoint });
       }
     }
-    await this.host.transaction(async (transaction) => {
-      const entry = transaction.state().attempts[active.attemptId];
-      if (entry.cleanup?.status !== "stopped")
-        await transaction.commit({
-          kind: "cleanup_observed",
-          attemptId: active.attemptId,
-          receipt: cleanup,
-        });
+    const receipt = cleanup;
+    let state = await this.host.recordAll((current) => {
+      if (current.attempts[active.attemptId].cleanup?.status === "stopped") return [];
+      return [{ kind: "cleanup_observed", attemptId: active.attemptId, receipt }];
     });
+    // Only retained intents from older hosts require a checkout capture.
+    const captureRequested = Object.hasOwn(state.effects, `${active.attemptId}/capture`);
     if (captureRequested && cleanup.status === "stopped" && active.prepared && !capture) {
       await this.recordEffectIntent(active, "capture");
       try {
@@ -1044,9 +1031,10 @@ export class ExecutionCoordinator {
         finalizationErrors.push(message);
         await this.recordEffectObservation(`${active.attemptId}/capture`, "failed", message);
       }
+      state = await this.host.transaction(async (transaction) => transaction.state());
     }
     finalizationErrors.push(...(capture?.errors ?? []));
-    await this.finish(active, {
+    await this.finish(active, state, {
       outcome,
       cleanup,
       checkpoint,
@@ -1068,13 +1056,13 @@ export class ExecutionCoordinator {
     active: ActiveAssignment,
     kind: "checkpoint" | "capture" | "cleanup",
   ): Promise<void> {
-    await this.host.transaction(async (transaction) => {
+    await this.host.record((state) => {
       const id = `${active.attemptId}/${kind}`;
-      if (!Object.hasOwn(transaction.state().effects, id))
-        await transaction.commit({
+      if (!Object.hasOwn(state.effects, id))
+        return {
           kind: "effect_intent",
           effect: { id, ref: active.assignment.ref, kind },
-        });
+        };
     });
   }
 
@@ -1083,20 +1071,21 @@ export class ExecutionCoordinator {
     status: "completed" | "failed" | "uncertain",
     detail?: string,
   ): Promise<void> {
-    await this.host.transaction(async (transaction) => {
-      const effect = transaction.state().effects[effectId];
+    await this.host.record((state) => {
+      const effect = state.effects[effectId];
       if (effect && (effect.status === "intent" || effect.status === "uncertain"))
-        await transaction.commit({
+        return {
           kind: "effect_observed",
           effectId,
           status,
           ...(detail ? { detail } : {}),
-        });
+        };
     });
   }
 
   private async finish(
     active: ActiveAssignment,
+    state: CoreState,
     completion: {
       outcome: BackendOutcome;
       cleanup: CleanupReceipt;
@@ -1105,23 +1094,24 @@ export class ExecutionCoordinator {
       finalizationErrors: string[];
     },
   ): Promise<void> {
-    await this.host.transaction(async (transaction) => {
-      const state = transaction.state();
-      const ref = active.assignment.ref;
-      // A recovery may prove cleanup after an interrupted result was already delivered.
-      // Preserve that immutable result and its stable completion notification.
-      const key = assignmentKey(ref);
-      if (Object.hasOwn(state.results, key)) return;
-      const failedFinalization = assignmentEffects(state, key)
-        .filter(
-          (entry) =>
-            (entry.effect.kind === "checkpoint" || entry.effect.kind === "capture") &&
-            entry.status === "failed",
-        )
-        .map((entry) => entry.detail ?? `${entry.effect.kind} failed`);
-      const finalizationErrors = [
-        ...new Set([...completion.finalizationErrors, ...failedFinalization]),
-      ];
+    const ref = active.assignment.ref;
+    // A recovery may prove cleanup after an interrupted result was already delivered.
+    // Preserve that immutable result and its stable completion notification.
+    const key = assignmentKey(ref);
+    if (Object.hasOwn(state.results, key)) return;
+    const failedFinalization = assignmentEffects(state, key)
+      .filter(
+        (entry) =>
+          (entry.effect.kind === "checkpoint" || entry.effect.kind === "capture") &&
+          entry.status === "failed",
+      )
+      .map((entry) => entry.detail ?? `${entry.effect.kind} failed`);
+    const finalizationErrors = [
+      ...new Set([...completion.finalizationErrors, ...failedFinalization]),
+    ];
+    // Attempts and usage are sealed by the outcome and cleanup. Cancellation
+    // can still arrive while publishing the result. It only changes once.
+    for (;;) {
       const cancelled = Object.hasOwn(state.cancelled, key);
       const reason =
         completion.cleanup.status === "unconfirmed"
@@ -1159,13 +1149,23 @@ export class ExecutionCoordinator {
         ...(active.prepared?.worktree ? { worktree: active.prepared.worktree } : {}),
       };
       const resultArtifact = await this.host.artifacts.put(Buffer.from(canonicalJson(result)));
-      await transaction.commit({
-        kind: "settled",
-        result,
-        resultArtifact,
-        notificationId: `${ref.run}/${ref.worker}/${ref.assignment}/completed`,
+      state = await this.host.recordAll((current) => {
+        if (
+          Object.hasOwn(current.cancelled, key) !== cancelled ||
+          Object.hasOwn(current.results, key)
+        )
+          return [];
+        return [
+          {
+            kind: "settled",
+            result,
+            resultArtifact,
+            notificationId: `${ref.run}/${ref.worker}/${ref.assignment}/completed`,
+          },
+        ];
       });
-    });
+      if (Object.hasOwn(state.results, key)) return;
+    }
   }
 
   private async finishQueuedCancellation(active: ActiveAssignment): Promise<void> {
@@ -1340,24 +1340,26 @@ export class ExecutionCoordinator {
     active.stop = (async () => {
       let intentCommitted = false;
       try {
-        await this.host.transaction(async (transaction) => {
-          const assignment = transaction.state().assignments[assignmentKey(active.assignment.ref)];
+        await this.host.recordAll((state) => {
+          const transitions: Transition[] = [];
+          const assignment = state.assignments[assignmentKey(active.assignment.ref)];
           if (
             active.controller.signal.aborted &&
             assignment.execution.phase !== "ended" &&
             assignment.execution.phase !== "stopping"
           )
-            await transaction.commit({
+            transitions.push({
               kind: "assignment_state",
               ref: active.assignment.ref,
               execution: { phase: "stopping" },
             });
           const id = `${active.attemptId}/cleanup`;
-          if (!Object.hasOwn(transaction.state().effects, id))
-            await transaction.commit({
+          if (!Object.hasOwn(state.effects, id))
+            transitions.push({
               kind: "effect_intent",
               effect: { id, ref: active.assignment.ref, kind: "cleanup" },
             });
+          return transitions;
         });
         intentCommitted = true;
       } catch (error) {

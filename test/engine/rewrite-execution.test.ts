@@ -2725,3 +2725,58 @@ for (const control of ["steer", "cancel"] as const) {
     },
   );
 }
+
+test(
+  "cancellation during result publication retains one cancelled result and matching notification",
+  { timeout: 10000 },
+  async (t) => {
+    const writing = deferred<void>();
+    const release = deferred<void>();
+    let cleaned = false;
+    const fixture = await world(t, {
+      fault: async (point) => {
+        if (cleaned && point === "artifact.write.before") {
+          cleaned = false;
+          writing.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const { backend, runtime } = fixture;
+    t.after(
+      runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "committed" && event.transition.kind === "cleanup_observed")
+          cleaned = true;
+      }),
+    );
+    accepted(
+      await runtime.execute(
+        { requestId: "start", command: { kind: "create", workers: [worker("base")] } },
+        caller,
+      ),
+    );
+    const run = await backend.waitStarted(ref("base"));
+    await backend.complete(ref("base"));
+    await writing.promise;
+    const cancellation = runtime.execute(
+      { requestId: "cancel", command: { kind: "cancel", scope: "run" } },
+      caller,
+    );
+    release.resolve();
+    accepted(await cancellation);
+    const [result] = (await runtime.wait({}, caller)).results;
+    assert.equal(result.execution.phase === "ended" && result.execution.reason, "cancelled");
+    await fixture.reopen();
+    const state = await fixture.status();
+    const key = assignmentKey(ref("base"));
+    assert.equal(state.attempts[run.launch.attemptId].outcome?.reason, "completed");
+    assert.equal(run.stopCount, 1);
+    assert.equal(state.results[key].artifact.digest, digestValue(result));
+    assert.deepEqual(
+      Object.values(state.outbox).map((record) => "result" in record && record.result),
+      [state.results[key].artifact],
+    );
+    assert.deepEqual(state.results[key].result, result);
+    assert.equal(fixture.workspace.resources.size, 0);
+  },
+);
