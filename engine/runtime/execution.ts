@@ -11,6 +11,7 @@ import {
   BackendStartFailure,
   type ArtifactPort,
   type BackendHandle,
+  type BackendLaunch,
   type BackendObservation,
   type ObservationSource,
   type BackendOutcome,
@@ -72,6 +73,7 @@ export type ExecutionHost = {
     plan: (state: CoreState) => Transition | undefined,
     identity?: { requestId: string; payloadDigest: string },
   ): Promise<void>;
+  recordAll(plan: (state: CoreState) => readonly Transition[]): Promise<CoreState>;
   transaction<T>(operation: (transaction: ExecutionTransaction) => Promise<T>): Promise<T>;
   assertOwner(): Promise<void>;
   activity(
@@ -680,6 +682,98 @@ export class ExecutionCoordinator {
     await this.host.record(() => transition);
   }
 
+  private async prepareLaunch(
+    active: ActiveAssignment,
+    prepared: PreparedWorkspace,
+  ): Promise<BackendLaunch | undefined> {
+    const { attemptId, worker, assignment } = active;
+    const { ref } = assignment;
+    const id = `${attemptId}/launch`;
+    const before = await this.host.recordAll(() => [
+      { kind: "workspace_prepared", attemptId, prepared },
+      { kind: "effect_observed", effectId: `${attemptId}/prepare`, status: "completed" },
+    ]);
+    if (active.controller.signal.aborted) return;
+
+    // The assignment and settled dependencies are immutable. Steering can
+    // change the initial inbox until the launch intent is committed.
+    const freeze = async (state: CoreState) => {
+      const continuation = Object.hasOwn(state.sessions, worker.id)
+        ? state.sessions[worker.id]
+        : undefined;
+      if (ref.assignment > 1 && !continuation)
+        throw new DomainError(
+          "context_unavailable",
+          "Saved worker conversation is unavailable; restore it before continuing",
+        );
+      if (continuation) {
+        try {
+          await verifyConversationArtifact(continuation.artifact, this.host.artifacts);
+        } catch (cause) {
+          throw new DomainError(
+            "context_unavailable",
+            `Saved worker conversation cannot be restored: ${errorMessage(cause)}`,
+          );
+        }
+      }
+      const initialMessages = this.pendingInputs(active, state);
+      const brief = {
+        task: assignment.task,
+        context: assignment.context,
+        dependencies: dependencyResults(state, assignment),
+      };
+      const launch = {
+        ref,
+        attemptId,
+        worker,
+        cwd: prepared.cwd,
+        initialMessages,
+        brief,
+        continuation,
+      };
+      const input = await this.host.artifacts.put(Buffer.from(canonicalJson(launch)));
+      const transitions: Transition[] = [
+        ...initialMessages.map((message) => inputState(active, message, "dispatch_intent")),
+        { kind: "effect_intent", effect: { id, ref, kind: "launch", input } },
+      ];
+      return { launch, transitions };
+    };
+    let pending = await freeze(before);
+    const after = await this.host.recordAll((current) => {
+      if (active.controller.signal.aborted) return [];
+      const messages = this.pendingInputs(active, current);
+      const initial = pending.launch.initialMessages;
+      if (
+        before.sessions[worker.id] !== current.sessions[worker.id] ||
+        initial.length !== messages.length ||
+        initial.some((message, index) => message !== messages[index])
+      )
+        return [];
+      return pending.transitions;
+    });
+    if (!Object.hasOwn(after.effects, id)) {
+      if (active.controller.signal.aborted) return;
+      // Rebuild once under the queue to avoid starvation under continuous input.
+      const updated = await this.host.transaction(async (transaction) => {
+        if (active.controller.signal.aborted) return;
+        const next = await freeze(transaction.state());
+        await transaction.commitAll(next.transitions);
+        return next;
+      });
+      if (!updated) return;
+      pending = updated;
+    }
+    for (const message of pending.launch.initialMessages) active.sending.add(message.id);
+    return {
+      ...pending.launch,
+      continuation: structuredClone(pending.launch.continuation),
+      initialMessages: immutable(pending.launch.initialMessages),
+      storeDirectory: this.host.directory,
+      artifacts: this.host.artifacts,
+      ownerEpoch: this.host.ownerEpoch,
+    };
+  }
+
   private async run(active: ActiveAssignment, selectedInputs: SelectedInput[]): Promise<void> {
     const { ref } = active.assignment;
     let outcome: BackendOutcome | undefined;
@@ -711,83 +805,7 @@ export class ExecutionCoordinator {
         ),
       );
       active.prepared = prepared;
-      // Publish the consecutive preparation/launch records in one queue turn.
-      // Deterministic preparation records share one durability barrier. Launch
-      // still waits for durable inputs and its own committed intent.
-      const launch = await this.host.transaction(async (transaction) => {
-        await transaction.commitAll([
-          {
-            kind: "workspace_prepared",
-            attemptId: active.attemptId,
-            prepared,
-          },
-          {
-            kind: "effect_observed",
-            effectId: `${active.attemptId}/prepare`,
-            status: "completed",
-          },
-        ]);
-        if (active.controller.signal.aborted) return undefined;
-        const state = transaction.state();
-        const continuation = Object.hasOwn(state.sessions, active.worker.id)
-          ? state.sessions[active.worker.id]
-          : undefined;
-        if (ref.assignment > 1 && !continuation)
-          throw new DomainError(
-            "context_unavailable",
-            "Saved worker conversation is unavailable; restore it before continuing",
-          );
-        if (continuation) {
-          try {
-            await verifyConversationArtifact(continuation.artifact, this.host.artifacts);
-          } catch (cause) {
-            throw new DomainError(
-              "context_unavailable",
-              `Saved worker conversation cannot be restored: ${errorMessage(cause)}`,
-            );
-          }
-        }
-        const initialMessages = this.pendingInputs(active, state);
-        const brief = {
-          task: active.assignment.task,
-          context: active.assignment.context,
-          dependencies: dependencyResults(state, active.assignment),
-        };
-        const input = await this.host.artifacts.put(
-          Buffer.from(
-            canonicalJson({
-              ref,
-              attemptId: active.attemptId,
-              worker: active.worker,
-              cwd: active.prepared?.cwd,
-              initialMessages,
-              brief,
-              continuation,
-            }),
-          ),
-        );
-        // Freeze the initial inbox and the launch it belongs to at the same barrier.
-        await transaction.commitAll([
-          ...initialMessages.map((message) => inputState(active, message, "dispatch_intent")),
-          {
-            kind: "effect_intent",
-            effect: { id: `${active.attemptId}/launch`, ref, kind: "launch", input },
-          },
-        ]);
-        for (const message of initialMessages) active.sending.add(message.id);
-        return {
-          ref,
-          attemptId: active.attemptId,
-          worker: active.worker,
-          cwd: active.prepared?.cwd ?? "",
-          initialMessages: immutable(initialMessages),
-          brief,
-          continuation,
-          storeDirectory: this.host.directory,
-          artifacts: this.host.artifacts,
-          ownerEpoch: this.host.ownerEpoch,
-        };
-      });
+      const launch = await this.prepareLaunch(active, prepared);
       if (!launch) {
         cleanup = this.noActivity();
         outcome = this.emptyOutcome(
@@ -821,8 +839,7 @@ export class ExecutionCoordinator {
           },
           (cause: unknown) => ({ kind: "error" as const, error: cause }),
         );
-        await this.host.transaction(async (transaction) => {
-          const state = transaction.state();
+        await this.host.recordAll((state) => {
           const transitions: Transition[] = [
             {
               kind: "effect_observed",
@@ -836,7 +853,7 @@ export class ExecutionCoordinator {
             if (state.inbox[message.id].state !== "consumed")
               transitions.push(inputState(active, message, "transport_queued"));
           }
-          await transaction.commitAll(transitions);
+          return transitions;
         });
         if (active.controller.signal.aborted)
           this.track(this.stop(active, "cancelled").then(() => undefined));

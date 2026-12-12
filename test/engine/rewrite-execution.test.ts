@@ -2649,3 +2649,79 @@ test(
     assert.equal(fixture.workspace.resources.size, 0);
   },
 );
+
+for (const control of ["steer", "cancel"] as const) {
+  test(
+    `${control} during launch input publication takes effect before the intent`,
+    { timeout: 10000 },
+    async (t) => {
+      const writing = deferred<void>();
+      const release = deferred<void>();
+      let prepared = false;
+      const fixture = await world(t, {
+        fault: async (point) => {
+          if (prepared && point === "artifact.write.before") {
+            prepared = false;
+            writing.resolve();
+            await release.promise;
+          }
+        },
+      });
+      const { backend, runtime } = fixture;
+      backend.capabilities.steer = false;
+      t.after(
+        runtime.subscribe({}, caller, (event) => {
+          if (event.kind === "committed" && event.transition.kind === "workspace_prepared")
+            prepared = true;
+        }),
+      );
+      accepted(
+        await runtime.execute(
+          { requestId: "start", command: { kind: "create", workers: [worker("base")] } },
+          caller,
+        ),
+      );
+      await writing.promise;
+      const response = runtime.execute(
+        {
+          requestId: control,
+          command:
+            control === "steer"
+              ? { kind: control, worker: "base", messageId: "late", text: "Before the intent" }
+              : { kind: control, scope: "run" },
+        },
+        caller,
+      );
+      release.resolve();
+      accepted(await response);
+      if (control === "steer") {
+        const run = await backend.waitStarted(ref("base"));
+        assert.equal(
+          run.launch.initialMessages.filter((message) => message.id === "late").length,
+          1,
+        );
+        const input = (await fixture.status()).effects[`${run.launch.attemptId}/launch`].effect
+          .input;
+        assert(input);
+        const frozen = JSON.parse(
+          Buffer.from(await run.launch.artifacts.read(input)).toString("utf8"),
+        );
+        assert.deepEqual(frozen.initialMessages, run.launch.initialMessages);
+        await backend.complete(ref("base"));
+        await runtime.wait({}, caller);
+        assert.equal(run.messages.filter((id) => id === "late").length, 1);
+      } else {
+        const [result] = (await runtime.wait({}, caller)).results;
+        assert.equal(result.execution.phase === "ended" && result.execution.reason, "cancelled");
+        assert.equal(backend.launches.length, 0);
+        assert(
+          !Object.values((await fixture.status()).effects).some(
+            (entry) => entry.effect.kind === "launch",
+          ),
+        );
+      }
+      await runtime.close();
+      assert.equal(fixture.workspace.resources.size, 0);
+    },
+  );
+}

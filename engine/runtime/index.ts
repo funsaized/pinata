@@ -141,7 +141,18 @@ export type RuntimeOptions = {
   onDiagnostic?: (diagnostic: RuntimeDiagnostic) => void;
 };
 
-type Plan = (state: ReturnType<typeof initialState>) => AppendRequest | undefined;
+function requestFor(
+  transition: Transition,
+  identity?: { requestId: string; payloadDigest: string },
+): AppendRequest {
+  return {
+    requestId: identity?.requestId ?? randomUUID(),
+    payloadDigest: identity?.payloadDigest ?? digestValue(transition),
+    transition,
+  };
+}
+
+type Plan = (state: ReturnType<typeof initialState>) => readonly AppendRequest[];
 type WriteGroup = { plans: Plan[]; result: Promise<Map<number, unknown>> };
 
 export class Runtime {
@@ -191,19 +202,8 @@ export class Runtime {
         operation({
           state: () => this.state,
           commitAll: (transitions) =>
-            this.commitBatch(
-              transitions.map((transition) => ({
-                requestId: randomUUID(),
-                payloadDigest: digestValue(transition),
-                transition,
-              })),
-            ),
-          commit: async (transition, identity) =>
-            this.commit({
-              requestId: identity?.requestId ?? randomUUID(),
-              payloadDigest: identity?.payloadDigest ?? digestValue(transition),
-              transition,
-            }),
+            this.commitBatch(transitions.map((transition) => requestFor(transition))),
+          commit: (transition, identity) => this.commit(requestFor(transition, identity)),
         }),
       );
     const artifacts = {
@@ -235,13 +235,12 @@ export class Runtime {
           record: (plan, identity) =>
             this.record((state) => {
               const transition = plan(state);
-              if (!transition) return;
-              return {
-                requestId: identity?.requestId ?? randomUUID(),
-                payloadDigest: identity?.payloadDigest ?? digestValue(transition),
-                transition,
-              };
+              return transition ? [requestFor(transition, identity)] : [];
             }),
+          recordAll: async (plan) => {
+            await this.record((state) => plan(state).map((transition) => requestFor(transition)));
+            return this.state;
+          },
           transaction,
           assertOwner: () => store.assertOwner(),
           activity: (ref, observation) => this.publishActivity(ref, observation),
@@ -646,39 +645,43 @@ export class Runtime {
       }
     >();
     for (const operation of inputs) {
-      const input = typeof operation === "function" ? operation(next) : operation;
-      if (!input) continue;
-      const transition = transitionSchema.parse(input.transition);
-      const transitionDigest = digestValue(transition);
-      const pending = staged.get(input.requestId);
-      const previous = pending
-        ? { payloadDigest: pending.input.payloadDigest, transitionDigest: pending.transitionDigest }
-        : this.committedRequests.get(input.requestId);
-      if (previous) {
-        if (
-          previous.payloadDigest !== input.payloadDigest ||
-          previous.transitionDigest !== transitionDigest
-        )
-          throw new DomainError(
-            "conflict",
-            "A committed source identity was reused with different content",
-          );
-        continue;
+      const requests = typeof operation === "function" ? operation(next) : [operation];
+      for (const input of requests) {
+        const transition = transitionSchema.parse(input.transition);
+        const transitionDigest = digestValue(transition);
+        const pending = staged.get(input.requestId);
+        const previous = pending
+          ? {
+              payloadDigest: pending.input.payloadDigest,
+              transitionDigest: pending.transitionDigest,
+            }
+          : this.committedRequests.get(input.requestId);
+        if (previous) {
+          if (
+            previous.payloadDigest !== input.payloadDigest ||
+            previous.transitionDigest !== transitionDigest
+          )
+            throw new DomainError(
+              "conflict",
+              "A committed source identity was reused with different content",
+            );
+          continue;
+        }
+        next = reduce(next, transition, next.revision + 1);
+        const artifacts = [
+          ...new Map(
+            [...(input.artifacts ?? []), ...transitionArtifacts(transition)].map((artifact) => [
+              `${artifact.digest}/${artifact.size}`,
+              artifact,
+            ]),
+          ).values(),
+        ];
+        staged.set(input.requestId, {
+          input: { ...input, transition, artifacts },
+          state: next,
+          transitionDigest,
+        });
       }
-      next = reduce(next, transition, next.revision + 1);
-      const artifacts = [
-        ...new Map(
-          [...(input.artifacts ?? []), ...transitionArtifacts(transition)].map((artifact) => [
-            `${artifact.digest}/${artifact.size}`,
-            artifact,
-          ]),
-        ).values(),
-      ];
-      staged.set(input.requestId, {
-        input: { ...input, transition, artifacts },
-        state: next,
-        transitionDigest,
-      });
     }
     if (!staged.size) {
       await this.store.assertOwner();
