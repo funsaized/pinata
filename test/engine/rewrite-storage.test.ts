@@ -17,6 +17,9 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { digestValue } from "../../engine/contracts/digest.ts";
+import { coreStateSchema } from "../../engine/contracts/lifecycle.ts";
+import { StateSnapshots } from "../../engine/core/snapshot.ts";
+import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import { initialState } from "../../engine/core/state.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
@@ -1257,4 +1260,64 @@ test("earlier missing conversation chunks take precedence over later broken refe
     assert.match(error.cause.message, new RegExp(chunk.digest));
     return true;
   });
+});
+
+test("incremental checkpoints preserve validated v1 bytes across changed, shared and reordered rows", () => {
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const state = initialState("run");
+  const effect = { effect: entry().transition.effect, status: "intent" as const };
+  state.effects = {
+    ['end"🪅']: effect,
+    "10": effect,
+    ["__proto__"]: effect,
+    "2": effect,
+    constructor: effect,
+  };
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  for (let index = 0; index < 8; index++) {
+    state.effects.change = { ...effect, detail: "é " + index };
+    if (index === 4) delete state.effects["2"];
+    const snapshot = snapshots.capture(state);
+    assert(Object.hasOwn(snapshot.effects, "__proto__"));
+    const expected = Buffer.from(
+      JSON.stringify({ ...header, snapshot: coreStateSchema.parse(state) }),
+    );
+    const saved = encoder.capture(snapshot);
+    const bytes = saved.encode(header);
+    assert.deepEqual(bytes, expected);
+    bytes.fill(0);
+    assert.deepEqual(saved.encode(header), expected);
+  }
+  const changed = { ...effect, detail: "bad" };
+  Object.assign(changed, { status: "invalid" });
+  state.effects.change = changed;
+  assert.throws(() => encoder.capture(snapshots.capture(state)));
+});
+
+test("checkpoint caching never trusts mutable input or a shallow freeze", () => {
+  const encoder = new CheckpointEncoder();
+  const state = initialState("run");
+  state.effects.original = { effect: entry().transition.effect, status: "intent" };
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  const source = Object.freeze(state);
+  const snapshot = encoder.capture(source);
+  const expected = Buffer.from(
+    JSON.stringify({ ...header, snapshot: coreStateSchema.parse(source) }),
+  );
+  state.effects.original.status = "failed";
+  assert.deepEqual(snapshot.encode(header), expected);
+  assert.notDeepEqual(encoder.capture(source).encode(header), expected);
+  Object.assign(state.effects.original, { status: "invalid" });
+  assert.throws(() => encoder.capture(source));
 });

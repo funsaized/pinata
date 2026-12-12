@@ -3,7 +3,6 @@ import { mkdir, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   checkpointSchema,
-  coreStateSchema,
   type CoreState,
   type Checkpoint,
   journalFrameSchema,
@@ -25,6 +24,7 @@ import {
   syncDirectory,
   type FaultHook,
 } from "./io.ts";
+import { CheckpointEncoder } from "./checkpoint.ts";
 import { inspectStore, verifyArtifact, verifyArtifactBytes } from "./journal.ts";
 import { isConversationManifest, parseConversationManifest } from "./conversation.ts";
 import { assertOwner, claimOwner, releaseOwner, type OwnerClaim } from "./owner.ts";
@@ -62,6 +62,7 @@ export class DurableStore {
   private readonly journal: FileHandle;
   private journalVersion: ArtifactVersion;
   private readonly requests: Map<string, JournalFrame>;
+  private readonly checkpoints = new CheckpointEncoder();
   private readonly artifactChildren = new Map<string, ArtifactRef[]>();
   private readonly publishedArtifacts = new Map<string, ArtifactVersion>();
   private readonly fault?: FaultHook;
@@ -465,7 +466,7 @@ export class DurableStore {
   }
 
   checkpoint(state?: CoreState): Promise<void> {
-    const snapshot = state ? coreStateSchema.parse(state) : undefined;
+    const snapshot = state ? this.checkpoints.capture(state) : undefined;
     return this.serialize(async () => {
       await this.assertOwner();
       if (
@@ -483,13 +484,13 @@ export class DurableStore {
         schemaVersion: 1,
         revision: this.committed.length,
         digest: this.committed.at(-1)?.digest ?? "",
-        ...(snapshot ? { projection: "core", snapshot } : { state: legacy }),
+        ...(snapshot ? { projection: "core" } : { state: legacy }),
       };
       // Checkpoints are rebuildable. A failed projection does not invalidate an
       // already-synced lifecycle transition or authorize new work on its own.
       await replaceProjection(
         join(this.directory, "checkpoints", "latest.json"),
-        Buffer.from(JSON.stringify(checkpoint)),
+        snapshot ? snapshot.encode(checkpoint) : Buffer.from(JSON.stringify(checkpoint)),
         "checkpoint",
         this.fault,
       );

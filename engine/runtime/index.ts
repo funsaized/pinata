@@ -709,9 +709,11 @@ export class Runtime {
 
   private async checkpoint(force = false): Promise<void> {
     if (!force && this.state.revision - this.checkpointAttemptRevision < 256) return;
+    // Closing a short run needs only one encoding and no reusable snapshot.
+    const once = force && !this.checkpointAttemptRevision;
     this.checkpointAttemptRevision = this.state.revision;
     try {
-      await this.store.checkpoint(this.state);
+      await this.store.checkpoint(once ? this.state : this.snapshot());
     } catch (error) {
       this.diagnostic({
         kind: "execution_failed",
