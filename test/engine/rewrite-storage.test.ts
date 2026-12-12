@@ -1067,3 +1067,79 @@ test("journal replay verifies chunks referenced by conversation manifests", asyn
   await rm(join(directory, "artifacts", saved.chunks[1].artifact.digest));
   await assert.rejects(inspectStore(directory), /Corrupt committed journal frame/);
 });
+
+for (const fail of [false, true]) {
+  test(
+    "distinct artifact publications drain every sync before acknowledging or closing (failure=" +
+      fail +
+      ")",
+    { timeout: 8000 },
+    async (t) => {
+      const directory = await temporaryStore(t);
+      let release = () => {};
+      const barrier = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reached = () => {};
+      const concurrent = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      let calls = 0;
+      let directories = 0;
+      const store = await DurableStore.open({
+        directory,
+        manifest: manifest(directory),
+        async fault(point) {
+          if (point === "artifact.sync.before") {
+            if (++calls === 1) await barrier;
+            else {
+              reached();
+              if (fail) throw new Error("Interrupted second publication");
+            }
+          }
+          if (point === "artifact.directory-sync.after") directories++;
+        },
+      });
+      let completed = false;
+      const first = Buffer.from("first");
+      const second = Buffer.from("second");
+      const writes = Promise.allSettled([
+        store.putArtifact(first),
+        store.putArtifact(second),
+        store.close(),
+      ]).then((results) => {
+        completed = true;
+        return results;
+      });
+      first.fill(0);
+      second.fill(1);
+      await concurrent;
+      try {
+        assert.equal(completed, false);
+        assert.equal(calls, 2);
+      } finally {
+        release();
+      }
+      const results = await writes;
+      assert.equal(directories, fail ? 1 : 2);
+      const inspection = await inspectStore(directory);
+      if (fail) {
+        for (const result of results) {
+          assert(result.status === "rejected");
+          assert.equal(result.reason.code, "commit_unknown");
+        }
+        assert(inspection.owner);
+      } else {
+        assert(results.every((result) => result.status === "fulfilled"));
+        assert.equal(inspection.owner, undefined);
+        for (const value of ["first", "second"]) {
+          const expected = Buffer.from(value);
+          assert.deepEqual(
+            await readFile(join(directory, "artifacts", digestBytes(expected))),
+            expected,
+          );
+        }
+      }
+    },
+  );
+}

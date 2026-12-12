@@ -26,7 +26,7 @@ import {
   type FaultHook,
 } from "./io.ts";
 import { inspectStore, verifyArtifact, verifyArtifactBytes } from "./journal.ts";
-import { parseConversationManifest } from "./conversation.ts";
+import { isConversationManifest, parseConversationManifest } from "./conversation.ts";
 import { assertOwner, claimOwner, releaseOwner, type OwnerClaim } from "./owner.ts";
 
 export type OpenStoreOptions = {
@@ -66,6 +66,7 @@ export class DurableStore {
   private readonly publishedArtifacts = new Map<string, ArtifactVersion>();
   private readonly fault?: FaultHook;
   private pending: Promise<void> = Promise.resolve();
+  private publications?: { inputs: Map<string, Buffer>; result: Promise<void> };
   private uncertain = false;
   private closed = false;
 
@@ -213,6 +214,7 @@ export class DurableStore {
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    this.publications = undefined;
     const result = this.pending.then(operation);
     this.pending = result.then(
       () => {},
@@ -221,8 +223,8 @@ export class DurableStore {
     return result;
   }
 
-  private async writeArtifact(bytes: Uint8Array): Promise<ArtifactRef> {
-    const artifact = { digest: digestBytes(bytes), size: bytes.byteLength };
+  private async writeArtifact(bytes: Buffer, digest = digestBytes(bytes)): Promise<ArtifactRef> {
+    const artifact = { digest, size: bytes.byteLength };
     const path = join(this.directory, "artifacts", artifact.digest);
     const published = this.publishedArtifacts.get(artifact.digest);
     if (published) {
@@ -232,7 +234,7 @@ export class DurableStore {
       if (sameArtifactVersion(published, await stat(path, { bigint: true }))) return artifact;
     }
     await publishImmutable(path, bytes, "artifact", this.fault);
-    const version = await this.verifyPublication(artifact);
+    const version = await this.verifyPublication(artifact, bytes);
     const manifest = parseConversationManifest(bytes);
     if (manifest) {
       await verifyArtifact(this.directory, artifact);
@@ -247,7 +249,10 @@ export class DurableStore {
     return artifact;
   }
 
-  private async verifyPublication(artifact: ArtifactRef): Promise<ArtifactVersion> {
+  private async verifyPublication(
+    artifact: ArtifactRef,
+    expected: Buffer,
+  ): Promise<ArtifactVersion> {
     const file = await open(
       join(this.directory, "artifacts", artifact.digest),
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
@@ -258,11 +263,7 @@ export class DurableStore {
         throw new StorageError("conflict", `Published artifact is not a file: ${artifact.digest}`);
       const bytes = await file.readFile();
       const after = await file.stat({ bigint: true });
-      if (
-        !sameArtifactVersion(before, after) ||
-        bytes.length !== artifact.size ||
-        digestBytes(bytes) !== artifact.digest
-      )
+      if (!sameArtifactVersion(before, after) || !bytes.equals(expected))
         throw new StorageError("conflict", `Published artifact changed: ${artifact.digest}`);
       return after;
     } finally {
@@ -270,21 +271,46 @@ export class DurableStore {
     }
   }
 
-  putArtifact(bytes: Uint8Array): Promise<ArtifactRef> {
+  async putArtifact(bytes: Uint8Array): Promise<ArtifactRef> {
     const snapshot = Buffer.from(bytes);
-    return this.serialize(async () => {
-      await this.assertOwner();
-      try {
-        return await this.writeArtifact(snapshot);
-      } catch (cause) {
-        this.uncertain = true;
-        throw new StorageError(
-          "commit_unknown",
-          "Artifact durability is uncertain; no transition was acknowledged",
-          { cause },
-        );
-      }
-    });
+    const digest = digestBytes(snapshot);
+    // A manifest can depend on an earlier chunk. Keep it, repeated paths,
+    // journal appends and close ordered with respect to all preceding puts.
+    const manifest = isConversationManifest(snapshot);
+    if (manifest || this.publications?.inputs.has(digest)) this.publications = undefined;
+    if (!this.publications) {
+      const inputs = new Map<string, Buffer>();
+      const result = this.serialize(() => {
+        if (this.publications?.inputs === inputs) this.publications = undefined;
+        return this.publishArtifacts(inputs);
+      });
+      this.publications = { inputs, result };
+    }
+    const { inputs, result } = this.publications;
+    inputs.set(digest, snapshot);
+    if (manifest || inputs.size >= 8) this.publications = undefined;
+    await result;
+    return { digest, size: snapshot.length };
+  }
+
+  private async publishArtifacts(inputs: Map<string, Buffer>): Promise<void> {
+    await this.assertOwner();
+    try {
+      // Paths are independent, but the next writer must wait for every file
+      // and directory sync, even after a sibling fails.
+      const results = await Promise.allSettled(
+        Array.from(inputs, ([digest, bytes]) => this.writeArtifact(bytes, digest)),
+      );
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+      if (inputs.size > 1) await this.assertOwner();
+    } catch (cause) {
+      this.uncertain = true;
+      throw new StorageError(
+        "commit_unknown",
+        "Artifact durability is uncertain; no transition was acknowledged",
+        { cause },
+      );
+    }
   }
 
   readArtifact(artifact: ArtifactRef): Promise<Buffer> {

@@ -68,9 +68,13 @@ const manifestSchema = z
 export type ConversationManifest = z.infer<typeof manifestSchema>;
 type Reader = Pick<ArtifactPort, "read">;
 
+export function isConversationManifest(bytes: Buffer): boolean {
+  return bytes.subarray(0, marker.length).equals(marker);
+}
+
 export function parseConversationManifest(input: Uint8Array): ConversationManifest | undefined {
   const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-  if (!bytes.subarray(0, marker.length).equals(marker)) return undefined;
+  if (!isConversationManifest(bytes)) return undefined;
   return manifestSchema.parse(JSON.parse(bytes.subarray(marker.length).toString("utf8")));
 }
 
