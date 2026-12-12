@@ -49,6 +49,66 @@ test("Pi conversations use native user cards, Markdown styles and syntax highlig
   assert(output.every((line) => visibleWidth(line) <= 80));
 });
 
+test("refreshed transcripts reuse matching text and still match a fresh layout after edits and reordering", () => {
+  initTheme("dark", false);
+  const layoutOwner = {};
+  const paint = createPaint("terminal-default");
+  const native = piConversationPresentation();
+  const messages = [
+    { message: { role: "user", content: "Inspect 漢字 🍭 e\u0301." } },
+    {
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "## Progress\n\n**Almost** done." },
+          { type: "thinking", thinking: "Checking…" },
+          { type: "toolCall", name: "read", id: "one", arguments: { path: "a.ts" } },
+        ],
+      },
+    },
+  ];
+  const result = {
+    message: { role: "toolResult", toolCallId: "one", toolName: "read", content: "const x = 1" },
+  };
+  const changed = { message: { role: "user", content: "Inspect 漢字 🍭 e\u0301!" } };
+  const reply = { message: { role: "assistant", content: "Inspect 漢字 🍭 e\u0301!" } };
+  for (const width of [120, 60, 30]) {
+    for (const expanded of [false, true]) {
+      let cards = 0;
+      const presentation = {
+        ...native,
+        user(value: string, columns: number) {
+          cards++;
+          return native.user(value, columns);
+        },
+      };
+      const options = { width, paint, expanded, presentation, showThinking: expanded };
+      function compare(entries: unknown[]) {
+        const actual = renderConversation(structuredClone(entries), { ...options, layoutOwner });
+        assert.deepEqual(
+          actual,
+          renderConversation(structuredClone(entries), {
+            ...options,
+            presentation: native,
+          }),
+        );
+      }
+      compare(messages);
+      compare([...messages, result]);
+      compare([result, ...messages]);
+      assert.equal(cards, 1);
+      compare([changed, messages[1]]);
+      assert.equal(cards, 2);
+      compare([reply, messages[1]]);
+      compare(messages);
+      assert.equal(cards, 3);
+      presentation.cacheKey += "/another-theme";
+      compare(messages);
+      assert.equal(cards, 4);
+    }
+  }
+});
+
 test("retained addressed messages stay visible in order without repeating the assignment brief", () => {
   initTheme("dark", false);
   const input = (messageId: string, content: unknown) => ({

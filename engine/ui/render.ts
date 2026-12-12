@@ -478,6 +478,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
               renderConversation(view.page.entries, {
                 width,
                 paint,
+                layoutOwner: router,
                 expanded: router.expandedTools,
                 showThinking: router.showThinking,
                 details: router.transcriptDetails,

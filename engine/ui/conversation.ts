@@ -3,7 +3,7 @@ import { dependencyPageSchema } from "../contracts/dependencies.ts";
 import { executionSchema } from "../contracts/lifecycle.ts";
 import type { Paint } from "./palette.ts";
 import { assignmentBrief, safePreview, safePreviewBlock } from "../sources/preview.ts";
-import { displayText, fit, lines, uiText } from "./text.ts";
+import { asciiMode, displayText, fit, lines, uiText } from "./text.ts";
 import { resultStatus } from "./projection.ts";
 
 export type ConversationSurface = "pending" | "success" | "error" | "custom";
@@ -21,6 +21,7 @@ export type ConversationPresentation = {
 type ConversationOptions = {
   width: number;
   paint: Paint;
+  layoutOwner?: object;
   expanded: boolean;
   showThinking?: boolean;
   details?: boolean;
@@ -127,9 +128,36 @@ function workerError(message: string): string {
   return "Worker error - " + safePreview(reason);
 }
 
+type TextBlock = { value: string; kind: "markdown" | "user"; rows: string[] };
+const lastLayout = new WeakMap<object, { key: string; blocks: TextBlock[] }>();
+
+// A refreshed page has new entries. Only reuse individual text layouts from
+// the last render in this viewer. Recompute tool pairing, input suppression
+// and ordering even when a later result changes an earlier row.
+function textLayout(options: ConversationOptions, key: string) {
+  const { width, paint, presentation, layoutOwner } = options;
+  const last = layoutOwner && lastLayout.get(layoutOwner);
+  const previous = last?.key === key ? last.blocks : undefined;
+  const blocks: TextBlock[] = [];
+  if (layoutOwner) lastLayout.set(layoutOwner, { key, blocks });
+  return (value: string, kind: TextBlock["kind"] = "markdown"): string[] => {
+    const block = previous?.[blocks.length];
+    if (block && block.kind === kind && block.value === value) {
+      blocks.push(block);
+      return block.rows;
+    }
+    const rows =
+      kind === "user" && presentation
+        ? presentation.user(displayText(value), width)
+        : conversationMarkdown(value, width, paint, presentation);
+    if (layoutOwner) blocks.push({ kind, value, rows });
+    return rows;
+  };
+}
+
 // Render retained data using Pi's public Markdown component. Tool bursts are
 // shown with bounded output previews without hiding the agent's progress.
-function renderEntries(entries: unknown[], options: ConversationOptions): string[] {
+function renderEntries(entries: unknown[], options: ConversationOptions, key: string): string[] {
   const { width, paint, expanded } = options;
   const output: string[] = [];
   const calls = new Map<string, { label: string; args?: unknown; path?: string }>();
@@ -167,8 +195,7 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
     while (rows.at(-1) === "") rows.pop();
     output.push(...options.presentation.surface(kind, rows, width), "");
   };
-  const markdown = (value: string) =>
-    conversationMarkdown(value, width, paint, options.presentation);
+  const markdown = textLayout(options, key);
   const expansionHint = toolHint ? `${uiText(" · ")}${toolHint} to expand` : "";
   const inputTexts = new Set<string>();
   for (const value of entries) {
@@ -284,7 +311,7 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
     }
     if (body) {
       if (role === "user" && options.presentation) {
-        output.push(...options.presentation.user(displayText(body), width), "");
+        output.push(...markdown(body, "user"), "");
       } else {
         if (!options.presentation || role !== "assistant")
           output.push(
@@ -347,12 +374,14 @@ export function renderConversation(entries: unknown[], options: ConversationOpti
   const colors = ["text", "muted", "strong", "accent", "accent.cyan", "border", "error"] as const;
   const key = JSON.stringify([
     options.width,
+    asciiMode(),
     options.expanded,
     options.showThinking,
     options.details,
     options.toolShortcut,
     options.thinkingShortcut,
     options.presentation?.cacheKey,
+    options.presentation?.outputPad,
     colors.map((token) => options.paint(token, "probe")),
   ]);
   let cache = rendered.get(entries);
@@ -362,7 +391,7 @@ export function renderConversation(entries: unknown[], options: ConversationOpti
   }
   const existing = cache.get(key);
   if (existing) return existing;
-  const output = renderEntries(entries, options);
+  const output = renderEntries(entries, options, key);
   if (cache.size >= 4) cache.clear();
   cache.set(key, output);
   return output;
