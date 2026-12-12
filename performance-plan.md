@@ -1052,6 +1052,30 @@ All exact retry medians stayed under half a millisecond. Run bytes for
 the three cases fell from 1.84, 3.84 and 1.40 MB to 0.45, 0.48 and
 0.92 MB. No child was seen alive after process exit.
 
+For the same busy-slot test at 64 workers, run
+`node --expose-gc --import ./engine/typescript.mjs bench/worktree-team.ts NEW_DIRECTORY 64 cancel committed`.
+`team-pairs64/table.txt` compares the base with `4336e75` in five
+alternating pairs. The production host accepted all 64 plans before
+the retries and cancellation. Only the slot holder called the provider.
+This isolates time to a durable team receipt. Running every assignment
+adds preparation, model and capture costs for each worker.
+
+| Boundary              | Base ms (range)           | Candidate ms (range) | Paired gain (range)         |
+| --------------------- | ------------------------- | -------------------- | --------------------------- |
+| Team receipt          | 188,811 (186,410–192,522) | 823 (777–968)        | **226.79×** (194.97–245.80) |
+| Later single plan     | 3,043 (2,926–3,064)       | 526 (497–569)        | 5.78× (5.25–5.89)           |
+| Settle after dispatch | 314 (301–338)             | 289 (283–313)        | 1.07× (1.02–1.20)           |
+| Whole process         | 194,912 (192,439–198,553) | 2,506 (2,466–2,885)  | **78.16×** (67.55–79.47)    |
+
+The 64 distinct base artifacts became one. Every destination and every
+worker still has its own plan. Exact retries took 1.20 vs 0.88 ms.
+Final revision 94, confirmed cleanup and an empty journal tail matched.
+Retained bytes fell from 27,167,336 to 967,001. External CPU fell
+from 171.25 to 2.95 seconds, sampled peak RSS from 455 to 370 MiB
+and peak descriptors from 117 to 108. The first baseline shared the
+machine briefly with two sub-second UI unit checks. No other benchmark
+ran during the pairs.
+
 ### Durable handoff at 1,000 files
 
 `workspace-durable-pairs1/table.txt` has five fresh alternating pairs
@@ -1217,7 +1241,7 @@ Neither change alone won 10% at scale.
       updates separately. Reject any stale foreground state, draft or
       focus loss, stalled scroll or changed palettes. Require p95
       input to request within 100 ms. Check full, reduced and off.
-- [ ] Separate event handling from display work for the original
+- [x] Separate event handling from display work for the original
       attached `ux-8`. Predict at least 30% fewer compositions when
       only off-screen attempt data changes. Compare the previous
       frame with a fresh render after each event at a fixed clock.
@@ -1233,3 +1257,313 @@ Neither change alone won 10% at scale.
 - [ ] Measure search, navigation, live and saved viewers, including
       resize, reconnect and idle. Compare state age at the terminal
       against internal frame and request timings.
+
+### Event and terminal probes
+
+`ux-probe1/` adds a second local observer to `runCell` and records a
+frame with the current revision and triggering event. Frame timestamps
+use the same clock as command admission, queue wait and provider calls.
+Keep the first `profile.renderRequests` frames for the measured run.
+The subsequent idle workload has its own team and navigation cycle.
+Instrumentation retains frame strings and changes timing. Use the v1
+harness for acceptance.
+
+- For `ux-8` the 3,000 activity events triggered zero Fleet frames.
+  Structured progress triggered 160. All 273 commits still triggered
+  composition. Of 585 frames, 165 matched the preceding frame exactly.
+  Timed composition totaled 602 ms. Elapsed time, colors and motion
+  can change even between two otherwise identical observations.
+- At 64 workers the same observer saw 3,670 frames. Of those, 1,993
+  were identical. Composition totaled 6,858 ms, including 2,443 ms
+  across 1,280 progress events. The full script took 11,402 ms. Even
+  removing all that composition would leave over four seconds if the
+  other costs held. Check with a fixed-clock replay and a new real run.
+- `pty-pilot1/` adds one timestamp per input and a counter per stream,
+  instruments the screen and widget requests and records the byte
+  offsets of each PTY read. The Pi overlay removes the parent widget
+  while open. Retain the original native backgrounds, parent draft,
+  independent worker drafts, scroll, keyboard, mouse and disposal checks.
+  The extra fixture starts eight attempts through revision 32. After
+  each 30 ms interval it publishes a marker per worker. The burst case
+  precedes each marker with seven deltas. The background case updates
+  the selected worker only every tenth interval. No provider ran.
+  All 93 tracked foreground markers reached the PTY in each of the
+  steady and burst pilots. Even the background pilot composed 108
+  frames for nine tracked selected markers plus navigation. These are
+  pilot counts, including all three visits per mode.
+
+### Layout competitors
+
+`tile-variants1/` compares the existing eager layout to 8, 24 and 96
+entries per block in a viewer with all pages already available.
+Compare frame hashes and charge the cost of asking for an absolute
+row, including every skipped block. The first rotation at 10k
+plain entries took 315 ms for a cold full frame and 36 ms with blocks
+of 24. P95 for a page up went from 0.7 to 2.0 ms. At 2,048 mixed
+messages including Pi cards, tools and duplicate inputs, the scripted
+traversal took 379 vs 383 ms. At 1,024 mixed entries, a resize while
+following took 43 ms vs about 2 ms. Returning to cached widths while
+reading history could cost over 80 ms to reestablish the absolute
+anchor. Try a faster full layout and stable blocks anchored at the
+first entry before accepting this design.
+
+### Which events need a frame
+
+`cdc1e06` reduces every revision and retains progress and activity. Repaint
+when the assignment can affect the visible rows, detail fields, selected
+transcript or a pending action. A new tool can hide a streaming excerpt
+on the main widget. Its last excerpt must still appear when the tool
+ends. Evicting an older selected excerpt also needs a paint. Keep the
+animation and elapsed-time clocks separate. `check/paint2-tests.log`
+passed 141 focused tests including these cases and queued recovery.
+
+`lab/paint-replay.sh` takes identical traces from `ux-probe1/` and compares
+the router before and after invalidation. At a fixed clock the probe
+forces a composition **after every event** regardless of whether a paint
+was requested. It compares the concatenated frame hashes, checks for
+changes without a paint request and compares the final state to a complete replay.
+These counts include startup, navigation and direct UI requests.
+
+| Trace     | Screen                       | Prior requests | New requests | Frame changes |
+| --------- | ---------------------------- | -------------: | -----------: | ------------: |
+| ux-8      | Fleet 120                    |            437 |          204 |           185 |
+| ux-8      | Fleet 60, details            |            437 |          229 |           190 |
+| ux-8      | Transcript 30, details       |          3,293 |          460 |           386 |
+| ux-8      | Main widget at 120, 60 or 30 |          3,437 |          142 |           109 |
+| fanout-64 | Fleet 120                    |          3,461 |          948 |           873 |
+| fanout-64 | Fleet 60, details            |          3,461 |          605 |           340 |
+
+`paint-oracle1/` and `paint-oracle64/` include mixed resize, replay
+and motion cases. The initial main widget still requested 3,222 paints.
+`paint-oracle2/` narrows these by checking visible actions. All frame
+hashes matched for 3,433 and 3,457 events respectively. This measures
+work avoided. Pi can combine requests or compose frames on its own.
+
+### Revisit idle supervision
+
+`idle-control1/` records a syntax error in the sampler before it ran.
+`idle-control2/` inserts 500 ms to settle and 2.5 s idle in the
+surviving-process fixture. It then exercises six input and checkpoint
+pairs, exact retries before and after a change of owner, handoff,
+reattachment, cancellation and cleanup. The observer samples each
+thread's descendants, open descriptors, I/O and CPU in `/proc`
+roughly every 20 ms. Very short tasks escape sampling. Linux accounts
+reaped children in the parent I/O totals. Avoid adding those records
+to the child's as if they were separate work.
+
+- [x] In five fresh pairs, median first request by the local marker
+      file was 897 vs 773 ms. Input acknowledgment took 37.9 vs 5.0 ms,
+      checkpoint 37.6 vs 6.3, handoff 38.5 vs 5.6, reattach 6.4 vs 6.0
+      and cancel 290 vs 263. Idle tree RSS was 400 vs 347 MiB with 79
+      descriptors either way. Idle CPU on stable sampled threads was
+      17 vs 19 ms over about 2.46 s. This misses most of two short
+      `ps` scans. The host alone used about 2 ms either way.
+- [x] Drop the control wake channel on both sides and repeat. Recovery
+      must consume the same six durable inputs, six checkpoints and
+      contiguous observations without relying on a signal.
+- [ ] On Linux, compare complete membership from `ps` with reading
+      process birth, state, parent and group in a single `/proc`
+      observation per process. Try asynchronous reads and yielding
+      between batches. Expect to eliminate two helper launches per
+      idle interval and save at least 25 ms from supervisor startup
+      plus shutdown. Keep full descendant, group and escaped PID
+      checks, existing recovery identities and zombie handling. Reject
+      any missed live identity or blocked control path. Keep macOS and
+      Windows on their native paths.
+
+### From the actual command to terminal output
+
+`tui-pairs1/` traces five alternating pairs on the installed Pi launcher
+through `cdc1e06`. The copy of `bench/viewer.ts` drives `ux-8` at
+120 × 40. `live-trace.py` and `live-detail.py` instrument both sides.
+`live-stats.py` applies Pi's cursor-positioned row replacements to
+the PTY byte stream. Every screen render matched all 40 rows after
+stripping terminal escapes and right padding. Arrival uses the
+first PTY read containing the end of the corresponding synchronized
+update. This includes the pipe and excludes the display hardware.
+`joins.json` in each cell associates the input key, assignment,
+attempt, transaction, append, revision, provider session and round,
+frame and final byte offset. `live-summary.py` reports medians,
+ranges and paired ratios in `table.txt`. `stats-first.txt` is the
+partial read made while the third cell was still allocated. Use
+`details.txt` for all ten completed cells. Each observed 273 commits,
+160 progress and 3,000 activity events. All ten passed the existing
+performance and execution checks.
+
+| Instrumented 8-stream TUI  | Original median | Candidate median | Paired ratio, median (range) |
+| -------------------------- | --------------: | ---------------: | ---------------------------: |
+| Command p95, ms            |             659 |              265 |             2.70 (1.89–3.63) |
+| Timed workload, ms         |           3,137 |            2,551 |             1.22 (1.08–1.28) |
+| Whole viewer script, s     |           15.64 |            12.48 |             1.22 (1.20–1.32) |
+| Whole script CPU, s        |           12.44 |             9.26 |             1.29 (1.22–1.44) |
+| Sampled peak tree RSS, MiB |             705 |              644 |             1.08 (1.02–1.13) |
+| Peak sampled descriptors   |             136 |              152 |             0.90 (0.87–0.99) |
+| Component requests         |             465 |              154 |             3.02 (2.51–3.11) |
+| Screen compositions        |             337 |              213 |             1.54 (1.51–1.68) |
+| Total composition, ms      |             288 |              216 |             1.31 (1.27–1.49) |
+| Updates that wrote rows    |             157 |              113 |             1.39 (1.28–1.46) |
+| PTY bytes                  |         183,205 |          174,177 |             1.04 (0.95–1.08) |
+
+The instrumented script includes the host, profiles, idle cycle and
+cleanup. Screen totals include time after the measured team settles.
+Pi already diffs rows. Fewer render requests save CPU while writing
+about the same number of changed rows. A second terminal diff would
+at most save the residual repeated writes and could get out of sync
+with native input or the editor.
+
+Use the actual p95 worker of the median-p95 run on each side. These
+are times since the create command, in ms.
+
+| Event                                     |   `base-2` stream-8 | `cand-3` stream-7 |
+| ----------------------------------------- | ------------------: | ----------------: |
+| Accepted, first visible row               |          49.8, 66.3 |        32.5, 45.5 |
+| Requested, entered, left reservation turn | 263.6, 347.4, 362.3 |  60.7, 60.7, 78.7 |
+| Preparing and attempt revisions           |              59, 60 |            20, 21 |
+| Prepare invoked, returned, committed      | 362.7, 388.7, 462.3 | 79.4, 99.9, 108.0 |
+| Launch intent, enrollment                 |        480.4, 551.5 |      143.5, 163.2 |
+| First ordinary provider record            |               659.0 |             264.6 |
+| Running committed, visible                |        723.3, 727.7 |      287.3, 310.1 |
+| Third stream ended, outcome               |    2,629.9, 2,881.4 |  2,446.7, 2,579.2 |
+| Settled, visible                          |    3,063.8, 3,072.2 |  2,693.7, 2,699.7 |
+
+The candidate's first request preceded the running revision. Its
+reservation included 11.4 ms appending a batch. Eliminating **all**
+reservation work alone could save at most 18 ms of the 265 ms if the
+rest stayed fixed. Three non-overlapping provider intervals on that
+worker took 1,888 ms from record to stream result, including delays in
+the shared event loop. Outside them it took 805 ms to settle, compared
+with 1,913 ms inside and 1,151 ms outside in `base-2`. With those
+intervals fixed the visible completion floor for this worker is
+1.89 s even if every other step costs zero.
+
+Across the five pairs every assignment displayed Running and Completed.
+Median per-run p95 delay from commit to that text was 19.3 vs 18.0 ms
+for Running and 15.7 vs 16.1 ms for Completed. For **any** revision to
+the next composed and delivered frame, p95 rose from 17.2 to 31.4 ms.
+Of 120 context and 240 response observations, 62 and 56 waited over
+20 ms in the candidate. Many update hidden fields. No composition
+waited 50 ms after a measured revision. For two down and two up keys
+during the streams, the new selection appeared at pooled p95 8.5 vs
+14.6 ms, max 9.0 vs 21.4 ms (20 keys each). The 150 ms send intervals
+place keys in different execution phases when startup gets faster.
+Keep a separate fixed-stream test for input comparisons. These samples
+show no 10× tail improvement. Recheck after reducing per-frame work.
+
+### When control wakes never arrive
+
+In `idle-drop1/` the experiment replaces `ProcessSignals.notify` on
+both sides with a no-op. The host-only drop counter stays at zero in
+this mode. Display and supervisor lifecycle traffic remain available.
+All ten hosts reconciled their durable streams. But cancel took 904 vs
+1,272 ms and the candidate's slowest checkpoint exceeded two seconds.
+Both sides ordinarily fall back to a one-second check. Removing the
+initial enrollment scan lets the host check just before the reply.
+It can miss an entire fallback interval.
+
+`wake-variants1/` tests four alternatives. Checking every 50 ms on
+the host alone still took 16.1 s through six pairs plus cleanup.
+Even with just the worker watching for commands, responses often
+waited 54 ms. Compare the three remaining strategies in rotation.
+`wake-fault2/` includes 500 ms for startup to settle and 2.5 s idle.
+The interval for each run starts at `backend.start`.
+
+| Both directions silent, five runs      | Input ms | Checkpoint ms | Cancel ms, median (range) | Whole fixture, s |
+| -------------------------------------- | -------: | ------------: | ------------------------: | ---------------: |
+| Worker checks after 20, 50 and 200 ms  |     45.5 |          28.3 |           301 (293–1,497) |             4.85 |
+| Three short checks after a missed wake |     53.6 |          53.5 |             318 (308–668) |             4.92 |
+| Watch both directories, resync on read |      4.9 |           6.2 |             272 (263–285) |             4.19 |
+
+In `wake-healthy1/` with ordinary signals the four-run median elapsed
+was 4.17 s for both the current and watch variants. The prototype
+cost one sampled idle descriptor and an extra directory barrier at
+each control reader. The host only watched while awaiting the reply.
+Sampled idle thread CPU was noisy at 43 vs 20 ms. Recheck this in
+production. Watch events can precede completion of a directory sync
+or be entirely absent. Keep socket notifications and polling, check each ordinal,
+identity and digest and complete the barrier before using a record.
+No old run needs to contain empty control directories.
+
+### Fixed-stream controls, focus and resize
+
+`pty-pairs1/` reruns the instrumented readiness test with five alternating
+pairs in each mode. Unlike the pilot, the background case also marks the
+last foreground interval before navigation. These are the 225 in-screen
+inputs per side and mode, pooled. Three further shortcuts per run return
+to Pi and produce no Piñata frame. The request and frame timers start
+when the component receives the input. Stream age is from tick to raw
+PTY arrival, draft latency from sending a draft to its arrival. Count
+only markers emitted while following between the first loaded frame
+and the end of each hold. The trigger timing varies by one or two ticks.
+
+| Mode            | Request p95, ms | Component back p95, ms | Age p95, ms | Foreground markers visible | Median frames |
+| --------------- | --------------: | ---------------------: | ----------: | -------------------------: | ------------: |
+| Steady, reduced |     3.78 → 3.96 |            8.82 → 9.48 | 5.33 → 5.53 |                  465 → 463 |     109 → 109 |
+| Burst, full     |     4.08 → 3.57 |            9.85 → 9.02 | 5.59 → 5.45 |                  463 → 463 |     109 → 109 |
+| Background, off |     4.18 → 3.99 |            9.88 → 9.19 | 6.16 → 5.50 |                    59 → 58 |      109 → 28 |
+
+No tracked foreground marker was missing in any run. With background
+traffic total composition fell from 193 to 89 ms and terminal volume
+from 153 to 142 kB. Steady and burst composition stayed within 4%.
+Worst candidate key to request was 9.35 ms and the slowest tracked
+draft reached the terminal in 11.45 ms. All parent and worker draft,
+focus, scrolling, selection, background and disposal checks passed.
+`pty-shots2/` renders the captured rows for inspection. The first set
+used too little horizontal space in Chromium. At 120 columns the split
+panes, native backgrounds, syntax colors, wrapped excerpt and draft are
+intact. At 60 columns the inspector stacks below the list. At 30 the
+composer and keyboard controls remain visible. The native custom card
+has poor contrast when a dark Pi theme is combined with One Light.
+Its foreground and background escapes match the original. Preserve
+the palette and native card behavior in this performance pass.
+
+`4ed49ae` watches the command and response directories for the
+handle's lifetime. Keep watches optional and nonpersistent. Stop the
+watch, wake pending readers and ignore delayed socket callbacks on
+close. `check/control-watch1-tests.log` caught an extra wake after
+closing the client. `check/control-watch2-tests.log` passed 57 with
+seven Windows skips, including a failed reader sync, a corrupt entry,
+no control signal, a missing watch directory, real Herdr and late close.
+The publisher still syncs both file and directory. The reader also
+completes the directory barrier for a newly visible control record.
+Windows retains its file-only guarantee.
+
+| Process fixture, five pairs each          | Base ms | Candidate ms | Paired ratio (range) |
+| ----------------------------------------- | ------: | -----------: | -------------------: |
+| `idle-drop2/` input with no control wakes |   1,038 |         8.17 |        127 (125–170) |
+| Checkpoint                                |   1,037 |         9.08 |         114 (96–188) |
+| Handoff                                   |   1,041 |         7.12 |        146 (104–218) |
+| Cancel                                    |     889 |          295 |     3.01 (2.60–3.28) |
+| Start to stopped including idle           |  18,267 |        4,205 |     4.34 (4.23–4.39) |
+| `idle-control3/` healthy input            |   38.95 |         9.07 |     4.31 (3.97–8.26) |
+| Healthy exact input retry                 |    0.17 |         1.03 |     0.16 (0.13–0.23) |
+| Healthy start to stopped including idle   |   4,817 |        4,361 |     1.12 (0.99–1.13) |
+
+These 100× gains apply only when ordinary control wakes are lost and
+local watches work. With a healthy control channel, sampled peak RSS was 413
+vs 359 MiB, total CPU 2,802 vs 1,967 ms and idle descriptors 79 vs 81. With both socket and file notifications unavailable, polling can still take
+seconds. The reader barrier slowed exact retries. Compare repeating
+it with retaining one synchronized path and digest per reader. Expect
+at least 2× faster retries. Revalidate the bytes on every read,
+including on a miss, a torn frame and a replacement.
+
+### Control retries
+
+`control-proof1/` rotates three approaches five times with 200 ms idle.
+Repeating the extra sync took 0.97 ms per exact input retry. Keeping
+the last verified path and digest took 0.22 ms. Checking for a response
+before notifying the worker again on retries took 0.17 ms. Median
+whole-host times were 2,284, 2,102 and 2,133 ms.
+
+`e3af21f` takes the third approach. `check/control-proof2-tests.log`
+passed 58 with seven platform skips. Only the last matching path and
+validated digest may reuse the completed reader sync. Absence and
+validation failure discard that proof. No publication skips a sync.
+`idle-control4/` ran another five matched pairs with 2.5 s idle.
+Median retries took 0.22 vs 0.15 ms, input 38.2 vs 4.9, checkpoints
+37.9 vs 6.3 and cancellation 302 vs 282. Whole host time was 4.96
+vs 4.31 s, total CPU 2.76 vs 1.86 s and peak sampled RSS 411 vs 357
+MiB. `idle-blind1/` disabled watches as well as both durable relays.
+One candidate run reconciled all commands and observations with no
+leftover process. It took 18.5 s through cleanup including 1.37 s
+to cancel. The fallback works, with the original one-second polling
+interval still visible.
