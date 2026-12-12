@@ -1233,7 +1233,7 @@ Neither change alone won 10% at scale.
 
 ## Terminal work and state age
 
-- [ ] Keep the original Pi PTY test. In a separate copy, exercise
+- [x] Keep the original Pi PTY test. In a separate copy, exercise
       eight simultaneous running workers in a fleet of 32 at 120, 60
       and 30 columns. Sample input to screen request, component return,
       and arrival of unique stream and draft text on the PTY. Count
@@ -1361,7 +1361,7 @@ to the child's as if they were separate work.
 - [x] Drop the control wake channel on both sides and repeat. Recovery
       must consume the same six durable inputs, six checkpoints and
       contiguous observations without relying on a signal.
-- [ ] On Linux, compare complete membership from `ps` with reading
+- [x] On Linux, compare complete membership from `ps` with reading
       process birth, state, parent and group in a single `/proc`
       observation per process. Try asynchronous reads and yielding
       between batches. Expect to eliminate two helper launches per
@@ -1567,3 +1567,233 @@ One candidate run reconciled all commands and observations with no
 leftover process. It took 18.5 s through cleanup including 1.37 s
 to cancel. The fallback works, with the original one-second polling
 interval still visible.
+
+### Linux process identity and membership
+
+`proc-table1/` and `proc-table2/` take complete `ps` snapshots on
+both sides of each proposed scan. Check every PID whose birth,
+parent and group remained stable, plus zombies and the current
+process. In the second rotation, 863–867 processes were stable
+per host. None were missed. There are four fresh hosts per design,
+each with 12 full scans, 16 self and 16 parent queries and three
+queries for a missing PID. Sample a 1 ms interval during each scan.
+
+| Linux design                                   | Median full scan, ms | Median largest interval, ms | Test host CPU, ms |
+| ---------------------------------------------- | -------------------: | --------------------------: | ----------------: |
+| `ps` and targeted `ps -p`                      |                 28.9 |                         6.5 |               961 |
+| 32 concurrent async reads                      |                  8.5 |                         2.0 |               529 |
+| 8 concurrent async reads                       |                 11.0 |                         2.0 |               603 |
+| 32 concurrent callback reads                   |                  7.9 |                         1.9 |               527 |
+| 32 serial reads per yield, reusable 4 KiB      |                 13.5 |                         2.0 |               432 |
+| 16 serial reads, simpler split and same buffer |                 13.6 |                         1.9 |               431 |
+
+No gain from hand-parsing identities or keeping the scratch buffer.
+A single Linux PID lookup took about 0.05 ms vs 4.26. Without a
+yield the first rotation saw 15.5 ms scheduling gaps. In
+`proc-host1/` rotate the ordinary implementation, a single-PID
+change alone and both full scans in groups of 32. With asynchronous
+groups cancellation took 230 ms vs 249 serial and 292 through `ps`.
+But concurrent reads needed up to 32 simultaneous file handles per
+scan. CPU through stop was 1,863 vs 1,685 ms serial vs 1,808 ms
+through `ps`. One single-PID-only launch took 2.41 s, of which
+177 ms preceded enrollment. Keep the serial scan with bounded
+pauses. It eliminated 13 observed helpers per fixture.
+
+`be4a697` reads parent, process group, state and full start ticks
+from one stat row. Use boot ID and ticks for both individual and
+full Linux identities. Check membership against retained PIDs even
+when old start strings differ. Read the whole table and reject
+an unrecognized or incomplete stat or a missing observer. Ignore a
+disappearing process. For restricted access discard the partial table
+and use the original full `ps` observation. macOS and Windows retain
+their respective implementations. `check/proc-native2-tests.log`
+passed 79 and skipped seven Windows cases. Six focused tests each
+passed under Node 22.19 and 24.19. Direct and full self identities
+also matched in Node 26 and Bun.
+
+In `idle-proc1/`, five pairs against the original, median first
+response marker was 876 vs 799 ms (candidate range 702–1,239).
+Cancel took 298 vs 235, an input 37.6 vs 4.8 and the start-to-stop
+fixture 4,697 vs 4,102. Peak sampled RSS was 410 vs 365 MiB,
+total CPU 2,655 vs 1,667 ms and sampled child count 31 vs two.
+During about 2.45 s idle, count time on threads present across
+the interval plus child CPU reaped by those processes, the latter
+rounded to OS clock ticks. Previously the 19 ms subtotal excluded
+about 50 ms spent in the short-lived `ps` helpers. On this measure
+the tree took 69.7 vs 38.8 ms, with 79 vs 81 descriptors.
+
+In `idle-drop3/` drop all host and payload `ProcessSignals.notify`
+calls, leaving file watches enabled. All five pairs kept six durable
+inputs and checkpoints, exact retries around handoff, ordered
+observations, reattachment and cleanup. Median input acknowledgment
+fell from 1,034.78 to 5.37 ms (median paired 192.5×, 162–210×),
+checkpoint from 1,034.16 to 7.08 (145.9×, 101–152×), handoff
+from 1,037.16 to 20.66 (50.2×, 45–183×) and cancellation from
+879.70 to 245.97 (3.67×, 3.43–4.26×). The whole fixture, including
+0.5 s to settle and 2.5 s idle, took 18.22 vs 4.13 s (4.41×,
+4.25–4.47×), with 2,947 vs 1,630 ms CPU and 421 vs 352 MiB peak
+RSS. These results describe the lost-signal fault. Suppress both
+signals and watches in `idle-blind1/` and the same operations
+complete in 18.5 s using the existing timer.
+
+### Fleet history experiments
+
+- [x] Hold 16 current rows fixed. Add 1, 1,024 and 10,000 completed
+      assignments. Drive real screen input through the active rows,
+      jump to the last finished rows, move up and down, resize at
+      120, 60 and 30 columns and edit three search terms with Unicode,
+      common and missing matches. Compare all rows and selection to
+      the previous implementation with a fixed clock.
+- [x] Compare rebuilding with caching filter counts and column widths.
+      Compare identity scans with an index per tree and incremental
+      search with and without saved text. Try building parent paths
+      from matched assignments only. Aim for under 5 ms p95 on arrows
+      at 10k, under 20 ms while typing and no unrelated work per
+      navigation step. Charge the first view and retained heap.
+
+`nav-variants1/` and `nav-variants2/` compare identity scans with
+a position index. At 50k prior assignments the last rows needed
+7.08 ms per frame at p95 with a scan, vs 2.32 indexed (two profiled
+runs each). Keeping a second copy of searchable text added
+1.18 MiB at 10k and slowed p95 typing from 12.1 to 18.5 ms. Drop it.
+
+`nav-variants3/` adds a flat path for independent roots and keeps
+the projection when a longer search still matches the same rows.
+At 10k these lowered typing p95 from 18.5 to 9.0 ms across three
+rotations. `nav-variants4/` compares skipping segmentation for simple
+rows with reusing actual clipped text. A global map gave no advantage
+over retaining 192 short rows per view. Key on the complete styled
+text and width. Leave clipping and cell measurement to Pi, including
+ANSI at grapheme boundaries. The screen skips caching the editor.
+`409e579` and `a36b222` passed 148 and 149 focused tests respectively.
+Two sizes of off-screen history now see zero reads of row identities
+or execution while moving at the bottom. Exercise branching, escape,
+search growth and deletion including Greek final sigma.
+
+`nav-pairs1/` isolates navigation before clip reuse. Five pairs at
+10k reduced tail-arrow p95 from 18.83 to 3.78 ms through composition.
+With both changes run `bash "$R/lab/nav.sh" <fresh-name> 7 1 1024 10000`.
+`nav-pairs2/` alternates fresh processes and hashes every selection,
+filter, scroll position, search and rendered frame. Each process
+runs three sizes in order. The small case has 25 steps and the two
+larger cases have 111 each. Time the first view separately. Report
+medians of per-run p95 for the keys, with paired ratios and range.
+
+| Operation                                      | Base ms | Candidate ms | Median ratio (range) |
+| ---------------------------------------------- | ------: | -----------: | -------------------: |
+| Active arrows, 1 older                         |    3.67 |         0.93 |     3.78 (3.00–4.95) |
+| Active arrows, 1,024 older                     |    3.21 |         0.59 |     5.35 (3.74–8.16) |
+| Tail arrows, 1,024 older                       |    4.43 |         0.58 |     6.73 (5.48–8.69) |
+| First navigation and frame, 10k                |   34.25 |        11.65 |     3.18 (1.97–4.11) |
+| Active arrows, 10k                             |    7.10 |         0.58 |   13.54 (7.52–16.38) |
+| Tail arrows to render request, 10k             |    7.24 |         0.08 |      120.39 (72–202) |
+| Tail arrows through composition, 10k           |   21.23 |         0.94 |  23.37 (16.29–46.75) |
+| Typing through composition, 10k                |   48.56 |        11.53 |     4.61 (2.93–8.24) |
+| Escape through composition, 10k                |   61.14 |        12.37 |     5.75 (2.67–6.63) |
+| All 111 steps including setup and hashing, 10k |   1,842 |          325 |     5.66 (4.28–7.60) |
+
+The first 25 steps took 95 vs 61 ms with almost identical first
+compositions (29.0 vs 28.8). For the whole process across all sizes,
+including startup, explicit GC and disposal, median wall time was
+2,622 vs 733 ms, CPU 3,229 vs 1,039 ms and peak sampled RSS 210 vs
+184 MiB. The 10k heap increment after GC was 9.14 vs 9.30 MiB.
+These are local key-to-component timings. The render request alone
+excludes composition and terminal output.
+
+Force a frame for each of 3,433 events per view in `nav-oracle1/`,
+using `be4a697` as the UI control. Six hashes matched with no missing
+repaint, including resize, owner snapshots, duplicates, motion,
+details and selection changes. The 120-column Fleet composed the
+whole stream in 3,425 vs 850 ms. With normal requests and CPU
+profiling, `ux-probe2/` to `ux-probe3/` saw 345 vs 244 ms of composition
+in `ux-8`, 291 vs 178 at eight workers and 2,065 vs 793 at 64. These
+single profiles include scheduling variation. Use paired stock runs
+for workflow claims.
+
+### Index reconstruction and fresh work on a long-lived team
+
+- [x] Isolate first and repeated `indexSnapshot` construction. Compare
+      immutable bucket changes, a sparse representation, grouping IDs
+      on replay and several bucket counts. Check ordered evidence and
+      readiness after changes as well as initial construction. The flat
+      UI history should need no adjacency entries. Check the opposite
+      extreme with real per-assignment evidence and one heavily retried row.
+- [ ] Add identical completed history to a recorded `ux-8` stream.
+      Count how much the projector, committed work and display cost per
+      new assignment. Test more than steady-state movement on a fixed tree.
+
+`index-variants1/` and `index-variants2/` replay evidence from a local
+workload to build synthetic index fixtures. A dense row carries one
+attempt, three effects and one input. Include dependencies, a shared
+predecessor, 16 current rows and an extreme case with 8,192 effects
+on one assignment. Check a digest of readiness, dependents and
+ordered evidence before and after 512 pairs of effect edits (32 for
+the extreme case). In the first version spreading the state lost
+the non-enumerable index before editing. The first edit included a
+rebuild, and GC could collect the previous trial's state. Use the
+second version onward for edit and retained heap evidence.
+
+Repeated list copies cost 106 ms at 8,192 effects in `index-variants2/`
+vs 2.6 grouping IDs. At 10k dense rows, grouping alone still took
+76 ms vs 72. The 50k profiles in `index-dense3/` show most CPU in
+rebuild, bucket updates and GC. In `index-variants4/` build lists in
+one private pass. Allocate each on first append. This retained about
+23 vs 44 MiB with a separate array for every field. A second map to
+resolve keys took 304 vs 405 ms on repeated 50k dense rebuilds but
+50 vs 52 ms at 10k. It would also need to check every key against
+the canonical reference. Keep canonical encoding. `index-variants5/`
+hit a prototype generation error. `index-variants6/` compared another
+single pass for queue membership and 128 or 256 buckets. Initializing
+empty arrays with `push` retained 38 MiB on 50k dense rows.
+
+`index-pairs1/` tried 256 buckets for all runs, at some cost for
+small edits. In `index-grid1/`, copying a 16 × 16 tree did little for
+short runs. `slice` on a frozen directory took 24.7 ms per small edit
+sequence vs 13.9 with spread. Seven rotations in `index-grid2/`
+favored 64 buckets on smaller runs and 256 for long ones. A single
+growth at 512 assignments kept edit time near both minima, 12.2 ms
+with one old row and 22.1 ms with 10k dense rows. Migrate existing
+lists without reloading historical effects or overriding new links.
+
+`33ce83a` passed 170 focused tests, including crossing the threshold
+with a follow-up and an unresolved effect. Rebuilds use empty
+dictionaries without prototypes. Always freeze the published rows,
+lists, buckets and directory. `index-pairs2/` compares against the
+preceding `a36b222` module only, five alternating pairs. See
+`index-pairs2/gains.txt`. First means first timed rebuild per size
+in the same process. Heap deltas after GC are too noisy for small
+cases.
+
+| Isolated operation              | Base ms | Candidate ms | Median paired ratio (range) |
+| ------------------------------- | ------: | -----------: | --------------------------: |
+| First, 1,024 dense              |    4.41 |         3.95 |            1.42 (0.78–1.70) |
+| First, 10k dense                |    91.5 |         45.0 |            2.08 (1.74–2.31) |
+| First, 50k dense                |     774 |          268 |            2.89 (2.55–3.31) |
+| Edits after 50k dense           |     369 |          105 |            3.49 (3.05–3.81) |
+| First, 50k without evidence     |     512 |         15.8 |         33.19 (31.26–34.85) |
+| First, 8,192 effects on one row |    69.7 |         3.25 |         21.28 (18.42–26.62) |
+
+At 50k dense, retained index size fell from 34.2 to 23.0 MiB. The
+whole process across all sizes took 5.70 vs 3.02 s, CPU 7.63 vs
+4.78 s, sampled RSS 395 vs 326 MiB. At 64 dense rows, edits alone
+took 10.38 vs 12.09 ms. Move that case first in `index-short3/`
+and run 17 fresh pairs. Median edits took 14.44 vs 13.65 ms,
+paired 1.03× (0.70–1.42). Treat short edits as level.
+
+`fleet-burst1/` initially tried to set initial capacity on a run
+with history. The reducer rejected it. Put capacity and configuration
+in the starting snapshot. `fleet-burst2/` and `fleet-burst3/` correctly
+opened on Finished with old work and no active rows. Select Unfinished
+explicitly in `fleet-burst4/` for all sizes. Replay 3,433 events
+with immediate composition on every request. One profiled run took
+121 ms with no history, 312 with 10k completed rows and 1,367 with
+10k dense. Only 128 ms of the last run was frame composition. The
+leading cost in the profile was `copyAndSet`.
+
+- [ ] Compare preserving all tables on every event, keeping private
+      edits until a reader takes a snapshot and borrowing a projection
+      for synchronous rendering. Compare incremental filter counts and
+      open-row selection. Predict a 2× gain on the dense replay before
+      observer startup. Include startup, escaped snapshots, interrupted
+      updates, hidden attempts, exact events, reattachment and the cost
+      of actually reading every revision separately.
