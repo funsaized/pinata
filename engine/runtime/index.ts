@@ -81,6 +81,7 @@ import {
   ExecutionCoordinator,
   type ExecutionOptions,
   type ExecutionTransaction,
+  type ExecutionHost,
 } from "./execution.ts";
 import {
   CompletionDelivery,
@@ -206,6 +207,10 @@ export class Runtime {
           commit: (transition, identity) => this.commit(requestFor(transition, identity)),
         }),
       );
+    const recordAll: ExecutionHost["recordAll"] = async (plan) => {
+      await this.record((state) => plan(state).map((transition) => requestFor(transition)));
+      return this.state;
+    };
     const artifacts = {
       put: (bytes: Uint8Array) => store.putArtifact(bytes),
       read: (artifact: ArtifactRef) => store.readArtifact(artifact),
@@ -223,8 +228,9 @@ export class Runtime {
       );
     if (options.notifications)
       this.delivery = new CompletionDelivery(
-        { transaction, artifacts, assertOwner: () => store.assertOwner() },
+        { transaction, recordAll, artifacts, assertOwner: () => store.assertOwner() },
         options.notifications,
+        this.state.outbox,
       );
     if (options.execution) {
       this.execution = new ExecutionCoordinator(
@@ -237,10 +243,7 @@ export class Runtime {
               const transition = plan(state);
               return transition ? [requestFor(transition, identity)] : [];
             }),
-          recordAll: async (plan) => {
-            await this.record((state) => plan(state).map((transition) => requestFor(transition)));
-            return this.state;
-          },
+          recordAll,
           transaction,
           assertOwner: () => store.assertOwner(),
           activity: (ref, observation) => this.publishActivity(ref, observation),
@@ -700,6 +703,7 @@ export class Runtime {
         payloadDigest: entry.input.payloadDigest,
         transitionDigest: entry.transitionDigest,
       });
+      this.delivery?.committed(transition, this.state.outbox);
       // Store results are already detached from both the journal and state.
       if (this.subscribers.size) this.publish(freezeOwned(this.event(frames[index])));
       if (

@@ -2780,3 +2780,78 @@ test(
     assert.equal(fixture.workspace.resources.size, 0);
   },
 );
+
+test(
+  "pending notices rebuild in journal order and share sync without early or duplicate delivery",
+  { timeout: 10000 },
+  async (t) => {
+    const syncing = deferred<void>();
+    const release = deferred<void>();
+    const seen: string[] = [];
+    let checking = false;
+    let writes = 0;
+    let syncs = 0;
+    let checkpoint: ArtifactRef | undefined;
+    const fixture = await world(t, {
+      fault: async (point) => {
+        if (!checking) return;
+        if (point === "journal.write.after") writes++;
+        if (point === "journal.sync.before" && ++syncs === 1) {
+          syncing.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const workers = ["a", "b", "c"];
+    accepted(
+      await fixture.runtime.execute(
+        {
+          requestId: "start",
+          command: { kind: "create", workers: workers.map((id) => worker(id)) },
+        },
+        caller,
+      ),
+    );
+    for (const id of workers) await fixture.backend.complete(ref(id));
+    await fixture.runtime.wait({}, caller);
+    const ids = Object.keys((await fixture.status()).outbox);
+    await fixture.reopen({
+      notifications: {
+        deduplicates: true,
+        async deliver(notice, context) {
+          seen.push(notice.id);
+          checkpoint = await context.artifacts.put(Buffer.from("saved parent"));
+          return { status: "delivered" };
+        },
+      },
+    });
+    checking = true;
+    const first = fixture.runtime.deliverNotifications(caller);
+    await syncing.promise;
+    const duplicate = fixture.runtime.deliverNotifications(caller);
+    try {
+      assert.deepEqual(seen, []);
+      assert.equal(writes, ids.length);
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(
+      (await first).map((item) => item.id),
+      ids,
+    );
+    assert.deepEqual(await duplicate, []);
+    assert.deepEqual(seen.sort(), ids.slice().sort());
+    assert.deepEqual(await fixture.runtime.deliverNotifications(caller), []);
+    const parent = checkpoint;
+    assert(parent);
+    const before = syncs;
+    await Promise.all(
+      ids.map((id) => fixture.runtime.recordNotificationConsumption(id, parent, caller)),
+    );
+    assert.equal(syncs, before + 1);
+    assert.equal(writes, ids.length * 3);
+    assert(
+      Object.values((await fixture.status()).outbox).every((entry) => entry.state === "consumed"),
+    );
+  },
+);

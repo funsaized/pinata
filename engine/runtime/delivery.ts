@@ -6,7 +6,7 @@ import {
   type ArtifactRef,
   type AssignmentRef,
 } from "../contracts/common.ts";
-import type { AssignmentResult } from "../contracts/lifecycle.ts";
+import type { AssignmentResult, CoreState, Transition } from "../contracts/lifecycle.ts";
 import type { MessageNotice } from "../contracts/messages.ts";
 import type { ExecutionHost } from "./execution.ts";
 import { immutable } from "./immutable.ts";
@@ -31,17 +31,24 @@ export type NotificationPort = {
 
 export type NotificationDelivery = { id: string; state: "delivered" | "consumed" | "uncertain" };
 
+type DeliveryHost = Pick<ExecutionHost, "transaction" | "recordAll" | "artifacts" | "assertOwner">;
+type Outbox = CoreState["outbox"];
+
+function deliverable(record: Outbox[string]): boolean {
+  return !record.acknowledgment && record.state !== "delivered" && record.state !== "consumed";
+}
+
 export class CompletionDelivery {
-  private readonly host: Pick<ExecutionHost, "transaction" | "artifacts" | "assertOwner">;
+  // Object keys preserve the journal projection's ordering, including numeric
+  // message IDs. Rebuild on open, then touch only the changed notice.
+  private readonly outstanding: Record<string, true> = Object.create(null);
+  private readonly host: DeliveryHost;
   private readonly port: NotificationPort;
   private readonly inFlight = new Set<string>();
   private readonly pending = new Set<Promise<NotificationDelivery>>();
   private readonly controller = new AbortController();
 
-  constructor(
-    host: Pick<ExecutionHost, "transaction" | "artifacts" | "assertOwner">,
-    port: NotificationPort,
-  ) {
+  constructor(host: DeliveryHost, port: NotificationPort, outbox: Outbox) {
     this.host = host;
     this.port = port;
     if (port.deduplicates !== true)
@@ -49,6 +56,23 @@ export class CompletionDelivery {
         "capability_denied",
         "Completion transport must deduplicate stable notification IDs",
       );
+    for (const [id, record] of Object.entries(outbox))
+      if (deliverable(record)) this.outstanding[id] = true;
+  }
+
+  committed(transition: Transition, outbox: Outbox): void {
+    let id: string;
+    if (transition.kind === "message_sent" && transition.message.to === "coordinator")
+      id = transition.message.id;
+    else if (
+      transition.kind === "settled" ||
+      transition.kind === "notification_acknowledged" ||
+      transition.kind === "outbox_state"
+    )
+      id = transition.notificationId;
+    else return;
+    if (deliverable(outbox[id])) this.outstanding[id] = true;
+    else delete this.outstanding[id];
   }
 
   async deliver(notificationId?: string): Promise<NotificationDelivery[]> {
@@ -57,20 +81,12 @@ export class CompletionDelivery {
     const notices = await this.host.transaction(async (transaction) => {
       const state = transaction.state();
       const claimed: Array<{ notice: NotificationNotice; attemptId: string }> = [];
-      const notices = notificationId === undefined ? Object.entries(state.outbox) : [];
-      if (notificationId !== undefined) {
-        if (!Object.hasOwn(state.outbox, notificationId))
-          throw new DomainError("invalid_input", "Unknown notification", "notificationId");
-        notices.push([notificationId, state.outbox[notificationId]]);
-      }
-      for (const [id, record] of notices) {
-        if (
-          record.acknowledgment ||
-          record.state === "delivered" ||
-          record.state === "consumed" ||
-          this.inFlight.has(id)
-        )
-          continue;
+      if (notificationId !== undefined && !Object.hasOwn(state.outbox, notificationId))
+        throw new DomainError("invalid_input", "Unknown notification", "notificationId");
+      const ids = notificationId === undefined ? Object.keys(this.outstanding) : [notificationId];
+      for (const id of ids) {
+        const record = state.outbox[id];
+        if (!deliverable(record) || this.inFlight.has(id)) continue;
         let notice: NotificationNotice;
         if ("messageId" in record) {
           const message = state.messages[record.messageId];
@@ -89,19 +105,20 @@ export class CompletionDelivery {
             throw new DomainError("context_unavailable", `Completion result is missing: ${id}`);
           notice = { id, ref: record.ref, result: result.result, artifact: record.result };
         }
-        const attemptId = randomUUID();
-        this.inFlight.add(id);
-        await transaction.commit({
-          kind: "outbox_state",
-          notificationId: id,
-          attemptId,
-          state: "dispatch_intent",
-        });
-        claimed.push({
-          notice,
-          attemptId,
-        });
+        claimed.push({ notice, attemptId: randomUUID() });
       }
+      // Keep every intent durable before the first send. Bound staged
+      // projections when attaching to a long offline run.
+      for (let i = 0; i < claimed.length; i += 32)
+        await transaction.commitAll(
+          claimed.slice(i, i + 32).map(({ notice, attemptId }) => ({
+            kind: "outbox_state",
+            notificationId: notice.id,
+            attemptId,
+            state: "dispatch_intent",
+          })),
+        );
+      for (const { notice } of claimed) this.inFlight.add(notice.id);
       return claimed;
     });
     const deliveries = notices.map(({ notice, attemptId }) => {
@@ -128,22 +145,18 @@ export class CompletionDelivery {
       // A transport exception cannot prove that the parent did not record it.
       // Preserve uncertainty; the stable ID makes an explicit retry deduplicable.
     }
-    return this.host.transaction(async (transaction) => {
-      const current = transaction.state().outbox[notice.id];
-      if (current.state === "consumed") return { id: notice.id, state: "consumed" };
-      await transaction.commit({
-        kind: "outbox_state",
-        notificationId: notice.id,
-        attemptId,
-        state,
-      });
-      return { id: notice.id, state };
+    const saved = await this.host.recordAll((current) => {
+      if (current.outbox[notice.id].state === "consumed") return [];
+      return [{ kind: "outbox_state", notificationId: notice.id, attemptId, state }];
     });
+    return {
+      id: notice.id,
+      state: saved.outbox[notice.id].state === "consumed" ? "consumed" : state,
+    };
   }
 
   async consumed(id: string, checkpoint: ArtifactRef): Promise<void> {
-    await this.host.transaction(async (transaction) => {
-      const state = transaction.state();
+    await this.host.recordAll((state) => {
       const notice = Object.hasOwn(state.outbox, id) ? state.outbox[id] : undefined;
       if (!notice)
         throw new DomainError("invalid_input", "Unknown completion notification", "notificationId");
@@ -151,18 +164,20 @@ export class CompletionDelivery {
         const previous = notice.attempts.at(-1)?.checkpoint;
         if (previous?.digest !== checkpoint.digest || previous.size !== checkpoint.size)
           throw new DomainError("conflict", "Notification was consumed at a different checkpoint");
-        return;
+        return [];
       }
       const attemptId = notice.attempts.at(-1)?.id;
       if (!attemptId)
         throw new DomainError("conflict", "Notification consumption has no delivery intent");
-      await transaction.commit({
-        kind: "outbox_state",
-        notificationId: id,
-        attemptId,
-        state: "consumed",
-        checkpoint,
-      });
+      return [
+        {
+          kind: "outbox_state",
+          notificationId: id,
+          attemptId,
+          state: "consumed",
+          checkpoint,
+        },
+      ];
     });
   }
 
