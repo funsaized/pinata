@@ -8,10 +8,51 @@ import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalJson, digestValue } from "../../engine/contracts/digest.ts";
 import { writeRecord } from "../../engine/backends/process-transport.ts";
+import { usage } from "../../engine/headless/arguments.ts";
 
 const execute = promisify(execFile);
 const loader = new URL("../../engine/typescript.mjs", import.meta.url).href;
 const cli = fileURLToPath(new URL("../../bin/pinata.mjs", import.meta.url));
+
+test("plain help needs no TypeScript and preserves option validation and safe errors", async () => {
+  const noTypes = `
+    import { registerHooks } from "node:module";
+    registerHooks({
+      resolve(name, context, next) {
+        if (name.endsWith(".ts")) throw new Error(name);
+        return next(name, context);
+      },
+    });
+  `;
+  const preload = (code: string) => `data:text/javascript,${encodeURIComponent(code)}`;
+  for (const args of [[], ["--help"], ["help"]]) {
+    const { stdout } = await execute(process.execPath, [
+      "--import",
+      preload(noTypes),
+      cli,
+      ...args,
+    ]);
+    assert.equal(stdout, usage + "\n");
+  }
+  await assert.rejects(execute(process.execPath, [cli, "--help", "--unknown"]), {
+    code: 2,
+    stderr: /Unknown option --unknown/,
+  });
+  const failedOutput = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const write = fs.writeSync;
+    fs.writeSync = (fd, ...args) => {
+      if (fd === 1) throw new Error("private output error");
+      return write(fd, ...args);
+    };
+    syncBuiltinESMExports();
+  `;
+  await assert.rejects(
+    execute(process.execPath, ["--import", preload(failedOutput), cli, "--help"]),
+    { code: 2, stderr: /pinata: The runtime request failed/ },
+  );
+});
 
 test("public entries defer the optional Pi peers until a host opens", async () => {
   const probe = `
