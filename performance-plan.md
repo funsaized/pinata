@@ -255,3 +255,56 @@ The p95 worker in `pub-1` still needed 180 ms to acceptance, 1705 to preparing,
 266 to backend and 326 to request. Workspace and launch turns occupied 922 ms
 of the queue before its reservation. Next, move artifact IO outside the runtime
 queue and revalidate steering, continuation and cancellation at launch intent.
+
+## Launch, settlement and notification evidence
+
+The following are single diagnostic runs, recorded separately from the v1
+scorecard. Each run uses the 64-worker scripted fan-out with the original
+read, grep, list and report workload. The timings end at first
+ordinary provider request and full cleanup respectively.
+
+| Trace | First ms | p95 ms | Last ms | Wall ms | Journal syncs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `launch-1` | 329 | 1982 | 2170 | 4071 | 616 |
+| `finish-1` | 321 | 2051 | 2236 | 3159 | 230 |
+| `out-1` with CPU profiler | 366 | 2261 | 2586 | 3459 | 118 |
+
+Launch releases the queue during artifact publication. A new message or a
+changed session causes one rebuild under the queue. A cancelled assignment
+cannot start. Settlement publishes a replacement result if cancellation
+changes the reason while the file is written. Unreferenced immutable attempts
+can remain after races. Reopening retains the original outcome, settled
+result and stable notice. Tests in `check/{launch2,finish1,out1}-tests.log`
+also cover grouped sync, replay and deduplicated delivery. The outbox index
+rebuilds from replay and receives changes on committed revisions only.
+
+The CPU sample in `out-1/fanout-64` includes 394 hits in Pi's synchronous
+tool lookup and 325 launching grep. Pi's installed GrepOperations controls
+file reads and directory checks. It does not provide a command resolver.
+The tool workload and process lifetime are part of the measurement.
+
+`wave-2/all.jsonl` varies subsequent wave size after the writer changes.
+At 32 the p95 reached 776 ms, but the first request took 641 ms, the last
+1471 ms and event loop p99 climbed to 193 ms. At four those values were
+2726, 325, 2923 and 64 ms. Preserve the smaller group for now. Test ways
+to reduce preparation and event loop pressure without delaying early work.
+
+`notices-1/` uses five fresh process pairs. Run
+`node --import ./engine/typescript.mjs bench/notices.ts` on each tree.
+Each host takes the median of five calls on the same Pi branch and outgoing
+payload, with exact ID and ordering checks. This is the production notice
+scan component, excluding model service and the subsequent checkpoint.
+
+| Branch entries | Notices in payload | Baseline ms | Candidate ms | Paired speedup (range) |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 8 | 0.020 | 0.026 | 0.97× (0.54–1.93) |
+| 512 | 512 | 20.5 | 0.42 | 45.6× (32.3–53.0) |
+| 1024 | 1024 | 77.6 | 1.29 | 60.7× (53.6–61.6) |
+| 2048 | 8 | 3.39 | 1.01 | 3.36× (2.69–3.93) |
+| 2048 | 2048 | 316 | 1.79 | 176× (109–197) |
+
+At 2048 full notices, CPU fell from 314 to 3.39 ms. Peak process RSS through
+the full sweep fell from 212 to 193 MiB. The scan walks the payload once,
+indexes eligible branch entries and checks each candidate's complete text
+and marker in a single outgoing string. Brackets, nested markers, reordered
+and duplicate entries, dropped content and cycles have explicit tests.
