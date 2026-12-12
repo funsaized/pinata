@@ -177,10 +177,16 @@ try {
       .slice(1)
       .map((line) => JSON.parse(line));
     assert.deepEqual(page.entries, expected);
-    // Rebuild with a different entry array as a layout oracle after every update.
-    view.page = { ...page, entries: expected };
-    assert.deepEqual(output, renderScreen(router, screen));
-    view.page = page;
+    // A new view and entries force a full layout after each update.
+    const oracle = new ScreenRouter(source, { now: () => 1000 });
+    try {
+      oracle.screen = "conversation";
+      oracle.conversation().page = { ...page, entries: expected };
+      assert.deepEqual(output, renderScreen(oracle, screen));
+      assert.equal(view.maxScroll, oracle.conversation().maxScroll);
+    } finally {
+      oracle.dispose();
+    }
   }
   global.gc?.();
   console.log(

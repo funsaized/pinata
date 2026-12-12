@@ -56,7 +56,7 @@ Each accepted worker keeps its own source attribution and frozen capabilities.
       entries. Compare queue-1000, fanin-256, batches-8, wide DAGs, follow-ups,
       nested grants and historical scans. Check generated cases against scans
       and baseline effects. Aim for 10× lower ready-to-request tails.
-- [ ] 5. Measure saved and live status, exact reads, latest, replay, reopen,
+- [x] 5. Measure saved and live status, exact reads, latest, replay, reopen,
       reconnect and subscription at 1k/10k/100k revisions. Preserve semantic
       replay, corruption errors and immutable public values. Reduce copying
       and repeated verification without trusting derived indexes.
@@ -773,7 +773,7 @@ confirmation.
       replay 7 ms on both. All six exact replies matched byte for byte.
       The CPU samples put module loading and validation ahead of actual
       result selection. Check the added inspection cost on short histories.
-- [ ] `reopen-proto/` estimates what a reader can reuse while a previous
+- [x] `reopen-proto/` estimates what a reader can reuse while a previous
       source remains reachable. Expect at least 10× at 100k revisions.
       A mixed open spent 1291 ms in inspection and 571 ms in replay.
       A separate indexing pass took 37 ms. Reading and hashing the file
@@ -782,3 +782,72 @@ confirmation.
       pass and recheck both the manifest and owner. Reject a persistent
       checksum, any skipped chunk verification, a reused cursor scope,
       stale state after append or extra strong references to old sessions.
+
+## Second readers and growing journals
+
+`history-pairs-saved1/` compares five alternating pairs on disk. A fresh
+process opens the saved run and inspects it. A new project catalog then
+opens it independently in the same process. The original reader is still
+reachable. The rows show median elapsed ms (range), median paired gain,
+median CPU ms and process peak MiB up to each boundary. The last row uses
+the external monitor, including startup and shutdown.
+
+| Mixed 100k revisions             | Base                | Candidate        | Paired | CPU          | Peak      |
+| -------------------------------- | ------------------- | ---------------- | ------ | ------------ | --------- |
+| First saved open                 | 14861 (13216–15888) | 1942 (1824–2068) | 7.63×  | 15596 → 2571 | 417 → 257 |
+| Status                           | 76.7 (68.0–89.0)    | 14.2 (13.0–18.1) | 5.33×  | 131 → 16     | 424 → 257 |
+| Second verified open via catalog | 14671 (13593–17027) | 65.3 (58.3–76.1) | 229×   | 15232 → 104  | 491 → 259 |
+| Reconnect                        | 53.6 (46.6–62.2)    | 14.1 (12.9–15.9) | 3.78×  | 53 → 13      | 499 → 259 |
+| Full saved probe                 | 29407 (28362–33451) | 2343 (2217–2455) | 12.8×  | 30955 → 3055 | 515 → 287 |
+
+The second open improved 185–261× across the five pairs. At 10k mixed
+revisions it improved 31×. First open of the 1k fixed history took 55 vs
+61 ms. The mixed 100k tail query took 0.22 vs 0.28 ms. The speedup depends
+on reusing a verified in-memory view. A separate CLI invocation still pays
+for full verification and replay. No on-disk index or saved format changed.
+
+- [x] `3b0248a` hashes the actual blocks supplied to the scanner. Reopen
+      rechecks the manifest, bytes, referenced artifacts including chunks and
+      owner. Each new source has its own cursor secret and checks. Only the
+      latest view is eligible. A weak reference allows collection.
+- [x] `reopen-tail1/` mostly appended capacity records. In `reopen-tail2/`
+      vary the split to include actual responses and a single long worker.
+      Two rotated runs compare replay on first-write copies, a full clone
+      and immutable reduction per record. Appending 1000 mixed revisions took
+      99, 151 and 382 ms. Appending 2999 to the long run took 70, 80 and
+      3341 ms. Keep first-write copies. Reject any change to the prior view,
+      event IDs, transitions, duplicate checks or final state digest.
+- [x] `55f3f8d` rehashes the prefix, then scans new frames through the same
+      handle. A mismatch forces full inspection. Retain request IDs for the
+      most recent live view only. `reopen-tail-final/` has five fresh processes
+      per shape. On the way to 100k mixed revisions the 0/1/31/1000/2999
+      additions took 87/89/85/135/136 ms (snapshot separate). The 10k long
+      run took 3/5/5/34/71 ms. Compare each transition, old and new snapshots
+      and complete journal bytes. Check Node 22/24/26 and Bun in `check/`.
+      Repeat the paired cohort with the added duplicate index.
+
+## Pi checkpoint and follow experiments
+
+`bench/session.ts` writes synthetic user and assistant turns with mixed
+Unicode through a real Pi session file. Count save, full verification,
+query through the router and 120×40 composition separately. Compare the
+materialized bytes, every returned entry and every frame with a complete
+rebuild outside these intervals. Overall process wall and memory include
+setup and the oracle. The in-memory UI source exercises conversation
+queries directly. It excludes RPC, runtime scheduling and provider work.
+
+- [x] `session-base/` and `session-profile/` exercise 128, 1000 and 10000
+      entries. At 10k, adding a byte inside the last message took 752 ms
+      in the first durable trial. This is a file edit. A separate step appends
+      a new Pi message containing one character. Check compaction, branching
+      and a same-size edit near the beginning. The profile includes the oracle.
+- [ ] Test parsing only new lines behind a rehashed prefix. Compare tree
+      validation with a bounded decoded chunk cache, batched I/O and slicing
+      after verification. Aim to remove at least half the traversal time.
+      Verify numbers, nested keys, cross-chunk references and every read.
+- [ ] Reuse only matching text layouts. Compare by position and by text.
+      Target 10× faster composition on a one-byte edit. Check theme, controls,
+      tool completion, Unicode and all rows after resize and reordering.
+- [ ] Compare full pagination with resuming at the last verified shared
+      chunk after refresh. Target two queries for a one-byte edit at 10k.
+      Keep fresh verification, signed cursors, fallback and full public pages.
