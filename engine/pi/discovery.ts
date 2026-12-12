@@ -1,4 +1,4 @@
-import type { DefinitionSummary, LaunchInfo } from "../contracts/index.ts";
+import type { DefinitionSummary, LaunchInfo, ModelRef } from "../contracts/index.ts";
 
 type DelegationAvailability =
   | { enabled: false; reason: string }
@@ -9,6 +9,7 @@ type DelegationAvailability =
       agents: string[];
       tools: string[];
       workspaces: string[];
+      models?: ModelRef[];
     };
 
 // Planning hints from the current discovery snapshot, not new authority or a
@@ -56,6 +57,9 @@ export function delegationAvailability(
           agents,
           tools: launch.grants.delegation.tools,
           workspaces,
+          ...(launch.grants.delegation.models?.length
+            ? { models: launch.grants.delegation.models }
+            : {}),
         },
       ];
     }),

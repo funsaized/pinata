@@ -3,7 +3,7 @@ import { dependencyQuerySchema } from "../contracts/dependencies.ts";
 import { toolPageRequestSchema } from "../contracts/pages.ts";
 import { workerMessageRequestSchema } from "../contracts/messages.ts";
 import {
-  childCommandEnvelopeSchema,
+  childToolInputSchema,
   childQuerySchema,
   childWaitSchema,
   memoryClearSchema,
@@ -11,7 +11,7 @@ import {
   reportedResultSchema,
 } from "../contracts/index.ts";
 
-// These are the schemas registered by the worker extensions. Discovery never
+// These are the default schemas registered by the worker extensions. Discovery never
 // grants the corresponding tools; availability follows host ports and frozen grants.
 export const workerToolSchemas = {
   pinata_message: {
@@ -39,9 +39,10 @@ export const workerToolSchemas = {
       "Optional final report that ends the assignment on success; not for progress updates. outputType may refine the data field.",
   },
   pinata_children: {
-    input: childCommandEnvelopeSchema,
+    input: childToolInputSchema([]),
     output: "pinata.receipt.v1",
-    availability: "Only with an explicit scoped delegation grant.",
+    availability:
+      "Requires a delegation grant. The worker tool adds an optional model field only for exact choices in delegation.models.",
   },
   pinata_child_status: {
     input: childQuerySchema,

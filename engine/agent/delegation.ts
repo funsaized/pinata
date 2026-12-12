@@ -1,5 +1,6 @@
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import type { ChildPort } from "../contracts/delegation.ts";
+import type { ModelRef } from "../contracts/common.ts";
+import { childToolInputSchema, type ChildPort } from "../contracts/delegation.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { ToolPages } from "../sources/pages.ts";
 import { piParameters } from "../pi/schema.ts";
@@ -14,14 +15,24 @@ export const childTools = [
 
 // Only the host supplies this port. Model arguments cannot select a run, caller,
 // grant or transport; the root runtime derives those from the parent assignment.
-export function childExtension(port: ChildPort, pages: ToolPages): ExtensionFactory {
+export function childExtension(
+  port: ChildPort,
+  pages: ToolPages,
+  models?: readonly ModelRef[],
+): ExtensionFactory {
+  const inputSchema = models?.length
+    ? childToolInputSchema(models)
+    : workerToolSchemas.pinata_children.input;
   return (pi) => {
     pi.registerTool({
       name: childTools[0],
       label: "Manage child workers",
       description:
-        "Start or address authorized child workers. Reuse the requestId when retrying the same command. Children share the root run's capacity and continue after you finish.",
-      parameters: piParameters(workerToolSchemas.pinata_children.input),
+        "Start or address authorized child workers. Reuse the requestId when retrying the same command. Children share the root run's capacity and continue after you finish." +
+        (models?.length
+          ? " Omit model unless explicitly asked to use one of the listed choices."
+          : " Piñata selects each child's model automatically."),
+      parameters: piParameters(inputSchema),
       async execute(_id, input, signal) {
         const receipt = await port.execute(input, signal);
         return {
