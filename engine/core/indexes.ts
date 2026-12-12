@@ -373,6 +373,12 @@ export function indexTransition(
   return indexedProjection(next, value);
 }
 
+// A publication applies the same entry replacements to separate tables.
+// The immutable scheduling index already describes that exact revision.
+export function indexPublished(state: CoreState, staged: CoreState): CoreState {
+  return indexedProjection(state, indexes(staged));
+}
+
 export function indexSnapshot(state: CoreState): CoreState {
   return indexedProjection(state, rebuild(state));
 }

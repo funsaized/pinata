@@ -53,7 +53,7 @@ import type { JournalFrame, Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
 import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
-import { initialState, reduce } from "../core/state.ts";
+import { initialState, ProjectionWriter } from "../core/state.ts";
 import { artifactReader } from "../storage/journal.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
@@ -161,6 +161,7 @@ export class Runtime {
   private readonly options: RuntimeOptions;
   private state: ReturnType<typeof initialState>;
   private publicState?: ReturnType<typeof initialState>;
+  private writer?: ProjectionWriter;
   private pending: Promise<void> = Promise.resolve();
   private collecting?: WriteGroup;
   private closing = false;
@@ -621,7 +622,10 @@ export class Runtime {
   }
 
   private async commitBatch(inputs: readonly (AppendRequest | Plan)[]): Promise<void> {
-    let next = this.state;
+    // Reuse the draft only after publishing every revision in order. A
+    // failed plan or write leaves the next group starting from committed state.
+    const writer = this.writer ?? new ProjectionWriter(this.state);
+    this.writer = undefined;
     const staged = new Map<
       string,
       {
@@ -631,11 +635,11 @@ export class Runtime {
           transition: Transition;
           artifacts: ArtifactRef[];
         };
-        state: ReturnType<typeof initialState>;
+        publish: () => ReturnType<typeof initialState>;
       }
     >();
     for (const operation of inputs) {
-      const requests = typeof operation === "function" ? operation(next) : [operation];
+      const requests = typeof operation === "function" ? operation(writer.current) : [operation];
       for (const input of requests) {
         const transition = transitionSchema.parse(input.transition);
         const pending = staged.get(input.requestId);
@@ -656,7 +660,7 @@ export class Runtime {
             );
           continue;
         }
-        next = reduce(next, transition, next.revision + 1);
+        const publish = writer.stage(transition);
         const artifacts = [
           ...new Map(
             [...(input.artifacts ?? []), ...transitionArtifacts(transition)].map((artifact) => [
@@ -667,12 +671,13 @@ export class Runtime {
         ];
         staged.set(input.requestId, {
           input: { ...input, transition, artifacts },
-          state: next,
+          publish,
         });
       }
     }
     if (!staged.size) {
       await this.store.assertOwner();
+      this.writer = writer;
       return;
     }
     // Stage only deterministic transitions. No state, receipt, subscriber event
@@ -680,7 +685,7 @@ export class Runtime {
     const entries = [...staged.values()];
     const frames = await this.store.appendBatch(entries.map((entry) => entry.input));
     for (const [index, entry] of entries.entries()) {
-      this.state = entry.state;
+      this.state = entry.publish();
       this.publicState = undefined;
       const transition = entry.input.transition;
       if (transition.kind === "settled") this.progress.delete(assignmentKey(transition.result.ref));
@@ -696,6 +701,7 @@ export class Runtime {
         for (const check of this.decisionWaiters) check();
       this.execution?.committed(transition, this.state);
     }
+    this.writer = writer;
     await this.checkpoint();
   }
 

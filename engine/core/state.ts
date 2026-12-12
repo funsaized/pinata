@@ -13,7 +13,7 @@ import { reduceApplication } from "./application.ts";
 import { validateAcceptance } from "./invariants.ts";
 import { reduceLifecycle, type UpdateEntry } from "./lifecycle.ts";
 import { validateExecutionTransition, validateSettlement } from "./execution.ts";
-import { childCompletionId, indexSnapshot, indexTransition } from "./indexes.ts";
+import { childCompletionId, indexPublished, indexSnapshot, indexTransition } from "./indexes.ts";
 
 export type { CoreState, EffectState } from "../contracts/index.ts";
 export type State = CoreState;
@@ -91,6 +91,63 @@ export function replayTransitions(
     );
   }
   return state;
+}
+
+// The runtime owns two private projections. Planning changes only the draft.
+// Each successful publication repeats just the entry replacements on the
+// committed tables. No validation, planning or IO runs a second time.
+// Readers must detach snapshots. Discard the writer after any failed group.
+export class ProjectionWriter {
+  private readonly committed = new WeakMap<object, object>();
+  private draft: CoreState;
+
+  constructor(owned: CoreState) {
+    this.draft = owned;
+  }
+
+  get current(): CoreState {
+    return this.draft;
+  }
+
+  // Tables occur directly on CoreState and on attempts (responses). Values
+  // with no edited tables can be shared unchanged between the two projections.
+  private forPublication<T>(value: T): T {
+    if (!value || typeof value !== "object") return value;
+    let copy: T | undefined;
+    for (const key in value) {
+      const child = value[key];
+      if (!child || typeof child !== "object") continue;
+      const table = this.committed.get(child);
+      if (!table) continue;
+      copy ??= { ...value };
+      copy[key] = table as typeof child;
+    }
+    return copy ?? value;
+  }
+
+  stage(transition: Transition): () => CoreState {
+    const edits: Array<() => void> = [];
+    const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+      // Fork a table on its first edit. Later revisions, including later
+      // groups, replace only the affected key on each side of the barrier.
+      const committed = this.committed.get(table) as Record<string, T> | undefined;
+      const destination = committed ?? table;
+      const draft = committed ? table : { ...table };
+      if (!committed) this.committed.set(draft, destination);
+      const published = this.forPublication(value);
+      edits.push(() => setEntry(destination, key, published));
+      return setOwned(draft, key, value);
+    };
+    const state = this.draft;
+    this.draft = indexTransition(state, transition, () =>
+      reduceTransition(state, transition, state.revision + 1, update),
+    );
+    const projection = indexPublished(this.forPublication(this.draft), this.draft);
+    return () => {
+      for (const edit of edits) edit();
+      return projection;
+    };
+  }
 }
 
 // Transition validation happens once at the journal boundary. The reducer never performs IO.
