@@ -113,6 +113,7 @@ export class ConversationQueries {
     { refresh: boolean; promise: Promise<CachedConversation> }
   >();
   private cachedBytes = 0;
+  private verification = {};
   private generation = 0;
   private readonly previews = new Map<string, Promise<ConversationPreview>>();
 
@@ -237,7 +238,12 @@ export class ConversationQueries {
         // A signed continuation cursor attests that this immutable manifest and
         // its complete entry chain were checked on the first page, even if the
         // bounded cache has since evicted it. Each requested chunk is rehashed.
-        if (refresh) await verifyConversation(manifest, this.artifacts);
+        if (refresh)
+          await verifyConversation(
+            manifest,
+            this.artifacts,
+            generation === this.generation ? this.verification : {},
+          );
         snapshot = { kind: "chunks", manifest, bytes: bytes.byteLength };
       } else
         snapshot = {
@@ -276,6 +282,7 @@ export class ConversationQueries {
 
   clear(): void {
     this.generation++;
+    this.verification = {};
     this.snapshots.clear();
     this.loading.clear();
     this.cachedBytes = 0;

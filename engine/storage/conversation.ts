@@ -80,7 +80,7 @@ export function parseConversationManifest(input: Uint8Array): ConversationManife
 }
 
 async function readBytes(reference: ArtifactRef, artifacts: Reader): Promise<Buffer> {
-  const bytes = Buffer.from(await artifacts.read(reference));
+  const bytes = Buffer.from(await artifacts.read({ ...reference }));
   if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
     throw new DomainError("context_unavailable", "Conversation artifact content changed");
   return bytes;
@@ -127,22 +127,59 @@ function chunkEntries(manifest: ConversationManifest, index: number, bytes: Buff
   return values.map((value) => (isPlainEntry(value) ? value : jsonValueSchema.parse(value)));
 }
 
+type EntryLink = { id: string; parentId: string | null };
+type VerifiedChunks = Map<string, EntryLink[]>;
+const checked = new WeakMap<object, VerifiedChunks>();
+
+function entryLinks(manifest: ConversationManifest, index: number, bytes: Buffer): EntryLink[] {
+  const entries = chunkEntries(manifest, index, bytes);
+  if (manifest.metadata.kind !== "pi") return [];
+  return entries.map((value) => {
+    const { id, parentId } = piEntrySchema.parse(value);
+    return { id, parentId };
+  });
+}
+
 export async function verifyConversation(
   manifest: ConversationManifest,
   artifacts: Reader,
+  owner: object = artifacts,
 ): Promise<void> {
   const hash = createHash("sha256");
   const ids = new Set<string>();
-  for (const [index, chunk] of manifest.chunks.entries()) {
-    const bytes = await readBytes(chunk.artifact, artifacts);
-    hash.update(bytes);
-    const entries = chunkEntries(manifest, index, bytes);
-    if (manifest.metadata.kind !== "pi") continue;
-    for (const value of entries) {
-      const entry = piEntrySchema.parse(value);
-      if (ids.has(entry.id) || (entry.parentId !== null && !ids.has(entry.parentId)))
-        throw new DomainError("context_unavailable", "Saved conversation has a broken entry chain");
-      ids.add(entry.id);
+  // Only the last bounded verification can supply links. Rehash every file
+  // and check the entire chain in its current order, including reused chunks.
+  const previous = checked.get(owner);
+  const next: VerifiedChunks | undefined =
+    manifest.content.size <= 16 * 1024 * 1024 && manifest.entries <= 100_000
+      ? new Map()
+      : undefined;
+  const { metadata } = manifest;
+  let index = 0;
+  for (const batch of fileBatches(manifest.chunks, {
+    maxFiles: 4,
+    sizeOf: (chunk) => chunk.artifact.size,
+  })) {
+    const files = await Promise.allSettled(
+      batch.map((chunk) => readBytes(chunk.artifact, artifacts)),
+    );
+    for (const file of files) {
+      if (file.status === "rejected") throw file.reason;
+      hash.update(file.value);
+      const chunk = manifest.chunks[index];
+      const header = metadata.kind === "pi" && index === 0 ? metadata.session : null;
+      const key = JSON.stringify([chunk.artifact.digest, metadata.kind, header, chunk.entries]);
+      const links = previous?.get(key) ?? entryLinks(manifest, index, file.value);
+      next?.set(key, links);
+      for (const { id, parentId } of links) {
+        if (ids.has(id) || (parentId !== null && !ids.has(parentId)))
+          throw new DomainError(
+            "context_unavailable",
+            "Saved conversation has a broken entry chain",
+          );
+        ids.add(id);
+      }
+      index++;
     }
   }
   if (hash.digest("hex") !== manifest.content.digest)
@@ -150,6 +187,8 @@ export async function verifyConversation(
       "context_unavailable",
       "Conversation chunks do not match the saved content digest",
     );
+  if (next) checked.set(owner, next);
+  else checked.delete(owner);
 }
 
 export async function verifyConversationArtifact(

@@ -21,6 +21,7 @@ import {
   materializeConversation,
   parseConversationManifest,
   storeConversation,
+  verifyConversation,
 } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 
@@ -227,6 +228,66 @@ test("chunk publication stays bounded and drains in-flight writes before reporti
     assert(peak > 1 && peak <= 8);
     assert.equal(writing, 0);
   }
+});
+
+test("verified chunks recheck identity, counts and links across reordered or damaged files", async () => {
+  const artifacts = artifactPort();
+  const metadata = { kind: "pi" as const, session: "verified" };
+  const header = JSON.stringify({ type: "session", id: metadata.session });
+  const rows = Array.from({ length: 1024 }, (_, i) =>
+    JSON.stringify({ type: "message", id: "m" + i, parentId: i ? "m" + (i - 1) : null }),
+  );
+  async function store(lines: string[]) {
+    const bytes = Buffer.from([header, ...lines].join("\n") + "\n");
+    const ref = await storeConversation(bytes, metadata, artifacts);
+    const manifest = parseConversationManifest(await artifacts.read(ref));
+    assert(manifest);
+    return manifest;
+  }
+  const manifest = await store(rows);
+  let damaged = "";
+  let active = 0;
+  let peak = 0;
+  let reads = 0;
+  const reader = {
+    async read(ref: { digest: string; size: number }) {
+      reads++;
+      peak = Math.max(peak, ++active);
+      try {
+        if (ref.digest === damaged) return Buffer.alloc(ref.size);
+        await setImmediate();
+        return await artifacts.read(ref);
+      } finally {
+        active--;
+      }
+    },
+  };
+  await verifyConversation(manifest, reader);
+  assert(peak > 1 && peak <= 4);
+  await verifyConversation(manifest, reader);
+  assert.equal(reads, manifest.chunks.length * 2);
+  damaged = manifest.chunks[1].artifact.digest;
+  await assert.rejects(verifyConversation(manifest, reader), /content changed/);
+  assert.equal(active, 0);
+  damaged = "";
+  await assert.rejects(
+    verifyConversation({ ...manifest, metadata: { ...metadata, session: "other" } }, reader),
+    /identity changed/,
+  );
+  const altered = structuredClone(manifest);
+  altered.chunks[2].entries--;
+  await assert.rejects(verifyConversation(altered, reader), /count changed/);
+  const swapped = await store([
+    ...rows.slice(0, 128),
+    ...rows.slice(256, 384),
+    ...rows.slice(128, 256),
+    ...rows.slice(384),
+  ]);
+  await assert.rejects(verifyConversation(swapped, reader), /broken entry chain/);
+  const changed = [...rows];
+  changed[127] = changed[127].replace("m127", "x127");
+  await assert.rejects(verifyConversation(await store(changed), reader), /broken entry chain/);
+  await verifyConversation(manifest, reader);
 });
 
 test("chunked Pi checkpoints share immutable prefixes and restore exact bytes through branching and compaction", async (t) => {
