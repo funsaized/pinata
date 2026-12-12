@@ -17,12 +17,13 @@ import { verifyArtifact } from "../engine/storage/journal.ts";
 import { prepareFixture } from "./engine.ts";
 import { retainedBytes, stat } from "./metrics.ts";
 
-const [location, size = "8", count = "8", mode = "on"] = process.argv.slice(2);
+const [location, size = "8", count = "8", mode = "on", streams = "launch"] = process.argv.slice(2);
 const workers = Number(size),
   messages = Number(count);
 assert(Number.isSafeInteger(workers) && workers > 0);
 assert(Number.isSafeInteger(messages) && messages > 0);
 assert(mode === "on" || mode === "off");
+assert(streams === "launch" || streams === "together");
 const start = performance.now();
 await mkdir(resolve(location));
 const root = await realpath(location);
@@ -49,6 +50,7 @@ function latch() {
 }
 const leader = latch(),
   peer = latch(),
+  allPeers = latch(),
   queued = latch(),
   release = latch();
 if (workers === 1) peer.signal();
@@ -65,8 +67,10 @@ const burst = Array.from({ length: messages }, (_, i) => {
   };
 });
 const visible = new Map<string, number>();
+const peerRequests: number[] = [];
+const peerWaits: number[] = [];
 let firstRequest = 0,
-  peerCalls = 0;
+  peersAtSend = 0;
 const respond: FauxResponseFactory = async (context) => {
   const at = performance.now();
   const last = JSON.stringify(context.messages.at(-1));
@@ -81,8 +85,13 @@ const respond: FauxResponseFactory = async (context) => {
     visible.set(id, at);
     return fauxAssistantMessage("Received.");
   }
-  peerCalls++;
+  peerRequests.push(at);
+  if (peerRequests.length === peers.length) allPeers.signal();
   await leader.ready;
+  // To isolate steady traffic from launch contention, also measure a
+  // coordinated release after every peer has reached the provider.
+  if (streams === "together") await allPeers.ready;
+  peerWaits.push(performance.now() - at);
   return fauxAssistantMessage("A module contains one exported value. ".repeat(48));
 };
 provider.setResponses(Array.from({ length: workers + messages }, () => respond));
@@ -148,6 +157,8 @@ try {
     throw new Error(JSON.stringify(result));
   });
   await Promise.race([Promise.all([leader.ready, peer.ready]), early]);
+  peersAtSend = peerRequests.length;
+  if (streams === "together") assert.equal(peersAtSend, peers.length);
   sent = performance.now();
   sending = true;
   const receipts = await Promise.all(
@@ -174,12 +185,14 @@ try {
     assert.equal(result.execution.cleanup, "confirmed");
     assert(result.usage.complete);
   }
-  assert.equal(peerCalls, workers - 1);
+  assert.equal(peerRequests.length, workers - 1);
+  assert.equal(peerWaits.length, peerRequests.length);
   assert.equal(provider.state.callCount, workers + messages);
   assert.deepEqual(await runtime.execute(burst[0], caller), receipts[0]);
 } finally {
   release.signal();
   leader.signal();
+  allPeers.signal();
   detach();
   closing = performance.now();
   const closed = await host.close();
@@ -216,6 +229,10 @@ console.log(
     workers,
     messages,
     codemode: mode === "on",
+    streams,
+    peersAtSend,
+    peerRequestMs: stat(peerRequests.map((at) => at - launched)),
+    peerWaitMs: stat(peerWaits),
     revision,
     calls: provider.state.callCount,
     activity,
