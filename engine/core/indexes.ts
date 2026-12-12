@@ -3,6 +3,7 @@ import {
   type Assignment,
   type AttemptState,
   type CoreState,
+  type InboxMessage,
   type EffectState,
   type Transition,
 } from "../contracts/index.ts";
@@ -22,6 +23,7 @@ type Entry = {
   readonly dependents: readonly string[];
   readonly attempts: readonly string[];
   readonly effects: readonly string[];
+  readonly inbox: readonly string[];
   readonly blocked: number;
   readonly unresolved: number;
 };
@@ -40,6 +42,7 @@ type IndexedState = CoreState & {
     assignments: CoreState["assignments"];
     attempts: CoreState["attempts"];
     effects: CoreState["effects"];
+    inbox: CoreState["inbox"];
     cancelled: CoreState["cancelled"];
     indexes: Indexes;
   };
@@ -49,6 +52,7 @@ const empty: Entry = Object.freeze({
   dependents: Object.freeze([]),
   attempts: Object.freeze([]),
   effects: Object.freeze([]),
+  inbox: Object.freeze([]),
   blocked: 0,
   unresolved: 0,
 });
@@ -86,6 +90,7 @@ function updateBuckets(buckets: Buckets, changes: Map<string, Entry>): Buckets {
         dependents: Object.freeze(entry.dependents),
         attempts: Object.freeze(entry.attempts),
         effects: Object.freeze(entry.effects),
+        inbox: Object.freeze(entry.inbox),
       }),
     });
   }
@@ -132,6 +137,25 @@ function linkDependents(entries: Map<string, Entry>, previous: Buckets): void {
   }
 }
 
+function addInputs(entries: Map<string, Entry>, previous: Buckets, messages: InboxMessage[]): void {
+  const additions = new Map<string, string[]>();
+  for (const message of messages) {
+    const key = assignmentKey(message.target);
+    const ids = additions.get(key);
+    if (ids) ids.push(message.id);
+    else additions.set(key, [message.id]);
+  }
+  for (const [key, ids] of additions) {
+    const entry = entries.get(key) ?? entryAt(previous, key);
+    // Preserve Object.values(inbox) order, including integer-like message IDs.
+    const inbox =
+      entry.inbox.length || ids.length > 1
+        ? Object.keys(Object.fromEntries([...entry.inbox, ...ids].map((id) => [id, true])))
+        : ids;
+    entries.set(key, { ...entry, inbox });
+  }
+}
+
 function rebuild(state: CoreState): Indexes {
   const entries = new Map<string, Entry>();
   const ordered = Object.keys(state.assignments).sort(
@@ -146,6 +170,7 @@ function rebuild(state: CoreState): Indexes {
     });
   }
   linkDependents(entries, emptyBuckets);
+  addInputs(entries, emptyBuckets, Object.values(state.inbox));
   for (const [id, attempt] of Object.entries(state.attempts)) {
     const key = assignmentKey(attempt.attempt.ref);
     const entry = entries.get(key) ?? empty;
@@ -197,6 +222,7 @@ function indexes(state: IndexedState): Indexes {
     saved.assignments === state.assignments &&
     saved.attempts === state.attempts &&
     saved.effects === state.effects &&
+    saved.inbox === state.inbox &&
     saved.cancelled === state.cancelled
   )
     return saved.indexes;
@@ -257,7 +283,14 @@ export function indexTransition(state: CoreState, next: CoreState, input: Transi
       affected.add(key);
     }
     linkDependents(changes, previous.entries);
+    addInputs(changes, previous.entries, transition.messages);
   }
+  if (transition?.kind === "message_sent" && transition.message.to !== "coordinator")
+    addInputs(changes, previous.entries, [next.inbox[transition.message.id]]);
+  if (transition?.kind === "settled" && state.inbox !== next.inbox)
+    addInputs(changes, previous.entries, [
+      next.inbox[childCompletionId(transition.notificationId)],
+    ]);
   if (transition?.kind === "attempt_started") {
     const key = assignmentKey(transition.attempt.ref);
     const entry = read(key);
@@ -344,6 +377,7 @@ function indexedProjection(next: CoreState, value: Indexes): CoreState {
       assignments: next.assignments,
       attempts: next.attempts,
       effects: next.effects,
+      inbox: next.inbox,
       cancelled: next.cancelled,
       indexes: value,
     }),
@@ -353,6 +387,14 @@ function indexedProjection(next: CoreState, value: Indexes): CoreState {
 
 export function dependentAssignments(state: CoreState, key: string): Assignment[] {
   return entryAt(indexes(state).entries, key).dependents.map((id) => state.assignments[id]);
+}
+
+export function childCompletionId(notificationId: string): string {
+  return `child-completion:${notificationId}`;
+}
+
+export function assignmentInputs(state: CoreState, key: string): InboxMessage[] {
+  return entryAt(indexes(state).entries, key).inbox.map((id) => state.inbox[id]);
 }
 
 export function assignmentAttempts(state: CoreState, key: string): AttemptState[] {

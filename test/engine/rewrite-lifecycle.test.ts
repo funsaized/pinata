@@ -31,6 +31,7 @@ import {
 import {
   assignmentAttempts,
   assignmentEffects,
+  assignmentInputs,
   dependentAssignments,
   indexSnapshot,
   occupiedCount,
@@ -765,6 +766,45 @@ function scannedReadiness(state: CoreState): Record<string, ReadinessReason> {
   return reasons;
 }
 
+test("indexed inputs follow record order across steering, dispatch and snapshot rebuilds", () => {
+  const world = fixture([{ id: "listener" }, { id: "peer" }]);
+  const key = assignmentKey(ref("listener"));
+  const before = world.state;
+  for (const messageId of ["4294967295", "__proto__", "5", "1", "003", "constructor", "0"]) {
+    world.command("send-" + messageId, {
+      kind: "steer",
+      worker: "listener",
+      messageId,
+      text: "again",
+    });
+  }
+  const queued = world.state;
+  world.commit({
+    kind: "inbox_state",
+    messageId: "1",
+    attemptId: "attempt",
+    state: "dispatch_intent",
+  });
+  world.command("more", {
+    kind: "follow_up",
+    worker: "listener",
+    messageId: "next",
+    text: "one more",
+  });
+  for (const state of [before, queued, world.state, indexSnapshot(structuredClone(world.state))]) {
+    const expected = Object.values(state.inbox).filter(
+      (message) => assignmentKey(message.target) === key,
+    );
+    assert.deepEqual(assignmentInputs(state, key), expected);
+  }
+  assert.equal(
+    assignmentInputs(queued, key).find((message) => message.id === "1")?.state,
+    "recorded",
+  );
+  const replaced = { ...world.state, inbox: before.inbox };
+  assert.deepEqual(assignmentInputs(replaced, key), assignmentInputs(before, key));
+});
+
 test("wide forward and reverse dependency lists preserve release order and old snapshots", () => {
   const leaves = Array.from({ length: 512 }, (_, index) => "leaf-" + index);
   const world = fixture([
@@ -868,6 +908,10 @@ test("assignment indexes match scans across generated histories, cancellation an
     assert.equal(occupiedCount(next), occupiedAssignments(next).length);
     for (const key of Object.keys(next.assignments)) {
       assert.equal(readinessFor(next, key), expected[key]);
+      assert.deepEqual(
+        assignmentInputs(next, key),
+        Object.values(next.inbox).filter((message) => assignmentKey(message.target) === key),
+      );
       assert.deepEqual(
         assignmentAttempts(next, key),
         Object.values(next.attempts)

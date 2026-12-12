@@ -13,7 +13,7 @@ import { reduceApplication } from "./application.ts";
 import { validateAcceptance } from "./invariants.ts";
 import { reduceLifecycle } from "./lifecycle.ts";
 import { validateExecutionTransition, validateSettlement } from "./execution.ts";
-import { indexTransition } from "./indexes.ts";
+import { childCompletionId, indexTransition } from "./indexes.ts";
 
 export type { CoreState, EffectState } from "../contracts/index.ts";
 export type State = CoreState;
@@ -189,7 +189,7 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
       const parent = state.workers[transition.result.ref.worker].parentAssignment;
       if (parent) {
         const message = {
-          id: `child-completion:${transition.notificationId}`,
+          id: childCompletionId(transition.notificationId),
           target: parent,
           sender: "runtime",
           kind: "notice" as const,

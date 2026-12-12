@@ -42,6 +42,7 @@ import { readyAssignments } from "../core/readiness.ts";
 import {
   assignmentAttempts,
   assignmentEffects,
+  assignmentInputs,
   hasQueuedAssignments,
   occupiedAssignments,
   occupiedCount,
@@ -880,11 +881,8 @@ export class ExecutionCoordinator {
               detail: error,
             });
         }
-        for (const message of Object.values(transaction.state().inbox)) {
-          if (
-            assignmentKey(message.target) === assignmentKey(ref) &&
-            message.state === "dispatch_intent"
-          )
+        for (const message of assignmentInputs(transaction.state(), assignmentKey(ref))) {
+          if (message.state === "dispatch_intent")
             await transaction.commit(inputState(active, message, "uncertain"));
         }
       });
@@ -1145,11 +1143,8 @@ export class ExecutionCoordinator {
 
   private pendingInputs(active: ActiveAssignment, state: CoreState): InboxMessage[] {
     const target = assignmentKey(active.assignment.ref);
-    return Object.values(state.inbox).filter(
-      (message) =>
-        assignmentKey(message.target) === target &&
-        message.state === "recorded" &&
-        !active.sending.has(message.id),
+    return assignmentInputs(state, target).filter(
+      (message) => message.state === "recorded" && !active.sending.has(message.id),
     );
   }
 
