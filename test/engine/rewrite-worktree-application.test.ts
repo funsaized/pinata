@@ -259,3 +259,43 @@ test(
     assert.deepEqual(await readFile(join(scratch, "artifacts", digestBytes(bytes))), bytes);
   },
 );
+
+test("worktree application retains the complete delta without copying unrelated files into the checkout journal", async (t) => {
+  const f = await fixture(t);
+  const current = Buffer.from("hand off\n");
+  await writeFile(join(f.worktree.path, "file.txt"), current);
+  const unchanged = digestBytes(Buffer.from("untouched\n"));
+  const retained = join(f.store.directory, "artifacts");
+  await f.store.applyWorktree({ ref, worktree: f.worktree, operationId: "delta" });
+  const copies = await readdir(retained);
+  for (const bytes of [current, Buffer.from("base\n")]) {
+    assert.deepEqual(await readFile(join(retained, digestBytes(bytes))), bytes);
+  }
+  assert(!copies.includes(unchanged));
+  assert.equal(await readFile(join(f.artifacts.directory, unchanged), "utf8"), "untouched\n");
+  await writeFile(join(retained, unchanged), "tampered\n");
+  await assert.rejects(
+    f.store.applyWorktree({ ref, worktree: f.worktree, operationId: "tampered" }),
+    /Application artifact is corrupt/,
+  );
+  assert.equal((await f.store.inspect()).operations.length, 1);
+  assert.deepEqual(await readFile(join(f.root, "file.txt")), current);
+  await f.store.rollback("delta");
+  assert.equal(await readFile(join(f.root, "file.txt"), "utf8"), "base\n");
+});
+
+test("changed run evidence cannot cross the application intent boundary", async (t) => {
+  const current = Buffer.from("hand off\n");
+  const f = await fixture(t, async (point) => {
+    if (point === "application.validation.after") {
+      await writeFile(join(f.artifacts.directory, digestBytes(current)), "replaced\n");
+    }
+  });
+  await writeFile(join(f.worktree.path, "file.txt"), current);
+  await assert.rejects(
+    f.store.applyWorktree({ ref, worktree: f.worktree, operationId: "tampered" }),
+    /does not match its immutable reference/,
+  );
+  assert.deepEqual((await f.store.inspect()).operations, []);
+  assert.equal(await readFile(join(f.root, "file.txt"), "utf8"), "base\n");
+});
