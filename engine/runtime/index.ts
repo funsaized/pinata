@@ -54,6 +54,7 @@ import type { DefinitionSummary } from "../contracts/definition.ts";
 import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
 import { StateSnapshots } from "../core/snapshot.ts";
+import { snapshotProjection } from "../core/indexes.ts";
 import { initialState, ProjectionWriter } from "../core/state.ts";
 import { artifactReader } from "../storage/journal.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
@@ -258,7 +259,7 @@ export class Runtime {
   }
 
   private snapshot(): ReturnType<typeof initialState> {
-    return (this.publicState ??= this.snapshots.capture(this.state));
+    return (this.publicState ??= snapshotProjection(this.state, this.snapshots));
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {

@@ -14,6 +14,7 @@ import {
   type SurfaceReply,
 } from "../contracts/index.ts";
 import { replayTransitions, replayTail } from "../core/state.ts";
+import { snapshotProjection } from "../core/indexes.ts";
 import { queryMessages } from "../core/messages.ts";
 import {
   inspectSavedStore,
@@ -86,7 +87,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
       id: `${state.run}/saved/${state.revision}`,
       revision: state.revision,
       ownerEpoch,
-      snapshot: (view.snapshot ??= freezeOwned({ ...state })),
+      snapshot: (view.snapshot ??= snapshotProjection(state, "saved")),
     }));
   }
 

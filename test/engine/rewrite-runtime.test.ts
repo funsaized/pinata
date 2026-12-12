@@ -15,6 +15,7 @@ import {
 } from "../../engine/contracts/lifecycle.ts";
 import type { BackendOutcome } from "../../engine/contracts/backend.ts";
 import type { Manifest } from "../../engine/contracts/storage.ts";
+import { assignmentOrder, indexSnapshot, readiness } from "../../engine/core/indexes.ts";
 import { dependencyResults, initialState, reduce } from "../../engine/core/state.ts";
 import { assignmentUsage } from "../../engine/core/usage.ts";
 import { Runtime, type RuntimeOptions, type WorkerResolver } from "../../engine/runtime/index.ts";
@@ -815,6 +816,43 @@ test("readers share immutable snapshots until the next published revision", asyn
   assert(!Object.hasOwn(first.state.receipts, "limit"));
   assert.equal(first.state.revision, 1);
   assert.equal(next.state.revision, 2);
+});
+
+test("only the exact published snapshot shares private scheduling indexes", async (t) => {
+  const world = await fixture(t);
+  accepted(await world.runtime.execute(create, caller));
+  const first = await world.runtime.query({ kind: "status" }, caller);
+  assert(first.kind === "status");
+  const saved = await openSavedSource(world.directory);
+  const earlier = saved.snapshot().snapshot;
+  accepted(
+    await world.runtime.execute(
+      {
+        requestId: "follow-up",
+        command: { kind: "follow_up", worker: "base", messageId: "message-2", text: "Continue" },
+      },
+      caller,
+    ),
+  );
+  const next = await world.runtime.query({ kind: "status" }, caller);
+  assert(next.kind === "status");
+  const later = (await openSavedSource(world.directory)).snapshot().snapshot;
+  for (const snapshot of [first.state, earlier, next.state, later]) {
+    assert.deepEqual(Object.getOwnPropertySymbols(snapshot), []);
+    const keys = assignmentOrder(indexSnapshot(snapshot));
+    assert(Object.isFrozen(keys));
+    assert.equal(assignmentOrder(indexSnapshot(snapshot)), keys);
+    assert.equal(keys.length, snapshot.revision);
+    const copy = structuredClone(snapshot);
+    assert.notEqual(assignmentOrder(indexSnapshot(copy)), keys);
+    assert.deepEqual(readiness(indexSnapshot(copy)), readiness(indexSnapshot(snapshot)));
+    Object.freeze(copy);
+    const original = indexSnapshot(copy);
+    delete copy.assignments[keys[0]];
+    assert.deepEqual(assignmentOrder(indexSnapshot(copy)), keys.slice(1));
+    assert.deepEqual(assignmentOrder(indexSnapshot(original)), keys.slice(1));
+    assert.deepEqual(assignmentOrder(snapshot), keys);
+  }
 });
 
 test("saved snapshots and tail queries share only frozen data and preserve live event identities", async (t) => {

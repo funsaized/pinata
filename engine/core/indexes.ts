@@ -7,6 +7,7 @@ import {
   type EffectState,
   type Transition,
 } from "../contracts/index.ts";
+import { freezeOwned, type StateSnapshots } from "./snapshot.ts";
 
 export type ReadinessReason =
   | "ready"
@@ -32,6 +33,7 @@ type Indexes = {
   readonly cancelled: readonly string[];
 };
 const derived = Symbol("assignment indexes");
+const published = new WeakMap<CoreState, Indexes>();
 type IndexedState = CoreState & {
   [derived]?: {
     assignments: CoreState["assignments"];
@@ -229,7 +231,7 @@ function rebuild(state: CoreState): Indexes {
   });
 }
 
-function indexes(state: IndexedState): Indexes {
+function attached(state: IndexedState): Indexes | undefined {
   const saved = state[derived];
   if (
     saved &&
@@ -240,7 +242,11 @@ function indexes(state: IndexedState): Indexes {
     saved.cancelled === state.cancelled
   )
     return saved.indexes;
-  return rebuild(state);
+  return undefined;
+}
+
+function indexes(state: CoreState): Indexes {
+  return attached(state) ?? published.get(state) ?? rebuild(state);
 }
 
 function position(keys: readonly string[], state: CoreState, key: string): number {
@@ -276,7 +282,7 @@ function membership(
 }
 
 // Derived data is local to each immutable projection. It is deliberately omitted
-// by JSON and structuredClone; snapshots and checkpoints rebuild it from state.
+// by JSON and structuredClone. Deserialized projections rebuild it from state.
 export function indexTransition(
   state: CoreState,
   input: Transition,
@@ -402,8 +408,18 @@ export function indexPublished(state: CoreState, staged: CoreState): CoreState {
   return indexedProjection(state, indexes(staged));
 }
 
+// Only publish a private reducer projection. Its immutable indexes hold
+// keys and counts, never live rows. Keep them off the public object and
+// reuse them only for this exact frozen revision in the same process.
+export function snapshotProjection(state: CoreState, owner: StateSnapshots | "saved"): CoreState {
+  const snapshot = owner === "saved" ? freezeOwned({ ...state }) : owner.capture(state);
+  const value = attached(state);
+  if (value) published.set(snapshot, value);
+  return snapshot;
+}
+
 export function indexSnapshot(state: CoreState): CoreState {
-  return indexedProjection(state, rebuild(state));
+  return indexedProjection(state, published.get(state) ?? rebuild(state));
 }
 
 function indexedProjection(next: CoreState, value: Indexes): CoreState {
