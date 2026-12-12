@@ -1194,3 +1194,67 @@ test("request identity and replay use the durable records across a checkpoint an
     await reopened.close();
   }
 });
+
+test("journal inspection preserves split Unicode frames, byte offsets and oversized tails", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const block = 1024 * 1024;
+  const first = await store.append(entry("🪅" + "a".repeat(2 * block)));
+  const second = await store.append(entry("second"));
+  await store.close();
+  const path = join(directory, "journal.jsonl");
+  const original = await readFile(path);
+  // Place two bytes of the four-byte character on each side of the first split.
+  const padding = Buffer.alloc(block - original.indexOf("🪅") - 2, 32);
+  const committed = Buffer.concat([padding, original]);
+  const tail = Buffer.from('{"partial":"' + "あ".repeat(block));
+  await writeFile(path, Buffer.concat([committed, tail]));
+  const saved = await inspectStore(directory);
+  assert.deepEqual(saved.frames, [first, second]);
+  assert.deepEqual(saved.tail, tail);
+  await appendFile(path, "\n");
+  await assert.rejects(inspectStore(directory), new RegExp(`frame at byte ${committed.length};`));
+  const split = block - (committed.length % block) + block - 8;
+  await writeFile(
+    path,
+    Buffer.concat([committed, Buffer.alloc(split, 32), Buffer.from('"pinata.commit.v1"')]),
+  );
+  await assert.rejects(inspectStore(directory), /commit marker/);
+});
+
+test("earlier missing conversation chunks take precedence over later broken references and frames", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const path = join(directory, "journal.jsonl");
+  await store.append(entry("é"));
+  const offset = (await readFile(path)).length;
+  const manifestRef = await storeConversation(
+    Buffer.from(
+      Array.from({ length: 260 }, (_, index) => JSON.stringify({ index }) + "\n").join(""),
+    ),
+    {
+      kind: "assignment",
+      ref: { run: "storage-run", worker: "base", assignment: 1 },
+      session: "session",
+      fromEntry: null,
+      throughEntry: "last",
+    },
+    { put: (bytes) => store.putArtifact(bytes), read: (ref) => store.readArtifact(ref) },
+  );
+  const conversation = parseConversationManifest(await store.readArtifact(manifestRef));
+  assert(conversation);
+  const last = await store.putArtifact(Buffer.from("unrelated"));
+  await store.append({ ...entry("earlier"), artifacts: [manifestRef] });
+  await store.append({ ...entry("later"), artifacts: [last] });
+  await store.close();
+  const chunk = conversation.chunks[1].artifact;
+  await rm(join(directory, "artifacts", chunk.digest));
+  await rm(join(directory, "artifacts", last.digest));
+  await appendFile(path, "invalid\n");
+  await assert.rejects(inspectStore(directory), (error: unknown) => {
+    assert(error instanceof Error && error.cause instanceof Error);
+    assert.match(error.message, new RegExp(`frame at byte ${offset};`));
+    assert.match(error.cause.message, new RegExp(chunk.digest));
+    return true;
+  });
+});
