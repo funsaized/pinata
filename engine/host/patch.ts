@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { selectWorktree } from "../application/worktree.ts";
+import { digestBytes } from "../storage/io.ts";
 import { GitCommands } from "../workspace/git.ts";
 import { processArtifacts } from "../backends/process-transport.ts";
 import {
@@ -17,6 +18,12 @@ import type { RuntimeSource } from "../sources/runtime.ts";
 export function worktreePreviews(source: RuntimeSource, directory: string, nodeCommand?: string) {
   const lifetime = new AbortController();
   const active = new Set<Promise<string>>();
+
+  // Only this preview's selection uses the working bytes. Nothing durable
+  // refers to them. Share the space limit across concurrent previews and
+  // spill to private scratch storage when either limit would be exceeded.
+  let bufferedBytes = 0;
+  let bufferedFiles = 0;
   async function read(ref: AssignmentRef, signal: AbortSignal): Promise<string> {
     signal.throwIfAborted();
     const { snapshot: state, ownerEpoch } = source.snapshot();
@@ -30,23 +37,54 @@ export function worktreePreviews(source: RuntimeSource, directory: string, nodeC
     );
     const scratch = await mkdtemp(join(directory, "patch-preview-"));
     const local = processArtifacts(scratch);
-    const written = new Set<string>();
+    const buffered = new Map<string, Buffer>();
+    let privateBytes = 0;
+    const spilled = new Set<string>();
     const artifacts: ArtifactPort = {
       async put(bytes) {
-        const ref = await local.put(bytes);
-        written.add(ref.digest);
-        return ref;
+        const digest = digestBytes(bytes);
+        const existing = buffered.get(digest);
+        if (existing) {
+          if (!existing.equals(bytes))
+            throw new DomainError("conflict", "Preview contents differ for the same digest");
+        } else if (
+          !spilled.has(digest) &&
+          bufferedFiles < 16384 &&
+          bufferedBytes + bytes.length <= 16 * 1024 * 1024
+        ) {
+          buffered.set(digest, Buffer.from(bytes));
+          bufferedFiles++;
+          bufferedBytes += bytes.length;
+          privateBytes += bytes.length;
+        } else {
+          spilled.add(digest);
+          return local.put(bytes);
+        }
+        return { digest, size: bytes.length };
       },
-      read: (ref) => (written.has(ref.digest) ? local : retained).read(ref),
+      async read(ref) {
+        const bytes = buffered.get(ref.digest);
+        if (!bytes) return (spilled.has(ref.digest) ? local : retained).read(ref);
+        if (bytes.length !== ref.size)
+          throw new DomainError("conflict", "Unexpected preview file size");
+        return Buffer.from(bytes);
+      },
     };
-    const git = new GitCommands({ directory: scratch, ownerEpoch, artifacts, nodeCommand });
+    // Guardian identity, request records and cleanup evidence stay on disk.
+    const git = new GitCommands({ directory: scratch, ownerEpoch, artifacts: local, nodeCommand });
     async function release() {
       const cleanup = await git.close();
-      if (cleanup.status !== "stopped")
-        throw new DomainError(
-          "owner_unconfirmed",
-          "Patch preview cleanup unconfirmed. Inspect " + git.directory,
-        );
+      if (cleanup.status !== "stopped") {
+        // Retain the same scratch evidence for inspection if a helper could
+        // still be active. A failed spill must not obscure the cleanup status.
+        let reason = "Patch preview cleanup unconfirmed. Inspect " + git.directory;
+        try {
+          for (const bytes of buffered.values()) await local.put(bytes);
+        } catch (error) {
+          reason += ". Retaining preview bytes failed: " + String(error);
+        }
+        throw new DomainError("owner_unconfirmed", reason);
+      }
       await rm(scratch, { recursive: true, force: true });
     }
     try {
@@ -79,7 +117,12 @@ export function worktreePreviews(source: RuntimeSource, directory: string, nodeC
         "No changes from the frozen base"
       );
     } finally {
-      await release();
+      try {
+        await release();
+      } finally {
+        bufferedBytes -= privateBytes;
+        bufferedFiles -= buffered.size;
+      }
     }
   }
   return {

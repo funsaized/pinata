@@ -2,11 +2,12 @@ import { worktreePreviews } from "../../engine/host/patch.ts";
 import { assignmentKey } from "../../engine/contracts/index.ts";
 import { UiSource, uiState } from "./rewrite-ui-fixture.ts";
 import assert from "node:assert/strict";
-import { readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { applicationFixture } from "./rewrite-application-fixture.ts";
-import type { FaultHook } from "../../engine/storage/io.ts";
+import { GitCommands } from "../../engine/workspace/git.ts";
+import { digestBytes, type FaultHook } from "../../engine/storage/io.ts";
 
 const ref = { run: "application-fixture", worker: "worker", assignment: 1 };
 
@@ -160,6 +161,18 @@ test("an unpublished worktree selection can retry the same operation without cha
 
 test("fleet patch preview shows current tracked and untracked work without applying it", async (t) => {
   const f = await fixture(t);
+  const previews = previewFor(t, f);
+  const index = await readFile(join(f.worktree.gitDirectory, "index"));
+  await writeFile(join(f.worktree.path, "file.txt"), "current edit\n");
+  await writeFile(join(f.worktree.path, "new.txt"), "new evidence\n");
+  const patch = await previews.inspect(ref, new AbortController().signal);
+  assert.match(patch, /\+current edit/);
+  assert.match(patch, /\+new evidence/);
+  assert.equal(await readFile(join(f.root, "file.txt"), "utf8"), "base\n");
+  assert.deepEqual(await readFile(join(f.worktree.gitDirectory, "index")), index);
+});
+
+function previewFor(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
   const state = uiState(1);
   state.run = ref.run;
   state.workers.worker = {
@@ -180,12 +193,69 @@ test("fleet patch preview shows current tracked and untracked work without apply
   };
   const previews = worktreePreviews(new UiSource(state), f.directory);
   t.after(() => previews.close());
-  const index = await readFile(join(f.worktree.gitDirectory, "index"));
-  await writeFile(join(f.worktree.path, "file.txt"), "current edit\n");
-  await writeFile(join(f.worktree.path, "new.txt"), "new evidence\n");
-  const patch = await previews.inspect(ref, new AbortController().signal);
-  assert.match(patch, /\+current edit/);
-  assert.match(patch, /\+new evidence/);
-  assert.equal(await readFile(join(f.root, "file.txt"), "utf8"), "base\n");
-  assert.deepEqual(await readFile(join(f.worktree.gitDirectory, "index")), index);
-});
+  return previews;
+}
+
+test(
+  "preview buffers small edits privately, checks them again and spills large files",
+  { timeout: 30000 },
+  async (t) => {
+    const f = await fixture(t);
+    const previews = previewFor(t, f);
+    const signal = new AbortController().signal;
+    const path = join(f.worktree.path, "file.txt");
+    await writeFile(path, "first\n");
+    const version = await stat(path);
+    assert.match(await previews.inspect(ref, signal), /\+first/);
+    await writeFile(path, "later\n");
+    await utimes(path, version.atime, version.mtime);
+    const large = Buffer.alloc(16 * 1024 * 1024 + 1);
+    await writeFile(join(f.worktree.path, "many.bin"), large);
+    const smallDigest = digestBytes(Buffer.from("later\n"));
+    const largeDigest = digestBytes(large);
+    const close = GitCommands.prototype.close;
+    let seen = false;
+    const hook = t.mock.method(GitCommands.prototype, "close", async function (this: GitCommands) {
+      const receipt = await close.call(this);
+      const files = await readdir(join(dirname(this.directory), "artifacts"));
+      assert(!files.includes(smallDigest));
+      assert(files.includes(largeDigest));
+      seen = true;
+      return receipt;
+    });
+    const patch = await previews.inspect(ref, signal);
+    hook.mock.restore();
+    assert(seen);
+    assert.match(patch, /\+later/);
+    assert.doesNotMatch(patch, /\+first/);
+    assert.match(patch, /many.bin/);
+    assert(!(await readdir(f.directory)).some((name) => name.startsWith("patch-preview-")));
+    assert.equal(await readFile(join(f.root, "file.txt"), "utf8"), "base\n");
+  },
+);
+
+test(
+  "unconfirmed preview cleanup preserves helper and file evidence",
+  { timeout: 30000 },
+  async (t) => {
+    const f = await fixture(t);
+    const previews = previewFor(t, f);
+    const bytes = Buffer.from("inspect me\n");
+    await writeFile(join(f.worktree.path, "file.txt"), bytes);
+    const close = GitCommands.prototype.close;
+    let scratch = "";
+    const hook = t.mock.method(GitCommands.prototype, "close", async function (this: GitCommands) {
+      const receipt = await close.call(this);
+      scratch = dirname(this.directory);
+      return { ...receipt, status: "unconfirmed" as const, reasons: ["fixture"] };
+    });
+    await assert.rejects(previews.inspect(ref, new AbortController().signal), {
+      code: "owner_unconfirmed",
+    });
+    hook.mock.restore();
+    assert(scratch);
+    const files = await readdir(join(scratch, "artifacts"));
+    assert(files.length > 1);
+    assert.deepEqual(await readFile(join(scratch, "artifacts", digestBytes(bytes))), bytes);
+  },
+);
