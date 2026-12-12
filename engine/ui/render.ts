@@ -660,7 +660,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     ...footer,
   ]
     .slice(0, height)
-    .map((line) => paint("background", padded(line, width)));
+    .map((line) => paint("background", padded(line, width, router)));
 }
 
 // Cache wrapping per view, not globally across sessions. Eviction bounds retained text.

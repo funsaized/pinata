@@ -664,13 +664,13 @@ function list(
     const context = activityLabel(router, assignment, question, ascii);
     const rowStatus = question?.decision === "wait" ? "Waiting" : status(assignment);
     const text =
-      padded(identity + (selected ? paint("strong", name) : name), identityWidth) +
+      padded(identity + (selected ? paint("strong", name) : name), identityWidth, router) +
       " " +
       paint(questionColor ?? statusColor(assignment), padded(rowStatus, statusWidth)) +
       (infoWidth >= 8
         ? "  " + paint(questionColor ?? "text", ellipsis(context, infoWidth, ascii))
         : "");
-    const line = fit(text, width);
+    const line = fit(text, width, router);
     if (
       !router.completions.has(key) ||
       matchesFleetFilter(router.state, assignment, router.filter)
@@ -821,7 +821,7 @@ export function renderFleet(router: ScreenRouter, options: FleetOptions): string
   if (wide) {
     for (let index = 0; index < available; index++)
       output.push(
-        padded(rows[index] ?? "", listPane.width) +
+        padded(rows[index] ?? "", listPane.width, router) +
           paint("border", ascii ? " | " : " │ ") +
           (details[index] ?? ""),
       );
