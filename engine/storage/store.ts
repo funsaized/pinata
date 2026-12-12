@@ -25,6 +25,7 @@ import {
   type FaultHook,
 } from "./io.ts";
 import { CheckpointEncoder } from "./checkpoint.ts";
+import { fileBatches } from "./file-batches.ts";
 import { inspectStore, verifyArtifact, verifyArtifactBytes } from "./journal.ts";
 import { isConversationManifest, parseConversationManifest } from "./conversation.ts";
 import { assertOwner, claimOwner, releaseOwner, type OwnerClaim } from "./owner.ts";
@@ -50,6 +51,10 @@ function sameArtifactVersion(left: ArtifactVersion, right: ArtifactVersion): boo
     left.mtimeNs === right.mtimeNs &&
     left.ctimeNs === right.ctimeNs
   );
+}
+
+function* journalLines(frames: Iterable<JournalFrame>): Generator<Buffer> {
+  for (const frame of frames) yield Buffer.from(JSON.stringify(frame) + "\n");
 }
 
 export class DurableStore {
@@ -425,8 +430,14 @@ export class DurableStore {
         )
           throw new StorageError("conflict", "Journal was edited or replaced while owned");
         let expectedSize = before.size;
-        for (const frame of staged.values()) {
-          const bytes = Buffer.from(JSON.stringify(frame) + "\n");
+        // Keep per-record fault boundaries. Otherwise write adjacent lines
+        // together, leaving the framing, sync and recovery rules unchanged.
+        const batches = fileBatches(journalLines(staged.values()), {
+          maxFiles: this.fault ? 1 : 32,
+          sizeOf: (line) => line.length,
+        });
+        for (const batch of batches) {
+          const bytes = batch.length === 1 ? batch[0] : Buffer.concat(batch);
           await this.fault?.("journal.write.before");
           await this.journal.writeFile(bytes);
           expectedSize += BigInt(bytes.length);

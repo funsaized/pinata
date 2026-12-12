@@ -4,6 +4,9 @@ import { randomUUID } from "node:crypto";
 import {
   appendFile,
   mkdtemp,
+  open,
+  type FileHandle,
+  truncate,
   readFile,
   readdir,
   realpath,
@@ -1320,4 +1323,64 @@ test("checkpoint caching never trusts mutable input or a shallow freeze", () => 
   assert.notDeepEqual(encoder.capture(source).encode(header), expected);
   Object.assign(state.effects.original, { status: "invalid" });
   assert.throws(() => encoder.capture(source));
+});
+
+test("every byte cut of a grouped journal preserves its complete prefix and exact tail", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const entries = [entry("first-🪅"), entry("second-あ")];
+  const frames = await store.appendBatch(entries);
+  await store.close();
+  const path = join(directory, "journal.jsonl");
+  const bytes = await readFile(path);
+  const lines = frames.map((frame) => Buffer.from(JSON.stringify(frame) + "\n"));
+  assert.deepEqual(bytes, Buffer.concat(lines));
+  for (let cut = bytes.length; cut >= 0; cut--) {
+    await truncate(path, cut);
+    const complete = cut === bytes.length ? 2 : cut >= lines[0].length ? 1 : 0;
+    const start = complete === 2 ? bytes.length : complete * lines[0].length;
+    const tail = bytes.subarray(start, cut);
+    if (tail.includes('"pinata.commit.v1"')) {
+      await assert.rejects(inspectStore(directory), /commit marker/);
+      continue;
+    }
+    const saved = await inspectStore(directory);
+    assert.deepEqual(saved.frames, frames.slice(0, complete));
+    assert.deepEqual(saved.tail, tail);
+  }
+});
+
+test("a failed combined journal write fences the writer before any acknowledgment", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const path = join(directory, "journal.jsonl");
+  const file = await open(path, "r");
+  const prototype = Object.getPrototypeOf(file);
+  await file.close();
+  const write = t.mock.method(
+    prototype,
+    "writeFile",
+    async function (this: FileHandle, bytes: Buffer) {
+      const first = bytes.indexOf(10) + 1;
+      await this.write(bytes.subarray(0, first + 8));
+      throw Object.assign(new Error("short journal write"), { code: "EIO" });
+    },
+  );
+  try {
+    await assert.rejects(store.appendBatch([entry("first"), entry("second")]), {
+      code: "commit_unknown",
+    });
+  } finally {
+    write.mock.restore();
+  }
+  assert.equal(store.frames.length, 0);
+  await assert.rejects(store.append(entry("third")), { code: "commit_unknown" });
+  await assert.rejects(store.close(), { code: "commit_unknown" });
+  const saved = await inspectStore(directory);
+  assert(saved.owner);
+  assert.deepEqual(
+    saved.frames.map((frame) => frame.record.requestId),
+    ["first"],
+  );
+  assert.deepEqual(saved.tail, Buffer.from('{"record'));
 });
