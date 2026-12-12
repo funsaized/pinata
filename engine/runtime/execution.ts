@@ -119,6 +119,7 @@ export class ExecutionCoordinator {
   private readonly options: ExecutionOptions;
   private readonly active = new Map<string, ActiveAssignment>();
   private readonly tasks = new Set<Promise<void>>();
+  private dispatchCheck = Promise.resolve();
   private pumpScheduled = false;
   private pumping = false;
   private closing = false;
@@ -808,6 +809,17 @@ export class ExecutionCoordinator {
     };
   }
 
+  private checkDispatchOwner(): Promise<void> {
+    // Concurrent filesystem reads can complete out of order. Check each
+    // ready effect in turn, leaving actual preparation and launch concurrent.
+    const checked = this.dispatchCheck.then(() => this.host.assertOwner());
+    this.dispatchCheck = checked.then(
+      () => {},
+      () => {},
+    );
+    return checked;
+  }
+
   private async run(active: ActiveAssignment, selectedInputs: SelectedInput[]): Promise<void> {
     const { ref } = active.assignment;
     let outcome: BackendOutcome | undefined;
@@ -825,7 +837,7 @@ export class ExecutionCoordinator {
           );
         return { ref, ...stored };
       });
-      await this.host.assertOwner();
+      await this.checkDispatchOwner();
       const prepared = preparedWorkspaceSchema.parse(
         await this.options.workspace.prepare(
           {
@@ -851,7 +863,7 @@ export class ExecutionCoordinator {
         const backend = this.options.backends[active.worker.backend];
         if (!backend)
           throw new DomainError("unsupported", `Backend ${active.worker.backend} is unavailable`);
-        await this.host.assertOwner();
+        await this.checkDispatchOwner();
         if (active.controller.signal.aborted)
           throw new PreparationFailure("Cancelled before backend launch", {
             cleanup: this.noActivity(),

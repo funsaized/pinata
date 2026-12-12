@@ -2122,6 +2122,111 @@ test(
   },
 );
 
+for (const kind of ["prepare", "launch"] as const) {
+  test(
+    `a slow ${kind} ownership check cannot reorder ready workers`,
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await world(t);
+      const { runtime, backend, workspace } = fixture;
+      accepted(
+        await runtime.execute(
+          {
+            requestId: "create",
+            command: {
+              kind: "create",
+              workers: [worker("a"), worker("b"), worker("c")],
+              config: { execution: { maxConcurrent: 1 } },
+            },
+          },
+          caller,
+        ),
+      );
+      await backend.waitStarted(ref("a"));
+      const paused = deferred<void>();
+      const resume = deferred<void>();
+      const bothReady = deferred<void>();
+      let pauseNext = false;
+      const unsubscribe = runtime.subscribe({}, caller, (event) => {
+        if (event.kind !== "committed" || event.transition.kind !== "effect_intent") return;
+        const { effect } = event.transition;
+        if (effect.kind !== kind) return;
+        if (effect.ref.worker === "b") pauseNext = true;
+        if (effect.ref.worker === "c") bothReady.resolve();
+      });
+      // Only delay dispatch. The store and commands have their own ownership checks.
+      const host = runtime["execution"]?.["host"];
+      assert(host);
+      const assertOwner = host.assertOwner.bind(host);
+      t.mock.method(host, "assertOwner", async () => {
+        if (pauseNext) {
+          pauseNext = false;
+          paused.resolve();
+          await resume.promise;
+        }
+        await assertOwner();
+      });
+      try {
+        accepted(
+          await runtime.execute(
+            { requestId: "raise", command: { kind: "capacity", maxConcurrent: null } },
+            caller,
+          ),
+        );
+        await Promise.all([paused.promise, bothReady.promise]);
+        // An unrelated command can sync while both effects wait to dispatch.
+        accepted(
+          await runtime.execute({ requestId: "detach", command: { kind: "background" } }, caller),
+        );
+        if (kind === "prepare") assert.deepEqual(workspace.prepared, [assignmentKey(ref("a"))]);
+        assert.deepEqual(
+          backend.launches.map((launch) => launch.ref.worker),
+          ["a"],
+        );
+      } finally {
+        unsubscribe();
+        resume.resolve();
+      }
+      await backend.waitStarted(ref("c"));
+      assert.deepEqual(
+        backend.launches.map((launch) => launch.ref.worker),
+        ["a", "b", "c"],
+      );
+      for (const id of ["a", "b", "c"]) await backend.complete(ref(id));
+      await runtime.wait({}, caller);
+    },
+  );
+}
+
+test(
+  "one slow workspace does not hold later workers at dispatch",
+  { timeout: 10_000 },
+  async (t) => {
+    const { runtime, backend, workspace } = await world(t);
+    const resume = deferred<void>();
+    workspace.prepareHook = async (request) => {
+      if (request.ref.worker === "b") await resume.promise;
+    };
+    try {
+      accepted(
+        await runtime.execute(
+          {
+            requestId: "create",
+            command: { kind: "create", workers: [worker("a"), worker("b"), worker("c")] },
+          },
+          caller,
+        ),
+      );
+      await backend.waitStarted(ref("c"));
+      assert(!backend.launches.some((launch) => launch.ref.worker === "b"));
+    } finally {
+      resume.resolve();
+    }
+    for (const id of ["a", "b", "c"]) await backend.complete(ref(id));
+    await runtime.wait({}, caller);
+  },
+);
+
 const nestedGrants: Grants = {
   ...grants,
   delegation: {
