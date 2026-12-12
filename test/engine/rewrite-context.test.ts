@@ -213,6 +213,73 @@ test("siblings project one parent checkpoint per command and verify the seed on 
   assert.equal(puts, 2);
 });
 
+test("parent context matches unique tool IDs and names within one contiguous result group", async (t) => {
+  const f = await fixture(t);
+  const manager = SessionManager.inMemory(f.workspace);
+  const calls = (...ids: string[]) =>
+    manager.appendMessage(
+      fauxAssistantMessage(
+        ids.map((id) => ({ type: "toolCall", id, name: "read", arguments: {} })),
+        { stopReason: "toolUse" },
+      ),
+    );
+  const result = (id: string, name = "read") =>
+    manager.appendMessage({
+      role: "toolResult",
+      toolCallId: id,
+      toolName: name,
+      content: [{ type: "text", text: id }],
+      isError: false,
+      details: {},
+      timestamp: 1,
+    });
+  calls("a", "b", "b", "c", "d", "e", "late");
+  result("e");
+  result("a", "other");
+  result("c");
+  result("b");
+  result("a");
+  result("c");
+  result("d", "wrong");
+  manager.appendMessage({ role: "user", content: "New question", timestamp: 2 });
+  result("late");
+  calls("a", "d");
+  result("a");
+  result("d");
+  const { seed } = await freezeConversationSeed({
+    checkpoint: await f.checkpoint(manager),
+    artifacts: f.artifacts,
+  });
+  const turns = seed.messages.map((message) => {
+    if (message.role === "toolResult") return message.toolCallId;
+    if (message.role === "user") return "user";
+    return message.content.map((part) => (part.type === "toolCall" ? part.id : part.type));
+  });
+  assert.deepEqual(turns, [["a", "e"], "e", "a", "user", ["d"], "d"]);
+  assert.equal(seed.omissions.length, 13);
+  for (const malformed of [
+    { ...seed, messages: seed.messages.slice(0, -1) },
+    {
+      ...seed,
+      messages: [...seed.messages, { role: "assistant" as const, source: "empty", content: [] }],
+    },
+  ]) {
+    const ref = await f.artifacts.put(Buffer.from(canonicalJson(malformed)));
+    await assert.rejects(readConversationSeed(ref, f.artifacts), /incomplete tool pairs/);
+    const target = SessionManager.inMemory(f.workspace);
+    assert.throws(
+      () =>
+        importConversationSeed(target, malformed, {
+          api: "openai-responses",
+          provider: "local",
+          id: "child",
+        }),
+      /incomplete tool pairs/,
+    );
+    assert.equal(target.getEntryCount(), 0);
+  }
+});
+
 test("parent seeds keep selected completed pairs and omit control, credential and unfinished data", async (t) => {
   const f = await fixture(t);
   const manager = SessionManager.inMemory(f.workspace);

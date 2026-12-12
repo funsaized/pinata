@@ -38,6 +38,9 @@ function redact(value: JsonValue, secrets: readonly string[]): JsonValue {
   return value;
 }
 
+type ToolResult = Extract<SeedMessage, { role: "toolResult" }>;
+type ToolPair = { name: string; result?: ToolResult | null };
+
 function filterPairs(seed: ConversationSeed): ConversationSeed {
   const messages: SeedMessage[] = [];
   const retainedResults = new Set<SeedMessage>();
@@ -57,22 +60,24 @@ function filterPairs(seed: ConversationSeed): ConversationSeed {
       messages.push(message);
       continue;
     }
-    const following: Extract<SeedMessage, { role: "toolResult" }>[] = [];
+    // A repeated ID invalidates every call with that ID in this turn.
+    // A repeated matching result also stays ambiguous, even on a third hit.
+    const calls = new Map<string, ToolPair | null>();
+    for (const part of message.content) {
+      if (part.type === "toolCall")
+        calls.set(part.id, calls.has(part.id) ? null : { name: part.name });
+    }
     for (let next = index + 1; next < seed.messages.length; next++) {
-      const candidate = seed.messages[next];
-      if (candidate.role !== "toolResult") break;
-      following.push(candidate);
+      const result = seed.messages[next];
+      if (result.role !== "toolResult") break;
+      const call = calls.get(result.toolCallId);
+      if (call && call.name === result.toolName)
+        call.result = call.result === undefined ? result : null;
     }
     const content = message.content.filter((part) => {
       if (part.type !== "toolCall") return true;
-      const matching = following.filter(
-        (result) => result.toolCallId === part.id && result.toolName === part.name,
-      );
-      const duplicate =
-        message.content.filter(
-          (candidate) => candidate.type === "toolCall" && candidate.id === part.id,
-        ).length !== 1;
-      if (matching.length !== 1 || usedIds.has(part.id) || duplicate) {
+      const result = calls.get(part.id)?.result;
+      if (!result || usedIds.has(part.id)) {
         omissions.push({
           source: message.source,
           reason: "Tool call lacks a completed unique result",
@@ -80,12 +85,28 @@ function filterPairs(seed: ConversationSeed): ConversationSeed {
         return false;
       }
       usedIds.add(part.id);
-      retainedResults.add(matching[0]);
+      retainedResults.add(result);
       return true;
     });
     if (content.length) messages.push({ ...message, content });
   }
   return { ...seed, messages, omissions };
+}
+
+function validateSeed(input: unknown): ConversationSeed {
+  const seed = conversationSeedSchema.parse(input);
+  const filtered = filterPairs(seed);
+  // Filtering only drops messages or parts. Dropping a part records an
+  // omission. An already empty assistant message disappears without one.
+  if (
+    filtered.messages.length !== seed.messages.length ||
+    filtered.omissions.length !== seed.omissions.length
+  )
+    throw new DomainError(
+      "context_unavailable",
+      "Parent conversation seed contains incomplete tool pairs",
+    );
+  return seed;
 }
 
 // This is a data projection of one immutable parent branch. No session is forked,
@@ -219,13 +240,7 @@ export async function readConversationSeed(
     const bytes = Buffer.from(await artifacts.read(ref));
     if (bytes.length !== ref.size || digestBytes(bytes) !== ref.digest)
       throw new DomainError("context_unavailable", "Parent conversation seed content changed");
-    const seed = conversationSeedSchema.parse(JSON.parse(bytes.toString("utf8")));
-    if (canonicalJson(filterPairs(seed)) !== canonicalJson(seed))
-      throw new DomainError(
-        "context_unavailable",
-        "Parent conversation seed contains incomplete tool pairs",
-      );
-    return seed;
+    return validateSeed(JSON.parse(bytes.toString("utf8")));
   } catch (cause) {
     if (cause instanceof DomainError) throw cause;
     throw new DomainError("context_unavailable", "Parent conversation seed is unavailable");
@@ -237,12 +252,7 @@ export function importConversationSeed(
   seed: ConversationSeed,
   model: Pick<Model<Api>, "api" | "provider" | "id">,
 ): void {
-  const parsed = conversationSeedSchema.parse(seed);
-  if (canonicalJson(filterPairs(parsed)) !== canonicalJson(parsed))
-    throw new DomainError(
-      "context_unavailable",
-      "Parent conversation seed contains incomplete tool pairs",
-    );
+  const parsed = validateSeed(seed);
   for (const item of parsed.messages) {
     let message: Message;
     const timestamp = Date.now();
