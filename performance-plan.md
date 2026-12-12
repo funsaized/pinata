@@ -360,3 +360,77 @@ to 975 ms. The full disposable process, including fixture creation, used
 processes. Neither left observed children alive. Check rollback and other
 short operations in pairs. Measure how much application work comes from
 retaining unrelated files in a second store.
+
+### Retaining the patch
+
+The 10k run in `workspace-delta10k/` kept the full run evidence and
+verified the complete source selection. The checkout journal kept the
+before and after bytes of changed paths and its recovery metadata. This
+reduced the checkout's files from 10,018 to 16 for the one-file change.
+Apply took 4.29 s, retry 559 ms and rollback 845 ms. The run store still
+held 10,079 files. `check/app2-tests.log` includes a changed source between
+capture and intent, recovery, unrelated edits and rollback using
+the retained delta. Measure repeated application and the owning port in
+the final pairs.
+
+## Replay and historical queries
+
+Run `node --expose-gc --import ./engine/typescript.mjs bench/history.ts create NEW_DIRECTORY 10000 mixed`
+on the base, then use `saved` or `owner` in place of `create` on that
+directory. The CLI comparisons use the actual `status --latest` and
+`result` commands. `lab/history.sh` checks the journal and run bytes
+after each trial and compares the state digest or exact result. The
+owner writes its checkpoint and closes between runs. The fixed shape
+varies history with a single assignment. Mixed adds a worker with 40
+responses per hundred revisions. Long adds responses to one attempt.
+
+The following are individual diagnostics on 100,000 mixed revisions.
+Open and reopen end at a usable source or runtime. CLI times also include
+a fresh process, formatting and exit. All times are in seconds.
+
+| Evidence         | Open saved | Reopen owner | Latest CLI | Exact CLI |
+| ---------------- | ---------: | -----------: | ---------: | --------: |
+| history-base     |      14.09 |        14.30 |      17.32 |     13.99 |
+| history-state    |       2.45 |         4.60 |       3.40 |      2.70 |
+| history-requests |            |         2.85 |            |           |
+| history-blocks   |       2.08 |         2.63 |            |           |
+
+- `replay-variants/` and `replay-all/` isolate the cost of immutable table
+  copies. Profiled saved open took 16.57 s before, 6.46 updating attempts
+  privately, 3.39 updating more tables and 2.63 using private tables
+  throughout replay. Each transition still validates against its own
+  predecessor. A saved status snapshot can be frozen once. Event conversion
+  only visits the requested revisions. Reopening rechecks the checkpoint
+  against actual replay. The writer already knows all past requests and
+  can hash a prior transition on a retry.
+- At 4,990 responses from a single worker, `history-long/` shows saved open
+  falling from 5.99 s to 264 ms and owner reopen from 7.41 s to 323 ms.
+  For the 100k fixed shape, saved open already took only 1.37 s at baseline.
+  Chain and schema checks dominate that case.
+- `journal-base/` and `journal-proto/` compare whole input, copying the
+  tail alone and 1 MiB blocks. The first mixed open peaked at 331, 331
+  and 279 MiB respectively. The two opens combined still peaked around
+  408 MiB in all three hosts. A large frame or torn suffix still needs
+  its full size. Tests split a Unicode character, a multi-block record
+  and the commit marker. A missing earlier chunk still takes precedence
+  over a later invalid frame.
+- The completed queue has 26,001 frames and 21,003 references to 8,005
+  unique artifacts. `journal-inspect/` contains two trials per design.
+  With blocks, serial verification took 1254–1274 ms. Groups of 16 took
+  915–940 ms and groups of 32 took 912–927 ms. Keep 16 and bound the
+  expected bytes per group.
+
+## Queue profile
+
+On the profiled thousand-assignment run (`lab/queue-base/`, `queue-grp/`),
+journal syncs fell from 20,001 to 5,799. First request went from 3777 to
+3059 ms, p95 from 73.08 to 49.32 s and wall from 77.81 to 53.40 s. CPU
+fell from 71.23 to 61.21 s. Peak RSS rose from 475 to 498 MiB and event
+loop p99 rose from 43 to 63 ms. These traces have an extra subscriber and
+CPU sampling. The v1 workload excludes the post-run component probes.
+
+The new trace still shows 6690 samples copying reducer tables, 4347 in
+checkpoint validation and 2615 serializing projections. Compare a private
+batch draft with copying every revision and measure checkpoint encoding
+separately. Reject any version that changes a past snapshot, shares an
+uncommitted index, masks invalid state or delays control traffic.
