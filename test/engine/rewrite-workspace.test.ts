@@ -17,8 +17,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { canonicalJson, type ArtifactPort } from "../../engine/contracts/index.ts";
+import {
+  canonicalJson,
+  workspacePlanSchema,
+  type ArtifactPort,
+} from "../../engine/contracts/index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { verifyArtifact } from "../../engine/storage/journal.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
 import { captureManifest, readManifest, writeTree } from "../../engine/workspace/capture.ts";
@@ -108,6 +113,63 @@ test("checkout observation combines repository facts and falls back for ambiguou
   assert.equal(unborn.head, null);
   assert.equal(unborn.indexDigest, null);
   assert(unborn.branch);
+});
+
+test("the host captures one worktree base per team and sees an edit in the next command", async (t) => {
+  const { root, directory } = await fixture(t);
+  const { openHost } = await import("./fixtures/rewrite-cli-factory.ts");
+  const host = await openHost({
+    workspace: root,
+    directory: join(directory, "run"),
+    agentDir: join(directory, "agents"),
+    config: { run: { execution: { maxConcurrent: 1 } } },
+  });
+  const isolated = (id: string) => ({ id, agent: "scout", task: "Read.", workspace: "worktree" });
+  const start = {
+    requestId: "team",
+    command: {
+      kind: "create",
+      workers: [
+        { id: "busy", agent: "scout", task: "hold-fixture" },
+        isolated("one"),
+        isolated("two"),
+      ],
+    },
+  };
+  const { runtime, caller } = host;
+  try {
+    const team = await runtime.execute(start, caller);
+    assert.equal(team.status, "accepted", JSON.stringify(team));
+    const file = join(root, "file.txt");
+    const before = await stat(file);
+    await writeFile(file, "changed\n");
+    await utimes(file, before.atime, before.mtime);
+    assert.deepEqual(await runtime.execute(start, caller), team);
+    const later = await runtime.execute(
+      { requestId: "later", command: { kind: "add", workers: [isolated("three")] } },
+      caller,
+    );
+    assert.equal(later.status, "accepted", JSON.stringify(later));
+    const { workers } = host.source.snapshot().snapshot;
+    const load = async (worker: string) => {
+      const ref = workers[worker].workspacePlan;
+      assert(ref);
+      const bytes = await verifyArtifact(host.directory, ref);
+      const plan = workspacePlanSchema.parse(JSON.parse(bytes.toString("utf8")));
+      assert.equal(plan.worker, worker);
+      assert(plan.base && plan.baseTree);
+      return plan;
+    };
+    const first = await load("one");
+    const second = await load("two");
+    assert.deepEqual(first.base, second.base);
+    assert.equal(first.baseTree, second.baseTree);
+    assert.notEqual(first.destination, second.destination);
+    assert.notEqual(first.baseTree, (await load("three")).baseTree);
+  } finally {
+    await runtime.execute({ requestId: "stop", command: { kind: "cancel", scope: "run" } }, caller);
+    assert.equal((await host.close()).status, "closed");
+  }
 });
 
 test("concurrent shared plans keep distinct identities and recheck a replaced root", async (t) => {

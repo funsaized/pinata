@@ -438,9 +438,12 @@ Workers should reread files before editing and preserve changes they did not mak
 The coordinator resolves overlapping changes and chooses when to run checks or commit.
 Piñata does not register writers or lock project files.
 
-New worktrees include dirty starting content by default; `includeUncommitted: false`
-selects committed content. Follow-ups keep the worktree; changing modes needs a new
-worker. Results expose `worktree.path` and `worktree.base` for inspection with Git.
+New worktrees include dirty starting content by default. Set
+`includeUncommitted: false` to start from committed content. In one coordinator
+command, consecutive worktree workers without inherited context start from one
+frozen base. Each gets its own directory. A new command captures the source
+again. Follow-ups keep the worktree. To change modes, start a new worker.
+Results expose `worktree.path` and `worktree.base` for inspection with Git.
 The worktree remains available after failure or cancellation. Its files are mutable:
 an old assignment reference does not preserve an old version. Use Git commits or
 patches when a workflow needs named versions or transfers between worktrees.

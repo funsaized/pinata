@@ -10,6 +10,7 @@ import {
   grantsSchema,
   manifestSchema,
   workspacePlanSchema,
+  type ArtifactRef,
   type BackendPort,
   type CallerAuthority,
   type Config,
@@ -21,7 +22,12 @@ import {
   type WorkspacePort,
 } from "../contracts/index.ts";
 import type { WorkerResolverOptions } from "../definitions/index.ts";
-import { Runtime, type NotificationPort, type RuntimeDiagnostic } from "../runtime/index.ts";
+import {
+  Runtime,
+  type NotificationPort,
+  type RuntimeDiagnostic,
+  type WorkerResolver,
+} from "../runtime/index.ts";
 import { ProcessBackend } from "../backends/process.ts";
 import { HerdrBackend } from "../backends/herdr.ts";
 import { supervisedSessionProcesses } from "../agent/processes.ts";
@@ -212,6 +218,43 @@ export async function openHost(options: HostOptions): Promise<Host> {
     capture: (request, signal) => workspaceLayer.capture(request, signal),
     release: (request) => workspaceLayer.release(request),
   };
+  function withWorkspaces(settings: WorkerResolverOptions): WorkerResolver {
+    return (...args) => {
+      // Consecutive independent worktrees share one source observation per
+      // command. Never carry it across parent captures or subsequent commands.
+      let planFor: ((worker: string) => Promise<ArtifactRef>) | undefined;
+      const resolve = createWorkerResolver({
+        ...settings,
+        async freezeWorker(worker, _request, authority, artifacts) {
+          const port = { ...artifacts, read: (ref: ArtifactRef) => verifyArtifact(directory, ref) };
+          if (
+            authority.kind === "coordinator" &&
+            worker.workspace === "worktree" &&
+            !worker.grants.inheritContext
+          ) {
+            planFor ??= await workspaceLayer.freezeWorktrees(authority.run, port);
+            return { ...worker, workspacePlan: await planFor(worker.id) };
+          }
+          planFor = undefined;
+          const layer =
+            authority.kind === "worker" && authority.parentAssignment
+              ? new WorkspaceLayer({
+                  ...workspaceOptions,
+                  root: await parentRoot(authority.parentAssignment),
+                })
+              : workspaceLayer;
+          return {
+            ...worker,
+            workspacePlan: await layer.freeze(
+              { run: authority.run, worker: worker.id, mode: worker.workspace },
+              port,
+            ),
+          };
+        },
+      });
+      return resolve(...args);
+    };
+  }
   const definitions = options.definitionDirectories ?? [
     fileURLToPath(new URL("../../agents", import.meta.url)),
     join(agentDir, "pinata", "agents"),
@@ -253,7 +296,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
         Object.entries(backends).map(([kind, backend]) => [kind, backend.capabilities]),
       ),
     }),
-    resolveWorkers: createWorkerResolver({
+    resolveWorkers: withWorkspaces({
       cwd: workspace,
       agentDir,
       definitionDirectories: definitions,
@@ -294,22 +337,6 @@ export async function openHost(options: HostOptions): Promise<Host> {
             .some(
               (available) => available.provider === model.provider && available.id === model.id,
             )),
-      async freezeWorker(worker, _request, authority, artifacts) {
-        const layer =
-          authority.kind === "worker" && authority.parentAssignment
-            ? new WorkspaceLayer({
-                ...workspaceOptions,
-                root: await parentRoot(authority.parentAssignment),
-              })
-            : workspaceLayer;
-        return {
-          ...worker,
-          workspacePlan: await layer.freeze(
-            { run: authority.run, worker: worker.id, mode: worker.workspace },
-            { ...artifacts, read: (ref) => verifyArtifact(directory, ref) },
-          ),
-        };
-      },
     }),
     execution: { backends, workspace: options.workspacePort ?? scopedWorkspace },
     notifications: options.notifications,

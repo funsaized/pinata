@@ -163,6 +163,15 @@ export class WorkspaceLayer implements WorkspacePort {
         ),
       );
     }
+    const planFor = await this.freezeWorktrees(request.run, artifacts, signal);
+    return planFor(request.worker);
+  }
+
+  async freezeWorktrees(
+    run: string,
+    artifacts: ArtifactPort,
+    signal?: AbortSignal,
+  ): Promise<(worker: string) => Promise<ArtifactRef>> {
     const root = await canonicalWorkspace(this.options.root);
     const git = this.scope(artifacts, `freeze-${randomUUID()}`);
     try {
@@ -186,23 +195,22 @@ export class WorkspaceLayer implements WorkspacePort {
       const parent = await plannedPath(
         resolve(this.options.worktreeRoot ?? join(repo.commonDirectory, "pinata", "worktrees")),
       );
-      const plan: WorkspacePlan = {
-        schemaVersion: 1,
-        mode: "worktree",
-        source: root,
-        destination: join(
-          parent,
-          digestValue({ run: request.run, worker: request.worker }).slice(0, 32),
-        ),
-        run: request.run,
-        worker: request.worker,
-        base,
-        baseTree,
-        repository: repo,
-      };
       const includedFiles = await freezeIncluded(root, git, artifacts, signal);
-      if (includedFiles) plan.includedFiles = includedFiles;
-      return await artifacts.put(Buffer.from(canonicalJson(plan)));
+      return (worker) => {
+        const plan: WorkspacePlan = {
+          schemaVersion: 1,
+          mode: "worktree",
+          source: root,
+          destination: join(parent, digestValue({ run, worker }).slice(0, 32)),
+          run,
+          worker,
+          base,
+          baseTree,
+          repository: repo,
+          ...(includedFiles ? { includedFiles } : {}),
+        };
+        return artifacts.put(Buffer.from(canonicalJson(plan)));
+      };
     } finally {
       const cleanup = await git.close();
       if (cleanup.status !== "stopped")
