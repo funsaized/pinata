@@ -844,6 +844,97 @@ test("wide forward and reverse dependency lists preserve release order and old s
   assert.deepEqual(readiness(world.state), scannedReadiness(world.state));
 });
 
+test("growth preserves prior evidence and links the new assignment in the same revision", () => {
+  const world = fixture([
+    { id: "base" },
+    { id: "worker", after: ["base"] },
+    ...Array.from({ length: 509 }, (_, i) => ({ id: "leaf-" + i })),
+  ]);
+  const base = ref("base");
+  const baseKey = assignmentKey(base);
+  world.commit({ kind: "effect_intent", effect: { id: "prepare", kind: "prepare", ref: base } });
+  const before = world.state;
+  world.command("another", {
+    kind: "follow_up",
+    worker: "worker",
+    messageId: "next",
+    text: "More",
+  });
+  const after = world.state;
+  assert.equal(Object.keys(after.assignments).length, 512);
+  const key = assignmentKey(ref("worker"));
+  assert.deepEqual(dependentAssignments(before, key), []);
+  assert.deepEqual(
+    dependentAssignments(after, key).map((row) => row.ref),
+    [ref("worker", 2)],
+  );
+  assert.deepEqual(assignmentEffects(after, baseKey), assignmentEffects(before, baseKey));
+  assert.equal(readinessFor(after, baseKey), "effect_unconfirmed");
+  for (const original of [before, after]) {
+    const rebuilt = indexSnapshot(structuredClone(original));
+    assert.deepEqual(readiness(original), scannedReadiness(original));
+    for (const id of Object.keys(original.assignments)) {
+      assert.deepEqual(dependentAssignments(original, id), dependentAssignments(rebuilt, id));
+      assert.deepEqual(assignmentInputs(original, id), assignmentInputs(rebuilt, id));
+    }
+  }
+});
+
+test("rebuilt evidence keeps record and attempt order through the next edit", () => {
+  const world = fixture([{ id: "busy" }, { id: "empty" }]);
+  const state = structuredClone(world.state);
+  const target = ref("busy");
+  const key = assignmentKey(target);
+  const ids = [
+    "__proto__",
+    "constructor",
+    "100",
+    "1",
+    ...Array.from({ length: 4096 }, (_, i) => "prepare-" + i),
+  ];
+  state.effects = Object.fromEntries(
+    ids.map((id) => [
+      id,
+      {
+        effect: { id, kind: "prepare", ref: target },
+        status: id === "__proto__" ? "uncertain" : "completed",
+      },
+    ]),
+  );
+  state.attempts = Object.fromEntries(
+    [3, 1, 4, 2].map((ordinal) => {
+      const id = "attempt-" + ordinal;
+      return [
+        id,
+        {
+          attempt: { id, ref: target, ordinal, backend: "in-process", ownerEpoch: "epoch" },
+          enrollmentEvidence: [],
+          responses: {},
+          usageObservations: [],
+        },
+      ];
+    }),
+  );
+  const before = indexSnapshot(state);
+  const after = reduce(
+    before,
+    { kind: "effect_observed", effectId: "__proto__", status: "completed" },
+    state.revision + 1,
+  );
+  assert.equal(readinessFor(before, key), "effect_unconfirmed");
+  assert.equal(readinessFor(after, key), "ready");
+  assert.equal(before.effects["__proto__"].status, "uncertain");
+  for (const snapshot of [before, after, indexSnapshot(structuredClone(after))]) {
+    assert.deepEqual(
+      assignmentAttempts(snapshot, key).map(({ attempt }) => attempt.ordinal),
+      [1, 2, 3, 4],
+    );
+    assert.deepEqual(assignmentEffects(snapshot, key), Object.values(snapshot.effects));
+    assert.deepEqual(assignmentEffects(snapshot, assignmentKey(ref("empty"))), []);
+    assert.deepEqual(readiness(snapshot), scannedReadiness(snapshot));
+  }
+});
+
 test("assignment indexes match scans across generated histories, cancellation and cleanup recovery", () => {
   let seed = 1701;
   const random = (limit: number) => {

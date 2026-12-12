@@ -18,15 +18,10 @@ export type ReadinessReason =
   | "effect_unconfirmed"
   | "ended";
 
-type Entry = {
-  readonly dependencies: readonly string[];
-  readonly dependents: readonly string[];
-  readonly attempts: readonly string[];
-  readonly effects: readonly string[];
-  readonly inbox: readonly string[];
-  readonly blocked: number;
-  readonly unresolved: number;
-};
+type List = "dependencies" | "dependents" | "attempts" | "effects" | "inbox";
+type Counts = { blocked: number; unresolved: number };
+type Entry = Readonly<Counts & Record<List, readonly string[]>>;
+type Draft = Counts & Partial<Record<List, string[]>>;
 type Buckets = readonly Readonly<Record<string, Entry>>[];
 type Indexes = {
   readonly entries: Buckets;
@@ -57,42 +52,52 @@ const empty: Entry = Object.freeze({
   unresolved: 0,
 });
 const emptyBucket = Object.freeze({});
-const emptyBuckets: Buckets = Object.freeze(Array.from({ length: 64 }, () => emptyBucket));
+// Every edit copies the directory but only the affected buckets. Widen
+// once for long runs. Both sizes are powers of two for bucketFor.
+const small: Buckets = Object.freeze(Array.from({ length: 64 }, () => emptyBucket));
+const large: Buckets = Object.freeze(Array.from({ length: 256 }, () => emptyBucket));
+function emptyBuckets(assignments: number): Buckets {
+  return assignments < 512 ? small : large;
+}
 
-function bucketFor(key: string): number {
+function bucketFor(key: string, buckets: Buckets): number {
   let hash = 5381;
   for (let index = 0; index < key.length; index++) hash = (hash * 33) ^ key.charCodeAt(index);
-  return hash & 63;
+  return hash & (buckets.length - 1);
 }
 
 function entryAt(buckets: Buckets, key: string): Entry {
-  const bucket = buckets[bucketFor(key)];
+  const bucket = buckets[bucketFor(key, buckets)];
   return Object.hasOwn(bucket, key) ? bucket[key] : empty;
 }
 
-function updateBuckets(buckets: Buckets, changes: Map<string, Entry>): Buckets {
+function updateBuckets(buckets: Buckets, changes: ReadonlyMap<string, Entry | Draft>): Buckets {
   if (!changes.size) return buckets;
   const next = [...buckets];
   const copied = new Map<number, Record<string, Entry>>();
   for (const [key, entry] of changes) {
-    const index = bucketFor(key);
+    const index = bucketFor(key, buckets);
+    const fresh = buckets[index] === emptyBucket;
     let bucket = copied.get(index);
     if (!bucket) {
-      bucket = { ...buckets[index] };
-      copied.set(index, bucket);
-      next[index] = bucket;
+      const copy: Record<string, Entry> = fresh ? Object.create(null) : { ...buckets[index] };
+      copied.set(index, copy);
+      next[index] = copy;
+      bucket = copy;
     }
-    Object.defineProperty(bucket, key, {
-      enumerable: true,
-      value: Object.freeze({
-        ...entry,
-        dependencies: Object.freeze(entry.dependencies),
-        dependents: Object.freeze(entry.dependents),
-        attempts: Object.freeze(entry.attempts),
-        effects: Object.freeze(entry.effects),
-        inbox: Object.freeze(entry.inbox),
-      }),
+    const value = Object.freeze({
+      dependencies: Object.freeze(entry.dependencies ?? empty.dependencies),
+      dependents: Object.freeze(entry.dependents ?? empty.dependents),
+      attempts: Object.freeze(entry.attempts ?? empty.attempts),
+      effects: Object.freeze(entry.effects ?? empty.effects),
+      inbox: Object.freeze(entry.inbox ?? empty.inbox),
+      blocked: entry.blocked,
+      unresolved: entry.unresolved,
     });
+    // Bulk builds write into empty dictionaries. A spread copy has a
+    // prototype, so define the key as data even for "__proto__".
+    if (fresh) bucket[key] = value;
+    else Object.defineProperty(bucket, key, { enumerable: true, value });
   }
   for (const bucket of copied.values()) Object.freeze(bucket);
   return Object.freeze(next);
@@ -106,7 +111,7 @@ function occupied(assignment: Assignment): boolean {
   return assignment.execution.phase !== "queued" && !completed(assignment);
 }
 
-function condition(state: CoreState, key: string, entry: Entry): ReadinessReason {
+function condition(state: CoreState, key: string, entry: Counts): ReadinessReason {
   const assignment = state.assignments[key];
   if (assignment.execution.phase === "ended")
     return completed(assignment) ? "ended" : "cleanup_unconfirmed";
@@ -157,61 +162,70 @@ function addInputs(entries: Map<string, Entry>, previous: Buckets, messages: Inb
 }
 
 function rebuild(state: CoreState): Indexes {
-  const entries = new Map<string, Entry>();
+  // This pass has no readers. Build each list once in record order, even
+  // when one assignment has most of the attempts or effects. Rows without
+  // links or evidence already have the correct default in entryAt.
+  const entries = new Map<string, Draft>();
+  function append(key: string, list: List, id: string): Draft {
+    let row = entries.get(key);
+    if (!row) {
+      row = { blocked: 0, unresolved: 0 };
+      entries.set(key, row);
+    }
+    const ids = row[list];
+    if (ids) ids.push(id);
+    else row[list] = [id];
+    return row;
+  }
   const ordered = Object.keys(state.assignments).sort(
     (left, right) => state.assignments[left].sequence - state.assignments[right].sequence,
   );
   for (const key of ordered) {
-    const dependencies = state.assignments[key].after.map(assignmentKey);
-    entries.set(key, {
-      ...empty,
-      dependencies,
-      blocked: dependencies.filter((id) => !completed(state.assignments[id])).length,
-    });
+    for (const ref of state.assignments[key].after) {
+      const parent = assignmentKey(ref);
+      const row = append(key, "dependencies", parent);
+      if (!completed(state.assignments[parent])) row.blocked++;
+      append(parent, "dependents", key);
+    }
   }
-  linkDependents(entries, emptyBuckets);
-  addInputs(entries, emptyBuckets, Object.values(state.inbox));
-  for (const [id, attempt] of Object.entries(state.attempts)) {
-    const key = assignmentKey(attempt.attempt.ref);
-    const entry = entries.get(key) ?? empty;
-    entries.set(key, { ...entry, attempts: [...entry.attempts, id] });
+  for (const message of Object.values(state.inbox))
+    append(assignmentKey(message.target), "inbox", message.id);
+  for (const id of Object.keys(state.attempts))
+    append(assignmentKey(state.attempts[id].attempt.ref), "attempts", id);
+  for (const { attempts } of entries.values()) {
+    if (attempts && attempts.length > 1)
+      attempts.sort(
+        (left, right) =>
+          state.attempts[left].attempt.ordinal - state.attempts[right].attempt.ordinal,
+      );
   }
-  for (const [key, entry] of entries)
-    if (entry.attempts.length > 1)
-      entries.set(key, {
-        ...entry,
-        attempts: [...entry.attempts].sort(
-          (left, right) =>
-            state.attempts[left].attempt.ordinal - state.attempts[right].attempt.ordinal,
-        ),
-      });
-  for (const [id, effect] of Object.entries(state.effects)) {
-    const key = assignmentKey(effect.effect.ref);
-    const entry = entries.get(key) ?? empty;
-    const unresolved = effect.status === "intent" || effect.status === "uncertain";
-    entries.set(key, {
-      ...entry,
-      effects: [...entry.effects, id],
-      unresolved: entry.unresolved + Number(unresolved),
-    });
+  for (const id of Object.keys(state.effects)) {
+    const { effect, status } = state.effects[id];
+    const row = append(assignmentKey(effect.ref), "effects", id);
+    if (status === "intent" || status === "uncertain") row.unresolved++;
+  }
+  const ready: string[] = [];
+  const queued: string[] = [];
+  const active: string[] = [];
+  const cancelled: string[] = [];
+  for (const key of ordered) {
+    const assignment = state.assignments[key];
+    if (assignment.execution.phase !== "queued") {
+      if (occupied(assignment)) active.push(key);
+      continue;
+    }
+    queued.push(key);
+    const status = condition(state, key, entries.get(key) ?? empty);
+    if (status === "ready") ready.push(key);
+    if (status === "cancelled") cancelled.push(key);
   }
   return Object.freeze({
-    entries: updateBuckets(emptyBuckets, entries),
+    entries: updateBuckets(emptyBuckets(ordered.length), entries),
     ordered: Object.freeze(ordered),
-    ready: Object.freeze(
-      ordered.filter((key) => condition(state, key, entries.get(key) ?? empty) === "ready"),
-    ),
-    queued: Object.freeze(
-      ordered.filter((key) => state.assignments[key].execution.phase === "queued"),
-    ),
-    occupied: Object.freeze(ordered.filter((key) => occupied(state.assignments[key]))),
-    cancelled: Object.freeze(
-      ordered.filter(
-        (key) =>
-          state.assignments[key].execution.phase === "queued" &&
-          Object.hasOwn(state.cancelled, key),
-      ),
-    ),
+    ready: Object.freeze(ready),
+    queued: Object.freeze(queued),
+    occupied: Object.freeze(active),
+    cancelled: Object.freeze(cancelled),
   });
 }
 
@@ -344,9 +358,18 @@ export function indexTransition(
       }
   }
   if (!affected.size && !changes.size) return indexedProjection(next, previous);
+  let buckets = previous.entries;
+  const directory = emptyBuckets(ordered.length);
+  if (buckets.length !== directory.length) {
+    // Migrate the old lists without rereading history or overwriting
+    // new links to assignments that were already present.
+    for (const bucket of buckets)
+      for (const key of Object.keys(bucket)) if (!changes.has(key)) changes.set(key, bucket[key]);
+    buckets = directory;
+  }
   const value = Object.freeze({
     ordered,
-    entries: updateBuckets(previous.entries, changes),
+    entries: updateBuckets(buckets, changes),
     ready: membership(
       previous.ready,
       next,
