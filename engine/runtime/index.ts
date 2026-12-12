@@ -74,7 +74,7 @@ import {
 } from "../contracts/messages.ts";
 import type { ChildPort } from "../contracts/delegation.ts";
 import { checkChildCaller, checkChildCommand } from "../core/delegation.ts";
-import { immutable } from "./immutable.ts";
+import { freezeOwned, immutable } from "./immutable.ts";
 import { ConversationQueries, savedConversation } from "./queries.ts";
 import {
   ExecutionCoordinator,
@@ -144,6 +144,7 @@ export class Runtime {
   private readonly store: DurableStore;
   private readonly options: RuntimeOptions;
   private state: ReturnType<typeof initialState>;
+  private publicState?: ReturnType<typeof initialState>;
   private pending: Promise<void> = Promise.resolve();
   private closing = false;
   private checkpointAttemptRevision = 0;
@@ -166,9 +167,7 @@ export class Runtime {
   private constructor(store: DurableStore, options: RuntimeOptions) {
     this.store = store;
     this.options = options;
-    this.children = new ChildBindings(this, () =>
-      this.serialize(async () => immutable(this.state)),
-    );
+    this.children = new ChildBindings(this, () => this.serialize(async () => this.snapshot()));
     let state = store.replayState ?? initialState(store.manifest.run);
     this.checkpointAttemptRevision = state.revision;
     for (const frame of store.frames) {
@@ -248,6 +247,10 @@ export class Runtime {
       await store.close();
       throw error;
     }
+  }
+
+  private snapshot(): ReturnType<typeof initialState> {
+    return (this.publicState ??= immutable(this.state));
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -631,15 +634,15 @@ export class Runtime {
     const frames = await this.store.appendBatch(entries.map((entry) => entry.input));
     for (const [index, entry] of entries.entries()) {
       this.state = entry.state;
+      this.publicState = undefined;
       const transition = entry.input.transition;
       if (transition.kind === "settled") this.progress.delete(assignmentKey(transition.result.ref));
       this.committedRequests.set(entry.input.requestId, {
         payloadDigest: entry.input.payloadDigest,
         transitionDigest: entry.transitionDigest,
       });
-      const event = this.event(frames[index]);
-      const subscribers = [...this.subscribers];
-      for (const subscriber of subscribers) this.deliver(subscriber, event);
+      // Store results are already detached from both the journal and state.
+      if (this.subscribers.size) this.publish(freezeOwned(this.event(frames[index])));
       if (
         (transition.kind === "accepted" && transition.decisions) ||
         transition.kind === "control_accepted" ||
@@ -725,7 +728,7 @@ export class Runtime {
       this.authorize(caller, false);
       switch (request.kind) {
         case "status":
-          return immutable({ kind: "status", state: this.state });
+          return Object.freeze({ kind: "status", state: this.snapshot() });
         case "messages":
           return immutable(queryMessages(this.state, request));
         case "application":
@@ -750,7 +753,7 @@ export class Runtime {
           });
         }
         case "events":
-          return immutable({
+          return freezeOwned({
             kind: "events",
             events: this.store.framesSince(request.since).map((frame) => this.event(frame)),
             cursor: this.state.revision,
@@ -938,25 +941,35 @@ export class Runtime {
     // Registration, cursor capture and replay are synchronous: a commit cannot
     // slip between choosing the history and installing its live listener.
     if (request.since === undefined) {
-      this.deliver(subscriber, {
-        schemaVersion: 1,
-        kind: "snapshot",
-        id: `${this.store.manifest.run}/snapshot/${this.store.owner.epoch}/${this.state.revision}`,
-        ownerEpoch: this.store.owner.epoch,
-        revision: this.state.revision,
-        snapshot: this.state,
-        ...(this.progress.size ? { progress: [...this.progress.values()] } : {}),
-      });
-    } else {
-      for (const frame of this.store.framesSince(request.since))
-        this.deliver(subscriber, this.event(frame));
-      for (const progress of this.progress.values())
-        this.deliver(subscriber, {
-          ...progress,
+      this.deliver(
+        subscriber,
+        Object.freeze({
           schemaVersion: 1,
+          kind: "snapshot",
+          id: `${this.store.manifest.run}/snapshot/${this.store.owner.epoch}/${this.state.revision}`,
           ownerEpoch: this.store.owner.epoch,
           revision: this.state.revision,
-        });
+          snapshot: this.snapshot(),
+          ...(this.progress.size ? { progress: immutable([...this.progress.values()]) } : {}),
+        }),
+      );
+    } else {
+      // A subscriber can join from another subscriber's callback. A durable
+      // group may still have later revisions awaiting publication.
+      for (const frame of this.store.framesSince(request.since, this.state.revision)) {
+        if (!subscriber.active) break;
+        this.deliver(subscriber, freezeOwned(this.event(frame)));
+      }
+      for (const progress of this.progress.values())
+        this.deliver(
+          subscriber,
+          immutable({
+            ...progress,
+            schemaVersion: 1,
+            ownerEpoch: this.store.owner.epoch,
+            revision: this.state.revision,
+          }),
+        );
     }
     return () => {
       subscriber.active = false;
@@ -975,10 +988,16 @@ export class Runtime {
     };
   }
 
+  private publish(event: RuntimeEvent): void {
+    // A hook may subscribe during delivery. Its replay already includes this event.
+    const recipients = [...this.subscribers];
+    for (const subscriber of recipients) this.deliver(subscriber, event);
+  }
+
   private deliver(subscriber: Subscriber, event: RuntimeEvent): void {
     if (!subscriber.active) return;
     try {
-      const delivery = subscriber.consume(immutable(event));
+      const delivery = subscriber.consume(event);
       if (delivery instanceof Promise)
         void delivery.catch((error: unknown) => this.subscriberFailed(subscriber, error));
     } catch (error) {
@@ -1029,8 +1048,7 @@ export class Runtime {
         return;
       this.progress.set(key, { ...observation, ref });
     }
-    const subscribers = [...this.subscribers];
-    for (const subscriber of subscribers) this.deliver(subscriber, event);
+    if (this.subscribers.size) this.publish(immutable(event));
   }
 
   diagnostics(): readonly RuntimeDiagnostic[] {

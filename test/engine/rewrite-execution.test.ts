@@ -2330,3 +2330,47 @@ test(
     unsubscribe();
   },
 );
+
+test("subscribing inside a committed group observes only the published prefix, exactly once", async (t) => {
+  const fixture = await world(t);
+  const { runtime, backend } = fixture;
+  const nested: number[] = [];
+  const atJoin: number[] = [];
+  const snapshots: number[] = [];
+  const unsubscribe = runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind !== "committed" || event.revision !== 2) return;
+    const leave = runtime.subscribe({ since: 1 }, caller, (entry) => {
+      if (entry.kind === "committed") {
+        assert(Object.isFrozen(entry.transition));
+        nested.push(entry.revision);
+      }
+    });
+    t.after(leave);
+    atJoin.push(...nested);
+    const stop = runtime.subscribe({}, caller, (snapshot) => {
+      if (snapshot.kind === "snapshot") {
+        snapshots.push(snapshot.snapshot.revision);
+        assert(Object.isFrozen(snapshot.snapshot.assignments));
+      }
+    });
+    stop();
+  });
+  t.after(unsubscribe);
+  accepted(
+    await runtime.execute(
+      { requestId: "create", command: { kind: "create", workers: [worker("join")] } },
+      caller,
+    ),
+  );
+  await backend.waitStarted(ref("join"));
+  await backend.complete(ref("join"));
+  assert.equal((await runtime.wait({}, caller)).status, "settled");
+  assert.deepEqual(atJoin, [2]);
+  assert.deepEqual(snapshots, [2]);
+  assert(nested.length >= 3);
+  assert.deepEqual(
+    nested,
+    Array.from({ length: nested.length }, (_, i) => i + 2),
+  );
+  assert.deepEqual(runtime.diagnostics(), []);
+});

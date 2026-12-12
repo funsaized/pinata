@@ -1,10 +1,11 @@
-// Runtime callers and hooks receive their own immutable value, never a mutable projection.
+// Runtime callers and hooks may share a frozen snapshot, never a mutable projection.
 export function immutable<T>(value: T): T {
-  return freeze(structuredClone(value));
+  return freezeOwned(structuredClone(value));
 }
 
-function freeze<T>(value: T): T {
+// Use only for private JSON data that no other owner can change.
+export function freezeOwned<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
-  for (const child of Object.values(value)) freeze(child);
+  for (const child of Object.values(value)) freezeOwned(child);
   return Object.freeze(value);
 }

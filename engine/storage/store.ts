@@ -197,9 +197,9 @@ export class DurableStore {
     return structuredClone(this.committed);
   }
 
-  framesSince(revision: number): readonly JournalFrame[] {
+  framesSince(revision: number, through = this.committed.length): readonly JournalFrame[] {
     // Revisions are contiguous and start at one, so the cursor indexes the next frame.
-    return structuredClone(this.committed.slice(revision));
+    return structuredClone(this.committed.slice(revision, through));
   }
 
   async assertOwner(): Promise<void> {

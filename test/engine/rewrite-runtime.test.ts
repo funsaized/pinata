@@ -769,3 +769,32 @@ test("reduced state checkpoints preserve replayed tails, exact receipts and sema
   await world.reopen();
   assert.deepEqual(await world.runtime.query({ kind: "status" }, caller), expected);
 });
+
+test("readers share immutable snapshots until the next published revision", async (t) => {
+  const world = await fixture(t);
+  const { runtime } = world;
+  accepted(await runtime.execute(create, caller));
+  const first = await runtime.query({ kind: "status" }, caller);
+  assert(first.kind === "status");
+  const same = await runtime.query({ kind: "status" }, caller);
+  assert(same.kind === "status");
+  assert.equal(first.state, same.state);
+  let shared = false;
+  const stop = runtime.subscribe({}, caller, (event) => {
+    if (event.kind === "snapshot") shared = event.snapshot === first.state;
+  });
+  stop();
+  assert(shared);
+  assert.throws(() => first.state.workers.base.tools.push("new-tool"), TypeError);
+  accepted(
+    await runtime.execute(
+      { requestId: "limit", command: { kind: "capacity", maxConcurrent: 2 } },
+      caller,
+    ),
+  );
+  const next = await runtime.query({ kind: "status" }, caller);
+  assert(next.kind === "status");
+  assert.notEqual(next.state, first.state);
+  assert.equal(first.state.revision, 1);
+  assert.equal(next.state.revision, 2);
+});
