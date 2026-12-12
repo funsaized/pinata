@@ -1172,6 +1172,51 @@ for (const fail of [false, true]) {
   );
 }
 
+test("a late sync failure fences the entire publication group and later puts", async (t) => {
+  const directory = await temporaryStore(t);
+  let started = 0;
+  let synced = 0;
+  const store = await DurableStore.open({
+    directory,
+    manifest: manifest(directory),
+    fault(point) {
+      if (point === "artifact.sync.before" && ++started === 32)
+        throw new Error("Interrupted final publication");
+      if (point === "artifact.directory-sync.after") synced++;
+    },
+  });
+  const writes = Array.from({ length: 33 }, (_, i) => store.putArtifact(Buffer.from("entry-" + i)));
+  for (const result of await Promise.allSettled([...writes, store.close()])) {
+    assert(result.status === "rejected");
+    assert.equal(result.reason.code, "commit_unknown");
+  }
+  assert.equal(started, 32);
+  assert.equal(synced, 31);
+  assert((await inspectStore(directory)).owner);
+});
+
+test("a large standalone artifact does not pull a later publication into its failure", async (t) => {
+  const directory = await temporaryStore(t);
+  let started = 0;
+  const store = await DurableStore.open({
+    directory,
+    manifest: manifest(directory),
+    fault(point) {
+      if (point === "artifact.sync.before" && ++started === 2)
+        throw new Error("Interrupted second publication");
+    },
+  });
+  const bytes = Buffer.alloc(8 * 1024 * 1024, 42);
+  const first = store.putArtifact(bytes);
+  const second = store.putArtifact(Buffer.from("second"));
+  const failed = assert.rejects(second, { code: "commit_unknown" });
+  const ref = await first;
+  await failed;
+  assert.equal(ref.digest, digestBytes(bytes));
+  assert.deepEqual(await store.readArtifact(ref), bytes);
+  await assert.rejects(store.close(), { code: "commit_unknown" });
+});
+
 test("request identity and replay use the durable records across a checkpoint and a tail", async (t) => {
   const directory = await temporaryStore(t);
   const store = await DurableStore.open({ directory, manifest: manifest(directory) });

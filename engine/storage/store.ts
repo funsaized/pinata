@@ -72,7 +72,7 @@ export class DurableStore {
   private readonly publishedArtifacts = new Map<string, ArtifactVersion>();
   private readonly fault?: FaultHook;
   private pending: Promise<void> = Promise.resolve();
-  private publications?: { inputs: Map<string, Buffer>; result: Promise<void> };
+  private publications?: { inputs: Map<string, Buffer>; bytes: number; result: Promise<void> };
   private uncertain = false;
   private closed = false;
 
@@ -306,18 +306,24 @@ export class DurableStore {
     // A manifest can depend on an earlier chunk. Keep it, repeated paths,
     // journal appends and close ordered with respect to all preceding puts.
     const manifest = isConversationManifest(snapshot);
-    if (manifest || this.publications?.inputs.has(digest)) this.publications = undefined;
+    const group = this.publications;
+    if (
+      manifest ||
+      (group && (group.inputs.has(digest) || group.bytes + snapshot.length > 8 * 1024 * 1024))
+    )
+      this.publications = undefined;
     if (!this.publications) {
       const inputs = new Map<string, Buffer>();
       const result = this.serialize(() => {
         if (this.publications?.inputs === inputs) this.publications = undefined;
         return this.publishArtifacts(inputs);
       });
-      this.publications = { inputs, result };
+      this.publications = { inputs, bytes: 0, result };
     }
     const { inputs, result } = this.publications;
     inputs.set(digest, snapshot);
-    if (manifest || inputs.size >= 8) this.publications = undefined;
+    this.publications.bytes += snapshot.length;
+    if (manifest || inputs.size >= 32) this.publications = undefined;
     await result;
     return { digest, size: snapshot.length };
   }

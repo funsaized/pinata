@@ -205,7 +205,8 @@ async function scan(
       throw new DomainError("unsupported", `Cannot capture non-file workspace entry: ${path}`);
     return { path, absolute, before };
   };
-  const capture = async (file: PendingFile | Observation): Promise<Observation> => {
+  type ReadFile = { path: string; before: BigIntStats; bytes: Buffer };
+  const read = async (file: PendingFile | Observation): Promise<ReadFile | Observation> => {
     if (!("before" in file)) return file;
     options.signal?.throwIfAborted();
     const { path, absolute, before } = file;
@@ -225,11 +226,13 @@ async function scan(
         throw error;
       return { changed: true };
     }
-    if (content.changed) {
-      return { changed: true };
-    }
+    if (content.changed) return { changed: true };
+    return { path, before, bytes: content.bytes };
+  };
+  const publish = async (file: ReadFile | Observation): Promise<Observation> => {
+    if (!("bytes" in file)) return file;
     options.signal?.throwIfAborted();
-    const bytes = content.bytes;
+    const { path, before, bytes } = file;
     const blob = artifacts
       ? await artifacts.put(bytes)
       : { digest: digestBytes(bytes), size: bytes.length };
@@ -268,7 +271,10 @@ async function scan(
       maxFiles: 32,
       sizeOf: (file) => ("before" in file ? Number(file.before.size) : 0),
     })) {
-      for (const observation of await mapFileBatch(batch, capture)) {
+      // Submit the bounded set together so the durable owner can publish
+      // independent blobs concurrently, even if their reads finished apart.
+      const captured = await mapFileBatch(batch, read);
+      for (const observation of await mapFileBatch(captured, publish)) {
         if ("entry" in observation) entries.push(observation.entry);
         else if (observation.changed) changed = true;
       }
