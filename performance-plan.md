@@ -37,12 +37,12 @@ Each accepted worker keeps its own source attribution and frozen capabilities.
 - [x] Inspect the base, full README, style, workflows, v1 harness, budgets,
       evidence and raw samples. Isolate the baseline and reproduce the slow
       worker by rank and exact key.
-- [ ] 1. Run the independent baseline (`repro/`), profile admission, queue wait,
+- [x] 1. Run the independent baseline (`repro/`), profile admission, queue wait,
       hold, sync, CPU and GC. Cross 1/2/4/8/16 reservations with separate and
       shared barriers. Try speculative selection with revalidation. Aim for
       550 ms command p95 at 64 workers and 10× lower wall time separately.
       Check first, median, last, cancellations, peak memory and starvation.
-- [ ] 2. Measure large tool and dependency reads and 10k-entry conversation
+- [x] 2. Measure large tool and dependency reads and 10k-entry conversation
       invalidation. Compare bounded buffers, immutable chunks and indexes.
       Target 100× fewer repeated bytes and zero unrelated reloads. Reject any
       cache that hides changed bytes or leaks access. Check Unicode offsets,
@@ -68,7 +68,7 @@ Each accepted worker keeps its own source attribution and frozen capabilities.
 - [ ] 7. Profile imports, model registry, bootstrap, sessions, loadouts and
       process handshake. Test code preloading, lazy startup and signal handling.
       Compare cold and warm launches including child resources. Measure typed
-      reports, codemode, notices, context and memory. Keep credentials, grants,
+      reports, `codemode`, notices, context and memory. Keep credentials, grants,
       sessions and mutable extension state isolated.
 - [ ] 8. Measure Fleet and transcript work per visible frame, streaming,
       navigation and idle. Try layout reuse and narrower invalidation. Require
@@ -88,7 +88,7 @@ Additional hypotheses to test before adoption
   plans with no timer. Predict at least 2× fewer syncs under contention. Discard
   if retries, cancellation ordering or independent errors change.
 - For byte-identical JSON, compare native byte equality against hashing and
-  reparsing every continuation. Predict at least 2× less CPU for large repeated
+  parsing every continuation. Predict at least 2× less CPU for large repeated
   reads. Reject on aliasing, invalidation errors or unbounded retained bytes.
 
 ## Measurement rules
@@ -146,7 +146,7 @@ controlled fixture. Peak RSS is MiB. Use these runs to choose experiments only.
 | 16 | yes | 1102 | 1824 | 2592 | 2735 | 6330 | 15 | 259 | 1733 |
 
 Large waves move contention into preparation and delay the first worker.
-Try smaller waves and reduce the lifecycle traffic before choosing a policy.
+Keep the first worker separate and start with groups of up to four.
 The two size-one cells have identical behavior and illustrate timing noise.
 
 ## Transcript evidence
@@ -216,3 +216,42 @@ separately after removing a duplicate envelope encoding.
 After reusing the encoded envelope, eleven fresh pairs in `pages-first2/`
 gave 26.2 to 26.5 ms in memory, 29.8 to 30.6 ms on disk and 56.0 to 52.0 ms
 with 48 concurrent readers. All three paired ranges span parity.
+
+## Admission, publication and scheduling
+
+Five fresh process pairs in `admission-2/` use `bench/admission.ts` including
+a real accepted transition, validation, index rebuild and preparation.
+At 2048 workers, admission fell from 776 to 108 ms for independent workers
+and 787 to 125 ms for a wide diamond (paired medians 7.20× and 6.33×).
+Validation fell from 623 to 32 ms for independent workers. Rebuilding the
+diamond index fell from 12.3 to 3.4 ms. The changes build lookup maps once
+and copy each changed list once per batch. The later inbox index preserves
+message order, including integer keys. Check overall throughput separately.
+
+`lab/speculate.py` tried planning the next group during sync. Exact revision
+and owner revalidation discarded 52 of 60 selections at size four, 40 of 56
+at eight and 16 of 48 at sixteen. Ordinary selection already took less than
+one millisecond total. The first request at eight took 2448 ms. Reject the
+added state and wasted work. See `lab/ahead.{jsonl,log}`.
+
+These single 64-worker diagnostic traces include an additional subscriber.
+All times are ms. Each row adds to the preceding design.
+
+| Trace | First | p95 | Last | Wall | CPU | Journal syncs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lab/base` | 312 | 5727 | 5997 | 6956 | 6378 | 1793 |
+| `writer-1`, grouped observation plans | 300 | 4610 | 4815 | 5671 | 5221 | 1101 |
+| `wave-1`, first alone then four | 419 | 2565 | 2709 | 4721 | 4187 | 839 |
+| `pub-1`, independent artifact writes | 334 | 2477 | 2491 | 4406 | 4153 | 812 |
+
+Only already queued plans share sync. An intervening command seals the group.
+Validation conflicts can split before writing. Uncertain IO fences the group.
+Tests inject failures before writing, at each record and on both sides of file
+and directory sync. Others join a subscriber in the middle of publication,
+cancel during reservation and interrupt one concurrent publication. Pending
+puts drain before close. See `check/{writerfault,wave2,pub1}-tests.log`.
+
+The p95 worker in `pub-1` still needed 180 ms to acceptance, 1705 to preparing,
+266 to backend and 326 to request. Workspace and launch turns occupied 922 ms
+of the queue before its reservation. Next, move artifact IO outside the runtime
+queue and revalidate steering, continuation and cancellation at launch intent.
