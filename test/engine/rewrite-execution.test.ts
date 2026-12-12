@@ -429,6 +429,43 @@ const sendInput = (requestId: string) => ({
 });
 const createBase = { requestId: "create", command: { kind: "create", workers: [worker("base")] } };
 
+for (const duringStart of [false, true]) {
+  test(
+    duringStart
+      ? "starting a backend drains a message accepted after launch intent exactly once"
+      : "starting a backend with no new messages needs no empty journal turn",
+    { timeout: 10_000 },
+    async (t) => {
+      const f = await world(t);
+      const entering = deferred<void>();
+      const resume = deferred<void>();
+      f.backend.startHook = async () => {
+        entering.resolve();
+        await resume.promise;
+      };
+      const writes = t.mock.method(Object.getPrototypeOf(f.runtime), "commitBatch");
+      accepted(await f.runtime.execute(createBase, caller));
+      try {
+        await entering.promise;
+        if (duringStart) accepted(await f.runtime.execute(sendInput("during"), caller));
+      } finally {
+        resume.resolve();
+      }
+      const run = await f.backend.waitStarted(ref("base"));
+      if (duringStart) await f.backend.waitInput("during");
+      await f.backend.complete(ref("base"));
+      await f.runtime.wait({}, caller);
+      await f.runtime.close();
+      assert.deepEqual(
+        run.messages,
+        duringStart ? ["create/base/initial", "during"] : ["create/base/initial"],
+      );
+      assert(writes.mock.callCount() > 0);
+      for (const call of writes.mock.calls) assert(call.arguments[0].length > 0);
+    },
+  );
+}
+
 for (const cancel of [false, true]) {
   test(
     cancel

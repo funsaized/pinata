@@ -355,7 +355,7 @@ export class ExecutionCoordinator {
     if (this.pumping || this.closing || this.halted) return;
     this.pumping = true;
     try {
-      while (!this.closing && !this.halted) {
+      while (!this.closing && !this.halted && this.host.read(hasQueuedAssignments)) {
         const selected = await this.host.transaction(async (transaction) => {
           if (this.closing || this.halted) return [];
           const state = transaction.state();
@@ -1223,8 +1223,14 @@ export class ExecutionCoordinator {
     if (!active?.handle || active.stop || active.controller.signal.aborted) return;
     // One sender per worker. Later arrivals wake it without overtaking an
     // earlier batch or holding the runtime queue during backend I/O.
-    if (active.delivery) active.delivery.pending = true;
-    else this.track(this.drainInputs(active, active.handle));
+    if (active.delivery) {
+      active.delivery.pending = true;
+      return;
+    }
+    // A new handle usually has only its launch inputs. Skip the writer
+    // turn in that case. Every later accepted input wakes delivery again.
+    if (this.host.read((state) => this.pendingInputs(active, state).length > 0))
+      this.track(this.drainInputs(active, active.handle));
   }
 
   private async drainInputs(active: ActiveAssignment, handle: BackendHandle): Promise<void> {
@@ -1236,6 +1242,7 @@ export class ExecutionCoordinator {
           delivery.pending = false;
           if (active.stop || active.controller.signal.aborted) return [];
           const pending = this.pendingInputs(active, transaction.state());
+          if (!pending.length) return [];
           await transaction.commitAll(
             pending.map((message) => inputState(active, message, "dispatch_intent")),
           );
