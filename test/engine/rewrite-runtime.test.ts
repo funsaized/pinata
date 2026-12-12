@@ -18,6 +18,7 @@ import type { Manifest } from "../../engine/contracts/storage.ts";
 import { dependencyResults, initialState, reduce } from "../../engine/core/state.ts";
 import { assignmentUsage } from "../../engine/core/usage.ts";
 import { Runtime, type RuntimeOptions, type WorkerResolver } from "../../engine/runtime/index.ts";
+import { openSavedSource } from "../../engine/sources/saved.ts";
 import { DurableStore, readOwner, reconcileStore } from "../../engine/storage/index.ts";
 
 const executeFile = promisify(execFile);
@@ -599,6 +600,18 @@ test("full assignment result references retain both predecessor payloads through
   assert.notEqual(results[0].artifact?.digest, results[1].artifact?.digest);
   const status = await world.runtime.query({ kind: "status" }, caller);
   if (status.kind !== "status") throw new Error("Expected status");
+  const saved = await openSavedSource(world.directory);
+  const exact = await saved.request({ method: "query", input: { kind: "result", ref: refs[0] } });
+  assert(
+    exact.status === "ok" &&
+      exact.response.method === "query" &&
+      exact.response.result.kind === "result",
+  );
+  const result = exact.response.result;
+  assert.deepEqual(result, results[0]);
+  assert(result.artifact && Object.isFrozen(result.artifact));
+  assert(Object.isFrozen(result.result));
+  assert.deepEqual(saved.snapshot().snapshot, status.state);
   const downstream =
     status.state.assignments[assignmentKey({ run: caller.run, worker: "audit", assignment: 1 })];
   assert.deepEqual(
@@ -797,4 +810,51 @@ test("readers share immutable snapshots until the next published revision", asyn
   assert.notEqual(next.state, first.state);
   assert.equal(first.state.revision, 1);
   assert.equal(next.state.revision, 2);
+});
+
+test("saved snapshots and tail queries share only frozen data and preserve live event identities", async (t) => {
+  const world = await fixture(t);
+  accepted(await world.runtime.execute(create, caller));
+  for (let i = 0; i < 8; i++)
+    accepted(
+      await world.runtime.execute(
+        { requestId: "capacity-" + i, command: { kind: "capacity", maxConcurrent: i + 1 } },
+        caller,
+      ),
+    );
+  const saved = await openSavedSource(world.directory);
+  const query = (input: unknown) => saved.request({ method: "query", input });
+  const first = saved.snapshot();
+  assert.equal(first, saved.snapshot());
+  assert(Object.isFrozen(first));
+  assert.throws(() => first.snapshot.workers.base.tools.push("grant"), TypeError);
+  const current = await query({ kind: "status" });
+  assert(
+    current.status === "ok" &&
+      current.response.method === "query" &&
+      current.response.result.kind === "status",
+  );
+  assert.equal(first.snapshot, current.response.result.state);
+  let observed = false;
+  const stop = await saved.subscribe((event) => {
+    observed = event === first;
+  });
+  stop();
+  assert(observed);
+  for (const since of [0, 1, 7, 8, 9, 10]) {
+    const live = await world.runtime.query({ kind: "events", since }, caller);
+    const reply = await query({ kind: "events", since });
+    assert(
+      reply.status === "ok" &&
+        reply.response.method === "query" &&
+        reply.response.result.kind === "events",
+    );
+    const tail = reply.response.result;
+    assert.deepEqual(tail, live);
+    assert(Object.isFrozen(tail.events));
+    for (const event of tail.events) {
+      assert(event.kind === "committed");
+      assert(Object.isFrozen(event.transition));
+    }
+  }
 });

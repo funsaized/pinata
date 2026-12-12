@@ -15,6 +15,7 @@ import { queryMessages } from "../core/messages.ts";
 import { inspectStore } from "../storage/journal.ts";
 import { StorageError } from "../storage/io.ts";
 import { verifyArtifactBytes } from "../storage/journal.ts";
+import { freezeOwned } from "../runtime/immutable.ts";
 import { ConversationQueries, savedConversation } from "../runtime/queries.ts";
 import { readChanges } from "../runtime/changes.ts";
 import { surfaceError, type RuntimeSource, type SnapshotEvent } from "./runtime.ts";
@@ -29,22 +30,41 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
   const state = replayTransitions(inspected.manifest.run, inspected.frames);
   const ownerEpoch =
     inspected.owner?.epoch ?? `saved/${inspected.frames.at(-1)?.digest ?? "empty"}`;
-  const current: SnapshotEvent = {
-    schemaVersion: 1,
-    kind: "snapshot",
-    id: `${state.run}/saved/${state.revision}`,
-    revision: state.revision,
-    ownerEpoch,
-    snapshot: state,
-  };
-  const events: RuntimeEvent[] = inspected.frames.map((frame) => ({
-    schemaVersion: 1,
-    kind: "committed",
-    id: `${state.run}/transaction/${frame.record.revision}/${frame.digest}`,
-    revision: frame.record.revision,
-    ownerEpoch,
-    transition: frame.record.transition,
+  // A saved projection never changes. Keep its private indexes out of the
+  // public object and freeze it only when a full snapshot is requested.
+  let snapshot: SnapshotEvent | undefined;
+  function current(): SnapshotEvent {
+    return (snapshot ??= freezeOwned<SnapshotEvent>({
+      schemaVersion: 1,
+      kind: "snapshot",
+      id: `${state.run}/saved/${state.revision}`,
+      revision: state.revision,
+      ownerEpoch,
+      snapshot: { ...state },
+    }));
+  }
+
+  // The journal has already proved contiguous revisions. Keep only what
+  // a future events query needs and construct IDs for its requested suffix.
+  const history = inspected.frames.map(({ digest, record }) => ({
+    digest,
+    transition: record.transition,
   }));
+  function eventsSince(since: number): RuntimeEvent[] {
+    return freezeOwned(
+      history.slice(since).map<RuntimeEvent>(({ digest, transition }, offset) => {
+        const revision = since + 1 + offset;
+        return {
+          schemaVersion: 1,
+          kind: "committed",
+          id: `${state.run}/transaction/${revision}/${digest}`,
+          revision,
+          ownerEpoch,
+          transition,
+        };
+      }),
+    );
+  }
   const conversations = new ConversationQueries({
     read: (ref) => verifyArtifactBytes(directory, ref),
   });
@@ -59,9 +79,9 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
       notifications: false,
       snapshots: true,
     },
-    snapshot: () => structuredClone(current),
+    snapshot: current,
     async subscribe(consume) {
-      await consume(structuredClone(current));
+      await consume(current());
       return () => {};
     },
     async request(input): Promise<SurfaceReply> {
@@ -174,7 +194,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
               status: "ok",
               response: {
                 method: "query",
-                result: { kind: "status", state: structuredClone(state) },
+                result: { kind: "status", state: current().snapshot },
               },
             };
           case "receipt":
@@ -194,11 +214,11 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
               status: "ok",
               response: {
                 method: "query",
-                result: {
-                  kind: "result",
-                  result: structuredClone(found?.result ?? null),
+                result: freezeOwned({
+                  kind: "result" as const,
+                  result: found?.result ?? null,
                   ...(found ? { artifact: found.artifact } : {}),
-                },
+                }),
               },
             };
           }
@@ -217,7 +237,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
                 method: "query",
                 result: {
                   kind: "events",
-                  events: structuredClone(events.slice(query.since)),
+                  events: eventsSince(query.since),
                   cursor: state.revision,
                 },
               },
