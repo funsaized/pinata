@@ -132,18 +132,18 @@ with a separate 64-worker cancellation during first preparation. The first four
 times are command to workload request in ms. Cancel is time to receipt in the
 controlled fixture. Peak RSS is MiB. Use these runs to choose experiments only.
 
-| Wave | Shared sync | First | p50 | p95 | Last | Wall | Cancel | RSS | Journal syncs |
-| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | no | 412 | 2878 | 6084 | 6427 | 7473 | 11 | 268 | 1793 |
-| 1 | yes | 335 | 4887 | 7726 | 7977 | 8763 | 11 | 245 | 1793 |
-| 2 | no | 351 | 2059 | 4674 | 4814 | 6340 | 18 | 264 | 1793 |
-| 2 | yes | 365 | 2091 | 4955 | 5111 | 6777 | 12 | 263 | 1761 |
-| 4 | no | 404 | 1769 | 3677 | 3691 | 6477 | 17 | 255 | 1793 |
-| 4 | yes | 530 | 1935 | 3926 | 3947 | 6938 | 20 | 262 | 1745 |
-| 8 | no | 686 | 1882 | 3077 | 3164 | 6929 | 24 | 260 | 1793 |
-| 8 | yes | 1805 | 3448 | 4939 | 5008 | 8345 | 13 | 252 | 1737 |
-| 16 | no | 1135 | 2035 | 3091 | 3175 | 6775 | 37 | 261 | 1793 |
-| 16 | yes | 1102 | 1824 | 2592 | 2735 | 6330 | 15 | 259 | 1733 |
+| Wave | Shared sync | First |  p50 |  p95 | Last | Wall | Cancel | RSS | Journal syncs |
+| ---: | :---------- | ----: | ---: | ---: | ---: | ---: | -----: | --: | ------------: |
+|    1 | no          |   412 | 2878 | 6084 | 6427 | 7473 |     11 | 268 |          1793 |
+|    1 | yes         |   335 | 4887 | 7726 | 7977 | 8763 |     11 | 245 |          1793 |
+|    2 | no          |   351 | 2059 | 4674 | 4814 | 6340 |     18 | 264 |          1793 |
+|    2 | yes         |   365 | 2091 | 4955 | 5111 | 6777 |     12 | 263 |          1761 |
+|    4 | no          |   404 | 1769 | 3677 | 3691 | 6477 |     17 | 255 |          1793 |
+|    4 | yes         |   530 | 1935 | 3926 | 3947 | 6938 |     20 | 262 |          1745 |
+|    8 | no          |   686 | 1882 | 3077 | 3164 | 6929 |     24 | 260 |          1793 |
+|    8 | yes         |  1805 | 3448 | 4939 | 5008 | 8345 |     13 | 252 |          1737 |
+|   16 | no          |  1135 | 2035 | 3091 | 3175 | 6775 |     37 | 261 |          1793 |
+|   16 | yes         |  1102 | 1824 | 2592 | 2735 | 6330 |     15 | 259 |          1733 |
 
 Large waves move contention into preparation and delay the first worker.
 Keep the first worker separate and start with groups of up to four.
@@ -159,12 +159,12 @@ composed lines for equality and consumes all revisions. The boundary ends at
 composition, before terminal writes. Rows report medians and paired ratios
 with the full observed range.
 
-| Operation | Baseline ms | Candidate ms | Paired speedup |
-| --- | ---: | ---: | ---: |
-| Initial open | 507 | 506 | 1.00× (0.94–1.02) |
-| Cached frame p95 across 40 frames | 0.91 | 0.49 | 1.86× (1.18–2.35) |
-| Other assignment response to complete frame, median of four | 399 | 0.33 | 1229× (792–1364) |
-| Selected assignment, unchanged evidence, median of two | 382 | 60.9 | 6.46× (5.93–7.17) |
+| Operation                                                   | Baseline ms | Candidate ms |    Paired speedup |
+| ----------------------------------------------------------- | ----------: | -----------: | ----------------: |
+| Initial open                                                |         507 |          506 | 1.00× (0.94–1.02) |
+| Cached frame p95 across 40 frames                           |        0.91 |         0.49 | 1.86× (1.18–2.35) |
+| Other assignment response to complete frame, median of four |         399 |         0.33 |  1229× (792–1364) |
+| Selected assignment, unchanged evidence, median of two      |         382 |         60.9 | 6.46× (5.93–7.17) |
 
 The unrelated event now requires zero queries and zero retained reads, down
 from 100 queries and 4,073,494 logical bytes. Peak RSS for the whole process
@@ -197,13 +197,13 @@ offsets and fresh read counts. These timings include the first page and
 all continuations. The tool case includes publication. A dependency is
 already published when the worker starts reading it.
 
-| Result and port | Baseline ms | Candidate ms | Paired speedup | Logical reads |
-| --- | ---: | ---: | ---: | ---: |
-| 4 MiB tool, memory | 462 | 56.7 | 8.04× (7.07–8.81) | 132 |
-| 4 MiB tool, disk | 684 | 202 | 3.37× (3.12–3.68) | 132 |
-| 1.2 MB dependency, memory | 174 | 11.0 | 16.1× (14.3–18.0) | 101 |
-| 1.2 MB dependency, disk | 218 | 64.5 | 3.39× (3.28–3.61) | 101 |
-| Mixed dependency, disk | 332 | 55.6 | 5.98× (5.04–6.47) | 77 |
+| Result and port           | Baseline ms | Candidate ms |    Paired speedup | Logical reads |
+| ------------------------- | ----------: | -----------: | ----------------: | ------------: |
+| 4 MiB tool, memory        |         462 |         56.7 | 8.04× (7.07–8.81) |           132 |
+| 4 MiB tool, disk          |         684 |          202 | 3.37× (3.12–3.68) |           132 |
+| 1.2 MB dependency, memory |         174 |         11.0 | 16.1× (14.3–18.0) |           101 |
+| 1.2 MB dependency, disk   |         218 |         64.5 | 3.39× (3.28–3.61) |           101 |
+| Mixed dependency, disk    |         332 |         55.6 | 5.98× (5.04–6.47) |            77 |
 
 The 101-page traversal needs one full dependency decode and schema parse
 when resident. Byte traffic through the original port is unchanged. The
@@ -237,12 +237,12 @@ added state and wasted work. See `lab/ahead.{jsonl,log}`.
 These single 64-worker diagnostic traces include an additional subscriber.
 All times are ms. Each row adds to the preceding design.
 
-| Trace | First | p95 | Last | Wall | CPU | Journal syncs |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lab/base` | 312 | 5727 | 5997 | 6956 | 6378 | 1793 |
-| `writer-1`, grouped observation plans | 300 | 4610 | 4815 | 5671 | 5221 | 1101 |
-| `wave-1`, first alone then four | 419 | 2565 | 2709 | 4721 | 4187 | 839 |
-| `pub-1`, independent artifact writes | 334 | 2477 | 2491 | 4406 | 4153 | 812 |
+| Trace                                 | First |  p95 | Last | Wall |  CPU | Journal syncs |
+| ------------------------------------- | ----: | ---: | ---: | ---: | ---: | ------------: |
+| `lab/base`                            |   312 | 5727 | 5997 | 6956 | 6378 |          1793 |
+| `writer-1`, grouped observation plans |   300 | 4610 | 4815 | 5671 | 5221 |          1101 |
+| `wave-1`, first alone then four       |   419 | 2565 | 2709 | 4721 | 4187 |           839 |
+| `pub-1`, independent artifact writes  |   334 | 2477 | 2491 | 4406 | 4153 |           812 |
 
 Only already queued plans share sync. An intervening command seals the group.
 Validation conflicts can split before writing. Uncertain IO fences the group.
@@ -263,11 +263,11 @@ scorecard. Each run uses the 64-worker scripted fan-out with the original
 read, grep, list and report workload. The timings end at first
 ordinary provider request and full cleanup respectively.
 
-| Trace | First ms | p95 ms | Last ms | Wall ms | Journal syncs |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `launch-1` | 329 | 1982 | 2170 | 4071 | 616 |
-| `finish-1` | 321 | 2051 | 2236 | 3159 | 230 |
-| `out-1` with CPU profiler | 366 | 2261 | 2586 | 3459 | 118 |
+| Trace                     | First ms | p95 ms | Last ms | Wall ms | Journal syncs |
+| ------------------------- | -------: | -----: | ------: | ------: | ------------: |
+| `launch-1`                |      329 |   1982 |    2170 |    4071 |           616 |
+| `finish-1`                |      321 |   2051 |    2236 |    3159 |           230 |
+| `out-1` with CPU profiler |      366 |   2261 |    2586 |    3459 |           118 |
 
 Launch releases the queue during artifact publication. A new message or a
 changed session causes one rebuild under the queue. A cancelled assignment
@@ -296,15 +296,67 @@ payload, with exact ID and ordering checks. This is the production notice
 scan component, excluding model service and the subsequent checkpoint.
 
 | Branch entries | Notices in payload | Baseline ms | Candidate ms | Paired speedup (range) |
-| ---: | ---: | ---: | ---: | ---: |
-| 8 | 8 | 0.020 | 0.026 | 0.97× (0.54–1.93) |
-| 512 | 512 | 20.5 | 0.42 | 45.6× (32.3–53.0) |
-| 1024 | 1024 | 77.6 | 1.29 | 60.7× (53.6–61.6) |
-| 2048 | 8 | 3.39 | 1.01 | 3.36× (2.69–3.93) |
-| 2048 | 2048 | 316 | 1.79 | 176× (109–197) |
+| -------------: | -----------------: | ----------: | -----------: | ---------------------: |
+|              8 |                  8 |       0.020 |        0.026 |      0.97× (0.54–1.93) |
+|            512 |                512 |        20.5 |         0.42 |      45.6× (32.3–53.0) |
+|           1024 |               1024 |        77.6 |         1.29 |      60.7× (53.6–61.6) |
+|           2048 |                  8 |        3.39 |         1.01 |      3.36× (2.69–3.93) |
+|           2048 |               2048 |         316 |         1.79 |         176× (109–197) |
 
 At 2048 full notices, CPU fell from 314 to 3.39 ms. Peak process RSS through
 the full sweep fell from 212 to 193 MiB. The scan walks the payload once,
 indexes eligible branch entries and checks each candidate's complete text
 and marker in a single outgoing string. Brackets, nested markers, reordered
 and duplicate entries, dropped content and cycles have explicit tests.
+
+## Workspace experiments
+
+Use `node --import ./engine/typescript.mjs bench/tree.ts NEW_DIRECTORY 10000 10000 1`
+for a committed tree. In `tree-base/` a supervised capture through cleanup
+took 2.72 s at 201 files and 126.47 s at 10,000. Each file started a Git
+process. The first prototype in `tree-variants/` grouped up to 2048 objects
+and 8 MiB per supervised command. An oversized blob goes alone. For the same
+10,000 distinct blobs (268,890 bytes total) there were five commands. This
+cuts blob calls 2000×. Serial publication took 23.67 s, eight at a time took
+7.36 s and 32 took 5.06 s. These are individual diagnostics. The parser
+requires exact ordering, Git identity, type, size, framing and complete output.
+
+`bench/workspace.ts NEW_DIRECTORY 1000 dirty setup` exercises shared and
+isolated preparation, dirty and ignored files, a symlink, setup, a resumed
+assignment, two previews, application, exact retry and rollback. It checks
+the restored file, unrelated edit, HEAD and both indexes. Pass `committed`
+in place of `dirty` for a committed base. The 1k traces below instrument
+filesystem and Git calls. Each row is one fresh host with the preceding
+changes included. Times are seconds through each operation's cleanup.
+
+| Directory          | Freeze | Repeat | Prepare | Preview | Changed preview | Apply |
+| ------------------ | -----: | -----: | ------: | ------: | --------------: | ----: |
+| workspace-sys-base |   5.95 |   3.49 |    5.72 |    6.18 |            6.48 | 16.72 |
+| workspace-stage    |   5.55 |   1.90 |    4.35 |    4.63 |            4.88 |  5.16 |
+| workspace-scan     |   1.54 |   1.07 |    2.47 |    1.68 |            1.69 |  2.79 |
+| workspace-observe  |   1.36 |   1.15 |    2.46 |    1.32 |            1.33 |  2.18 |
+| workspace-preview  |   1.32 |   1.14 |    2.35 |    0.97 |            0.93 |  1.97 |
+
+- Ask Git which objects it has. Verify all retained bytes even on a hit.
+  Temporary staging syncs fell from 2008 to four on first freeze and zero
+  on repeat. Apply used two blob commands, down from 1004.
+- Read independent files concurrently, keeping the two full observations.
+  Drain the group before reporting failures. Materialize each link alone
+  so it cannot race parent checks on filesystems with aliasing. The count
+  of file and directory syncs for 1000 materialized files stayed at 2000.
+- Compute identities on both reads and publish only the second observation.
+  An edit that preserves file size and restores the modification time still changes the result.
+- Keep disposable preview bytes private for one selection. Share a 16 MiB,
+  16,384-file allowance across active previews and spill larger inputs to
+  disk. Guardian and command evidence stay on disk. Unconfirmed cleanup
+  retains the buffered files as well. See `check/preview1-tests.log`.
+
+`workspace-base/` and `workspace-10k1/` are a single 10k comparison without
+instrumenting calls. Freeze went from 56.79 to 8.09 s, repeat 32.55 to 5.62,
+preparation 49.56 to 6.92, preview 59.08 to 2.33, changed preview 64.81 to
+2.32 and apply 185.72 to 10.13. Retry took 562 to 513 ms. Rollback took 785
+to 975 ms. The full disposable process, including fixture creation, used
+294 to 52 CPU seconds and peaked at 504 to 485 MiB sampled RSS across
+processes. Neither left observed children alive. Check rollback and other
+short operations in pairs. Measure how much application work comes from
+retaining unrelated files in a second store.
