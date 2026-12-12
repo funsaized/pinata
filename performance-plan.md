@@ -523,7 +523,8 @@ digest. Individual sizes differ when fixture paths differ.
       median elapsed fell from 1480 to 1184 ms sharing an in-flight
       workspace lookup. Publication groups fell from 193 to 130 with
       the same number of physical file and directory flushes. Keep 16
-      plans and up to eight files at a time.
+      plans. At this stage, publish up to eight files at a time. See
+      the later 10k-file tests for the revised small-file group size.
 - [x] A single directory sync after all links took 950 ms. At 32 plans
       and 16 files it took 824 ms. This needs a drain barrier even for
       cache hits, early failures and races. `barrier-1/` reverses the
@@ -925,14 +926,168 @@ tool pairing and time through a complete usable transcript hold up.
 
 ## Second workspace experiments
 
-- [ ] Exercise the owning store as well as process artifacts. Count
+- [x] Exercise the owning store as well as process artifacts. Count
       startup, command service, file observations and publication separately.
       Preserve ancestor, symlink and file identity checks, both full scans
       and every promised sync. Try fewer supervised repository commands and
       fewer duplicate path probes. Target 10% lower small-operation time.
-- [ ] Compare repeated independent freezes with one base captured for a
+- [x] Compare repeated independent freezes with one base captured for a
       single coordinator command. Preserve unique destinations and setup,
       observe edits and changed inclusions on later commands, keep child
       roots separate and discard failed decisions. Predict a near-linear
       gain with workers for the capture portion. Check actual host receipts,
       application and cancellation before keeping it.
+
+### Where the next workspace second goes
+
+Add `durable` after `setup` to exercise a live owner rather than the
+standalone process publication port. Use a new directory every time.
+In the instrumented pair in `workspace-owned1/summary.txt`, the first
+1k dirty freeze fell from 5.81 to 1.74 s and repeat from 3.54 to 1.03.
+With a committed base those times were 15.22 to 1.45 and 13.24 to 0.77.
+Materialization and setup took 6.41 vs 2.27 s on the dirty path and the
+small apply took 17.08 vs 1.56 s. These helped select further experiments.
+
+- `workspace-variants1/` and `workspace-variants10k/` rotate the order of
+  two fresh hosts per design. With 1k files, requesting format, checkout
+  root, common directory, Git directory and HEAD in one supervised
+  `rev-parse` cut Git calls including close from 273 to 141. Keep the
+  separate symbolic reference, index bytes and individual queries on
+  ambiguous output. The Git-only change took the median script from
+  10.22 to 8.88 s. The regression test covers a linked worktree with
+  a line break in its path on POSIX, detached HEAD and an unborn branch.
+- After removing the redundant leaf check, combine simultaneous parent
+  checks. At 10k files, the second freeze took 2.48 s originally, 2.31
+  with Git and leaf changes, 2.06 adding parent reuse. Preview took
+  2.27, 2.05 and 1.85 s. Restrict this to one group of simultaneous
+  read-only observations. A global map could cross an application
+  mutation. The first 1k trial with the restricted design recorded
+  2,521 `realpath` and 27,233 `lstat` calls versus 12,241 and 56,672.
+  `check/batchPath1-tests.log` covers 241 cases, including replacement
+  of a shared parent by a link during a group and across scans.
+- `workspace-profile10k2/` instruments the owning store after the Git
+  change. The first dirty freeze took 10.66 s, the second 2.85.
+  The first still ran 20,022 file and directory syncs for blobs.
+  Cold preparation took 5.65 s, including 20,000 destination syncs.
+  Inspect the profile separately from runs without instrumentation.
+  Compare staging a bounded group of reads before publication,
+  changing the publication width and sharing one directory barrier.
+  Require the same file sync, failure fencing and complete draining
+  of siblings. Reject a complex barrier if width alone captures its gain.
+
+`bench/worktree-team.ts NEW_DIRECTORY 8 cancel dirty` holds the single
+execution slot at an ordinary scripted request. It accepts eight
+worktrees, edits one file without changing size, restores its timestamp,
+retries the command and adds another worker. It checks the frozen bases,
+destinations, cancellation, cleanup, source index and durable journal.
+Use `committed` to exclude dirty content and `finish` to run all workers
+at capacity two after admission and inspect their actual files.
+
+In `team-base1/` and `team-cand1/` the eight separate observations
+became one, with eight separate plans. Dirty admission took 10.33 vs
+0.82 s, committed 24.44 vs 0.73. Later commands capture again. The
+eight-worker finish case still took a further 5.73 s to settle on
+the candidate. This changes production host resolution. The existing
+v1 resolver still invokes its own freeze callback for each worker.
+Confirm with interleaved trials before attributing a speedup.
+
+### Publication size and helper startup
+
+- `workspace-pub1/` counts calls for 1k dirty files. `workspace-pub10k/`
+  uses 10k without call instrumentation. Each design ran twice in reverse
+  order. At 10k the first freeze took 10.88 s at width eight, 8.33 at
+  width 32, 7.16 after submitting each bounded read group together, and
+  6.73 with a shared directory barrier. The two barrier trials disagreed
+  on the winner for first freeze. The full scripts with the last two
+  designs took 25.47 and 26.77 s, using 38.60 and 39.30 CPU seconds.
+  Choose the simpler design with independent directory syncs, 32 files
+  and at most 8 MiB per group. Larger files go alone. Check the final
+  implementation on the actual flows with no instrumented calls.
+- A failed 32nd sync still drains the other 31 without acknowledging
+  any file or starting the next group. The later failure of another
+  group cannot invalidate a completed large write. See
+  `check/publication32-tests.log`. The diagnostic run in `pub32-after1/`
+  reached command p95 of 43, 210 and 1,870 ms for 1, 8 and 64 workers
+  and 1,127 ms for stress-64. No v1 scenario errors were reported.
+- `scope-profile1/times.txt` covers 15 supervised four-command scopes
+  per variant across three fresh hosts. Median first reply was 264 ms
+  and the cycle was 419 ms. Full membership checks during enrollment
+  and stop consumed 116 ms. Guardian initialization took 85 ms, Git
+  service initialization 91 ms. Isolating host-only cleanup schemas
+  reduced guardian initialization to 77 ms and the cycle to 415 ms.
+  Treat this as dependency cleanup. Loading Windows support on demand
+  and waiting for a disconnect hint before confirming stop reduced the
+  cycle to 407 ms. Neither warrants extra platform or timing branches.
+  Retain supervision, separate cleanup evidence and positive process
+  checks. `check/scope2-tests.log` has 81 passes and seven Windows skips.
+  After correcting the SDK argument type in `check/scope2.log`,
+  type checking passed in `check/nested-types1.log`. The reference and
+  public API checks also passed.
+
+### Paired worktree admission
+
+`team-pairs1/summary.txt` compares 4f0109f with 85f240b in five
+alternating fresh-host pairs per cell on btrfs. The first pair starts
+with an empty Node compile cache on each side. Later hosts use their
+own side's cache. Each host gets a fresh 201-file repo and durable
+store. Values are median seconds. Ratios are medians of paired ratios,
+with their full range. The last columns cover the entire tool process
+and its observed children, including warm-up, checks and shutdown.
+
+| Worktree team | Boundary                |  Base | Candidate | Paired speed         |        CPU s |  Peak MiB |
+| ------------- | ----------------------- | ----: | --------: | -------------------- | -----------: | --------: |
+| 8 dirty       | Accept                  | 10.51 |     0.735 | 14.43× (11.07–14.76) |              |           |
+| 8 dirty       | Full cancellation probe | 12.89 |      2.24 | 5.74× (4.81–5.91)    | 12.93 → 2.80 | 430 → 375 |
+| 8 committed   | Accept                  | 26.08 |     0.680 | 38.43× (36.91–43.94) |              |           |
+| 8 committed   | Full cancellation probe | 30.77 |      2.09 | 14.62× (13.64–16.54) | 26.18 → 2.62 | 445 → 369 |
+| 2 dirty       | Accept                  |  2.97 |     0.706 | 4.23× (4.12–4.41)    |              |           |
+| 2 dirty       | Full completion probe   |  9.52 |      4.25 | 2.26× (2.22–2.30)    | 11.23 → 6.55 | 629 → 542 |
+
+The cancellation cases held one shared worker at its scripted request.
+No queued worker reached a provider. Cancel receipt medians were 4.7 and
+4.9 ms on the candidate. The busy worker and three isolated workers all
+ran in the completion case. They took 4.40 vs 2.12 s after release.
+One candidate capacity receipt took 59.5 ms, versus its 3.3 ms median.
+All exact retry medians stayed under half a millisecond. Run bytes for
+the three cases fell from 1.84, 3.84 and 1.40 MB to 0.45, 0.48 and
+0.92 MB. No child was seen alive after process exit.
+
+## Delegated teams and tool traffic
+
+Use `node --expose-gc --import ./engine/typescript.mjs bench/nested.ts NEW_DIRECTORY 16 on 8 512 inherit`.
+The arguments select child count, `codemode` on/off, capacity, earlier
+messages and whether children get a fresh or inherited conversation.
+The worker with delegation records a memory revision, gives one child
+an exact model override, hands off one batch, waits and submits a typed
+report. The coordinator retries the original command and follows up
+on the exact child assignments. Each child reads a real file and
+submits a typed report.
+Check worker-only memory and immediate-parent models separately.
+With `codemode` on, the Pi extension handles the same submission.
+The first probe looked for `data` outside the memory snapshot's `value`.
+Keep that failed attempt in `nested-pilot1/`. The corrected cases in
+`nested-pilot2/` include the capacity-one blocked wait and a follow-up.
+
+- [ ] With 16 children and 512 entries in `nested-profile1/`, parent
+      capture generated one 162,811-byte artifact 16 times, costing
+      133 ms of the 492 ms from the scripted handoff to the first child
+      request. Reuse a single frozen checkpoint within a command.
+      Expect at least 100 ms saved here. Do not combine coordinator
+      callbacks or imports across commands. Each child must verify
+      its seed, project only completed pairs and have a private session.
+- [ ] Profile pair filtering, duplicate validation and synchronous
+      per-message appends. Try linear matching of wide tool batches,
+      checking omitted elements directly and writing a fresh Pi session
+      in one pass. Aim to halve CPU for long imports. Reject if order,
+      omitted fields, link validation, identity or recovery differs.
+- [ ] Compare immutable loadout reuse within admission and wider pending
+      shared plan groups at 8, 64 and 1,000 workers. Keep per-request
+      model and grant checks. Require 10% through receipt or simpler code.
+
+The 16-child inherited run cost 40 scripted provider rounds and 7.65 MB
+of serialized callback inputs including 273 kB of current tool schemas
+counted separately. Schema bytes can overlap the request bytes. Fresh
+children reduced that input to 2.34 MB, with the same rounds. Inheritance
+is a caller choice. Retain all granted context. The synthetic provider
+reports cache counters and zero price. No paid token reduction follows
+from those counters or from callback sizes.
