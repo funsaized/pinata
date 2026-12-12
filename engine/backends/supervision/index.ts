@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { cleanupReceiptSchema, type CleanupReceipt } from "../../contracts/backend.ts";
-import type { ArtifactRef } from "../../contracts/common.ts";
+import { artifactRefSchema, type ArtifactRef } from "../../contracts/common.ts";
 import { canonicalJson } from "../../contracts/digest.ts";
 import { isMissing, publishImmutable } from "../../storage/io.ts";
 import { ControlClient } from "./client.ts";
@@ -15,7 +15,6 @@ import {
   bootstrapSchema,
   payloadSchema,
   publicSupervisorId,
-  savedCleanupSchema,
   statusSchema,
   stopFileSchema,
   stopResponseSchema,
@@ -81,6 +80,15 @@ async function validateLocalIdentity(identity: SupervisorIdentity): Promise<void
   if (canonicalJson(persisted) !== canonicalJson(identity))
     throw new Error("Supervisor identity differs from its retained enrollment");
 }
+
+// Only the host consumes saved receipts. The guardian's wire schemas
+// do not need to import the backend contracts during enrollment.
+const savedCleanupSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  supervisor: z.uuid(),
+  receipt: cleanupReceiptSchema,
+  receiptArtifact: artifactRefSchema,
+});
 
 async function savedCleanup(identity: SupervisorIdentity): Promise<CleanupReceipt | undefined> {
   try {
