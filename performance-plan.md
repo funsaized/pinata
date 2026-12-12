@@ -1052,6 +1052,36 @@ All exact retry medians stayed under half a millisecond. Run bytes for
 the three cases fell from 1.84, 3.84 and 1.40 MB to 0.45, 0.48 and
 0.92 MB. No child was seen alive after process exit.
 
+### Durable handoff at 1,000 files
+
+`workspace-durable-pairs1/table.txt` has five fresh alternating pairs
+per base on the live owner port. Use
+`node --expose-gc --import ./engine/typescript.mjs bench/workspace.ts NEW_DIRECTORY 1000 dirty setup durable`
+and repeat with `committed`. Each case includes the untracked and
+excluded files, an ignored inclusion, a symlink on Linux, and an
+unrelated tracked edit. The committed choice specifies what to freeze.
+Keep the user's original HEAD, index and unrelated edit intact.
+
+| Operation (ms)        | Dirty        | Paired gain (range)  | Committed    | Paired gain (range)  |
+| --------------------- | ------------ | -------------------- | ------------ | -------------------- |
+| First isolated freeze | 5,952→1,133  | 5.04× (4.68–5.51)    | 14,833→1,038 | 14.11× (13.87–14.47) |
+| Second freeze         | 3,400→719    | 4.77× (4.49–4.89)    | 12,580→633   | 19.88× (18.77–20.38) |
+| Prepare and set up    | 5,978→2,142  | 2.80× (2.71–2.87)    | 6,132→2,146  | 2.79× (2.76–2.99)    |
+| Inspect changed patch | 6,127→712    | 8.59× (7.93–9.91)    | 6,299→720    | 8.67× (8.07–9.50)    |
+| Apply                 | 16,750→1,013 | 16.71× (15.16–17.50) | 16,911→1,069 | 15.82× (15.24–17.60) |
+| Exact retry           | 543→402      | 1.33× (1.29–1.52)    | 526→418      | 1.24× (1.16–1.29)    |
+| Roll back             | 779→505      | 1.54× (1.49–1.59)    | 772→512      | 1.54× (1.45–1.60)    |
+| Whole process         | 46,661→8,149 | 5.79× (5.62–5.83)    | 65,556→7,960 | 8.21× (7.86–8.28)    |
+
+Whole process includes fixture creation, open, shared freeze and prepare,
+release and resume, both previews and closure. CPU fell from 34.5 to
+10.8 seconds and 48.6 to 10.5 respectively. Sampled tree peak fell
+from 456 to 348 MiB and 437 to 342 MiB. Peak descriptors moved from 117
+to 117 and 112. The short shared phases stayed near 3 and 6 ms. A
+candidate shared freeze took 7.3 ms. Preparation alone accounts for
+about a quarter of the remaining wall. Inspect setup, identity checks
+and process startup again before extrapolating these gains to 10k.
+
 ## Delegated teams and tool traffic
 
 Use `node --expose-gc --import ./engine/typescript.mjs bench/nested.ts NEW_DIRECTORY 16 on 8 512 inherit`.
@@ -1068,19 +1098,19 @@ The first probe looked for `data` outside the memory snapshot's `value`.
 Keep that failed attempt in `nested-pilot1/`. The corrected cases in
 `nested-pilot2/` include the capacity-one blocked wait and a follow-up.
 
-- [ ] With 16 children and 512 entries in `nested-profile1/`, parent
+- [x] With 16 children and 512 entries in `nested-profile1/`, parent
       capture generated one 162,811-byte artifact 16 times, costing
       133 ms of the 492 ms from the scripted handoff to the first child
       request. Reuse a single frozen checkpoint within a command.
       Expect at least 100 ms saved here. Do not combine coordinator
       callbacks or imports across commands. Each child must verify
       its seed, project only completed pairs and have a private session.
-- [ ] Profile pair filtering, duplicate validation and synchronous
+- [x] Profile pair filtering, duplicate validation and synchronous
       per-message appends. Try linear matching of wide tool batches,
       checking omitted elements directly and writing a fresh Pi session
       in one pass. Aim to halve CPU for long imports. Reject if order,
       omitted fields, link validation, identity or recovery differs.
-- [ ] Compare immutable loadout reuse within admission and wider pending
+- [x] Compare immutable loadout reuse within admission and wider pending
       shared plan groups at 8, 64 and 1,000 workers. Keep per-request
       model and grant checks. Require 10% through receipt or simpler code.
 
@@ -1091,3 +1121,115 @@ children reduced that input to 2.34 MB, with the same rounds. Inheritance
 is a caller choice. Retain all granted context. The synthetic provider
 reports cache counters and zero price. No paid token reduction follows
 from those counters or from callback sizes.
+
+### What changed in a handoff
+
+The coordinator can choose context per request. A worker delegates from
+one immutable branch in one command. Share the projection promise only
+in the second case. In `nested-after-seed1/profile.txt` that took the
+16 projections down to one, 133 to 17.6 ms. Reads of the source manifest
+fell from 18 to 3, and reads of the resulting seed fell from 33 to 18.
+Those counts exclude data chunks. Each child still gets a verified copy.
+Three rotations in `nested-variants1/` put the median first request at
+496 ms before the change and 342 ms after it. Checking tool pairs without
+two full re-encodings brought this to 307 ms.
+
+Index unique call IDs and matching contiguous results once per turn.
+Repeated IDs and duplicate matching results remain ambiguous. Filtering
+can only remove messages or parts, and each dropped part adds an omission.
+Check both counts, including the case of an empty assistant message.
+`ctx-differential1/results.json` matched the base on 2,000 seeded cases
+with wrong names, reverse order, duplicates, Unicode and malformed data.
+
+`ctx-tools-pairs1/table.txt` has five pairs with a new compile cache
+on each launch. The local Pi session exercises redaction and reverse
+result order and checks the semantic digest. Freeze, verified read and
+import of 4,096 calls in groups of eight improved 1.37× (1.32–1.51).
+For an extreme single turn with 8,192 calls, this took 4,739 to 297 ms,
+**16.04×** (14.86–16.88). The whole probe including startup and its
+oracle improved 5.36× (5.19–5.54). Process CPU fell from 6,083 to 1,507
+ms and sampled peak RSS from 359 to 302 MiB. With 16 single calls, it
+took 10.93 to 9.91 ms and whole-process time moved from 818 to 825 ms.
+
+`nested-variants2/` and `nested-variants3/` exposed a second cost.
+Pi appends to a persistent session synchronously. In `nested-variants4/`,
+five rotations of four children inheriting 4,096 messages measured
+1,398 ms through the team with linear matching. Passing the verified
+seed straight to the importer saved 6 ms. Staging entries in a private
+Pi manager, writing once and reopening took 1,253 ms. Median p95 delay
+on a 5 ms event-loop probe stayed near 23 ms. Median p99 went from 66
+to 35 ms and maximum delay from 119 to 50 ms. External wall time went
+from 2,440 to 2,266 ms and CPU from 3,214 to 3,034 ms. The CPU result
+misses the 2× goal. Peak RSS rose from 339 to 360 MiB.
+
+Limit staging to new empty persistent sessions with at least 256 messages
+and a seed of at most 8 MiB. Keep the original path elsewhere. Use Pi's
+entries and the destination header, exclusive file creation, file and
+directory sync, and compare every reopened record and the leaf. Tests
+include same-size alteration, a competing creator, branch continuation
+and identity (`check/seedbulk1-tests.log`, Node 22.19 and 24.19 logs).
+
+### Comparing whole delegated teams
+
+`nested-pairs1/table.txt` compares `4f0109f` and `f583609` in five
+alternating pairs per row. Fresh processes share a compile cache per
+revision across launches. Times in ms are medians. First and last start
+at the lead provider's decision to delegate and end at the corresponding
+child's ordinary provider request. At these widths p95 is last. Team
+time runs from the parent's receipt through the waits. Wall includes
+startup, seed, admission, retry, follow-up, close and inspection.
+
+| Children / slots / messages | Mode              | First   | Last        | Paired last gain (range) | Team        | Wall        | Paired wall gain (range) | CPU         | Sampled MiB / descriptors |
+| --------------------------- | ----------------- | ------- | ----------- | ------------------------ | ----------- | ----------- | ------------------------ | ----------- | ------------------------- |
+| 2 / 1 / 8                   | Direct            | 146→131 | 231→207     | 1.12× (1.04–1.17)        | 373→350     | 1,215→1,119 | 1.07× (1.04–1.13)        | 1,488→1,272 | 213→194 / 22→22           |
+| 8 / 4 / 128                 | `codemode`        | 275→195 | 832→630     | 1.33× (1.30–1.44)        | 1,124→898   | 2,136→1,789 | 1.22× (1.18–1.31)        | 2,476→2,005 | 241→219 / 27→27           |
+| 16 / 8 / 512                | Direct            | 382→221 | 1,883→896   | 2.09× (2.05–2.13)        | 2,238→1,214 | 3,167→2,015 | 1.57× (1.52–1.61)        | 3,289→2,342 | 280→249 / 23→41           |
+| 16 / 8 / 512                | `codemode`        | 470→301 | 2,032→1,059 | 1.90× (1.83–2.16)        | 2,389→1,379 | 3,414→2,227 | 1.53× (1.43–1.66)        | 3,630→2,584 | 288→260 / 27→43           |
+| 16 / 8 / 512                | `codemode`, fresh | 267→240 | 1,230→691   | 1.78× (1.69–1.90)        | 1,547→968   | 2,545→1,788 | 1.42× (1.34–1.48)        | 2,769→2,106 | 247→232 / 27→27           |
+| 4 / 4 / 4,096               | `codemode`        | 811→415 | 1,594→889   | 1.82× (1.75–1.97)        | 2,215→1,315 | 3,537→2,337 | 1.50× (1.47–1.58)        | 4,280→3,093 | 384→361 / 27→37           |
+
+The 16-child inherited `codemode` case still sends about 7.65 MB
+over 40 local callbacks. Candidate medians were 7,909 bytes of tool
+calls, 16 ms inside the callbacks, 1,202 scripted output tokens, 845,106
+cache reads and 603,584 cache writes in the scripted usage units.
+Revision 560 and about 10.76 MB of run files remained on each side.
+Provider delay alone cannot explain the remaining launch time. Even
+fresh children needed 691 ms at the tail. Wider publication costs
+descriptors, particularly with inherited sessions.
+
+`loadouts1/table.txt` compares three rotations with the same durable
+admission. At 1,000 workers, groups of 32 artifact writes instead of
+eight took 870 to 753 ms. Reusing a loadout by definition and selection
+sources took 746 ms. Raising pending plans from 16 to 32 took 690 ms,
+or 699 ms with both changes. All checked availability 1,000 times and
+performed 1,004 file and 1,004 directory barriers. At 64, the same five
+medians were 79, 69, 67, 64 and 60 ms. At eight, all were 46–50 ms.
+Keep the existing 16 plans and avoid a second loadout identity check.
+Neither change alone won 10% at scale.
+
+## Terminal work and state age
+
+- [ ] Keep the original Pi PTY test. In a separate copy, exercise
+      eight simultaneous running workers in a fleet of 32 at 120, 60
+      and 30 columns. Sample input to screen request, component return,
+      and arrival of unique stream and draft text on the PTY. Count
+      visible frames, duplicate redraws, bytes and stale or missing
+      updates separately. Reject any stale foreground state, draft or
+      focus loss, stalled scroll or changed palettes. Require p95
+      input to request within 100 ms. Check full, reduced and off.
+- [ ] Separate event handling from display work for the original
+      attached `ux-8`. Predict at least 30% fewer compositions when
+      only off-screen attempt data changes. Compare the previous
+      frame with a fresh render after each event at a fixed clock.
+      Preserve every transition and activation, progress, visible
+      tool, connection, prompt and completion change.
+- [ ] Compare full layout with measuring the last 8, 24 or 96 entries
+      at a time. Aim for a first frame within 20 ms from loaded entries
+      at 10k, also under 20 ms for a page through history. Recompute
+      cross-page pairs and duplicate input suppression. Charge complete
+      traversal, absolute positions, anchor transfer at a new width,
+      long jumps and retained memory. Reject visible differences or
+      a large regression while reading.
+- [ ] Measure search, navigation, live and saved viewers, including
+      resize, reconnect and idle. Compare state age at the terminal
+      against internal frame and request timings.
