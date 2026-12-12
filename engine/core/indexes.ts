@@ -470,6 +470,10 @@ export function queuedAssignments(state: CoreState, cancelled = false): Assignme
   return (cancelled ? value.cancelled : value.queued).map((key) => state.assignments[key]);
 }
 
+export function cancelledQueue(state: CoreState): readonly string[] {
+  return indexes(state).cancelled;
+}
+
 export function hasQueuedAssignments(state: CoreState): boolean {
   return indexes(state).queued.length > 0;
 }

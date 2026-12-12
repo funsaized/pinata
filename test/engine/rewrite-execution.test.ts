@@ -3002,3 +3002,167 @@ test(
     assert.equal(fixture.workspace.resources.size, 0);
   },
 );
+
+test(
+  "queued stops release the command queue during publication, sync together and resume after close",
+  { timeout: 10_000 },
+  async (t) => {
+    const writing = deferred<void>();
+    const allowWrites = deferred<void>();
+    const syncing = deferred<void>();
+    const allowSync = deferred<void>();
+    const settled: string[] = [];
+    let paused = false;
+    let waitForSync = false;
+    let writes = 0;
+    let artifacts = 0;
+    const fixture = await world(t, {
+      execution: false,
+      async fault(point) {
+        if (paused && point === "artifact.write.before") {
+          paused = false;
+          writing.resolve();
+          await allowWrites.promise;
+        }
+        if (point === "artifact.sync.after") artifacts++;
+        if (waitForSync && point === "journal.write.after") writes++;
+        if (waitForSync && point === "journal.sync.before") {
+          waitForSync = false;
+          syncing.resolve();
+          await allowSync.promise;
+        }
+      },
+    });
+    const names = Array.from({ length: 37 }, (_, i) => "w" + i);
+    const stop = { requestId: "stop", command: { kind: "cancel", scope: "run" } };
+    accepted(
+      await fixture.runtime.execute(
+        { requestId: "start", command: { kind: "create", workers: names.map((id) => worker(id)) } },
+        caller,
+      ),
+    );
+    const receipt = await fixture.runtime.execute(stop, caller);
+    accepted(receipt);
+    paused = true;
+    artifacts = 0;
+    await fixture.reopen();
+    t.after(
+      fixture.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "committed" && event.transition.kind === "settled")
+          settled.push(event.transition.result.ref.worker);
+      }),
+    );
+    try {
+      await writing.promise;
+      assert.deepEqual(await fixture.runtime.execute(stop, caller), receipt);
+      assert.deepEqual((await fixture.status()).results, {});
+      waitForSync = true;
+      allowWrites.resolve();
+      await syncing.promise;
+      assert(writes > 1 && writes < names.length);
+      assert.equal(artifacts, writes);
+      assert.deepEqual(settled, []);
+      const closing = fixture.runtime.close();
+      allowSync.resolve();
+      assert.equal((await closing).status, "closed");
+      assert.deepEqual(settled, names.slice(0, writes));
+    } finally {
+      allowWrites.resolve();
+      allowSync.resolve();
+    }
+
+    await fixture.reopen();
+    const { results } = await fixture.runtime.wait({}, caller);
+    assert.equal(results.length, names.length);
+    assert.deepEqual(
+      Object.keys((await fixture.status()).results),
+      names.map((id) => assignmentKey(ref(id))),
+    );
+    for (const result of results) {
+      assert.deepEqual(result.execution, {
+        phase: "ended",
+        reason: "cancelled",
+        cleanup: "confirmed",
+      });
+      assert.equal(result.usage.total?.input, 0);
+    }
+    assert.equal(fixture.backend.launches.length, 0);
+    assert.equal(fixture.workspace.resources.size, 0);
+    assert.deepEqual(await fixture.runtime.execute(stop, caller), receipt);
+  },
+);
+
+for (const point of [
+  "artifact.sync.before",
+  "journal.write.after",
+  "journal.directory-sync.after",
+]) {
+  test(
+    "a queued cancellation failure at " +
+      point +
+      " fences publication and retains the written prefix",
+    { timeout: 10_000 },
+    async (t) => {
+      const injected = deferred<void>();
+      let writing = false;
+      let written = 0;
+      let calls = 0;
+      const fixture = await world(t, {
+        execution: false,
+        expectFence: true,
+        fault(at) {
+          if (!writing) return;
+          if (at === "journal.write.after") written++;
+          if (at === point && ++calls === (point === "journal.directory-sync.after" ? 1 : 2)) {
+            injected.resolve();
+            throw new Error("Injected cancellation failure");
+          }
+        },
+      });
+      const workers = Array.from({ length: 4 }, (_, i) => worker("queued-" + i));
+      accepted(
+        await fixture.runtime.execute(
+          {
+            requestId: "create",
+            command: { kind: "create", workers },
+          },
+          caller,
+        ),
+      );
+      accepted(
+        await fixture.runtime.execute(
+          {
+            requestId: "stop",
+            command: { kind: "cancel", scope: "run" },
+          },
+          caller,
+        ),
+      );
+      const before = await fixture.status();
+      writing = true;
+      await fixture.reopen();
+      let seen = 0;
+      fixture.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "committed") seen++;
+      });
+      await injected.promise;
+      await assert.rejects(fixture.runtime.close(), { code: "commit_unknown" });
+      assert.equal(seen, 0);
+      assert.equal(fixture.backend.launches.length, 0);
+      const inspection = await inspectStore(fixture.directory);
+      assert(inspection.owner);
+      assert.equal(inspection.tail.length, 0);
+      const retained = inspection.frames.slice(before.revision);
+      assert.equal(retained.length, written);
+      assert.equal(
+        written,
+        point === "artifact.sync.before" ? 0 : point === "journal.write.after" ? 2 : workers.length,
+      );
+      for (const [i, frame] of retained.entries()) {
+        const transition = frame.record.transition;
+        assert(transition.kind === "settled");
+        assert.deepEqual(transition.result.ref, ref(workers[i].id));
+      }
+    },
+  );
+}

@@ -44,14 +44,15 @@ import {
   assignmentAttempts,
   assignmentEffects,
   assignmentInputs,
+  cancelledQueue,
   hasQueuedAssignments,
   occupiedAssignments,
   occupiedCount,
-  queuedAssignments,
 } from "../core/indexes.ts";
 import { dependencyResults } from "../core/state.ts";
 import { assignmentUsage } from "../core/usage.ts";
 import { verifyConversationArtifact } from "../storage/conversation.ts";
+import { mapFileBatch } from "../storage/file-batches.ts";
 import { immutable } from "./immutable.ts";
 
 export type ExecutionTransaction = {
@@ -336,6 +337,26 @@ export class ExecutionCoordinator {
     return active;
   }
 
+  private queuedCancellations(state: CoreState): AssignmentResult[] {
+    // Give live stops and observations frequent turns at the writer. With
+    // only the queue left, more independent results can share one sync.
+    const limit = this.active.size ? 2 : 16;
+    const results: AssignmentResult[] = [];
+    for (const key of cancelledQueue(state)) {
+      if (this.active.has(key)) continue;
+      const { ref } = state.assignments[key];
+      results.push({
+        ref,
+        summary: "Cancelled before execution",
+        execution: { phase: "ended", reason: "cancelled", cleanup: "confirmed" },
+        artifacts: [],
+        usage: assignmentUsage(state, ref),
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
+  }
+
   private async pump(): Promise<void> {
     if (this.pumping || this.closing || this.halted) return;
     this.pumping = true;
@@ -344,10 +365,8 @@ export class ExecutionCoordinator {
         const selected = await this.host.transaction(async (transaction) => {
           if (this.closing || this.halted) return [];
           const state = transaction.state();
-          const cancelled = queuedAssignments(state, true).find(
-            (assignment) => !this.active.has(assignmentKey(assignment.ref)),
-          );
-          if (cancelled) return [{ active: this.reserve(state, cancelled) }];
+          const cancelled = this.queuedCancellations(state);
+          if (cancelled.length) return { cancelled };
           // Start the first worker without waiting on its peers. Subsequent
           // groups amortize the barrier and recheck capacity and cancellation
           // at each turn. This bounds reservation work, not running workers.
@@ -384,13 +403,19 @@ export class ExecutionCoordinator {
           if (transitions.length) await transaction.commitAll(transitions);
           return reservations;
         });
+        if ("cancelled" in selected) {
+          // The sole pump owns these queued assignments. Cancellation is
+          // permanent and no attempt can start while the artifacts sync.
+          const settlements = await mapFileBatch(selected.cancelled, (result) =>
+            this.publishResult(result),
+          );
+          await this.host.recordAll(() => settlements);
+          continue;
+        }
         if (!selected.length) break;
         for (const reservation of selected) {
           const { active } = reservation;
-          const execution =
-            "inputs" in reservation
-              ? this.run(active, reservation.inputs)
-              : this.finishQueuedCancellation(active);
+          const execution = this.run(active, reservation.inputs);
           this.track(
             execution.finally(() => {
               this.active.delete(assignmentKey(active.assignment.ref));
@@ -1158,44 +1183,28 @@ export class ExecutionCoordinator {
         ...(completion.capture?.snapshot ? { snapshot: completion.capture.snapshot } : {}),
         ...(active.prepared?.worktree ? { worktree: active.prepared.worktree } : {}),
       };
-      const resultArtifact = await this.host.artifacts.put(Buffer.from(canonicalJson(result)));
+      const settlement = await this.publishResult(result);
       await this.host.recordAll((current) => {
         if (
           Object.hasOwn(current.cancelled, key) !== cancelled ||
           Object.hasOwn(current.results, key)
         )
           return [];
-        return [
-          {
-            kind: "settled",
-            result,
-            resultArtifact,
-            notificationId: `${ref.run}/${ref.worker}/${ref.assignment}/completed`,
-          },
-        ];
+        return [settlement];
       });
       if (this.host.read((state) => Object.hasOwn(state.results, key))) return;
     }
   }
 
-  private async finishQueuedCancellation(active: ActiveAssignment): Promise<void> {
-    await this.host.transaction(async (transaction) => {
-      const ref = active.assignment.ref;
-      const result: AssignmentResult = {
-        ref,
-        summary: "Cancelled before execution",
-        execution: { phase: "ended", reason: "cancelled", cleanup: "confirmed" },
-        artifacts: [],
-        usage: assignmentUsage(transaction.state(), ref),
-      };
-      const resultArtifact = await this.host.artifacts.put(Buffer.from(canonicalJson(result)));
-      await transaction.commit({
-        kind: "settled",
-        result,
-        resultArtifact,
-        notificationId: `${ref.run}/${ref.worker}/${ref.assignment}/completed`,
-      });
-    });
+  private async publishResult(result: AssignmentResult): Promise<Transition> {
+    const { ref } = result;
+    const resultArtifact = await this.host.artifacts.put(Buffer.from(canonicalJson(result)));
+    return {
+      kind: "settled",
+      result,
+      resultArtifact,
+      notificationId: `${ref.run}/${ref.worker}/${ref.assignment}/completed`,
+    };
   }
 
   private pendingInputs(active: ActiveAssignment, state: CoreState): InboxMessage[] {
