@@ -72,6 +72,11 @@ export class CompletionRows {
     return this.accents.get(key)?.effect === "finish";
   }
 
+  // Until the first frame, we don't know which rows can show progress.
+  mayShow(key: string): boolean {
+    return !this.scope || this.visible.has(key);
+  }
+
   clear(): void {
     this.visible.clear();
     this.accents.clear();

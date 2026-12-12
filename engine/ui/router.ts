@@ -305,7 +305,12 @@ export class ScreenRouter {
           previous.startedAt !== event.current?.startedAt);
       this.progress.set(key, event);
       if (changedTool && this.source.capabilities.live) this.completions.toolChanged(key);
-      if (this.screen !== "conversation" && !this.covered) this.changed();
+      if (this.screen === "conversation" || this.covered) return;
+      if (
+        this.completions.mayShow(key) ||
+        (this.screen === "fleet" && this.selected && assignmentKey(this.selected) === key)
+      )
+        this.changed();
       return;
     }
     if (event.kind === "activity") {
@@ -320,10 +325,13 @@ export class ScreenRouter {
         key,
         `${event.snapshot ? "" : (this.activity.get(key) ?? "")}${event.text}`.slice(-4096),
       );
-      if (this.activity.size > 64) this.activity.delete(this.activity.keys().next().value ?? "");
+      const evicted = this.activity.size > 64 ? this.activity.keys().next().value : undefined;
+      if (evicted !== undefined) this.activity.delete(evicted);
       // Only the Pi widget and transcript render transient excerpts. Fleet uses
       // structured progress and retained message previews instead.
-      if (!this.covered && this.screen !== "fleet") this.changed();
+      if (this.covered || this.screen === "fleet") return;
+      if (changedOwner || this.showsActivity(key) || (evicted && this.showsActivity(evicted)))
+        this.changed();
       return;
     }
     const previous = this.state;
@@ -342,6 +350,7 @@ export class ScreenRouter {
       this.receive(this.source.snapshot());
       return;
     }
+    if (event.kind === "committed" && !this.affectsView(event.transition, previous)) return;
     if (event.kind === "committed" && this.source.capabilities.live && this.connectionAvailable)
       this.completions.observe(event.transition, this.state);
     if (event.kind === "committed" && event.transition.kind === "assignment_state") {
@@ -411,6 +420,75 @@ export class ScreenRouter {
     if (changed || previousSelection !== selected) this.schedulePreview();
     if (this.screen === "conversation" && changed)
       void this.loadConversation().catch((error: unknown) => this.fail(error));
+  }
+
+  private showsActivity(key: string): boolean {
+    if (this.screen === "conversation")
+      return this.selected !== undefined && assignmentKey(this.selected) === key;
+    // In the widget a running action takes precedence over its excerpt.
+    // Keep the text current for the first frame after that action ends.
+    return (
+      this.completions.mayShow(key) &&
+      !(
+        this.state.assignments[key]?.execution.phase === "running" &&
+        this.progress.get(key)?.current
+      )
+    );
+  }
+
+  // Always reduce the committed event. Skip selection, preview and paint work
+  // only when its fields cannot change this screen, its actions or feedback.
+  private affectsView(transition: Transition, previous: CoreState): boolean {
+    const details =
+      this.screen === "fleet"
+        ? this.details
+        : this.screen === "conversation" && this.transcriptDetails;
+    const selected = (ref: AssignmentRef) =>
+      this.selected !== undefined && assignmentKey(this.selected) === assignmentKey(ref);
+    switch (transition.kind) {
+      case "effect_intent":
+      case "effect_observed": {
+        // An unresolved effect can change the readiness of a queued row.
+        const effect =
+          transition.kind === "effect_intent"
+            ? transition.effect
+            : previous.effects[transition.effectId].effect;
+        return this.state.assignments[assignmentKey(effect.ref)].execution.phase === "queued";
+      }
+      case "workspace_prepared":
+      case "workspace_recovered":
+      case "workspace_captured":
+      case "backend_enrolled":
+        return false;
+      case "cleanup_observed":
+        return previous.assignments !== this.state.assignments;
+      case "inbox_not_delivered":
+      case "inbox_state":
+        return this.delivery?.id === transition.messageId;
+      case "notification_acknowledged":
+      case "outbox_state":
+        return details;
+      case "attempt_started":
+        return details && selected(transition.attempt.ref);
+      case "model_observed":
+      case "usage_observed":
+      case "attempt_outcome":
+        return details && selected(this.state.attempts[transition.attemptId].attempt.ref);
+      case "context_observed":
+        return (
+          this.screen === "main" ||
+          ((details || this.screen === "conversation") &&
+            selected(this.state.attempts[transition.attemptId].attempt.ref))
+        );
+      case "response_observed":
+        return (
+          this.screen !== "main" && selected(this.state.attempts[transition.attemptId].attempt.ref)
+        );
+      case "session_checkpoint":
+        return this.selected?.worker === transition.worker;
+      default:
+        return true;
+    }
   }
 
   private transcriptChanged(transition: Transition, selected?: string): boolean {

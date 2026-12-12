@@ -8,8 +8,10 @@ import {
   type Transition,
 } from "../../engine/contracts/index.ts";
 import { reduce } from "../../engine/core/state.ts";
+import { createPaint } from "../../engine/ui/palette.ts";
+import { renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
-import { tick, UiSource } from "./rewrite-ui-fixture.ts";
+import { tick, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 class CountedSource extends UiSource {
   reads = 0;
@@ -158,8 +160,8 @@ test("UI replaces coalesced activity snapshots and ignores their replay", async 
   assert.equal(router.activity.get(assignmentKey(ref)), "current tail plus delta");
 });
 
-test("only responses for the visible assignment reload its transcript", async (t) => {
-  const source = new CountedSource();
+function runningSource(workers = 2) {
+  const source = new CountedSource(uiState(workers));
   for (const { ref } of Object.values(source.state.assignments)) {
     const id = ref.worker;
     const ownerEpoch = source.epoch;
@@ -175,6 +177,11 @@ test("only responses for the visible assignment reload its transcript", async (t
       usageObservations: [],
     };
   }
+  return source;
+}
+
+test("only responses for the visible assignment reload its transcript", async (t) => {
+  const source = runningSource();
   const router = new ScreenRouter(source);
   t.after(() => router.dispose());
   await router.start();
@@ -203,6 +210,197 @@ test("only responses for the visible assignment reload its transcript", async (t
   assert.equal(source.calls.length, calls + 2);
   assert.equal(router.draft, "Keep this");
   assert.deepEqual(router.state, source.state);
+});
+
+test("background activity repaints the selected transcript only when its excerpt is evicted", async (t) => {
+  const source = runningSource(65);
+  const router = new ScreenRouter(source, { mode: "observe" });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("conversation");
+  await tick();
+  const selected = router.selected;
+  assert(selected);
+  const key = assignmentKey(selected);
+  await source.activity(1, 1, "Visible");
+  let paints = 0;
+  router.onChange(() => paints++);
+  for (let worker = 2; worker <= 64; worker++) await source.activity(worker, 1, "Other");
+  assert.equal(paints, 0);
+  assert.equal(router.activity.get(key), "Visible");
+  await source.activity(65, 1, "Another");
+  assert.equal(paints, 1);
+  assert(!router.activity.has(key));
+  await source.activity(1, 2, "Fresh");
+  assert.equal(paints, 2);
+  assert.equal(router.activity.get(key), "Fresh");
+  router.navigate("main");
+  const before = paints;
+  await source.activity(2, 2, "Widget");
+  assert(paints > before);
+});
+
+test("the widget reveals the latest excerpt when a visible tool finishes", async (t) => {
+  const source = runningSource(8);
+  const router = new ScreenRouter(source, { mode: "observe", now: () => 1000 });
+  t.after(() => router.dispose());
+  await router.start();
+  const frame = () =>
+    renderScreen(router, {
+      width: 120,
+      height: 20,
+      paint: createPaint("terminal-default"),
+    }).join("\n");
+  const ref = router.selected;
+  assert(ref);
+  const event = {
+    schemaVersion: 1,
+    kind: "progress",
+    ownerEpoch: source.epoch,
+    revision: source.state.revision,
+    ref,
+  } as const;
+  await source.emit({
+    ...event,
+    ordinal: 1,
+    current: { action: { kind: "tool", name: "inspect" }, startedAt: 1000, count: 1 },
+  });
+  assert.match(frame(), /inspect/);
+  let paints = 0;
+  router.onChange(() => paints++);
+  await source.activity(1, 1, "Behind");
+  await source.activity(1, 2, " the tool");
+  await source.activity(8, 1, "Off screen");
+  assert.equal(paints, 0);
+  assert.doesNotMatch(frame(), /Behind|Off screen/);
+  await source.emit({ ...event, ordinal: 2 });
+  assert.equal(paints, 1);
+  assert.match(frame(), /Behind the tool/);
+});
+
+test("Fleet retains off-screen progress and repaints the selected inspector and visible rows", async (t) => {
+  const source = runningSource(64);
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const frame = () =>
+    renderScreen(router, {
+      width: 120,
+      height: 14,
+      paint: createPaint("terminal-default"),
+    }).join("\n");
+  frame();
+  let paints = 0;
+  router.onChange(() => paints++);
+  const progress = (worker: number, ordinal: number) =>
+    source.emit({
+      schemaVersion: 1,
+      kind: "progress",
+      ownerEpoch: source.epoch,
+      revision: source.state.revision,
+      ref: { run: source.run, worker: "worker-" + worker, assignment: 1 },
+      ordinal,
+      current: { action: { kind: "tool", name: "inspect-" + worker }, startedAt: 1000, count: 1 },
+    });
+  await progress(64, 1);
+  assert.equal(paints, 0);
+  await progress(2, 1);
+  assert.equal(paints, 1);
+  assert.match(frame(), /inspect-2/);
+  router.scroll(60);
+  assert.match(frame(), /inspect-64/);
+  const before = paints;
+  await progress(1, 1);
+  assert.equal(paints, before + 1);
+  assert.match(frame(), /inspect-1/);
+  await progress(64, 0);
+  assert.equal(paints, before + 1);
+});
+
+test("committed events advance every revision without repainting hidden attempt details", async (t) => {
+  const source = runningSource();
+  const router = new ScreenRouter(source, { now: () => 1000 });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const frame = () =>
+    renderScreen(router, {
+      width: 160,
+      height: 55,
+      paint: createPaint("terminal-default"),
+    });
+  const first = frame();
+  const selected = router.selected;
+  assert(selected);
+  let paints = 0;
+  router.onChange(() => paints++);
+  const context = { tokens: 12, percent: 12, window: 100, source: "reported", timestamp: 100 };
+  const usage = { input: 12, output: 3, cacheRead: 0, cacheWrite: 0, cost: 0 };
+  const emit = (transition: Transition) => source.emit(source.commit(transition));
+  await emit({ kind: "effect_intent", effect: { id: "steer", ref: selected, kind: "steer" } });
+  await emit({ kind: "effect_observed", effectId: "steer", status: "completed" });
+  await emit({
+    kind: "response_observed",
+    attemptId: "worker-2",
+    responseId: "r",
+    status: "started",
+  });
+  await emit({
+    kind: "usage_observed",
+    attemptId: "worker-1",
+    observation: { attempt: "worker-1", source: "provider", usage },
+  });
+  await emit({ kind: "context_observed", attemptId: "worker-1", context });
+  assert.equal(paints, 0);
+  assert.deepEqual(frame(), first);
+  assert.deepEqual(router.state, source.state);
+  router.details = true;
+  assert.match(frame().join("\n"), /12 input/);
+  await emit({
+    kind: "response_observed",
+    attemptId: "worker-2",
+    responseId: "r",
+    status: "completed",
+  });
+  await emit({ kind: "context_observed", attemptId: "worker-2", context });
+  assert.equal(paints, 0);
+  await emit({
+    kind: "context_observed",
+    attemptId: "worker-1",
+    context: { ...context, tokens: 22 },
+  });
+  assert.equal(paints, 1);
+  assert.match(frame().join("\n"), /22 \/ 100/);
+  assert.deepEqual(router.state, source.state);
+});
+
+test("a queued effect changes the displayed readiness immediately", async (t) => {
+  const source = new CountedSource();
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const ref = router.selected;
+  assert(ref);
+  const frames: string[] = [];
+  router.onChange(() =>
+    frames.push(
+      renderScreen(router, {
+        width: 160,
+        height: 40,
+        paint: createPaint("terminal-default"),
+      }).join("\n"),
+    ),
+  );
+  await source.emit(
+    source.commit({ kind: "effect_intent", effect: { id: "prepare", ref, kind: "prepare" } }),
+  );
+  await source.emit(
+    source.commit({ kind: "effect_observed", effectId: "prepare", status: "completed" }),
+  );
+  assert.match(frames[0], /Waiting for execution recovery/);
+  assert.match(frames[1], /Ready to start/);
 });
 
 test("following checks the first page after gaps and only reuses a complete matching artifact", async (t) => {
