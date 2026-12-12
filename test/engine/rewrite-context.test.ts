@@ -9,6 +9,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { freezeInstructions } from "../../engine/context/instructions.ts";
 import {
+  childContextForCommand,
   freezeConversationSeed,
   importConversationSeed,
   readConversationSeed,
@@ -166,6 +167,50 @@ test("instruction discovery checks edits during publication and retries with fre
   );
   assert(changed);
   assert.equal((await f.snapshot()).files.at(-1)?.content, "edited");
+});
+
+test("siblings project one parent checkpoint per command and verify the seed on every import", async (t) => {
+  const f = await fixture(t);
+  const manager = SessionManager.inMemory(f.workspace);
+  manager.appendMessage({ role: "user", content: "First inspection", timestamp: 1 });
+  const parent = await f.checkpoint(manager);
+  let puts = 0;
+  let reads = 0;
+  let corrupt = false;
+  const artifacts: ArtifactPort = {
+    put(bytes) {
+      puts++;
+      return f.artifacts.put(bytes);
+    },
+    async read(ref) {
+      reads++;
+      if (corrupt) return Buffer.alloc(ref.size);
+      return f.artifacts.read(ref);
+    },
+  };
+  const capture = childContextForCommand(parent, artifacts);
+  assert.equal(reads, 0);
+  const [first, second] = await Promise.all([capture(), capture()]);
+  assert.equal(reads, 1);
+  assert.equal(puts, 1);
+  assert.deepEqual(first, second);
+  assert.notEqual(first, second);
+  assert.deepEqual(await capture(), first);
+  assert.equal(reads, 1);
+  assert.equal((await readConversationSeed(first, artifacts)).messages.length, 1);
+  corrupt = true;
+  await assert.rejects(readConversationSeed(second, artifacts), { code: "context_unavailable" });
+  await assert.rejects(childContextForCommand(parent, artifacts)(), {
+    code: "context_unavailable",
+  });
+  await assert.rejects(childContextForCommand(undefined, artifacts)(), /no captured conversation/);
+  assert.equal(puts, 1);
+  corrupt = false;
+  manager.appendMessage({ role: "user", content: "Follow-up", timestamp: 2 });
+  const later = await childContextForCommand(await f.checkpoint(manager), artifacts)();
+  assert.notEqual(later.digest, first.digest);
+  assert.equal((await readConversationSeed(later, artifacts)).messages.length, 2);
+  assert.equal(puts, 2);
 });
 
 test("parent seeds keep selected completed pairs and omit control, credential and unfinished data", async (t) => {

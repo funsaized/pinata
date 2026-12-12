@@ -83,7 +83,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
     { getAgentDir, ModelRuntime },
     { createWorkerResolver, availableDefinitions, resolveConfig },
     { InProcessBackend },
-    { freezeConversationSeed },
+    { childContextForCommand },
   ] = await Promise.all([
     import("@earendil-works/pi-coding-agent"),
     import("../definitions/index.ts"),
@@ -218,13 +218,17 @@ export async function openHost(options: HostOptions): Promise<Host> {
     capture: (request, signal) => workspaceLayer.capture(request, signal),
     release: (request) => workspaceLayer.release(request),
   };
-  function withWorkspaces(settings: WorkerResolverOptions): WorkerResolver {
-    return (...args) => {
+  function commandResolver(settings: WorkerResolverOptions): WorkerResolver {
+    return (requests, caller, storage, context) => {
       // Consecutive independent worktrees share one source observation per
       // command. Never carry it across parent captures or subsequent commands.
       let planFor: ((worker: string) => Promise<ArtifactRef>) | undefined;
       const resolve = createWorkerResolver({
         ...settings,
+        parentContext:
+          caller.kind === "worker"
+            ? childContextForCommand(context?.parentCheckpoint, processArtifacts(directory))
+            : settings.parentContext,
         async freezeWorker(worker, _request, authority, artifacts) {
           const port = { ...artifacts, read: (ref: ArtifactRef) => verifyArtifact(directory, ref) };
           if (
@@ -252,7 +256,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
           };
         },
       });
-      return resolve(...args);
+      return resolve(requests, caller, storage, context);
     };
   }
   const definitions = options.definitionDirectories ?? [
@@ -296,33 +300,17 @@ export async function openHost(options: HostOptions): Promise<Host> {
         Object.entries(backends).map(([kind, backend]) => [kind, backend.capabilities]),
       ),
     }),
-    resolveWorkers: withWorkspaces({
+    resolveWorkers: commandResolver({
       cwd: workspace,
       agentDir,
       definitionDirectories: definitions,
       bootstrap,
       config: configLayers,
       parentModel: options.parentModel,
-      parentContext: async (request, authority, checkpoint) => {
-        if (authority.kind !== "worker") {
-          if (!options.parentContext)
-            throw new DomainError(
-              "context_unavailable",
-              "Parent conversation import is unavailable",
-            );
-          return options.parentContext(request, authority);
-        }
-        if (!checkpoint)
-          throw new DomainError(
-            "context_unavailable",
-            "Delegating parent has no captured conversation",
-          );
-        return (
-          await freezeConversationSeed({
-            checkpoint,
-            artifacts: processArtifacts(directory),
-          })
-        ).artifact;
+      parentContext: async (request, authority) => {
+        if (!options.parentContext)
+          throw new DomainError("context_unavailable", "Parent conversation import is unavailable");
+        return options.parentContext(request, authority);
       },
       tools,
       backends: Object.fromEntries(

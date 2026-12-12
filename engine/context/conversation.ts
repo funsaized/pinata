@@ -193,6 +193,24 @@ export async function freezeConversationSeed(options: {
   }
 }
 
+// One delegated command has a single frozen parent checkpoint. Keep only
+// the reference, and let each child verify and import its own copy.
+export function childContextForCommand(
+  checkpoint: SessionCheckpoint | undefined,
+  artifacts: ArtifactPort,
+): () => Promise<ArtifactRef> {
+  let pending: Promise<ArtifactRef> | undefined;
+  return async () => {
+    if (!checkpoint)
+      throw new DomainError(
+        "context_unavailable",
+        "Delegating parent has no captured conversation",
+      );
+    pending ??= freezeConversationSeed({ checkpoint, artifacts }).then((result) => result.artifact);
+    return { ...(await pending) };
+  };
+}
+
 export async function readConversationSeed(
   ref: ArtifactRef,
   artifacts: ArtifactPort,
