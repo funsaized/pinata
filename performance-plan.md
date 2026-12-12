@@ -501,3 +501,164 @@ Next isolate shared plan resolution, publication syncs and launch costs.
 Try independent preparation within one definition, holding model checks
 in order. Require identical receipts, readable individual workspace plans
 and ordered failures, with no pending I/O after admission returns.
+
+## Shared worker plans and launch order
+
+`lab/resolve.sh` measures actual runtime create through receipt with
+execution disabled. It then times close, reopens the journal and verifies
+each plan, source, destination and worker identity. On the 1,000-task
+queue `freeze-orig/` spent 2341 ms resolving plans and 2579 ms
+through receipt. All candidates kept all 1000 availability checks, 1004
+artifact file syncs, 1004 logical directory barriers and the same receipt
+digest. Individual sizes differ when fixture paths differ.
+
+- [x] `freeze-widths/` invited 4, 8, 16 and 32 simultaneous shared
+      plan writes. Through receipt they took 3122, 1200, 1052 and 989 ms.
+      Verifying journal references 16 at a time barely changed that.
+      Selection, grants and context capture stay ordered. Worktrees
+      and nested launches remain serial. Tests reverse completions, drain
+      sibling failures and retry after replacing a directory with a file.
+- [x] `freeze-advanced/` profiles alternatives. `freeze-rotating/`
+      fixes path length and rotates order for three rounds. At 16 plans
+      median elapsed fell from 1480 to 1184 ms sharing an in-flight
+      workspace lookup. Publication groups fell from 193 to 130 with
+      the same number of physical file and directory flushes. Keep 16
+      plans and up to eight files at a time.
+- [x] A single directory sync after all links took 950 ms. At 32 plans
+      and 16 files it took 824 ms. This needs a drain barrier even for
+      cache hits, early failures and races. `barrier-1/` reverses the
+      changes in whole runs. Grouping the directory sync alone shifted
+      64-worker wall from 3170 to 3962 ms and p95 from 2058 to 2683 ms.
+      Stress wall went from 2954 to 2852 ms. The isolated win does not
+      justify the complexity or a change in sync accounting.
+
+### Can reservations run further ahead?
+
+`pipeline-1/` queues several regular transactions, each checking the
+latest committed state on entry. It also tests yielding between session
+starts. Cancel runs separately during first preparation. Report one
+diagnostic per cell. Times are ms. The full matrix includes first, last,
+CPU, loop p99, peak RSS and cancellation through shutdown.
+
+| Pending turns | Group size | Yield every | First |  p95 | Last | Wall | Loop p99 | Cancel |
+| ------------: | ---------: | ----------: | ----: | ---: | ---: | ---: | -------: | -----: |
+|             1 |          4 |           — |   218 | 2005 | 2097 | 2994 |       64 |     12 |
+|             2 |          4 |           — |   327 | 1997 | 1997 | 3273 |       65 |     17 |
+|             4 |          4 |           — |   491 | 2073 | 2528 | 3573 |       94 |     21 |
+|             8 |          4 |           — |   564 | 2072 | 2072 | 3137 |      140 |     40 |
+|             4 |          8 |           — |   569 | 1437 | 1516 | 3121 |      106 |     27 |
+|             4 |          4 |           1 |   668 | 2286 | 2308 | 3585 |       62 |     23 |
+|             1 |         16 |           2 |   478 | 1723 | 1723 | 2976 |      112 |     16 |
+
+Keep one reservation turn at a time. Wider groups cut the time holding
+the queue but cost too much at the front and on the event loop. The
+first worker in the four-by-eight trial already missed the 550 ms
+stretch target for p95. Next instrument competition for the underlying
+store writer separately from runtime queuing.
+
+## Context capture and response evidence
+
+`lab/instructions.sh` compares 512 assignments, each with 70 instruction
+candidates. The loader found this repository's own instructions in the
+first fixture. Retain the failed assumption in `instructions-1/`.
+`instructions-2/` includes the inherited file alone, then adds global,
+ancestor and local files, including Unicode text. All variants produced
+the same artifact digests, bytes and put counts within each fixture.
+
+- [x] `instructions-3/` measured 1066 ms for serial captures and 1072 ms
+      in groups of 32. Handling ENOENT through the stat callback and
+      comparing the discovery results directly took 691 and 674 ms.
+      With four files the same change took 1177 to 769 ms serially.
+      A single promise for all callbacks cost 651 ms but needed its own
+      drain and error machinery. Keep the simpler per-path callback.
+- [x] Reject `throwIfNoEntry: false` because it hid ENOTDIR on Node
+      24.19 and 26.14. On 22.19 it still threw ENOENT. Rechecking after
+      an edit during publication must fail. Node 22.19 and 26.14 both
+      passed the focused context tests. The live loader remains the
+      authority for precedence and worktree shadowing.
+- [x] A second design coalesced simultaneous discovery on the next event
+      loop turn. It cut 32-wide time to 304 ms. Joining an already started
+      pass could miss an edit while publishing, so `responses-2/` only
+      joins requests before the first stat. Together with coalesced
+      duplicate puts, queue wall shifted from 32.49 to 32.17 s and CPU
+      from 39.51 to 39.76 s. Skip the extra delay and shared cache.
+- [x] A grouped in-process callback for usage, response completion and
+      context reduced syncs from 5649 to 5082 and wall to 30.00 s in
+      that trace. But it would sample context earlier and could lose
+      valid usage evidence on an invalid following observation. At 64
+      workers p95 rose from 1937 to 2125 ms. Keep the ordered callbacks.
+      See also `responses-1/` and the 712 ms p95 outlier at eight in
+      `responses-2/`. All runs finished with confirmed cleanup.
+
+### Following the writer
+
+`writer-detail/analysis.txt` joins store queue entry and exit to runtime
+turns. In the 64-worker trace new publication groups occupied 1194 ms,
+batches of already published paths 637 ms and journal appends 922 ms.
+Of the 421 ms inside reservations, 143 went to new publications and 105
+to repeats. Across 1000 tasks, 3116 new groups occupied 14.37 s, 3429
+repeat groups 3.70 s, 5741 appends 14.17 s and 101 checkpoints 1.04 s.
+The store checked ownership 32,632 times. Time holding the writer
+includes contention for the event loop and filesystem.
+
+`writer-variants/` closed a publication group after the initial owner
+check and joined identical pending puts on platforms with precise version
+checks. In the 64-worker trace repeat groups fell from 188 to 44 and
+their occupancy fell from 652 to 206 ms. Wall moved from 2878 to 2893 ms.
+On the queue, wall moved from 32.07 to 31.61 s. A second prototype
+also let the next publication overlap journal sync after all references
+passed validation. Queue wall fell to 29.20 s but 64-worker wall stayed
+at 2899 ms. Before accepting this complexity, test cheaper file operations
+and verify both acknowledgment order and recovery after an interrupted
+publication.
+
+## Process controls and startup
+
+Run `RECOVER=yes bash "$R/lab/control.sh" NEW_NAME 5` from the working
+tree with the baseline and results paths exported. This uses the same
+fixture as the process tests. It steers a real local scripted Pi worker
+six times, retries each message, checkpoints after each input, hands off
+ownership halfway and cancels. It checks 14 durable commands, ordinal
+order, stopped cleanup and the retained cancellation checkpoint. The
+150 ms idle interval is part of the total. `control-base1/` records a
+Python import failure before launch. `control-base2/` recovered and
+closed cleanly.
+
+- [x] `control-variants/` and `control-variants2/` compare three rotated
+      diagnostics per design. The first round of the second set overlaps
+      a directory size check. Use separate pairs for claims. Median input
+      time per run was 37–38 ms with timers on both ends, about 30 ms
+      sending control immediately and 5–6 ms checking authenticated
+      payload status before a full enrollment scan. Deferring the first
+      liveness check to the polling interval was about as fast but risks
+      slower exit detection. Keep the immediate status request. A verified
+      matching file remains the only successful response.
+- [x] Keep display snapshots coalesced. Test a stalled socket, a final
+      flush, dropped notifications, retained partial outcomes, duplicate
+      input and disconnected cleanup. `check/signals1-tests.log` passed
+      44 tests. A status request does not certify process membership or
+      cleanup. Full scans remain on monitoring, slow commands and stop.
+- [x] `pid-variants/` compared three fresh hosts, each with 16 self and
+      parent identity checks and three checks for a missing PID. On Linux
+      selecting one PID took 3.7–4.2 ms vs 23–25 ms listing all processes.
+      A missing PID took 27–28 ms vs 24–26 ms due to fallback. Keep full
+      scans for descendants and escaped processes. `check/target-pid1-tests.log`
+      passed 45 tests. `check/pid22.log` checks the same Linux behavior
+      and priority wake at Node 22.19.
+- [x] `preload-1/` exposed a probe error. Initial enrollment is observed
+      once before starting the payload and again when polling its durable
+      stream. `preload-2/` checks the duplicate for equality and verifies
+      the contiguous stored ordinals. In three pairs an attached guardian
+      starts a one-use worker in a private directory with a reserved
+      identity. The worker imports code and waits for an explicit binding
+      over stdin. Only then does it enter the project, load models,
+      bootstrap the provider and create its session.
+- [x] With preloading the first provider marker followed binding by
+      100–105 ms versus 815–987 ms for a normal start. But the guardian
+      and imports had already taken 691–841 ms. Pi import alone took
+      354–494 ms. Model refresh took 27–30 ms and session start 29–30 ms.
+      The waiting worker held 167–171 MiB and three pipes. From load
+      through the 300 ms hold and binding it used 46–50 ms CPU. Whole
+      process wall including controls and cleanup was 1780–1981 ms vs
+      1491–1695 ms. Reject preloading. It would shift latency to another
+      interval and retain an expensive idle worker.
