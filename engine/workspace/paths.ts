@@ -1,6 +1,8 @@
+import type { Stats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DomainError } from "../contracts/index.ts";
+import { mapFileBatch } from "../storage/file-batches.ts";
 import { isMissing } from "../storage/io.ts";
 
 export async function canonicalWorkspace(path: string): Promise<string> {
@@ -44,30 +46,72 @@ export function validateManifestPath(path: string): string | null {
   return null;
 }
 
-export async function workspacePath(
-  root: string,
-  path: string,
-  options: { allowLeafSymlink?: boolean } = {},
-): Promise<string> {
+function workspaceParts(path: string): string[] {
   const problem = validateManifestPath(path);
   if (problem) throw new DomainError("invalid_input", `${problem}: ${path}`);
-  const canonicalRoot = await canonicalWorkspace(root);
+  return path.split("/");
+}
+
+async function resolveEntry(
+  canonicalRoot: string,
+  parts: string[],
+  options: { allowLeafSymlink?: boolean; parents?: Map<string, Promise<Stats>> },
+): Promise<string> {
   let current = canonicalRoot;
-  const parts = path.split("/");
-  for (let index = 0; index < parts.length; index++) {
+  // A capture inspects the leaf itself, including links and deleted files.
+  const end = options.allowLeafSymlink ? parts.length - 1 : parts.length;
+  for (let index = 0; index < end; index++) {
     current = join(current, parts[index]);
     try {
-      const state = await lstat(current);
-      if (state.isSymbolicLink() && !(options.allowLeafSymlink && index === parts.length - 1))
-        throw new DomainError("capability_denied", `Workspace path traverses a link: ${path}`);
+      let pending = options.parents?.get(current);
+      if (!pending) {
+        pending = lstat(current);
+        options.parents?.set(current, pending);
+      }
+      const state = await pending;
+      if (state.isSymbolicLink())
+        throw new DomainError(
+          "capability_denied",
+          `Workspace path traverses a link: ${parts.join("/")}`,
+        );
       if (index < parts.length - 1 && !state.isDirectory())
-        throw new DomainError("conflict", `Workspace parent is not a directory: ${path}`);
+        throw new DomainError(
+          "conflict",
+          `Workspace parent is not a directory: ${parts.join("/")}`,
+        );
     } catch (error) {
       if (isMissing(error)) break;
       throw error;
     }
   }
   return resolve(canonicalRoot, ...parts);
+}
+
+export async function workspacePath(
+  root: string,
+  path: string,
+  options: { allowLeafSymlink?: boolean } = {},
+): Promise<string> {
+  const parts = workspaceParts(path);
+  return resolveEntry(await canonicalWorkspace(root), parts, options);
+}
+
+// Share the ancestor observations of simultaneous readers only. The next
+// batch, the second scan and every mutation check the paths again.
+export async function inspectWorkspaceFiles<T>(
+  root: string,
+  paths: readonly string[],
+  inspect: (path: string, absolute: string) => Promise<T>,
+): Promise<T[]> {
+  const canonicalRoot = await canonicalWorkspace(root);
+  const parents = new Map<string, Promise<Stats>>();
+  return mapFileBatch(paths, async (path) => {
+    const absolute = await resolveEntry(canonicalRoot, workspaceParts(path), {
+      allowLeafSymlink: true,
+      parents,
+    });
+    return inspect(path, absolute);
+  });
 }
 
 export function isSecretPath(path: string): boolean {

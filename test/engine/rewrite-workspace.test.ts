@@ -467,6 +467,54 @@ test(
 );
 
 test(
+  "capture checks a common ancestor again after every group and between scans",
+  { skip: !posix, timeout: 30_000 },
+  async (t) => {
+    const world = await fixture(t);
+    const parent = join(world.root, "dir");
+    const outside = join(world.directory, "outside");
+    await mkdir(outside);
+    for (const phase of ["group", "scan"]) {
+      await mkdir(parent);
+      for (let i = 0; i < 33; i++) {
+        await writeFile(join(parent, String(i)), "inside");
+        await writeFile(join(outside, String(i)), "outside");
+      }
+      await world.setup("add", "dir");
+      const replace = async () => {
+        await rm(parent, { recursive: true });
+        await symlink(outside, parent);
+      };
+      const retained: string[] = [];
+      await assert.rejects(
+        captureManifest(
+          world.root,
+          world.git,
+          {
+            ...world.artifacts,
+            async put(bytes) {
+              retained.push(Buffer.from(bytes).toString());
+              return world.artifacts.put(bytes);
+            },
+          },
+          {
+            beforeRead: async (path) => {
+              if (phase === "group" && path === "dir/0") await replace();
+            },
+            betweenScans: async () => {
+              if (phase === "scan") await replace();
+            },
+          },
+        ),
+        /Workspace path traverses a link: dir\//,
+      );
+      assert(!retained.includes("outside"));
+      await rm(parent);
+    }
+  },
+);
+
+test(
   "replacement capture refuses a tracked submodule root replaced by a symlink",
   { skip: !posix, timeout: 30_000 },
   async (t) => {

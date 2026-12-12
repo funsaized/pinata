@@ -17,7 +17,7 @@ import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { digestBytes, isMissing, publishImmutable } from "../storage/io.ts";
 import { GitCommands, gitLine, nulPaths } from "./git.ts";
 import { repository } from "./location.ts";
-import { validateManifestPath, workspacePath } from "./paths.ts";
+import { inspectWorkspaceFiles, validateManifestPath, workspacePath } from "./paths.ts";
 
 export function validateManifest(input: unknown): WorkspaceManifest {
   const manifest = workspaceManifestSchema.parse(input);
@@ -166,9 +166,8 @@ async function scan(
   } else paths = await filePaths(root, options.paths ?? ["."]);
   type Observation = { entry: WorkspaceEntry } | { changed: boolean };
   type PendingFile = { path: string; absolute: string; before: BigIntStats };
-  const prepare = async (path: string): Promise<Observation | PendingFile> => {
+  const prepare = async (path: string, absolute: string): Promise<Observation | PendingFile> => {
     options.signal?.throwIfAborted();
-    const absolute = await workspacePath(root, path, { allowLeafSymlink: true });
     const indexEntry = tracked.get(path);
     if (indexEntry?.mode === "160000") {
       let objectId = indexEntry.objectId;
@@ -264,7 +263,7 @@ async function scan(
   // against its own observation, including on a repeated capture.
   for (const group of fileBatches(selected, { maxFiles: 32 })) {
     options.signal?.throwIfAborted();
-    const files = await mapFileBatch(group, prepare);
+    const files = await inspectWorkspaceFiles(root, group, prepare);
     for (const batch of fileBatches(files, {
       maxFiles: 32,
       sizeOf: (file) => ("before" in file ? Number(file.before.size) : 0),
