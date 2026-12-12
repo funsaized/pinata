@@ -1718,7 +1718,7 @@ for workflow claims.
       readiness after changes as well as initial construction. The flat
       UI history should need no adjacency entries. Check the opposite
       extreme with real per-assignment evidence and one heavily retried row.
-- [ ] Add identical completed history to a recorded `ux-8` stream.
+- [x] Add identical completed history to a recorded `ux-8` stream.
       Count how much the projector, committed work and display cost per
       new assignment. Test more than steady-state movement on a fixed tree.
 
@@ -1790,10 +1790,144 @@ with immediate composition on every request. One profiled run took
 10k dense. Only 128 ms of the last run was frame composition. The
 leading cost in the profile was `copyAndSet`.
 
-- [ ] Compare preserving all tables on every event, keeping private
+- [x] Compare preserving all tables on every event, keeping private
       edits until a reader takes a snapshot and borrowing a projection
       for synchronous rendering. Compare incremental filter counts and
       open-row selection. Predict a 2× gain on the dense replay before
       observer startup. Include startup, escaped snapshots, interrupted
       updates, hidden attempts, exact events, reattachment and the cost
       of actually reading every revision separately.
+
+### Following a stream with history
+
+In `cursor-variants1/` two rotations took 1162 ms with the earlier
+reducer, 682 with private edits and ordinary state reads, 632 after
+using temporary reads in the router and 352 with synchronous reads
+in both router and renderer. Ignoring retained snapshots took 337 ms
+and could corrupt old views. Reject it. In `cursor-variants2/`
+starting at 325 ms, using indexed order took 274, querying open work
+and counts took 215, and also editing private assignment tables took 123. These are prototypes with 10k dense history. In the retained
+design, a read of `router.state` protects every table. A subsequent
+edit copies only the affected table. A failed transition restores
+private edits in reverse order. Rows and earlier public views never
+change. Rendering uses the current projection synchronously.
+
+The first comparison in `cursor-replay1/` took 1126 vs 210 ms.
+Forcing a public snapshot on every event (`cursor-publish1/`) took
+1224 vs 1151 ms. A consumer retaining each revision still pays for
+copies. `fleet-motion1/` checks full and reduced motion separately.
+`cursor-oracle1/` compares fresh frames after all 3433 events in five
+views, including resize, reconnect, duplicates and changes of focus.
+`check/{cursor1,open-fleet1}-tests.log` includes a rejected child
+notice after private edits, retained nested responses and counters
+for old assignments read when adding work. A failed row stays in
+the attention count until its last queued dependent leaves the queue.
+
+Use `lab/fleet-burst.sh` with `ux-probe1/cand-1-ux-8/trace.json`.
+Hold the clock fixed, disable motion, choose Unfinished and render
+at 120×40 on every request. The captured stream contains 3000
+activity events. No waits separate events. Prepend synthetic completed
+work for one other worker, optionally with a sample attempt, three
+effects and one input per row. Move the original limits and config to
+the initial state and shift assignment sequences. Check final state
+against full replay. Hash the last displayed frame after **each**
+event, even without a redraw. This measures the router and renderer
+under a burst, without actual provider or terminal waits.
+
+`fleet-burst-pairs1/gains.txt` and `fleet-32k-pairs/gains.txt`
+compare `4f0109f` and `3c4c407` in five alternating fresh pairs.
+Times in ms. The first ratio is for handling the stream. The final
+column adds constructor, subscribe and navigation times per pair,
+including the test source's two complete copies.
+
+| History     | Stream before | Stream after |   Paired gain (range) |  With setup (range) |
+| ----------- | ------------: | -----------: | --------------------: | ------------------: |
+| Empty       |           485 |          117 |      4.00 (3.98–4.21) |    3.52 (3.45–3.67) |
+| 1024 flat   |           798 |          103 |      8.00 (7.34–8.36) |    5.98 (5.48–6.33) |
+| 10k flat    |          4160 |           98 |   42.26 (38.45–53.91) | 20.48 (20.21–24.81) |
+| 10k dense   |          6474 |          115 |   56.09 (49.89–59.79) | 12.54 (11.38–13.96) |
+| 32768 dense |         31527 |          231 | 133.84 (39.42–141.87) |  14.98 (3.96–17.52) |
+
+At 32768, p95 non-activity handling fell from 149 to 0.51 ms.
+Requests fell from 437 to 204 and composition from 5198 to 140 ms.
+Stream CPU fell from 31.52 to 0.29 s. The final pair slowed to
+830 ms on the candidate and 32.7 s on the baseline. Keep that pair.
+The entire test process includes imports, fixture construction,
+reference replay, forced collection before the stream and assertions.
+At 10k dense that took 8.86 vs 2.25 s, CPU 9.65 vs 2.81 s, peak
+429 vs 345 MiB. At 32768 it took 41.0 vs 9.26 s (4.27×,
+1.98–4.60), CPU 43.13 vs 11.05 s, peak 1067 vs 705 MiB.
+
+- [x] Repeat the noisy large case. Check the cost of a real initial
+      subscription and repeat attachments independently of the test
+      source. Consider only immutable indexes belonging to the exact
+      live or saved projection. Require edited copies to rebuild.
+- [ ] Compare first and incremental snapshot publication. Try one-pass
+      copying, freezing selected private values and detaching response
+      maps. Predict 2× lower first publication cost on a large live
+      history. Charge later edits and all 101 queue checkpoints.
+      Reject any mutation of published or caller-owned data, loss of
+      arbitrary record keys, change in v1 bytes or material live slowdown.
+
+### Viewing one frozen revision again
+
+`open-design1/` compares three paths on synthetic history. Build
+the index on every attach, remember it after the first build or reuse
+the exact reducer's index at publication. Each sample includes two
+views of the same snapshot, one from the router and one from
+subscription. Two rotations at 10k dense rows in the saved case took
+268, 183 and 125 ms from publication through first paint. Repeat
+attachment took 109, 2.3 and 4.7 ms. Both reuse variants save most of
+the work. Sharing the existing index retained 4.8 MiB less than
+memoizing a duplicate and removed the first build. Owner snapshot
+creation alone varied from 605 to 1061 ms across designs.
+
+Use `snapshotProjection` for private reducer state only. A weak
+association from the deeply frozen public object preserves the
+immutable key and count indexes. No private symbols or row references
+cross the boundary. Opening external snapshots, even shallow-frozen
+copies with the same revision, still builds indexes from their data.
+`check/proof1-tests.log` covers both sources and edited copies.
+
+`attach1/` initially compared the two hosts' different control bars
+against each other. Compare screen hashes **within** a host, state
+digests across both, and journal hashes before and after. Use
+`lab/history-open.sh`, real sources and the `history-base/` mixed
+runs. `attach-pairs1/table.txt` has five fresh pairs against `3c4c407`,
+three repeat visits per host. Times include subscription and a 120×40
+Fleet composition in ms. Use the middle repeat within each host.
+
+| Revisions | Host  | Repeat before | Repeat after | Paired gain (range) | Open through first view |
+| --------- | ----- | ------------: | -----------: | ------------------: | ----------------------: |
+| 1k        | Owner |          2.42 |         1.74 |    1.12 (0.99–1.53) |               169 → 148 |
+| 1k        | Saved |          2.78 |         2.12 |    1.30 (0.59–3.21) |               141 → 146 |
+| 10k       | Owner |          5.86 |         3.74 |    1.61 (1.12–2.54) |               497 → 490 |
+| 10k       | Saved |          4.66 |         3.28 |    1.15 (1.04–1.74) |               387 → 414 |
+| 100k      | Owner |         21.04 |         3.83 |    5.45 (2.76–6.58) |             3675 → 4049 |
+| 100k      | Saved |         19.93 |         6.19 |    3.05 (2.25–6.19) |             3193 → 2729 |
+
+At 100k, owner reopening alone took 3482 vs 3889 ms. This happens
+before publishing or attaching. The complete owner probe including status, exact reads,
+tail checks and close took 4.40 vs 4.71 s, CPU 5.73 vs 6.15 s,
+peak 390 vs 392 MiB. The saved probe took 3.93 vs 3.32 s, CPU
+5.06 vs 4.27 s, peak 291 vs 286 MiB. The paired ranges for opening
+through first view include parity. Count only the repeat gain.
+
+### Checking the largest burst again
+
+`lab/fleet-repeat.sh` restores the exact engine, test and benchmark
+sources at `3c4c407` and reverses the starting order for another five
+pairs. Source hashes and the probe match the original. Every one of
+the 20 runs had the same displayed-frame digest and matched full
+state replay. `fleet-32k-repeat/ten-pairs.txt` pools all ten. Wall
+time for the stream fell from 35.57 s to 249 ms, paired 135.83×
+(39.42–188.57). Nine pairs exceeded 100×. The p95 for non-activity
+events fell from 164 to 0.53 ms. CPU for the stream fell from
+35.65 s to 310 ms.
+
+Adding setup gives 37.99 vs 2.61 s (14.55×, 3.96–20.86). Including
+the entire test process gives 46.05 vs 11.87 s (4.16×, 1.98–5.27),
+CPU 48.08 vs 13.39 s, sampled peak 1062 vs 719 MiB. That wider
+boundary also runs the reference reducer and reconstructs the fixture.
+The 136× result describes processing a fixed burst with a large
+backlog. It cannot predict a worker team's time to finish.
