@@ -3217,6 +3217,51 @@ for (const control of ["steer", "cancel"] as const) {
 }
 
 test(
+  "cancellation at the start of finalization preserves cleanup and settles exactly once",
+  { timeout: 10_000 },
+  async (t) => {
+    const fixture = await world(t);
+    const { runtime, backend } = fixture;
+    const phases: string[] = [];
+    const cancel = { requestId: "cancel", command: { kind: "cancel", scope: "run" } };
+    const cancellation = new Promise<CommandReceipt>((resolve) => {
+      const unsubscribe = runtime.subscribe({}, caller, (event) => {
+        if (event.kind !== "committed") return;
+        const change = event.transition;
+        if (change.kind === "settled") phases.push("ended");
+        if (change.kind !== "assignment_state") return;
+        phases.push(change.execution.phase);
+        if (change.execution.phase === "finalizing") resolve(runtime.execute(cancel, caller));
+      });
+      t.after(unsubscribe);
+    });
+    accepted(await runtime.execute(createBase, caller));
+    const run = await backend.waitStarted(ref("base"));
+    await backend.complete(ref("base"));
+    const receipt = await cancellation;
+    accepted(receipt);
+    assert.deepEqual(receipt.assignments, [ref("base")]);
+    const [result] = (await runtime.wait({}, caller)).results;
+    assert.deepEqual(result.execution, {
+      phase: "ended",
+      reason: "cancelled",
+      cleanup: "confirmed",
+    });
+    assert.deepEqual(phases, ["preparing", "running", "finalizing", "ended"]);
+    assert.deepEqual(runtime.diagnostics(), []);
+    await fixture.reopen();
+    assert.deepEqual(await fixture.runtime.execute(cancel, caller), receipt);
+    const state = await fixture.status();
+    assert.equal(state.attempts[run.launch.attemptId].outcome?.reason, "completed");
+    assert.equal(state.attempts[run.launch.attemptId].cleanup?.status, "stopped");
+    assert.deepEqual(state.results[assignmentKey(ref("base"))].result, result);
+    assert.equal(Object.keys(state.outbox).length, 1);
+    assert.equal(run.stopCount, 1);
+    assert.equal(fixture.workspace.resources.size, 0);
+  },
+);
+
+test(
   "cancellation during result publication retains one cancelled result and matching notification",
   { timeout: 10000 },
   async (t) => {

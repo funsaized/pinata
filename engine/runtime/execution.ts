@@ -1415,9 +1415,12 @@ export class ExecutionCoordinator {
         await this.host.recordAll((state) => {
           const transitions: Transition[] = [];
           const assignment = state.assignments[assignmentKey(active.assignment.ref)];
+          // Cancellation can arrive while finalization waits for the cleanup
+          // intent. Keep that phase so confirmed cleanup can still settle.
           if (
             active.controller.signal.aborted &&
             assignment.execution.phase !== "ended" &&
+            assignment.execution.phase !== "finalizing" &&
             assignment.execution.phase !== "stopping"
           )
             transitions.push({
