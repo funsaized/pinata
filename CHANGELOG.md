@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
-- Nested workers use the immediate parent's model and thinking level when the
-  child has no configured model, definition model or default. Parents that set
-  `model` in `pinata_children` now need an exact `delegation.models` host grant.
-  Coordinator overrides still work as before.
+- If a parent sets `model` in `pinata_children`, the host must now grant that
+  exact provider, model ID and thinking level in `delegation.models`. Omit
+  `model` to use the configured selection. Coordinator overrides still work.
+- Nested workers inherit their immediate parent's model and thinking level
+  when the agent configuration, agent definition and run default supply no model.
 - Press `d` in Fleet or use `pinata status --latest --human` to see where a
   worker's model came from and whether the backend reported a different choice.
 
