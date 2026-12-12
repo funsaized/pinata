@@ -54,6 +54,11 @@ test("repeated styled rows match Pi clipping through resize, palette changes and
   const view = {};
   const content = [
     "👩🏽‍💻 界 e\u0301 🍭",
+    "👩\u200d💻",
+    "🇨🇦 い ไทย क",
+    "\u0301a\tb",
+    "👩\u200d\x1b[31m💻",
+    "X".repeat(1024),
     "\x1b[35m👩\u200d\x1b[0m💻\tend",
     "\x1b]8;;file:///a\x07link\x1b]8;;\x07",
     "long ".repeat(300),

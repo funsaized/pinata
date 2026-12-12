@@ -68,18 +68,31 @@ function theme(paint: Paint): MarkdownTheme {
   };
 }
 
+// Literal single paragraphs have no markup, indentation, escapes or
+// control syntax. Anything outside this subset goes to Pi's parser.
+function plainParagraph(value: string): boolean {
+  return (
+    !value.endsWith(" ") &&
+    /^[\p{Letter}\p{Number}][\p{Letter}\p{Mark}\p{Number}\p{Extended_Pictographic}· ]*$/u.test(
+      value,
+    )
+  );
+}
+
 export function conversationMarkdown(
   value: string,
   width: number,
   paint: Paint,
   presentation?: ConversationPresentation,
 ): string[] {
-  return new Markdown(
-    displayText(value),
-    width > 2 ? (presentation?.outputPad ?? 1) : 0,
-    0,
-    presentation?.markdown ?? theme(paint),
-  ).render(width);
+  const clean = displayText(value);
+  const padding = width > 2 ? (presentation?.outputPad ?? 1) : 0;
+  if (plainParagraph(clean)) {
+    const cells = visibleWidth(clean);
+    if (cells > 0 && cells <= width - 2 * padding)
+      return [" ".repeat(padding) + clean + " ".repeat(width - padding - cells)];
+  }
+  return new Markdown(clean, padding, 0, presentation?.markdown ?? theme(paint)).render(width);
 }
 
 function parseJson(value: string): unknown {
@@ -212,13 +225,7 @@ function relatedEntries(entries: unknown[], details?: boolean) {
 // content line. ASCII takes one cell. Allow up to two per other UTF-16
 // unit and use Pi's exact width when that upper bound doesn't fit.
 function singleLine(value: string, width: number): boolean {
-  if (
-    !/^[\p{Letter}\p{Number}][\p{Letter}\p{Mark}\p{Number}\p{Extended_Pictographic}· ]*$/u.test(
-      value,
-    ) ||
-    value.endsWith(" ")
-  )
-    return false;
+  if (!plainParagraph(value)) return false;
   let bound = value.length;
   if (bound * 2 <= width) return true;
   for (let index = 0; index < value.length && bound <= width; index++)

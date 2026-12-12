@@ -7,11 +7,66 @@ import {
   type ExtensionAPI,
   type MessageRenderer,
 } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { Markdown, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { piConversationPresentation } from "../../engine/pi/conversation.ts";
-import { conversationLayout, renderConversation } from "../../engine/ui/conversation.ts";
+import {
+  conversationLayout,
+  conversationMarkdown,
+  renderConversation,
+} from "../../engine/ui/conversation.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
+import { displayText } from "../../engine/ui/text.ts";
 import { ConversationViewport } from "../../engine/ui/viewport.ts";
+
+test("literal paragraphs match Pi at wrap boundaries and send markup through the normal renderer", () => {
+  const values = [
+    "A",
+    "0",
+    "a  b",
+    "Most recent 4 · 漢字 🍭 e\u0301",
+    "पढ़ना",
+    "Ελλάδα",
+    "ภาษาไทย",
+    "A 🟢",
+    "آثار",
+    "z©️",
+    "é".repeat(30),
+    "e\u001b[31m\u0301",
+    "\u0301a",
+    "e\u202e",
+    "A 1️⃣",
+    "a\tb",
+    "a\nb",
+    "a ",
+    "    literal",
+    "## Heading",
+    "https://example.invalid",
+    "a &amp; b",
+    "*marked*",
+    "1. list",
+    "a_b_c",
+    "[link](file:///test)",
+    "👩‍👩‍👧‍👦",
+  ];
+  const paint = createPaint("terminal-default");
+  for (const theme of ["dark", "light"]) {
+    initTheme(theme, false);
+    for (const outputPad of [0, 1, 2]) {
+      const presentation = piConversationPresentation(undefined, { outputPad });
+      for (const value of values) {
+        const clean = displayText(value);
+        const exact = visibleWidth(clean) + 2 * outputPad;
+        for (const width of new Set([1, 2, Math.max(3, exact - 1), exact, exact + 1, 120])) {
+          const markdown = new Markdown(clean, width > 2 ? outputPad : 0, 0, presentation.markdown);
+          assert.deepEqual(
+            conversationMarkdown(value, width, paint, presentation),
+            markdown.render(width),
+          );
+        }
+      }
+    }
+  }
+});
 
 test("a plain tail reads only visible blocks and measures hidden cards without displaying them", () => {
   initTheme("dark", false);

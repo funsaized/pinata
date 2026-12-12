@@ -118,6 +118,12 @@ export function lines(text: string, width: number): string[] {
   return wrapTextWithAnsi(displayText(text), Math.max(1, width)).map((line) => fit(line, width));
 }
 export function padded(text: string, width: number, view?: object): string {
+  // Pi clips runs between terminal sequences separately. Measuring the
+  // whole row first is safe only when styling can't split a grapheme.
+  if (text.length <= 1024 && !text.includes("\x1b") && !text.includes("\t")) {
+    const cells = visibleWidth(text);
+    if (cells <= width) return text + " ".repeat(width - cells);
+  }
   const clipped = fit(text, width, view);
   return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
 }

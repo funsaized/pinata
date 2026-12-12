@@ -292,6 +292,7 @@ function shortcutLine(
   width: number,
   paint: Paint,
   ascii: boolean,
+  router: ScreenRouter,
 ): string {
   const format = ([key, label]: Shortcut): Shortcut => [uiText(key, ascii), uiText(label, ascii)];
   const pinned = primary.map(format);
@@ -308,6 +309,7 @@ function shortcutLine(
       .map(([key, label]) => paint("accent.cyan", key) + (label ? paint("muted", " " + label) : ""))
       .join(paint("border", separator)),
     width,
+    router,
   );
 }
 
@@ -426,7 +428,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
             (assignment.execution.phase === "queued"
               ? paint(
                   "muted",
-                  sep + fit(displayText(queueLabel(router.viewState, assignment)), width),
+                  sep + fit(displayText(queueLabel(router.viewState, assignment)), width, router),
                 )
               : "") +
             (assignment.execution.phase === "ended" &&
@@ -434,6 +436,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
               ? paint("error", sep + "cleanup unconfirmed")
               : ""),
           width,
+          router,
         ),
       );
       output.push(
@@ -447,6 +450,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
                 paint("accent.cyan", `${context.percent.toFixed(1)}%`)
               : ""),
           width,
+          router,
         ),
       );
       const result = router.viewState.results[assignmentKey(assignment.ref)]?.result;
@@ -542,12 +546,13 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
                   : "reading history",
             ),
           width,
+          router,
         ),
       );
     }
   }
   if (router.notice || router.screen === "conversation")
-    footer.push(fit(paint(router.noticeTone, safePreview(router.notice)), width));
+    footer.push(fit(paint(router.noticeTone, safePreview(router.notice)), width, router));
   const inspectorFocus = router.screen === "fleet" && router.inspectorFocus;
   const dependencyFocus = router.focusedDependency;
   const focusedGroup = dependencyFocus === "prerequisites" || dependencyFocus === "dependents";
@@ -646,7 +651,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
             [conversationKeys.expandTools.join(" / "), "tools"],
             [conversationKeys.toggleThinking.join(" / "), "thinking"],
           ];
-  footer.push(shortcutLine(primary, extra, width, paint, ascii));
+  footer.push(shortcutLine(primary, extra, width, paint, ascii, router));
   const bodyHeight = Math.max(0, height - footer.length);
   return [
     ...output.slice(0, bodyHeight),
