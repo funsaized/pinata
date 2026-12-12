@@ -22,6 +22,7 @@ import { prepareCommand } from "../../engine/core/accept.ts";
 import { prepareControl } from "../../engine/core/control.ts";
 import {
   initialState,
+  ProjectionCursor,
   ProjectionWriter,
   reduce,
   replayTail,
@@ -38,6 +39,7 @@ import {
   assignmentAttempts,
   assignmentEffects,
   assignmentInputs,
+  childCompletionId,
   dependentAssignments,
   indexSnapshot,
   occupiedCount,
@@ -935,6 +937,36 @@ test("rebuilt evidence keeps record and attempt order through the next edit", ()
   }
 });
 
+test("a rejected child settlement restores private assignment and result edits", () => {
+  const world = fixture([{ id: "first" }, { id: "child" }, { id: "parent" }]);
+  const snapshot = structuredClone(world.state);
+  snapshot.workers.child.parentAssignment = ref("parent");
+  const id = childCompletionId("run/child/1/completed");
+  snapshot.inbox[id] = { ...Object.values(snapshot.inbox)[0], id };
+  const cursor = new ProjectionCursor(snapshot);
+  for (const worker of ["first", "child"]) {
+    const target = ref(worker);
+    world.start(target);
+    world.outcome(target);
+    world.cleanup(target);
+    world.settle(target);
+  }
+  const frames = world.history.slice(snapshot.revision);
+  const last = frames.pop();
+  assert(last && last.kind === "settled");
+  for (const transition of frames) cursor.advance(transition, cursor.current.revision + 1);
+  const before = structuredClone(cursor.current);
+  const revision = before.revision + 1;
+  assert.throws(
+    () => cursor.advance(last, revision),
+    /Child completion notice identity is already used/,
+  );
+  assert.deepEqual(cursor.current, before);
+  assert.deepEqual(readiness(cursor.current), readiness(before));
+  cursor.advance({ kind: "capacity_changed", maxConcurrent: 2 }, revision);
+  assert.deepEqual(cursor.current, { ...before, maxConcurrent: 2, revision });
+});
+
 test("assignment indexes match scans across generated histories, cancellation and cleanup recovery", () => {
   let seed = 1701;
   const random = (limit: number) => {
@@ -985,10 +1017,16 @@ test("assignment indexes match scans across generated histories, cancellation an
     Object.keys(world.state.assignments).length,
   );
   let replay = initialState("run");
+  const cursor = new ProjectionCursor(replay);
+  const retained = new Map<CoreState, CoreState>();
   for (const transition of world.history) {
     const original = structuredClone(replay);
     const previousReasons = scannedReadiness(replay);
     const next = reduce(replay, transition, replay.revision + 1);
+    cursor.advance(transition, next.revision);
+    assert.deepEqual(cursor.current, next);
+    assert.deepEqual(readiness(cursor.current), readiness(next));
+    if (next.revision % 13 === 0) retained.set(cursor.retain(), next);
     assert.deepEqual(replay, original, "Index maintenance cannot mutate a prior state");
     assert.deepEqual(readiness(replay), previousReasons);
     const expected = scannedReadiness(next);
@@ -1029,6 +1067,10 @@ test("assignment indexes match scans across generated histories, cancellation an
       ),
     );
     replay = next;
+  }
+  for (const [state, expected] of retained) {
+    assert.deepEqual(state, expected);
+    assert.deepEqual(readiness(state), readiness(expected));
   }
   const frames = world.history.map((transition, index) => ({
     record: { revision: index + 1, transition },

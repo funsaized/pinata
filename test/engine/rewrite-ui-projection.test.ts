@@ -180,6 +180,49 @@ function runningSource(workers = 2) {
   return source;
 }
 
+test("private response batches fork tables only across retained viewer revisions", async (t) => {
+  const source = runningSource();
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const initial = router.state;
+  for (const size of [8, 16]) {
+    const tables = new Set<unknown>();
+    const previous = router.state;
+    const original = structuredClone(previous);
+    for (let i = 0; i < size; i++) {
+      const responseId = size + "/" + i;
+      for (const status of ["started", "completed"] as const) {
+        await source.emit(
+          source.commit({ kind: "response_observed", attemptId: "worker-2", responseId, status }),
+        );
+        tables.add(router.viewState.attempts);
+        tables.add(router.viewState.attempts["worker-2"].responses);
+        assert.deepEqual(router.viewState, source.state);
+      }
+    }
+    assert.equal(tables.size, 2);
+    assert.deepEqual(previous, original);
+    assert.notEqual(router.state.attempts, previous.attempts);
+    assert.equal(router.state.workers, previous.workers);
+  }
+  assert.deepEqual(initial.attempts["worker-2"].responses, {});
+  const retained = router.state;
+  source.epoch = "new-owner";
+  await source.emit(source.snapshot());
+  await source.emit(
+    source.commit({
+      kind: "response_observed",
+      attemptId: "worker-2",
+      responseId: "later",
+      status: "started",
+    }),
+  );
+  assert.deepEqual(router.state, source.state);
+  assert(!Object.hasOwn(retained.attempts["worker-2"].responses, "later"));
+});
+
 test("only responses for the visible assignment reload its transcript", async (t) => {
   const source = runningSource();
   const router = new ScreenRouter(source);

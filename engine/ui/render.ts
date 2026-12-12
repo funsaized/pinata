@@ -332,7 +332,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     options.fleetRegions.filters = [];
   }
   if (router.inspection)
-    return inspectRows(router.state, router.inspection, width, height, paint).map((line) =>
+    return inspectRows(router.viewState, router.inspection, width, height, paint).map((line) =>
       paint("background", padded(line, width)),
     );
   if (router.actions || router.help) {
@@ -351,7 +351,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     output.push(paint("accent.pink", productName(ascii) + sep + "Agents"));
   const footer: string[] = [];
   if (router.screen === "main")
-    return fleetWidget(router.state, {
+    return fleetWidget(router.viewState, {
       ...options,
       width,
       mode: router.mode,
@@ -374,7 +374,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     );
   } else {
     const selected = router.selected;
-    const assignment = selected ? router.state.assignments[assignmentKey(selected)] : undefined;
+    const assignment = selected ? router.viewState.assignments[assignmentKey(selected)] : undefined;
     if (!assignment && router.definition) {
       const { definition, path, digest } = router.definition;
       const body = [
@@ -397,14 +397,14 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     else {
       const view = router.conversation();
       const status = executionLabel(assignment);
-      const latest = router.state.latest[assignment.ref.worker];
+      const latest = router.viewState.latest[assignment.ref.worker];
       const action = inputAction(router, assignment.ref);
       const position = latest > 1 ? " of " + latest : "";
       const badge = router.source.capabilities.control ? "" : sep + "read-only";
       const brand = width >= 60 ? paint("accent.pink", productName(ascii) + sep) : "";
-      const worker = router.state.workers[assignment.ref.worker];
+      const worker = router.viewState.workers[assignment.ref.worker];
       const color = worker.color ?? agentAccent(worker.agent);
-      const context = router.state.contextUsage[assignmentKey(assignment.ref)];
+      const context = router.viewState.contextUsage[assignmentKey(assignment.ref)];
       output.push(
         fit(
           brand +
@@ -423,7 +423,10 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
             paint(statusToken(status), status) +
             paint("warning", badge) +
             (assignment.execution.phase === "queued"
-              ? paint("muted", sep + fit(displayText(queueLabel(router.state, assignment)), width))
+              ? paint(
+                  "muted",
+                  sep + fit(displayText(queueLabel(router.viewState, assignment)), width),
+                )
               : "") +
             (assignment.execution.phase === "ended" &&
             assignment.execution.cleanup === "unconfirmed"
@@ -445,10 +448,12 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
           width,
         ),
       );
-      const result = router.state.results[assignmentKey(assignment.ref)]?.result;
+      const result = router.viewState.results[assignmentKey(assignment.ref)]?.result;
       const recovery = router.recovery;
       const body = [
-        ...(router.transcriptDetails ? [router.mode + sep + displayText(router.state.run)] : []),
+        ...(router.transcriptDetails
+          ? [router.mode + sep + displayText(router.viewState.run)]
+          : []),
         ...(result &&
         result.execution.phase === "ended" &&
         (result.execution.reason !== "completed" || !view.page?.entries.length)
@@ -461,7 +466,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
             ]
           : []),
         ...(router.transcriptDetails
-          ? [detailRows(assignmentDetails(router.state, assignment, ascii), width, paint)]
+          ? [detailRows(assignmentDetails(router.viewState, assignment, ascii), width, paint)]
           : []),
         ...(router.transcriptDetails || !view.page?.entries.length
           ? [`Task: ${assignment.task}`, ""]
@@ -580,7 +585,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     : router.screen === "fleet"
       ? [
           ...(router.selected ? [["Enter", fleetEnterLabel(router, width)] as Shortcut] : []),
-          ...(!router.selected && Object.keys(router.state.workers).length
+          ...(!router.selected && Object.keys(router.viewState.workers).length
             ? [["a", "actions"] as Shortcut]
             : []),
           ...(router.selected && width >= 24
@@ -632,7 +637,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
           ...(router.selected && !router.focusedDependency
             ? [["d", router.details ? "less" : "details"] as Shortcut]
             : []),
-          ...(Object.keys(router.state.workers).length ? [["/", "search"] as Shortcut] : []),
+          ...(Object.keys(router.viewState.workers).length ? [["/", "search"] as Shortcut] : []),
           ...(options.projectRuns ? [["r", "runs"] as Shortcut] : []),
         ]
       : preview

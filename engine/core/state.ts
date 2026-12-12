@@ -114,6 +114,55 @@ export function replayTail(
   return state;
 }
 
+// A subscriber can read the current projection synchronously between events.
+// Retaining a revision gives up ownership of every table, including nested
+// response maps. The next edit then forks just the table it touches.
+export class ProjectionCursor {
+  private projection: CoreState;
+  private editable?: WeakSet<object>;
+
+  constructor(snapshot: CoreState) {
+    this.projection = indexSnapshot(snapshot);
+  }
+
+  get current(): CoreState {
+    return this.projection;
+  }
+
+  retain(): CoreState {
+    this.editable = undefined;
+    return this.projection;
+  }
+
+  advance(transition: Transition, revision: number): void {
+    const undo: Array<() => void> = [];
+    const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+      if (!this.editable?.has(table)) {
+        const next = copyAndSet(table, key, value);
+        this.editable ??= new WeakSet();
+        this.editable.add(next);
+        return next;
+      }
+      // A later check in the same transition can still reject the event.
+      const prior = Object.getOwnPropertyDescriptor(table, key);
+      undo.push(() => {
+        if (prior) Object.defineProperty(table, key, prior);
+        else delete table[key];
+      });
+      return setOwned(table, key, value);
+    };
+    const state = this.projection;
+    try {
+      this.projection = indexTransition(state, transition, () =>
+        reduceTransition(state, transition, revision, update),
+      );
+    } catch (error) {
+      for (const restore of undo.reverse()) restore();
+      throw error;
+    }
+  }
+}
+
 // The runtime owns two private projections. Planning changes only the draft.
 // Each successful publication repeats just the entry replacements on the
 // committed tables. No validation, planning or IO runs a second time.

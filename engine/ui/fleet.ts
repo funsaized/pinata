@@ -132,7 +132,7 @@ function decisionRows(
   width: number,
   options: FleetOptions,
 ): string[] {
-  const decisions = assignmentDecisions(router.state, ref);
+  const decisions = assignmentDecisions(router.viewState, ref);
   if (!decisions) return [];
   const { open, closed } = decisions;
   const { paint, ascii } = options;
@@ -168,18 +168,18 @@ function decisionRows(
 function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): string[] {
   const ref = router.selected;
   if (!ref) return [];
-  const assignment = router.state.assignments[assignmentKey(ref)];
+  const assignment = router.viewState.assignments[assignmentKey(ref)];
   if (!assignment) return [];
   const { paint, ascii, presentation } = options;
   const { width, height } = pane;
-  const worker = router.state.workers[ref.worker];
+  const worker = router.viewState.workers[ref.worker];
   const color = worker.color ?? agentAccent(worker.agent);
   const progress = router.progress.get(assignmentKey(ref));
   const view = router.preview();
   const message = view.result?.message;
   const sep = uiText(" · ", ascii);
   const elapsed = router.observedElapsed(ref);
-  const result = router.state.results[assignmentKey(ref)]?.result;
+  const result = router.viewState.results[assignmentKey(ref)]?.result;
   const duplicate = Boolean(result && result.summary.trim() === message?.text.trim());
   let preview = message && !duplicate ? safePreviewBlock(message.text) : undefined;
   if (message?.truncated && preview) preview += uiText("…", ascii);
@@ -197,7 +197,7 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
   }
   const sectionLimit = Math.max(1, Math.floor((height - 8) / 2));
   const markdown = (value: string) => conversationMarkdown(value, width, paint, presentation);
-  const waiting = assignmentDecisions(router.state, ref)?.open[0]?.decision === "wait";
+  const waiting = assignmentDecisions(router.viewState, ref)?.open[0]?.decision === "wait";
   const agent = worker.agent === worker.id ? "" : worker.agent;
   const { model, source } = modelSelection(worker, ascii);
   let caption = [agent, model].filter(Boolean).join(sep);
@@ -237,7 +237,7 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
   if (assignment.execution.phase === "queued")
     content.push(
       ...excerpt(
-        lines(queueLabel(router.state, assignment), width),
+        lines(queueLabel(router.viewState, assignment), width),
         width,
         router.details ? Infinity : 2,
         paint,
@@ -320,7 +320,7 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
   if (router.details)
     content.push(
       "",
-      ...detailRows(assignmentDetails(router.state, assignment, ascii), width, paint),
+      ...detailRows(assignmentDetails(router.viewState, assignment, ascii), width, paint),
       ...lines("Observed time starts when this viewer sees execution begin.", width).map((line) =>
         paint("muted", line),
       ),
@@ -383,7 +383,7 @@ function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilt
 function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): string {
   const { width, paint } = options;
   const matched = router.matchingAssignments();
-  const counts = filterCounts(router.state, matched);
+  const counts = filterCounts(router.viewState, matched);
   const labels = fleetFilters.map((filter) => ({
     filter,
     text: `${filterLabels[filter]} ${counts[filter]}`,
@@ -507,9 +507,11 @@ function activityLabel(
     case "ended":
       if (execution.cleanup === "unconfirmed") return "Cleanup unconfirmed";
       if (execution.outputTruncated) return "Partial output - model limit";
-      return safePreview(router.state.results[key]?.result.summary ?? "") || "Enter for transcript";
+      return (
+        safePreview(router.viewState.results[key]?.result.summary ?? "") || "Enter for transcript"
+      );
     case "queued":
-      return queueLabel(router.state, assignment, true);
+      return queueLabel(router.viewState, assignment, true);
     case "preparing":
       return "Preparing workspace";
     case "finalizing":
@@ -594,15 +596,15 @@ function list(
   const active = visible.filter(
     ({ node }) =>
       node &&
-      matchesFleetFilter(router.state, node.assignment, "working") &&
-      !assignmentDecisions(router.state, node.assignment.ref)?.open.length,
+      matchesFleetFilter(router.viewState, node.assignment, "working") &&
+      !assignmentDecisions(router.viewState, node.assignment.ref)?.open.length,
   ).length;
   let row = 0;
   function track(assignment: Assignment): string {
     const running =
-      matchesFleetFilter(router.state, assignment, "working") &&
-      !assignmentDecisions(router.state, assignment.ref)?.open.length;
-    return router.completions.track(router.state, assignment, {
+      matchesFleetFilter(router.viewState, assignment, "working") &&
+      !assignmentDecisions(router.viewState, assignment.ref)?.open.length;
+    return router.completions.track(router.viewState, assignment, {
       paint,
       ascii: Boolean(ascii),
       row: running ? row++ : 0,
@@ -624,7 +626,7 @@ function list(
       const connector = last ? (ascii ? "`- " : "└─ ") : ascii ? "|- " : "├─ ";
       options.fleetRegions?.dependencyRows?.set(pane.y + output.length, dependency);
       output.push(
-        renderDependencyRow(router.state, dependency, indent + connector, {
+        renderDependencyRow(router.viewState, dependency, indent + connector, {
           width,
           paint,
           ascii,
@@ -633,7 +635,7 @@ function list(
             dependency.kind === "link"
               ? paint(
                   "marker." + statusColor(dependency.assignment),
-                  restingMarker(dependency.assignment, Boolean(ascii), router.state) + "  ",
+                  restingMarker(dependency.assignment, Boolean(ascii), router.viewState) + "  ",
                 )
               : undefined,
         }),
@@ -643,10 +645,10 @@ function list(
     if (!node) continue;
     const assignment = node.assignment;
     const key = assignmentKey(assignment.ref);
-    const worker = router.state.workers[assignment.ref.worker];
+    const worker = router.viewState.workers[assignment.ref.worker];
     const color = worker.color ?? agentAccent(worker.agent);
     const selected = assignmentKey(assignment.ref) === selection;
-    const question = assignmentDecisions(router.state, assignment.ref)?.open[0];
+    const question = assignmentDecisions(router.viewState, assignment.ref)?.open[0];
     const questionColor = question && questionStyle(question).color;
     const marker = track(assignment);
     const branch = compact ? "" : node.prefix.slice(3);
@@ -673,7 +675,7 @@ function list(
     const line = fit(text, width, router);
     if (
       !router.completions.has(key) ||
-      matchesFleetFilter(router.state, assignment, router.filter)
+      matchesFleetFilter(router.viewState, assignment, router.filter)
     ) {
       options.hitRows?.set(pane.y + output.length, assignment.ref);
       if (double) options.hitRows?.set(pane.y + output.length + 1, assignment.ref);
@@ -727,7 +729,7 @@ export function renderFleet(router: ScreenRouter, options: FleetOptions): string
       ? "Live"
       : "Saved"
     : "Disconnected";
-  const run = router.state.run.replace(/^([0-9a-f]{8})-[0-9a-f-]{27}$/i, "$1");
+  const run = router.viewState.run.replace(/^([0-9a-f]{8})-[0-9a-f-]{27}$/i, "$1");
   const scope =
     width < 46
       ? router.source.capabilities.control
