@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -18,6 +19,7 @@ import { canonicalJson, type ArtifactPort } from "../../engine/contracts/index.t
 import { digestBytes } from "../../engine/storage/io.ts";
 import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
 import { captureManifest, readManifest, writeTree } from "../../engine/workspace/capture.ts";
+import { manifestAtTree } from "../../engine/workspace/tree.ts";
 import { discoverWorkspaceStore, workspaceStore } from "../../engine/workspace/location.ts";
 import { validateManifestPath, workspacePath } from "../../engine/workspace/paths.ts";
 
@@ -355,5 +357,156 @@ test(
       captureManifest(world.root, world.git, world.artifacts),
       /Submodule root is not a real directory/,
     );
+  },
+);
+
+test(
+  "supervised Git tree batches preserve binary contents, odd paths, modes, duplicates and gitlinks",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t);
+    const name = posix ? "line\nbreak\t☃" : "spaces ☃";
+    const body = Buffer.from([0, 10, 9, 255, 65, 10, 0, 10]);
+    await writeFile(join(world.root, name), body);
+    await writeFile(join(world.root, "executable"), body);
+    await writeFile(join(world.root, "empty"), "");
+    if (posix) await symlink("file.txt", join(world.root, "link"));
+    await world.setup("add", "-A");
+    await world.setup("update-index", "--chmod=+x", "executable");
+    const head = await world.setup("rev-parse", "HEAD");
+    await world.setup("update-index", "--add", "--cacheinfo", `160000,${head},sub`);
+    const tree = await world.setup("write-tree");
+    const original = world.git.run.bind(world.git);
+    const requests: string[][] = [];
+    world.git.run = (cwd, args, options) => {
+      if (args[0] === "cat-file") {
+        assert.equal(args[1], "--batch");
+        requests.push(options?.input?.trimEnd().split("\n") ?? []);
+      }
+      return original(cwd, args, options);
+    };
+    const manifest = await manifestAtTree(world.root, tree, world.git, world.artifacts);
+    assert.equal(manifest.observation.status, "stable");
+    assert.equal(manifest.entries.length, posix ? 6 : 5);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].length, posix ? 4 : 3);
+    assert.equal(new Set(requests[0]).size, requests[0].length);
+    const files = new Map(manifest.entries.map((entry) => [entry.path, entry]));
+    for (const path of [name, "executable"]) {
+      const entry = files.get(path);
+      assert(entry && entry.mode !== "160000");
+      assert.equal(entry.mode, path === name ? "100644" : "100755");
+      assert.deepEqual(await world.artifacts.read(entry.blob), body);
+    }
+    assert.deepEqual(files.get("sub"), { path: "sub", mode: "160000", objectId: head });
+    assert.equal(files.get("link")?.mode, posix ? "120000" : undefined);
+    assert.equal(await writeTree(world.root, manifest, world.git, world.artifacts), tree);
+  },
+);
+
+async function treeFixture(t: TestContext, count: number) {
+  const world = await fixture(t);
+  const blobs = new Map<string, Buffer>();
+  const listing: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const bytes = Buffer.from(`file ${index}\n`);
+    const id = createHash("sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    listing.push(`100644 blob ${id}  ${bytes.length}\tfile-${index}\0`);
+    blobs.set(
+      id,
+      Buffer.concat([Buffer.from(`${id} blob ${bytes.length}\n`), bytes, Buffer.from("\n")]),
+    );
+  }
+  const batches: number[] = [];
+  const hook = { reply: (bytes: Buffer) => bytes };
+  const original = world.git.run.bind(world.git);
+  world.git.run = async (cwd, args, options) => {
+    options?.signal?.throwIfAborted();
+    const reply = (stdout: Buffer) => ({ stdout, code: 0, stderr: "" });
+    if (args[1] === "--show-object-format") return reply(Buffer.from("sha256\n"));
+    if (args[0] === "ls-tree") return reply(Buffer.from(listing.join("")));
+    if (args[0] !== "cat-file") return original(cwd, args, options);
+    assert.equal(args[1], "--batch");
+    assert(options && options.input && options.input.endsWith("\n"));
+    const ids = options.input.trimEnd().split("\n");
+    batches.push(ids.length);
+    return reply(
+      hook.reply(
+        Buffer.concat(
+          ids.map((id) => {
+            const blob = blobs.get(id);
+            assert(blob);
+            return blob;
+          }),
+        ),
+      ),
+    );
+  };
+  return { ...world, batches, hook };
+}
+
+test(
+  "Git blob work scales with bounded object batches and drains cancellation",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await treeFixture(t, 4097);
+    const manifest = await manifestAtTree(world.root, "HEAD", world.git, world.artifacts);
+    assert.equal(manifest.entries.length, 4097);
+    assert.deepEqual(world.batches, [2048, 2048, 1]);
+    const controller = new AbortController();
+    let calls = 0;
+    await assert.rejects(
+      manifestAtTree(
+        world.root,
+        "HEAD",
+        world.git,
+        {
+          ...world.artifacts,
+          async put(bytes) {
+            calls++;
+            controller.abort(new Error("Stop publishing"));
+            return world.artifacts.put(bytes);
+          },
+        },
+        controller.signal,
+      ),
+      /Stop publishing/,
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(world.batches, [2048, 2048, 1, 2048]);
+  },
+);
+
+test(
+  "Git blob batches reject reordered, corrupt and truncated evidence before any publication",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await treeFixture(t, 2);
+    let publications = 0;
+    const mutations: Array<(bytes: Buffer) => Buffer> = [
+      (bytes) => bytes.subarray(1),
+      (bytes) => bytes.subarray(0, -1),
+      (bytes) => Buffer.concat([bytes, Buffer.from("\n")]),
+      (bytes) =>
+        Buffer.concat([bytes.subarray(bytes.length / 2), bytes.subarray(0, bytes.length / 2)]),
+      (bytes) => Buffer.from(bytes.toString().replace("blob", "tree")),
+      (bytes) => Buffer.from(bytes.toString().replace("blob 7", "blob 8")),
+      (bytes) => Buffer.from(bytes.toString().replace("file 1", "File 1")),
+      (bytes) => Buffer.from(bytes.toString().replace("file 0\n\n", "file 0\nX")),
+    ];
+    for (const mutate of mutations) {
+      world.hook.reply = mutate;
+      await assert.rejects(
+        manifestAtTree(world.root, "HEAD", world.git, {
+          ...world.artifacts,
+          async put(bytes) {
+            publications++;
+            return world.artifacts.put(bytes);
+          },
+        }),
+        /Git batch|Git object content/,
+      );
+    }
+    assert.equal(publications, 0);
   },
 );
