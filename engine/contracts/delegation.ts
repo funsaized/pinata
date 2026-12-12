@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { idSchema, identitySchema, revisionSchema, textSchema } from "./common.ts";
+import { idSchema, identitySchema, revisionSchema, textSchema, type ModelRef } from "./common.ts";
 import { workerRequestInputSchema, withWorkerId, frozenWorkerSchema } from "./commands.ts";
 import { assignmentSchema, inboxMessageSchema, type CommandReceipt } from "./lifecycle.ts";
 import {
@@ -13,15 +13,11 @@ export const childRefSchema = z.strictObject({
   worker: idSchema,
   assignment: revisionSchema.positive(),
 });
-const childWorkerSchema = workerRequestInputSchema
-  .omit({ after: true, origin: true })
-  .extend({
-    origin: childRefSchema.optional(),
-    after: z.array(z.union([idSchema, childRefSchema])).default([]),
-  })
-  .transform(withWorkerId);
-export const childCommandSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("add"), workers: z.array(childWorkerSchema).min(1) }),
+const childWorkerInputSchema = workerRequestInputSchema.omit({ after: true, origin: true }).extend({
+  origin: childRefSchema.optional(),
+  after: z.array(z.union([idSchema, childRefSchema])).default([]),
+});
+const childControls = [
   z.strictObject({
     kind: z.literal("follow_up"),
     worker: idSchema,
@@ -42,11 +38,39 @@ export const childCommandSchema = z.discriminatedUnion("kind", [
     assignment: revisionSchema.positive().optional(),
     descendants: z.boolean().default(true),
   }),
-]);
+] as const;
+
+function childCommands<Worker extends z.ZodType>(worker: Worker) {
+  return z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("add"), workers: z.array(worker).min(1) }),
+    ...childControls,
+  ]);
+}
+
+export const childCommandSchema = childCommands(childWorkerInputSchema.transform(withWorkerId));
 export const childCommandEnvelopeSchema = z.strictObject({
   requestId: identitySchema,
   command: childCommandSchema,
 });
+
+// Keep the transport schema stable for retries. The worker tool advertises
+// only complete model choices from this parent's frozen delegation grant.
+export function childToolInputSchema(models: readonly ModelRef[]): z.ZodType {
+  const choices = models.map(({ provider, id, thinking }) =>
+    z.strictObject({
+      provider: z.literal(provider),
+      id: z.literal(id),
+      thinking: z.literal(thinking),
+    }),
+  );
+  const worker = choices.length
+    ? childWorkerInputSchema.extend({ model: z.union(choices).optional() })
+    : childWorkerInputSchema.omit({ model: true });
+  return childCommandEnvelopeSchema.extend({
+    command: childCommands(worker.transform(withWorkerId)),
+  });
+}
+
 export const childQuerySchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("status") }),
   z.strictObject({ kind: z.literal("result"), ref: childRefSchema }),

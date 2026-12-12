@@ -4,9 +4,17 @@ import type {
   RuntimeEvent,
   SurfaceReply,
 } from "../contracts/index.ts";
+import { indexSnapshot } from "../core/indexes.ts";
 import type { DefinitionSource } from "../definitions/markdown.ts";
 import { assignmentBrief, safeLabel, safePreview } from "../sources/preview.ts";
-import { assignments, assignmentDecisions, queueLabel, resultStatus } from "../ui/projection.ts";
+import {
+  assignments,
+  assignmentDecisions,
+  modelDiscrepancy,
+  modelSelection,
+  queueLabel,
+  resultStatus,
+} from "../ui/projection.ts";
 
 const terminal = await import("@earendil-works/pi-tui").catch((error: unknown) => {
   if (error instanceof Error && "code" in error && error.code === "ERR_MODULE_NOT_FOUND")
@@ -114,10 +122,10 @@ export function describeReply(reply: SurfaceReply): string {
   const value = reply.response.result;
   switch (value.kind) {
     case "status": {
-      const state = value.state;
+      const state = indexSnapshot(value.state);
       return [
         `Run ${safeLabel(state.run)}  revision ${state.revision}  read-only`,
-        ...assignments(state).map((assignment) => {
+        ...assignments(state).flatMap((assignment) => {
           const decision = assignmentDecisions(state, assignment.ref)?.open[0];
           let detail = "";
           if (decision)
@@ -127,7 +135,13 @@ export function describeReply(reply: SurfaceReply): string {
               excerpt(decision.text);
           else if (assignment.execution.phase === "queued")
             detail = queueLabel(state, assignment, true);
-          return `${label(assignment.ref)}  ${status(assignment.execution)}${detail ? "  " + detail : ""}`;
+          const { model, source } = modelSelection(state.workers[assignment.ref.worker], true);
+          const observed = modelDiscrepancy(state, assignment, true);
+          return [
+            `${label(assignment.ref)}  ${status(assignment.execution)}${detail ? "  " + detail : ""}`,
+            ...(model ? [`  Model     ${model}${source ? " | " + source : ""}`] : []),
+            ...(observed ? [`  Observed  ${observed}`] : []),
+          ];
         }),
         ...(Object.keys(state.workers).length ? [] : ["No workers yet."]),
       ].join("\n");

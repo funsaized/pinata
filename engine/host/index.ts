@@ -37,7 +37,7 @@ import { discoverWorkspaceStore } from "../workspace/location.ts";
 import { createApplicationPort } from "../application/runtime.ts";
 import { verifyArtifact } from "../storage/journal.ts";
 import { isMissing } from "../storage/io.ts";
-import { readConfigLayers, webToolNames } from "../definitions/config.ts";
+import { readConfigLayers, resolveRunConfig, webToolNames } from "../definitions/config.ts";
 import { builtinTools } from "./tools.ts";
 import { freezeConversationSeed } from "../context/conversation.ts";
 import { processArtifacts } from "../backends/process-transport.ts";
@@ -215,8 +215,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
   if (bootstrap?.agents.size) await availableDefinitions(definitions, bootstrap);
   runtime = await Runtime.open({
     directory,
-    resolveConfig: (runConfig) =>
-      resolveConfig([configLayers.personal, configLayers.project, configLayers.run, runConfig]),
+    resolveConfig: (runConfig) => resolveRunConfig(configLayers, runConfig),
     application: createApplicationPort(),
     discoverDefinitions: async () =>
       (await availableDefinitions(definitions, bootstrap)).map(

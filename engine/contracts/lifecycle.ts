@@ -22,6 +22,7 @@ import {
   workspaceSchema,
 } from "./common.ts";
 import { frozenWorkerSchema } from "./commands.ts";
+import { modelLayersSchema } from "./config.ts";
 import { usageCoverageSchema, usageObservationSchema } from "./usage.ts";
 import {
   backendIdentitySchema,
@@ -127,6 +128,7 @@ export const acceptedTransitionSchema = z.strictObject({
   messages: z.array(inboxMessageSchema),
   decisions: z.strictObject({ sender: identitySchema, answers: decisionAnswersSchema }).optional(),
   config: artifactRefSchema.optional(),
+  modelLayers: modelLayersSchema.optional(),
   maxConcurrent: revisionSchema.positive().nullable().optional(),
 });
 export type AcceptedTransition = z.infer<typeof acceptedTransitionSchema>;
@@ -392,6 +394,7 @@ export const coreStateSchema = z.strictObject({
   revision: revisionSchema,
   nextSequence: revisionSchema.positive(),
   config: artifactRefSchema.optional(),
+  modelLayers: modelLayersSchema.optional(),
   workers: z.record(z.string(), frozenWorkerSchema),
   assignments: z.record(z.string(), assignmentSchema),
   latest: z.record(z.string(), revisionSchema.positive()),

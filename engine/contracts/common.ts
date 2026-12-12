@@ -36,6 +36,15 @@ export const modelSchema = z.strictObject({
   thinking: thinkingSchema,
 });
 export type ModelRef = z.infer<typeof modelSchema>;
+
+export function sameModel(a: ModelRef, b: ModelRef): boolean {
+  return a.provider === b.provider && a.id === b.id && a.thinking === b.thinking;
+}
+
+export function delegatesModel(grants: Grants, model: ModelRef): boolean {
+  return grants.delegation.models?.some((choice) => sameModel(choice, model)) ?? false;
+}
+
 export const memorySchema = z.strictObject({
   scope: z.enum(["none", "worker", "project-agent"]),
   access: accessSchema,
@@ -43,6 +52,10 @@ export const memorySchema = z.strictObject({
 export const delegationSchema = z.strictObject({
   maxDepth: revisionSchema,
   agents: z.array(idSchema),
+  models: z
+    .array(modelSchema)
+    .optional()
+    .describe("Exact child model overrides. Omit to use normal model selection."),
   tools: z.array(textSchema),
   workspaces: z.array(workspaceSchema),
 });

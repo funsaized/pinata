@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2
+
+- If a parent sets `model` in `pinata_children`, the host must now grant that
+  exact provider, model ID and thinking level in `delegation.models`. Omit
+  `model` to use the configured selection. Coordinator overrides still work.
+- Nested workers inherit their immediate parent's model and thinking level
+  when the agent configuration, agent definition and run default supply no model.
+- Press `d` in Fleet or use `pinata status --latest --human` to see where a
+  worker's model came from and whether the backend reported a different choice.
+
 ## 0.2.1
 
 This release packages the changes from the `v0.2.0` Git tag. An earlier npm

@@ -78,6 +78,7 @@ Complete the task with the tools granted by the host.
           allowModelNetwork: false,
         });
         installChildProvider(modelRuntime, agentDir);
+        const delegatedModel = { provider: "child-fixture", id: "script", thinking: "off" };
         let parentSeed: ArtifactRef | undefined;
         const host = await openHost({
           workspace,
@@ -89,7 +90,7 @@ Complete the task with the tools granted by the host.
             new URL("./fixtures/rewrite-child-provider.ts", import.meta.url),
           ),
           config: { run: { backend, codemode: false, execution: { maxConcurrent: capacity } } },
-          parentModel: { provider: "child-fixture", id: "script", thinking: "off" },
+          parentModel: { provider: "child-fixture", id: "coordinator", thinking: "off" },
           parentContext: async () => {
             assert(parentSeed);
             return parentSeed;
@@ -132,6 +133,7 @@ Complete the task with the tools granted by the host.
                 {
                   id: "parent",
                   agent: "parent",
+                  model: delegatedModel,
                   task: capacity === 2 ? "delegate-fixture-inherit" : "delegate-fixture",
                   workspace: "worktree",
                 },
@@ -170,6 +172,12 @@ Complete the task with the tools granted by the host.
         );
         const parent = status.state.workers.parent;
         const leaf = status.state.workers.leaf;
+        assert.deepEqual(parent.model, delegatedModel);
+        assert.deepEqual(parent.modelSource, { kind: "task" });
+        assert.deepEqual(leaf.model, delegatedModel);
+        assert.deepEqual(leaf.modelSource, { kind: "parent" });
+        for (const attempt of Object.values(status.state.attempts))
+          assert.deepEqual(attempt.model, delegatedModel);
         assert.equal(leaf.depth, 1);
         assert.equal(leaf.access, "read");
         assert.deepEqual(leaf.tools, ["read"]);
