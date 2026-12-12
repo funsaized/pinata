@@ -13,6 +13,31 @@ const execute = promisify(execFile);
 const loader = new URL("../../engine/typescript.mjs", import.meta.url).href;
 const cli = fileURLToPath(new URL("../../bin/pinata.mjs", import.meta.url));
 
+test("public entries defer the optional Pi peers until a host opens", async () => {
+  const probe = `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    const peers = new Set();
+    const hooks = registerHooks({
+      resolve(name, context, next) {
+        if (name.startsWith("@earendil-works/pi-")) peers.add(name);
+        return next(name, context);
+      },
+    });
+    const api = await import("pi-pinata");
+    const host = await import("pi-pinata/host");
+    const runtime = await import("pi-pinata/runtime");
+    assert.equal(api.Runtime, runtime.Runtime);
+    assert.equal(api.openHost, host.openHost);
+    assert.equal(api.defineAgent, host.defineAgent);
+    assert.deepEqual([...peers], []);
+    hooks.deregister();
+  `;
+  await execute(process.execPath, ["--input-type=module", "-e", probe], {
+    cwd: new URL("../../", import.meta.url),
+  });
+});
+
 test("Node uses native TypeScript when available and scopes fallback hooks to the engine", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "pinata startup-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
   DomainError,
   digestValue,
@@ -20,14 +20,8 @@ import {
   type FrozenWorker,
   type WorkspacePort,
 } from "../contracts/index.ts";
-import {
-  createWorkerResolver,
-  availableDefinitions,
-  resolveConfig,
-  type WorkerResolverOptions,
-} from "../definitions/index.ts";
+import type { WorkerResolverOptions } from "../definitions/index.ts";
 import { Runtime, type NotificationPort, type RuntimeDiagnostic } from "../runtime/index.ts";
-import { InProcessBackend } from "../backends/in-process.ts";
 import { ProcessBackend } from "../backends/process.ts";
 import { HerdrBackend } from "../backends/herdr.ts";
 import { supervisedSessionProcesses } from "../agent/processes.ts";
@@ -39,7 +33,6 @@ import { verifyArtifact } from "../storage/journal.ts";
 import { isMissing } from "../storage/io.ts";
 import { readConfigLayers, resolveRunConfig, webToolNames } from "../definitions/config.ts";
 import { builtinTools } from "./tools.ts";
-import { freezeConversationSeed } from "../context/conversation.ts";
 import { processArtifacts } from "../backends/process-transport.ts";
 import { loadBootstrap } from "../definitions/typed.ts";
 
@@ -79,6 +72,18 @@ export type Host = {
 // The host binds filesystem, provider and caller authority once. Surfaces translate
 // requests to this runtime; they do not each own a scheduler or a workspace policy.
 export async function openHost(options: HostOptions): Promise<Host> {
+  // Keep SDK imports out of the public entry until a caller needs a live host.
+  const [
+    { getAgentDir, ModelRuntime },
+    { createWorkerResolver, availableDefinitions, resolveConfig },
+    { InProcessBackend },
+    { freezeConversationSeed },
+  ] = await Promise.all([
+    import("@earendil-works/pi-coding-agent"),
+    import("../definitions/index.ts"),
+    import("../backends/in-process.ts"),
+    import("../context/conversation.ts"),
+  ]);
   let existing: ReturnType<typeof manifestSchema.parse> | undefined;
   if (options.directory) {
     try {
