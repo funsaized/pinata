@@ -184,6 +184,54 @@ test("repeated checkpoints recheck the file, isolate failed extensions and detec
   await save(original.replace("now", "new"));
 });
 
+test("concurrent restores and the original manager validate independent branches and edits", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-restore-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifacts = artifactPort();
+  const original = SessionManager.create(directory, join(directory, "original"));
+  for (let i = 0; i < 150; i++)
+    original.appendMessage({ role: "user", content: String(i), timestamp: i });
+  original.appendMessage(fauxAssistantMessage("First answer"));
+  const save = (manager: SessionManager) => checkpointConversation(manager, worker.id, artifacts);
+  const continuation = await save(original);
+  const launch: BackendLaunch = {
+    ref: { run: "run", worker: worker.id, assignment: 2 },
+    attemptId: "next",
+    worker,
+    cwd: directory,
+    initialMessages: [],
+    brief: { task: "Continue", context: [], dependencies: [] },
+    continuation,
+    storeDirectory: directory,
+    artifacts,
+    ownerEpoch: "epoch",
+  };
+  const [first, second] = await Promise.all([openConversation(launch), openConversation(launch)]);
+  const previous = await readFile(original.getSessionFile()!, "utf8");
+  const row = (id: string, parentId: string) =>
+    JSON.stringify({ type: "label", id, parentId, timestamp: "now" }) + "\n";
+  // Each file can use the same fresh ID. A failed validation cannot leak
+  // a partial extension to either sibling, even after reusing a prefix.
+  const added = row("shared-id", continuation.branch);
+  const duplicate = row("shared-id", "shared-id");
+  await writeFile(first.getSessionFile()!, previous + added + duplicate);
+  await assert.rejects(save(first), /duplicate ID/);
+  for (const [i, manager] of [second, original, first].entries()) {
+    const bytes = previous + added + row("new-" + i, "shared-id");
+    await writeFile(manager.getSessionFile()!, bytes);
+    const saved = await save(manager);
+    assert.deepEqual(await materializeConversation(saved.artifact, artifacts), Buffer.from(bytes));
+  }
+  const restored = await openConversation({ ...launch, continuation: await save(second) });
+  const path = restored.getSessionFile()!;
+  const bytes = await readFile(path, "utf8");
+  await writeFile(path, bytes.replace('"type":"message"', '"type":"unknown"'));
+  await assert.rejects(save(restored), /Unknown entry/);
+  await writeFile(path, bytes + row("borrowed", "new-0"));
+  const valid = await save(restored);
+  assert.deepEqual(await materializeConversation(valid.artifact, artifacts), await readFile(path));
+});
+
 test("chunk publication stays bounded and drains in-flight writes before reporting failure", async () => {
   const artifacts = artifactPort();
   const metadata = { kind: "pi" as const, session: "session" };

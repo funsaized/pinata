@@ -2127,3 +2127,164 @@ Unicode, defaults, receipt and artifact checks, added fields and
 broken links on full opens and suffixes. See `lab2/chain-tests-*`
 (84 passes per runtime) and `lab2/chain-check`. The earlier type
 check caught the test's inferred dictionary type.
+
+### Fewer files or cheaper writes?
+
+Two screens at `97c333a` tried different ways to freeze and
+prepare the dirty 3,000-file fixture with setup. These are single
+Node 26.14 trials on Btrfs, in ms. They include the complete
+workspace benchmark with Git, preview, edit, apply, retry and
+rollback. See `work-pack-screen/`, `work-small-screen/` and
+`lab2/work-{packed,small}.py`.
+
+| Variant | Freeze | Repeat | Prepare | Exit | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 2,077 | 904 | 2,508 | 10,113 | 14,109 |
+| Store small blobs in containers | 939 | 999 | 2,284 | 9,637 | 13,053 |
+| Read ahead one batch | 1,997 | 815 | 2,715 | 9,987 | 13,344 |
+| Share a directory sync after linking the batch | 1,941 | 825 | 2,278 | 9,429 | 12,907 |
+| Read ahead and share the sync | 2,237 | 771 | 2,414 | 10,203 | 13,565 |
+| Second screen control | 2,013 | 962 | 2,598 | 10,252 | 13,591 |
+| Batch destination directory syncs | 2,467 | 895 | 2,418 | 10,316 | 13,286 |
+| Read artifacts through callbacks | 2,019 | 829 | 2,235 | 9,569 | 13,197 |
+| Write with the flush option | 2,470 | 889 | 2,704 | 10,802 | 13,254 |
+| Open with `O_SYNC` | 3,179 | 857 | 3,049 | 11,385 | 12,881 |
+
+Packing files up to 8 KiB into 4 MiB containers cuts the number
+of durable publications. The prototype checks the container and
+every referenced byte on read, but only the worktree base reader
+knows how to resolve those entries. A snapshot, its consumers and
+an older reader still expect each referenced blob to be readable
+independently. Reject this private format. Combining both directory
+changes, a cheaper presence probe, callback reads and flushed writes
+took 2,090 ms for freeze and 2,227 for preparation. Omitting readback
+would give 1,806 and 2,283. Keep readback.
+
+### How much is waiting for another turn?
+
+`screen-floor/` and `screen-clocked/` are single native Pi
+trials on tmpfs at `cbd03a1`. All times are ms. The first
+screen omitted owner checks, journal metadata checks, reference
+checks, readback and record parsing in a **diagnostic** build.
+Setup went from 88 to 83 and command p95 from 554 to 489.
+Even those omissions don't remove the wait. The final combination
+in this screen failed to build when a second edit looked for an
+already removed verification call. The remaining trials and
+patches are under the mode directories.
+
+Switching file operations to synchronous calls in the first screen
+gave 205 ms command p95. The first request itself came at 139 ms
+instead of 72. The loop paused for 112 ms at p99, and the journal
+needed 1,006 groups instead of 104. The second screen tried giving
+back control at different boundaries. The timer starts at the
+writer turn. A time slice doesn't bound the CPU spent in callbacks
+elsewhere. See `lab2/{floor,clocked}.py`.
+
+| 64 workers | Setup | Command p95 | First result | Cleanup complete | Loop p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 88 | 547 | 730 | 901 | 10 |
+| Leave journal writes async | 76 | 555 | 746 | 876 | 18 |
+| Leave journal sync async | 66 | 203 | 685 | 805 | 61 |
+| Yield after 0.5 ms | 89 | 465 | 721 | 848 | 16 |
+| Yield after 2 ms | 69 | 394 | 707 | 803 | 27 |
+| Yield after 4 ms | 80 | 243 | 697 | 804 | 46 |
+| 2 ms and overlap enrollment with setup | 38 | 414 | 673 | 784 | 31 |
+| 2 ms and enroll together with model | 37 | 374 | 684 | 786 | 36 |
+
+The last two also join duplicate puts and open local resources
+in parallel. They begin session setup before confirming enrollment.
+The first model call still waits for both receipts. Keep these
+experiments out of production. Both would pay for earlier requests
+with slower controls and a different preflight failure path.
+
+### What the next assignment pays for the same history
+
+`session-large-release/` reproduces `bench/session.ts` at 10,000
+Pi entries on Node 26.14 and Btrfs. Seven pairs compare v0.2.2
+with `cbd03a1`. An unchanged file still submitted 80 artifacts
+and read 6,003,318 logical bytes across verify and query. The
+complete save, verify, query and compose took 31 → 32 ms on the
+durable port and 45 → 49 on the process port. Process exit across
+all cases including branching, compaction, edits and checks took
+1,501 → 1,546 and 1,506 → 1,548 ms respectively. The corresponding
+paired ratios were 0.98× (0.95–1.04) and 0.98× (0.95–1.00).
+These are small losses before the restore change below. See
+`lab2/session-pairs.py`, `summary.txt` and `ratios`.
+
+At 50,000 entries in `session-large-prof/`, validateRecords
+accounted for 3,248 samples, hashing for 1,980 and GC for 1,664.
+The benchmark checks every result against a second parse. A
+profile including that check overstates the cost to a real worker.
+
+`restore-stages/` separates four actual Pi restores, one appended
+answer per restore and a fresh checkpoint. It checks the branch,
+the full original prefix after every reply, the unchanged source
+and the last checkpoint's materialized bytes. No provider runs.
+For 50,000 entries on v0.2.2, materializing took 42 ms per restore,
+grammar checks 123, writing and syncing 9, opening Pi's manager
+94, rechecking grammar on save 115 and publication 66. See
+`lab2/restore-table.py` for the per-cycle accounting. Exclude
+the initial checkpoint from the save spans.
+
+Two rotations at 50k in `restore-paths/` gave these mean cycle
+times per process, summarized by the median in ms. See
+`lab2/restore-exp.py`.
+
+| Variant | Open | Save | Cycle | Process exit |
+| --- | ---: | ---: | ---: | ---: |
+| `cbd03a1` | 257 | 187 | 444 | 3,296 |
+| Drop a redundant byte copy | 247 | 180 | 427 | 3,175 |
+| Hand-check common fields | 275 | 175 | 451 | 3,285 |
+| Read chunks in parallel | 276 | 204 | 481 | 3,397 |
+| Retain only count and digest | 157 | 210 | 368 | 2,964 |
+| Transfer the restore's checked IDs to the next save | 261 | 70 | 331 | 2,717 |
+| Also take IDs from the preceding save | 165 | 80 | 245 | 2,484 |
+| Skip both grammar checks, diagnostic only | 139 | 64 | 203 | 2,126 |
+
+Keep a single weak hint per artifact port. A matching worker and
+checkpoint digest permit a restore to take the previous index.
+The worker still retrieves and verifies every chunk and the
+assembled content. Hash the actual prefix before using its IDs,
+reparse the last record and validate every new parent and ID.
+Move the set once, synchronously. A sibling or the original manager
+must rebuild if the set has already moved. A failed extension
+discards the index. Sessions above 16 MiB still use a full parse.
+
+`restore-weak/ratios` compares with v0.2.2 in seven interleaved
+pairs per workload. Each cell averages four cycles, then the table
+takes medians and the full paired range. Times are ms. Exit
+includes module loading, creating and saving the initial session,
+four cycles, correctness checks, GC and close. The process port
+uses the process backend's artifact reader and writer in this
+driver. There is no supervisor in these timings.
+
+| Entries and port | Open | Save | Cycle | Paired speedup | Exit | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1k durable | 8.6 → 5.8 | 9.1 → 6.7 | 17.9 → 12.8 | 1.38× (1.32–1.51) | 571 → 553 | 755 → 727 |
+| 10k durable | 55 → 36 | 36 → 20 | 92 → 56 | 1.62× (1.60–1.78) | 1,024 → 891 | 1,355 → 1,177 |
+| 10k process | 55 → 36 | 39 → 22 | 94 → 59 | 1.57× (1.50–1.64) | 1,010 → 882 | 1,322 → 1,172 |
+| 50k durable | 255 → 151 | 179 → 75 | 433 → 227 | 1.92× (1.86–1.97) | 3,098 → 2,276 | 4,455 → 3,408 |
+
+At 50k the standard deviation for a cycle fell from 5.6 to
+3.1 ms, sampled peak tree RSS from 528 to 490 MiB, collected
+heap from 66.5 to 65.3 MiB and loop p99 from 117 to 89 ms.
+At 10k, peak RSS rose from 302 to 306 MiB on durable and 300
+to 302 on process. Heap stayed within 0.2 MiB at both sizes
+below 50k. Read and write calls and byte counts matched in
+every pair. No descendants survived.
+
+`restore-isolate/` compares with `cbd03a1` at 10k durable.
+Only `engine/agent/conversation.ts` changes. A cycle took
+94 → 55 ms, paired 1.70× (1.63–1.86). `restore-flush/` uses
+fresh ports and forces collection before each restore. This
+eliminates reuse across sessions. At 50k open alone took 274 →
+279 ms, save 188 → 74 and a cycle 462 → 353, paired 1.30×
+(1.28–1.42). Process exit took 3,346 → 2,929 ms and collected
+heap stayed at 38.7–38.8 MiB. At 10k the cycle took 100 → 74
+ms. Both comparisons use seven pairs.
+
+See the frozen drivers in each directory, `lab2/restore-pairs.py`
+and `lab2/indexed-restore-*`. The new test opens the same
+checkpoint twice, exercises edits, repeated IDs and invalid
+appends, then saves the original and both branches independently.
+The focused suites passed 38 tests on each supported Node line.
