@@ -34,6 +34,7 @@ import { initialState, reduce, type CoreState } from "../../engine/core/state.ts
 import { indexSnapshot } from "../../engine/core/indexes.ts";
 import { ChildBindings } from "../../engine/runtime/delegation.ts";
 import { digestValue } from "../../engine/contracts/digest.ts";
+import type { RuntimeEvent } from "../../engine/contracts/runtime.ts";
 import { Runtime, type NotificationPort, type WorkerResolver } from "../../engine/runtime/index.ts";
 import type { FaultHook } from "../../engine/storage/io.ts";
 import { DurableStore, inspectStore } from "../../engine/storage/index.ts";
@@ -428,6 +429,40 @@ const sendInput = (requestId: string) => ({
   command: { kind: "send", worker: "base", messageId: requestId, text: "Check " + requestId },
 });
 const createBase = { requestId: "create", command: { kind: "create", workers: [worker("base")] } };
+
+test("stream subscribers share frozen events without freezing the backend's data", async (t) => {
+  const fixture = await world(t);
+  const { runtime, backend } = fixture;
+  accepted(await runtime.execute(createBase, caller));
+  const run = await backend.waitStarted(ref("base"));
+  const batches: RuntimeEvent[][] = [[], []];
+  const leave = batches.map((events) =>
+    runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "activity" || event.kind === "progress") events.push(event);
+    }),
+  );
+  const delta = { kind: "activity" as const, source: "stream", ordinal: 1, text: "one" };
+  const action = { kind: "tool" as const, name: "read" };
+  await run.observe(delta);
+  await run.observe({ kind: "progress", ordinal: 1, current: { action, startedAt: 1, count: 1 } });
+  delta.text = "two";
+  action.name = "edit";
+  for (const unsubscribe of leave) unsubscribe();
+  const [first, second] = batches;
+  assert.equal(first.length, 2);
+  assert.deepEqual(first, second);
+  const [activity, progress] = first;
+  assert(activity.kind === "activity" && progress.kind === "progress");
+  assert.equal(activity.text, "one");
+  assert.equal(activity, second[0]);
+  assert.equal(progress, second[1]);
+  assert(Object.isFrozen(activity) && Object.isFrozen(activity.ref));
+  assert(Object.isFrozen(progress) && Object.isFrozen(progress.ref));
+  assert.deepEqual(progress.current?.action, { kind: "tool", name: "read" });
+  assert(Object.isFrozen(progress.current) && Object.isFrozen(progress.current?.action));
+  await backend.complete(ref("base"));
+  await runtime.wait({}, caller);
+});
 
 for (const duringStart of [false, true]) {
   test(

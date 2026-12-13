@@ -2,6 +2,8 @@ import { watch, type FSWatcher } from "node:fs";
 import { z } from "zod";
 import { identitySchema, revisionSchema } from "../contracts/common.ts";
 import {
+  activityLimit,
+  activityTail,
   progressObservationSchema,
   type BackendObservation,
   type WorkerProgress,
@@ -13,7 +15,7 @@ const activitySchema = z.strictObject({
   source: identitySchema,
   ordinal: revisionSchema,
   offset: revisionSchema,
-  text: z.string().max(4096),
+  text: z.string().max(activityLimit),
 });
 type Activity = z.infer<typeof activitySchema>;
 
@@ -148,7 +150,7 @@ export class ProcessSignals implements TransportSignals {
 
   publishActivity(observation: Extract<BackendObservation, { kind: "activity" }>): void {
     this.offset += observation.text.length;
-    this.text = (this.text + observation.text).slice(-4096);
+    this.text = activityTail(this.text, observation.text);
     this.pending.set("activity", {
       source: observation.source,
       ordinal: observation.ordinal,

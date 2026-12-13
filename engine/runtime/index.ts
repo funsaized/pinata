@@ -1201,7 +1201,9 @@ export class Runtime {
         return;
       this.progress.set(key, { ...observation, ref });
     }
-    if (this.subscribers.size) this.publish(immutable(event));
+    // Execution parsed the observation into private data and the assignment
+    // is already immutable. Share one frozen event across all subscribers.
+    if (this.subscribers.size) this.publish(freezeOwned(event));
   }
 
   diagnostics(): readonly RuntimeDiagnostic[] {

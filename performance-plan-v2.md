@@ -2954,3 +2954,117 @@ request. All times include unrelated work on the event loop.
 most frequent repeated digests. Two files account for almost
 all waits on repeat publications. Dropping their checks would
 still leave most of the queue.
+
+### Live activity without a second copy
+
+The `profile-jsc-text/callers` sample puts 12 of 61 launch
+clones in runtime activity publication. A parsed observation is
+already private. The assignment reference comes from a frozen
+copy, including during recovery. Freeze the fresh event once
+for all subscribers. Each router already clears source ordinals
+on an owner change. It can use the source directly and remember
+the encoded key while the run, worker and assignment are equal.
+Keep the ordinal even when a source switches assignments.
+
+`lab2/activity.{sh,ts,py}` uses the scripted surface fixture with
+real runtime subscribers. A latch holds worker outcomes until
+all handles have signalled and the stream completes. One listener
+checks frozen deliveries, ordinals and the total number of text
+units. The two-view case adds a coordinator and read-only Fleet
+router. The script checks final text after snapshots and deltas,
+releases every worker, waits for complete results and confirmed
+cleanup, closes and verifies the saved revision. These are event
+delivery timings. Fleet needn't request a frame for these deltas.
+No terminal or provider is timed.
+
+In `activity-screen/`, freezing the private event took a 64-worker
+two-view burst of 196,608 timed updates from 1,110 to 650 ms.
+Freezing only the top-level activity event took 586 but would
+require future fields to be immutable as well. Skipping validation
+is out of bounds. In `activity-source/summary` and
+`activity-source-pi/summary`, dropping the epoch prefix and checking
+the last key saved more work. A queue of text chunks took the
+second Node 64-worker burst from 703 to 550 ms but increased the
+retained heap delta with two views from 1.06 to 4.96 MiB. Keep
+the current bounded excerpts.
+
+#### Delivery under sustained load
+
+`activity-pairs-{node,pi}/summary` compares the event and router
+changes on `dd84e94` with v0.2.2. Each host ran nine alternating
+pairs on tmpfs. Node 26.14 and native Pi 1.5 use the same private
+fixtures. Each fresh process delivers 16,384 timed updates from
+one worker, then 262,144 from 64 with a single subscriber and
+another 262,144 with two more subscribers. Yield every 512 events.
+Times in ms include all those yields. The timer column shows the
+p99 interval on a 1 ms timer, including any delayed callback.
+
+| Host and subscribers | Elapsed | Paired | CPU | Timer p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Node 64, listener | 900 → 387 | 2.30× (2.14–2.41) | 942 → 430 | 2.12 → 1.71 |
+| Node 64, plus two views | 1,517 → 707 | 2.13× (2.07–2.23) | 1,697 → 833 | 5.53 → 3.81 |
+| Pi 64, listener | 1,138 → 430 | 2.65× (2.41–3.07) | 1,224 → 515 | 3.46 → 3.25 |
+| Pi 64, plus two views | 1,917 → 843 | 2.28× (2.20–2.36) | 2,115 → 1,021 | 7.97 → 5.08 |
+
+The single-worker burst took 70 → 37 ms on Node and 79 → 36
+on Pi. Two-view elapsed standard deviations were 42 → 14 and
+27 → 10 ms. Including initialization, verification and exit, Node
+took 3.22 → 1.87 s and Pi 4.43 → 2.59. CPU fell from 3.87 to
+2.48 s and 5.93 to 4.03 s. Node's peak tree RSS was 182 → 181
+MiB. The two-view collected heap delta rose from 1.00 to 1.09
+MiB. Native Pi's peak RSS was 368 → 400 MiB. The native script
+didn't force collection. Test repeated bursts on one host.
+
+#### A small excerpt can retain a whole response
+
+A second fixture sends each of 64 sources one update slightly
+over a million UTF-16 code units. Half are snapshots and half
+append. The cut leaves a lone low surrogate at the start of the
+visible text. Each of three rounds checks every retained code unit
+after collection. Timing includes constructing and sending the
+strings. This stresses a large single response, not token-sized
+deltas. `activity-text-hold/` showed that just slicing the string
+kept roughly 129 MiB reachable. Copying the last 4,096 units with
+a UTF-16 buffer was cheaper than constructing a code unit array.
+
+`lab2/activity-hold.*` uses the router with its persistent fixture
+source. The runtime subscriber and supervisor aren't in the timed
+path. The relay and UI now use the same helper and the same count
+as the relay offset. Only oversized deltas take the copy path.
+
+- Node 26.14, nine pairs in `activity-hold-final/summary`. The
+  collected heap increase after the third round fell from 128.82
+  to 0.59 MiB. Peak tree RSS went from 345 to 108 MiB. Round
+  times went from 48 → 7.5, 48 → 7.4 and 47 → 4.5 ms. Total
+  elapsed fell from 349 to 206 ms, paired 1.66× (1.46–1.78),
+  standard deviations 32 and 32 ms. CPU fell from 517 to 355 ms.
+- Native Pi 1.5, five pairs in `activity-hold-pi/summary`. The
+  same heap increase fell from 128.68 to 2.70 MiB and peak tree
+  RSS from 449 to 280 MiB. The third round went from 65 to
+  56 ms. Through exit took 926 and 886 ms, paired 0.70–1.74×.
+  CPU took 1,765 and 1,759 ms. No reliable win through exit.
+
+`npm run check` passed with the five existing workspace warnings.
+All 188 focused tests passed on Node 22.19, 24.19 and 26.14.
+New cases cover mutable backend objects, frozen delivery, source
+reuse, assignment changes and large split pairs through a real
+supervisor reconnect. See `lab2/activity-first-*`.
+
+#### Does the native viewer keep growing?
+
+`activity-series-pi/{cohorts,summary}` repeats the same two-view
+setup on the final version. In each process 64 streams stay open
+for eight bursts totalling 1,048,576 timed deltas. Force two
+collections after each burst and charge them to elapsed and CPU.
+In seven alternating pairs on native Pi 1.5, heap after the first
+and last collections was 42.15 → 42.23 MiB on the release and
+42.21 → 42.28 on the branch. The increase since before the burst
+was 1.19 and 1.20 MiB. End-of-burst RSS in the last round was
+197 vs 200 MiB. Tree peak RSS still rose from 307 to 346 MiB,
+paired 0.94× (0.76–1.12). Treat peak memory in the native stream
+as a risk. There's no comparable increase in live heap here.
+
+Delivery took 7,640 → 3,589 ms, paired 2.16× (2.04–2.23),
+standard deviations 281 and 109 ms. Timer p99 fell from 8.09 to
+5.66 ms. Through exit took 8.80 → 4.71 s and CPU 10.68 → 6.69 s.
+The change reduced CPU and wall time in all seven pairs.

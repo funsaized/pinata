@@ -10,6 +10,7 @@ import { deliveryFeedback, recoverySummary, type Delivery } from "./feedback.ts"
 import { randomUUID } from "node:crypto";
 import { resumeConversation } from "../contracts/conversation-cursor.ts";
 import {
+  activityTail,
   assignmentKey,
   commandEnvelopeSchema,
   type Assignment,
@@ -176,7 +177,10 @@ export class ScreenRouter {
   private alive = true;
   private connected = false;
   private generation = 0;
-  private readonly activityOrdinals = new Map<string, number>();
+  private readonly activitySources = new Map<
+    string,
+    AssignmentRef & { key: string; ordinal: number }
+  >();
   private epoch: string;
   private localPalette = false;
   private readonly observedTimes = new Map<string, { start: number; end?: number }>();
@@ -320,7 +324,7 @@ export class ScreenRouter {
       this.generation++;
       this.activity.clear();
       this.progress.clear();
-      this.activityOrdinals.clear();
+      this.activitySources.clear();
       this.cancelPreview();
       this.previews.clear();
       this.clearTiming();
@@ -356,15 +360,29 @@ export class ScreenRouter {
     }
     if (event.kind === "activity") {
       if (this.mode === "lean") return;
-      const key = assignmentKey(event.ref);
-      const source = `${this.epoch}/${event.source}`;
-      if ((this.activityOrdinals.get(source) ?? -1) >= event.ordinal) return;
-      this.activityOrdinals.set(source, event.ordinal);
-      if (this.activityOrdinals.size > 256)
-        this.activityOrdinals.delete(this.activityOrdinals.keys().next().value ?? "");
+      // Owner changes clear the whole table. A source's ordinal spans
+      // assignments, but its encoded key is reusable only for the same ref.
+      const { source, ref, ordinal } = event;
+      const previous = this.activitySources.get(source);
+      if (previous && previous.ordinal >= ordinal) return;
+      let key: string;
+      if (
+        previous &&
+        previous.run === ref.run &&
+        previous.worker === ref.worker &&
+        previous.assignment === ref.assignment
+      ) {
+        key = previous.key;
+        previous.ordinal = ordinal;
+      } else {
+        key = assignmentKey(ref);
+        this.activitySources.set(source, { ...ref, key, ordinal });
+        if (this.activitySources.size > 256)
+          this.activitySources.delete(this.activitySources.keys().next().value ?? "");
+      }
       this.activity.set(
         key,
-        `${event.snapshot ? "" : (this.activity.get(key) ?? "")}${event.text}`.slice(-4096),
+        activityTail(event.snapshot ? "" : (this.activity.get(key) ?? ""), event.text),
       );
       const evicted = this.activity.size > 64 ? this.activity.keys().next().value : undefined;
       if (evicted !== undefined) this.activity.delete(evicted);

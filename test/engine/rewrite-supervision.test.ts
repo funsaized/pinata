@@ -362,6 +362,21 @@ test(
         observer.close();
       }
     }
+    const large = "x".repeat(128 * 1024) + "🍬" + "z".repeat(4095);
+    publisher.publishActivity({ kind: "activity", source: "fixture", ordinal: 1001, text: large });
+    await publisher.flush();
+    const reconnected = new ProcessSignals(handle.identity, "coordinator");
+    try {
+      await reconnected.connect();
+      assert.deepEqual(reconnected.activity, {
+        source: "fixture",
+        ordinal: 1001,
+        offset: 5000 + large.length,
+        text: large.slice(-4096),
+      });
+    } finally {
+      reconnected.close();
+    }
     assert.doesNotMatch(await readFile(join(directory, "events.jsonl"), "utf8"), /token/);
     const client = await ControlClient.open(handle.identity, () => {});
     try {

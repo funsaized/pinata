@@ -162,6 +162,40 @@ test("UI replaces coalesced activity snapshots and ignores their replay", async 
   assert.equal(router.activity.get(assignmentKey(ref)), "current tail plus delta");
 });
 
+test("an activity source keeps its ordinal when the assignment changes", async (t) => {
+  const source = new CountedSource();
+  const router = new ScreenRouter(source, { mode: "observe" });
+  t.after(() => router.dispose());
+  await router.start();
+  const ref = { run: source.run, worker: "worker-1", assignment: 1 };
+  const emit = (ordinal: number, text: string) =>
+    source.emit({
+      schemaVersion: 1,
+      kind: "activity",
+      source: "shared-stream",
+      ordinal,
+      ownerEpoch: source.epoch,
+      revision: source.state.revision,
+      ref,
+      text,
+    });
+  const first = assignmentKey(ref);
+  await emit(1, "first");
+  ref.worker = "worker-2";
+  const second = assignmentKey(ref);
+  await emit(1, "replayed");
+  await emit(2, "second");
+  await emit(3, " worker");
+  ref.assignment++;
+  await emit(4, "next");
+  assert.equal(router.activity.get(first), "first");
+  assert.equal(router.activity.get(second), "second worker");
+  assert.equal(router.activity.get(assignmentKey(ref)), "next");
+  const large = "x".repeat(65536) + "🍭" + "z".repeat(4095);
+  await emit(5, large);
+  assert.equal(router.activity.get(assignmentKey(ref)), large.slice(-4096));
+});
+
 function runningSource(workers = 2) {
   const source = new CountedSource(uiState(workers));
   for (const { ref } of Object.values(source.state.assignments)) {
