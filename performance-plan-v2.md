@@ -1354,3 +1354,99 @@ writes and syncs took 752, 111 and 954. On Node the first two checks
 alone took command p95 from 1,228 to 1,319 ms and CPU from 1,959 to
 2,128 ms (`screen-disk-node/`). Don't add a second storage execution
 path for this.
+
+### Search startup, ownership and cancellation
+
+Starting a launcher on session count alone spent time and memory
+even on teams that never searched. At eight workers on native Pi,
+arming it at four sessions took the first result from 175 to 219
+ms. Waiting until twelve sessions took 180. See `screen-scope-pi/`.
+Using the native spawn API with web streams took 658 vs 601 ms
+to command p95 in `screen-native/`. The second design starts a
+launcher only after overlapping searches in one large team. It
+uses Node IPC and never reuses results, session objects, access
+to isolated workspaces or worker credentials.
+
+`ipc-trial0/` records several failures in this design. Waiting for
+close after an explicit IPC disconnect could hang. With no open
+stdio pipes, waiting for exit worked on Node 22.19, 24.19 and 26.14.
+Cancelling one request left the other running. Terminating the
+launcher midway lost exit receipts. Killing it outright left both
+searches running. The fault harness stopped them and retained the
+observations. See `lab2/{ipc-test,ipc-fault}.mjs`.
+
+On Linux, setting a parent death signal stopped a running search,
+but missed the interval before the signal was armed. In `ipc-race/`,
+24 of 24 children started the test program after immediate parent
+death, with or without the signal. Checking the parent's procfs
+directory after arming brought that count to zero. See
+`lab2/handoff.mjs` and `lab2/handoff-log`. Apply the same guard to
+both generations. A missing exit receipt still means unconfirmed
+cleanup. The v5 fault runs in `ipc-trial0/*-v5.log` include abrupt
+launcher death. No tested search survived. The guard requires Linux
+utilities. Keep direct execution available when startup fails.
+
+Three rotations in `ipc-safety/table.txt` measured command p95
+of 976 ms for the unsafe variant, 971 with the signal, 963 with
+both checks and 1,038 with an extra probe process. No separate
+probe is needed if the launcher itself uses the guard. Retiring
+at the first gap started ten helpers in one cell. Allow 100 ms
+between search bursts, then retire the helper. Join it immediately
+on the last eligible session's exit.
+
+The control in `ipc-pairs-isolated/` is `fd7c490`, which already
+has the direct search and directory tools. Seven fresh pairs at
+each size use Node 26.14 and Btrfs, with the scripted provider
+instrumented for attribution. At 64 workers, waiting for launcher
+startup improved command p95 from 1,406 to 988 ms and the first
+settlement from 1,745 to 1,266. But the first inter-request gap
+at p95 rose from 82 to 98 ms. All seven pairs regressed. Excluding
+the first eight requests it fell from 82 to 48. The next design
+runs searches directly until startup succeeds. This keeps startup
+cost in the measurement without queuing the first group behind it.
+
+#### Keep the first search independent
+
+`ipc-pairs-bypass/stats` repeats that comparison against `fd7c490`,
+again with seven pairs. Each entry compares the medians of the
+per-run values in ms unless marked otherwise.
+
+| Interval | 32 workers | 64 workers |
+| --- | ---: | ---: |
+| Setup p50 | 182 → 123 | 228 → 161 |
+| Command to request p95 | 660 → 497 | 1,356 → 1,031 |
+| First request of any worker | 165 → 161 | 198 → 206 |
+| First gap p95 | 82 → 74 | 78 → 72 |
+| Second gap p95 | 76 → 54 | 66 → 58 |
+| First committed result | 981 → 776 | 1,731 → 1,325 |
+| Stop p95 | 34 → 34 | 60 → 58 |
+| Notification lag p95 | 21 → 20 | 56 → 51 |
+| Event loop p99 | 30 → 15 | 25 → 18 |
+| Wall outside provider intervals | 563 → 515 | 1,027 → 864 |
+| Cell wall | 1,094 → 894 | 2,087 → 1,675 |
+| Through process exit | 4,194 → 4,012 | 5,524 → 5,133 |
+| Family CPU | 5,126 → 5,225 | 7,137 → 7,181 |
+| Peak sampled family RSS, MiB | 402 → 402 | 419 → 422 |
+| Collected heap change, MiB | 5.67 → 5.71 | 7.61 → 7.65 |
+
+The paired command p95 ratios were 1.32× (1.26–1.42) and 1.31×
+(1.14–1.40). Standard deviations were 23 vs 12 and 48 vs 108 ms.
+All 14 cells reached the first settlement and finished sooner.
+First gaps improved in 11 pairs. Through exit, 12 were faster.
+The first request on its own, notification lag and CPU at 64 are
+inconclusive. Family CPU cost about 2% more at 32. The scripted
+provider includes delayed event loop turns in its intervals.
+Subtracting their union alone misses that effect. Every cell
+verified complete usage, lease release, runtime close and no
+observed survivors. The one and eight worker controls in
+`ipc-pairs-isolated/stats` did not activate the launcher and show
+no clear speedup. Reproduce with `lab2/component.sh` and the saved
+patch. The full release comparison is separate.
+
+Keep this path for Linux Node hosts with the built-in grep tool,
+a shared checkout and a single owner. The threshold of ten active
+sessions avoids starting the helper on small teams. A direct call
+also handles changed environments and results above 1,000 matches.
+The threshold selects a transport and leaves the requested limit
+unchanged. The native Pi trials with a separate Node executable
+(`screen-ipc-guard-pi/`) do not justify a new runtime dependency.

@@ -42,6 +42,7 @@ import { checkpointConversation, openConversation } from "../agent/conversation.
 import { guardToolCall } from "../agent/guard.ts";
 import { reportTool, workerExtension } from "../agent/extension.ts";
 import { listTool } from "../agent/list.ts";
+import { SearchGroup, type SearchScope } from "../agent/search-host.ts";
 import { searchTool } from "../agent/search.ts";
 import { memoryTools } from "../agent/memory.ts";
 import { childExtension, childTools } from "../agent/delegation.ts";
@@ -94,6 +95,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
     cleanup: "confirmed",
   };
   private readonly options: InProcessOptions<Launch>;
+  private readonly searches = new SearchGroup();
 
   constructor(options: InProcessOptions<Launch>) {
     this.options = options;
@@ -142,6 +144,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
     const identity = { id: randomUUID(), kind: this.kind, ownerEpoch: launch.ownerEpoch };
     await observe({ kind: "enrolled", identity, evidence: [] });
     let session: AgentSession | undefined;
+    let search: SearchScope | undefined;
     let processes: SessionProcesses | undefined;
     let ui: InteractiveMode | undefined;
     try {
@@ -344,6 +347,14 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         cacheWarming: "off",
         compaction: { enabled: true },
       });
+      const builtinTools =
+        process.platform !== "win32" && !providerPaths.length && !this.options.extensions?.length;
+      if (
+        builtinTools &&
+        launch.worker.tools.includes("grep") &&
+        launch.worker.workspace === "shared"
+      )
+        search = this.searches.join(launch.ownerEpoch, launch.cwd);
       const processExtension: ExtensionFactory = (pi) => {
         if (this.options.interactive) {
           // The coordinator checkpoints this specific conversation at settlement.
@@ -373,12 +384,8 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           });
         }
         // Preserve extension tool precedence and Windows path semantics.
-        if (
-          process.platform !== "win32" &&
-          !providerPaths.length &&
-          !this.options.extensions?.length
-        ) {
-          if (launch.worker.tools.includes("grep")) pi.registerTool(searchTool(launch.cwd));
+        if (builtinTools) {
+          if (launch.worker.tools.includes("grep")) pi.registerTool(searchTool(launch.cwd, search));
           if (launch.worker.tools.includes("ls")) pi.registerTool(listTool(launch.cwd));
         }
         if (processes) {
@@ -832,6 +839,8 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
             }
           }
           if (processCleanup?.status === "unconfirmed") reasons.push(...processCleanup.reasons);
+          const incompleteSearch = await search?.stop();
+          if (incompleteSearch) reasons.push(incompleteSearch);
           const evidence = [...(processCleanup?.evidence ?? [])];
           try {
             evidence.push(
@@ -1020,6 +1029,8 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         );
       }
       if (processCleanup?.status === "unconfirmed") reasons.push(...processCleanup.reasons);
+      const incompleteSearch = await search?.stop();
+      if (incompleteSearch) reasons.push(incompleteSearch);
       const evidence = [...(processCleanup?.evidence ?? [])];
       try {
         evidence.push(

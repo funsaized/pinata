@@ -1,8 +1,6 @@
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import {
   createGrepToolDefinition,
   DEFAULT_MAX_BYTES,
@@ -15,15 +13,23 @@ import {
   type GrepToolInput,
 } from "@earendil-works/pi-coding-agent";
 import { writePathSyntaxError } from "./guard.ts";
+import { runSearch } from "./ripgrep.ts";
+import type { SearchScope } from "./search-host.ts";
 
 const agent = getAgentDir();
 const localSearch = join(agent, "bin", "rg");
+// Keep one extra character so Pi's own formatter can distinguish a
+// long line. If a future peer displays more, retain the entire line.
+const textLimit = truncateLine(" ".repeat(501)).wasTruncated ? 501 : undefined;
 type SearchResult = AgentToolResult<GrepToolDetails | undefined>;
 
 // Pi checks a PATH installation with a synchronous child process on every call.
 // Try the actual search directly. Pi still owns installation, custom binaries,
 // path aliases and searches that need to read context from individual files.
-export function searchTool(cwd: string): ReturnType<typeof createGrepToolDefinition> {
+export function searchTool(
+  cwd: string,
+  scope?: SearchScope,
+): ReturnType<typeof createGrepToolDefinition> {
   const tool = createGrepToolDefinition(cwd);
   return {
     ...tool,
@@ -39,25 +45,10 @@ export function searchTool(cwd: string): ReturnType<typeof createGrepToolDefinit
       )
         return tool.execute(...args);
       const root = resolve(context?.cwd || cwd, path);
-      const result = await search(root, input, signal);
+      const result = await search(root, input, signal, scope);
       return result ?? tool.execute(...args);
     },
   };
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function matchData(line: string): Record<string, unknown> | undefined {
-  let event: unknown;
-  try {
-    event = JSON.parse(line);
-  } catch {
-    // Ignore non-JSON diagnostics, as Pi does.
-    return;
-  }
-  if (isObject(event) && event.type === "match" && isObject(event.data)) return event.data;
 }
 
 function searchArgs(root: string, input: GrepToolInput): string[] {
@@ -73,6 +64,7 @@ async function search(
   root: string,
   input: GrepToolInput,
   signal: AbortSignal | undefined,
+  scope?: SearchScope,
 ): Promise<SearchResult | undefined> {
   if (signal?.aborted) throw new Error("Operation aborted");
   const directory = await stat(root).then(
@@ -82,65 +74,21 @@ async function search(
   if (directory === undefined) return;
   if (signal?.aborted) throw new Error("Operation aborted");
   const limit = Math.max(1, input.limit ?? 100);
-  const child = spawn("rg", searchArgs(root, input), { stdio: ["ignore", "pipe", "pipe"] });
-  const reader = createInterface({ input: child.stdout });
-  const rows: string[] = [];
-  let stderr = "";
-  let count = 0;
+  const request = { args: searchArgs(root, input), limit, textLimit };
+  const found = await (scope ? scope.run(request, signal) : runSearch(request, signal));
+  if (!found) return;
+  if (!found.count)
+    return { content: [{ type: "text", text: "No matches found" }], details: undefined };
   let long = false;
-  let fallback = false;
-  let failed: Error | undefined;
-  const stop = () => {
-    if (!child.killed) child.kill("SIGKILL");
-  };
-  signal?.addEventListener("abort", stop, { once: true });
-  try {
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
-    });
-    child.on("error", (error) => {
-      failed = error;
-    });
-    reader.on("line", (line) => {
-      if (count >= limit || !line.trim()) return;
-      const match = matchData(line);
-      if (!match) return;
-      count++;
-      if (count >= limit) stop();
-      const { path, lines } = match;
-      if (
-        !isObject(path) ||
-        typeof path.text !== "string" ||
-        !path.text ||
-        typeof match.line_number !== "number"
-      )
-        return;
-      if (!isObject(lines) || typeof lines.text !== "string") {
-        // Binary matches require Pi's file reader even with no surrounding lines.
-        fallback = true;
-        return;
-      }
-      const name = directory ? relative(root, path.text) : "";
-      const display =
-        name && !name.startsWith("..") ? name.replaceAll("\\", "/") : basename(path.text);
-      const text = truncateLine(lines.text.replaceAll("\r", "").replace(/\n$/, ""));
-      long ||= text.wasTruncated;
-      rows.push(`${display}:${match.line_number}: ${text.text}`);
-    });
-    const code = await new Promise<number | null>((resolve) => child.once("close", resolve));
-    if (signal?.aborted) throw new Error("Operation aborted");
-    if (failed && !child.pid) return;
-    if (failed) throw new Error(`Failed to run ripgrep: ${failed.message}`, { cause: failed });
-    if (count < limit && code !== 0 && code !== 1)
-      throw new Error(stderr.trim() || `ripgrep exited with code ${code}`);
-    if (fallback) return;
-    if (!count)
-      return { content: [{ type: "text", text: "No matches found" }], details: undefined };
-    return format(rows, count >= limit ? limit : undefined, long);
-  } finally {
-    reader.close();
-    signal?.removeEventListener("abort", stop);
-  }
+  const rows = found.lines.map((match) => {
+    const name = directory ? relative(root, match.path) : "";
+    const display =
+      name && !name.startsWith("..") ? name.replaceAll("\\", "/") : basename(match.path);
+    const text = truncateLine(match.text);
+    long ||= text.wasTruncated;
+    return `${display}:${match.line}: ${text.text}`;
+  });
+  return format(rows, found.count >= limit ? limit : undefined, long);
 }
 
 function format(rows: string[], limit: number | undefined, long: boolean): SearchResult {
