@@ -4324,6 +4324,7 @@ readers. The previous snapshot, current state, old event and
 detached receipt stay consistent. The check and 255 tests
 per supported runtime passed (`lab2/saved-steps-*`,
 `lab2/inbox-direct-*`).
+
 ### Can the decoder give another turn back?
 
 `decode-turn/summary` rotates three versions on `907e31f` with
@@ -4335,6 +4336,7 @@ timer intervals were 207, 215 and 215 ms. Full-run p99 went
 from 14.54 to 14.98 and 15.33 ms, slower in all three rotations.
 Drop both variants. Checking a single wide transition still
 takes much longer than yielding between ordinary records.
+
 ### Ten thousand queued children against v0.2.2
 
 `teams-release-final/summary` compares `d5175bc` with
@@ -4394,6 +4396,7 @@ one vote. Neither a healthy p99 nor a large reduction in the
 maximum means the user can interact during a wide record.
 Even now, the longest admission interval was 196 ms and
 the longest cancel interval was 68 ms.
+
 ### Which work overlaps the 40 ms budget?
 
 I regrouped `depth-text/` by backend start order instead of
@@ -4424,6 +4427,7 @@ still leave about 70 ms mean setup. Test both queue position
 and service time. Look for a simultaneous drop in setup,
 provider p95, time to first result and wall time. Check both
 request gaps and controls before accepting a candidate.
+
 #### Can a repeat publication pass the queue?
 
 `screen-proof-lane/gaps` tests twelve variants of
@@ -4440,6 +4444,7 @@ Don't change the order of puts. Joining duplicates already
 in the same open group, accepting calls until the owner
 check and grouping dispatch checks took 487 vs 548 ms to
 command p95 but left setup at 81 and both gaps longer.
+
 #### When should the next reservation join the writer?
 
 `screen-arrival/gaps` and `lab2/arrival.py` test the same
@@ -4462,6 +4467,7 @@ dispatch of every reserved assignment alone.
 The control took longer than in the preceding screen. Repeat
 the promising boundaries. Reject any design that needs to
 wait for two more turns on a slow disk just to pass setup.
+
 #### How much does validation explain?
 
 `screen-digest-floor/gaps` uses disposable runs from
@@ -4495,6 +4501,7 @@ replacement that this owner has never flushed. Probe a
 separate operation that checks the owner's record of durable
 publication. Keep original puts ordered, and keep the cost
 of submitting the bytes in the benchmark even on a hit.
+
 #### Reuse proof and callback scheduling
 
 `screen-confirmed/gaps` and `lab2/confirmed.py` compare an
@@ -4529,6 +4536,7 @@ With the earlier join after writing bytes and no additional
 pauses, the same four times were 51, 694, 523 and 845. Drop
 the callback scheduler in `lab2/arrival-pacer.py` and repeat
 the simpler alternatives.
+
 #### Prepare the workspace operation at the same time
 
 `screen-arrival-workspace/gaps` and `lab2/setup-workspace.py`
@@ -4596,6 +4604,7 @@ bytes without that check helped most at 64, command p95 by
 1.03× and first result by 1.04×. It delayed the first result
 at 32 in three pairs. No version earned the extra coupling
 between the store and the scheduler.
+
 #### Check the failure case before tuning the queue
 
 `lab2/proof-races.mjs` holds the second file at its sync
@@ -4625,3 +4634,325 @@ Waiting for all queued runtime work with the check took
 50, 591, 75 / 73, 703 and 908. Checking ownership and
 then the file in series took 52, 588, 68 / 71, 688 and
 899. See `screen-runtime-turn/gaps`. None met 40 ms.
+
+### What is slow about a separate search launcher on native Pi?
+
+`screen-wire-search/{gaps,wires}` separates launch, the
+environment check, dispatch and the reply for each actual
+search. Every call still starts its own ripgrep with the
+original arguments, output bounds and abort signal unless a
+variant adds line buffering. A single small child runs the
+commands for overlapping searches in the same checkout under
+the same owner. It still uses Linux parent-death protection.
+`lab2/{wire-search,wire-result}.py` compare newline-framed
+pipes against Node JSON IPC. These are instrumented single
+runs on the controlled profile. The shipped native Pi path
+uses neither transport.
+
+| Search launcher | Ready | Sent / 128 | Dispatch to reply p95 | Command p95 | Gaps p95 | First result | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| None | | 0 | | 554 | 51 / 54 | 731 | 882 |
+| JSON IPC | 76 | 102 | 64 | 476 | 114 / 102 | 672 | 832 |
+| Pipe | 65 | 106 | 41 | 485 | 80 / 80 | 671 | 839 |
+| JSON IPC and line buffering | 71 | 106 | 53 | 433 | 98 / 98 | 636 | 797 |
+| Pipe and line buffering | 71 | 108 | 98 | 419 | 120 / 144 | 668 | 846 |
+| Precompiled JS over pipe | 29 | 115 | 33 | 506 | 63 / 77 | 694 | 852 |
+
+The last line also needs 53 ms of preparation, 63 CPU ms
+and 63 MiB peak memory to strip types in a separate Node
+command. Precompiling for JSON IPC took 60 ms for a 27 ms
+startup and 66 ms response p95. Sending more searches to
+the helper earlier can lengthen the queue again. The version
+with the earliest first requests also had the longest gaps.
+The third request still arrived earlier, at 571 vs 633 ms
+p95. Keep both measures.
+
+#### Where does the helper wait?
+
+`screen-wire-spill/{gaps,wires}` sends new calls straight to
+ripgrep in the original process when the child is busy. In one
+64-worker run, allowing three outstanding calls put 54 searches
+through JSON IPC. Reply p95 fell to 20 ms. Command p95 went
+from 543 ms without a helper to 501, gaps from 54 / 58 to
+55 / 62, first result from 716 to 687 and wall from 866 to
+829. The pipe sent 55 searches with 15 ms p95. Its gaps still
+grew to 62 / 62. A different fallback, when the oldest request
+reached 12 ms, gave JSON IPC a 468 ms command p95 but gaps
+of 74 / 79. Dividing the work helped the helper more than
+the workers.
+
+`screen-wire-bun/{gaps,wires}` keeps the TypeScript entry point
+and Linux supervision, and changes the runtime. This experiment
+uses a local installation of Bun 1.4.5. Piñata does not require
+Bun. In this single run, the JSON child started in 25 ms,
+handled 115 searches with 14 ms p95, and took 6.4 ms total in
+the parent to check the execution environment. Setup went
+84 → 68, command p95 564 → 459, gaps 57 / 54 → 55 / 58,
+first result 737 → 633 and wall 902 → 791. Loop p99 went
+8.8 → 7.1 ms. Host CPU fell from 1,562 to 1,429 ms, which
+excludes the new child. See `lab2/{spill,bun-wire}.py`.
+
+Can native Pi supply the runtime without introducing a second
+installation? `native-runtime-probe/runtime` records the same
+TypeScript probe running under the three Pi executables, with
+a private home and automatic installation and environment
+loading disabled. All three returned the expected file hash
+and skipped the test environment file. Check the environment
+of the actual tool, local configuration loading, cancellation
+and the death of a busy child before using any timings.
+
+#### Yield only to the submitted observation
+
+`lab2/wait-receipt.py` remembers the promise of an enrollment,
+model or other observation. The next reservation can wait for
+that particular turn once. The worker still sees its own
+success or failure. In `screen-wait-receipt/gaps`, one trial
+per variant, waiting for the last enrollment gave 62 ms setup
+against 81, command p95 of 533 vs 526, gaps of 59 / 60 vs
+56 / 58, first result at 664 vs 713, wall of 857 vs 868.
+Including the model in that rule gave 59, 562, 60 / 58, 670
+and 860. The oldest start receipt gave 78, 614, 62 / 71,
+725 and 922. Waiting on the dispatch itself gave 56, 602,
+61 / 68, 790 and 956.
+
+Other variants took as much as 2.2 CPU seconds, vs 1.5 in
+the control. The last four with the instruction check all
+had slower first requests. This single pass can't separate
+the effects of the schedule from changes in host speed.
+Repeat the shorter waits with the lighter launcher.
+
+#### Test the bundled runtime under failure
+
+`native-fault-own/summary` and the corresponding
+`pi-*/results.json` records come from three offline Pi
+processes. The fixture runs two overlapping searches, then
+checks a failing search and ten pairs of a held and an ordinary
+call. The direct and supervised calls saw the same environment
+by key and value digest on all three versions. They ignored a
+project preload script and local environment file. Cancelling
+one call left the other alone. Stopping the scope reaped the
+child. Killing the launcher in a separate trial returned two
+unconfirmed exits in every case. On the installed Pi both PIDs
+were still present at that instant. Neither remained in the
+follow-up check. No test command reached its timeout action.
+See `lab2/{own-runtime.py,own-fault.sh,own-result.py}`.
+
+`native-fault-wide/summary` repeats the exercise in 26 groups
+per Pi process. It also tests an idle launcher and a preload
+in the fixture's home directory. Six cancellations per process
+stopped both commands independently in 7.2–10.0 ms median across
+versions. Six kills, six termination signals and six disconnects
+per process produced all 108 expected unconfirmed receipts.
+Six PIDs remained at the instant a kill was reported. No PID
+remained after polling. None of the fixture preloads ran.
+Idle descriptor counts returned to 14, 8 and 8. See
+`lab2/{wide-own.py,wide-fault.sh,wide-result.py}`.
+
+#### Is a faster launch buying a slower reply?
+
+`screen-own-runtime/{gaps,wires}` compares the transports and
+waits separately. Cases include newline-framed pipes, an early
+start, less parsing and reduced runtime memory. The first
+64-worker result with JSON IPC and the instruction check took
+643 ms vs 819. The wait on the last submitted start observation
+gave 621. But the control's gaps of 55 / 55 grew to 71 / 60 and
+68 / 62, respectively.
+
+`own-five/` compares five rotations of four uninstrumented
+commands each on tmpfs, Pi 1.5 and Node 24.19 at `907e31f`.
+Each command includes 32 and 64 workers. The checked instruction
+versions include the whole-group fix. See the individual
+`*.stats` and `*.pairs.json` for ratios and dispersion.
+
+| Workers | Change | Setup p50 | Command p95 | Gaps p95 | First result | Wall | Loop p99 | Host CPU |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | Control | 55 | 307 | 79 / 70 | 448 | 519 | 10.3 | 940 |
+| 32 | Pi's runtime for search | 44 | 249 | 70 / 67 | 411 | 468 | 12.7 | 871 |
+| 32 | Also check instruction version | 56 | 224 | 68 / 70 | 390 | 467 | 14.7 | 866 |
+| 32 | Also wait for receipt | 33 | 246 | 76 / 70 | 407 | 465 | 14.6 | 860 |
+| 64 | Control | 93 | 568 | 59 / 59 | 758 | 924 | 9.5 | 1,580 |
+| 64 | Pi's runtime for search | 73 | 485 | 58 / 65 | 651 | 805 | 10.3 | 1,439 |
+| 64 | Also check instruction version | 54 | 472 | 74 / 68 | 644 | 804 | 10.8 | 1,457 |
+| 64 | Also wait for receipt | 47 | 488 | 70 / 61 | 642 | 816 | 13.3 | 1,457 |
+
+At 64 the helper alone improved command p95 1.16× (1.13–1.20,
+SD 26 → 14 ms) and first result 1.15× (1.11–1.20) in
+five of five. The median first gap worsened in all five
+(46 → 49). The second gap at p95 worsened in three
+(0.90×, 0.83–1.21). Across both cells, process elapsed fell
+from 11.77 to 11.52 seconds, CPU including descendants from
+11.58 to 11.53 and peak sampled RSS from 711 to 701 MiB.
+With the check, then with the check and the wait, elapsed
+was 11.58 s in each. They took 11.66 and 11.71 CPU seconds
+and 711 and 710 MiB. The last version improved setup 1.96×
+but raised loop p99 in every 64-worker pair. Reject that
+combination. Look inside the request gaps.
+
+#### Which tool is last?
+
+In `lab2/tool-coupled.txt`, two of the earlier profiles
+attributed 253 of 256 last finishes to grep. The 640 µs profile
+put median time from provider entry to the first tool at 34 ms.
+The tools together took 11 ms. Going from the last tool back
+to the next provider entry took 0.4 ms. Some of the first
+interval is Pi's simulated streaming. Other workers do useful
+work during that time.
+
+`lab2/{overlap-tools,which-tool,tool-limits}.py` adds marks
+after the benchmark provider appends each request and on Pi's
+tool events, then writes them after the cell. Each line in
+`screen-own-tools/limits` pools both gaps from all 64 workers.
+`stages` gives individual tool times, how often a tool finished
+last, and how long it ran after both peers finished. These
+are diagnostics with the original 1 ms token delay.
+
+| Median / p95 | Current | Helper | Helper, check and wait |
+| --- | ---: | ---: | ---: |
+| Record provider request | 0.5 / 2.0 | 0.4 / 1.9 | 0.7 / 5.0 |
+| Rest of turn to first tool | 32.4 / 41.4 | 32.7 / 45.7 | 31.3 / 47.7 |
+| Run all three tools | 9.2 / 17.1 | 9.5 / 17.8 | 12.3 / 29.2 |
+| Last tool to next request | 0.4 / 0.8 | 1.0 / 2.7 | 1.2 / 4.2 |
+| Full gap | 41.0 / 54.0 | 45.8 / 60.7 | 46.7 / 82.1 |
+
+Search finished last in every control and helper round.
+Overlapping the small read with image detection, checking
+readability in parallel, sorting on precomputed keys or
+overlapping directory checks gave full gap p95 of 61, 60,
+64 and 62 respectively. Even speculative search before
+the path check gave 63. Keep the preconditions. Switching
+from JSON to the runtime's binary IPC gave 63. No variant
+eliminated the wait for streaming or the timer delay while
+other workers run.
+
+#### Who checks a search path and wakes its caller?
+
+`screen-search-early/{limits,stages,gaps}` compares one
+64-worker run of each `lab2/search-early.py` variant. The path
+check still precedes process creation. Moving it to the search
+process lets a worker dispatch immediately. In a separate change,
+deliver a confirmed reply with `setImmediate`. This lets Pi
+process other events between tool replies. Keep the wait for
+that callback in the tool time.
+
+| Change | Both gaps pooled, median / p95 | Gaps separately, p95 | Command p95 | First result | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 45 / 54 | 51 / 55 | 542 | 719 | 880 |
+| Helper | 46 / 65 | 60 / 68 | 465 | 611 | 760 |
+| Deliver in next turn | 46 / 56 | 58 / 56 | 451 | 646 | 801 |
+| Check path in child | 44 / 59 | 60 / 58 | 476 | 638 | 807 |
+| Both | 44 / 55 | 57 / 54 | 477 | 668 | 833 |
+
+The slowest tenth of pooled gaps averaged 55.7 ms with both
+changes, the same as the control. Tools occupied 16.0 rather
+than 14.3 ms of that average. The call back to the provider
+took 0.6 vs 0.4. Doing only a microtask handoff, using
+`nextTick`, closing stdout on reaching the limit, returning
+tuples or using line buffering gave gap p95s of 65, 69, 65,
+59 and 59 respectively.
+
+`lab2/only-pi.py` restricts the experiment to the two Bun
+versions in the three tested Pi binaries and checks for the
+compiled Pi entry point. It executes the active binary through
+procfs to avoid picking up a different executable after an
+upgrade. It supplies a version flag after the entry point,
+which the child receives as an ordinary script argument. The
+exit, environment and preload checks passed on all three Pi
+versions in `native-fault-guarded/`. The reliance on bundled
+runtime behavior needs to earn its place in the product.
+
+#### Which writer turns overlap the start of each worker?
+
+`lab2/pipeline-map.py` attributes intervals in the two
+`depth-text/` runs by matching the attempt ID and the exact
+transition in each writer turn. For the last 48 workers by
+first request, the mean enrollment interval overlapped 32
+and 33 ms of writer turns. Its own turn accounted for 13 and
+15 ms. Reservations accounted for 12 and 7. Model recording
+overlapped 36 and 43 ms, its own turn 14 and 17, reservations
+9 and 5. That leaves roughly 13 and 21 ms per model receipt
+in other observation groups. See `lab2/launch-map`. These
+are overlapping durations, including time in the storage queue.
+They cannot all be removed. Test grouping before introducing
+any other wait.
+
+#### A second machine profile for the native search process
+
+`search-guarded-disk/` has seven rotations on the same machine
+with Btrfs, Node 26.14 and installed Pi 1.10.0. Compare the
+`907e31f` control, delivery on the next turn, and that delivery
+plus the path check in the search process. All calls still
+use an independent ripgrep. Every process sample saw at most
+one helper. All 21 exits had no observed survivors.
+
+| Workers | Change | Setup | Command p95 | Gap p95s | First result | Wall | Loop p99 | Stop p95 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | Control | 124 | 390 | 65 / 59 | 677 | 824 | 7.4 | 32 |
+| 32 | Next turn | 117 | 356 | 62 / 59 | 625 | 757 | 6.5 | 34 |
+| 32 | Both | 125 | 354 | 56 / 59 | 641 | 761 | 7.3 | 34 |
+| 64 | Control | 150 | 845 | 52 / 53 | 1,113 | 1,469 | 8.9 | 53 |
+| 64 | Next turn | 127 | 746 | 52 / 51 | 1,014 | 1,373 | 10.9 | 51 |
+| 64 | Both | 123 | 728 | 48 / 54 | 983 | 1,373 | 8.7 | 53 |
+
+At 64 the version with both changes improved command p95
+1.16× (1.03–1.24, SD 58 → 63 ms), first result 1.12×
+(1.02–1.20) and setup 1.21× (1.04–1.35) in seven of seven.
+Wall improved 1.04× in six. Gap p95 improved four and five
+times. Loop p99 improved five times with both changes, never
+with delayed delivery alone. Host CPU fell 2,432 → 2,259 ms
+and collected heap growth fell 18.8 → 17.2 MiB. Full elapsed
+for both sizes went 15.23 → 14.72 seconds. CPU including
+children went 14.52 → 14.50 seconds (paired 0.99×, improved
+twice). Sampled family RSS was 595 MiB on both sides.
+
+At 32 both changes improved first result in five pairs (1.06×,
+0.81–1.11). Setup improved in two and stop in one. See
+`lab2/ranked-requests.py` and `ranks` for groups of eight by
+first request order. The first eight had median gaps of 46 vs
+52 ms but settled in 698 vs 662 ms. Among the last eight,
+the time from command to backend entry rose from 216 to 238 ms.
+They reached the third request at 449 vs 434 ms and settled
+at 780 vs 727. The changes affect different parts of each
+worker's lifetime.
+
+#### Repeat on the controlled profile and interrupt startup
+
+`search-guarded-ctl/` repeats the same comparison in seven
+rotations on Pi 1.5, Node 24.19 and tmpfs. Both changes
+improved the 64-worker command p95, first result and setup
+in all seven pairs. These cells do not establish the direct
+Pi stretch goal, which uses the separate disk profile.
+
+| Workers | Change | Setup | Command p95 | Gap p95s | First result | Wall | Loop p99 | Stop p95 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | Control | 67 | 282 | 87 / 78 | 449 | 512 | 17.2 | 18 |
+| 32 | Next turn | 51 | 258 | 77 / 68 | 415 | 481 | 10.5 | 16 |
+| 32 | Both | 67 | 243 | 70 / 64 | 413 | 470 | 9.6 | 17 |
+| 64 | Control | 91 | 579 | 62 / 66 | 788 | 955 | 12.0 | 30 |
+| 64 | Next turn | 76 | 510 | 60 / 56 | 690 | 853 | 8.2 | 30 |
+| 64 | Both | 81 | 526 | 63 / 57 | 726 | 884 | 8.9 | 33 |
+
+At 64 the simpler version improved command p95 1.14×
+(1.03–1.22), first result 1.14× (1.08–1.22), wall
+1.09× and loop p99 1.49×. Its gap p95s improved five
+and seven times. The version with both improvements gave
+1.10× command p95 (SD 26 → 22 ms) and 1.08× first result.
+Its first gap improved twice at p95, the second six times.
+The two cells together took 11.87, 11.77 and 11.86 seconds.
+Total CPU took 11.56, 11.85 and 12.03 seconds. The first
+and last had 704 and 708 MiB peak family RSS. No process
+remained. The trade between the two profiles matters. In
+particular, delayed delivery on its own gave worse loop p99
+in every disk pair at 64.
+
+`native-fault-early/` tests both changes with scripted Pi
+1.1, 1.5 and 1.10. See `lab2/early-{fault.sh,owner.py,check.py}`
+and `lab2/native-fault-early.log`. For each host, abort two
+searches at delays of 0, 1, 4, 9, 16, 23, 37 and 57 ms, four
+repetitions each. The helper was ready 12, 16 and 16 times.
+All 96 groups confirmed both exits or cancellation before
+spawn. Median stop took 8.5, 5.1 and 5.9 ms, maximum 23.4,
+13.9 and 14.9. Descriptor counts stayed at 14, 8 and 8.
+After the ordinary and failure checks, exit the Pi process
+with the helper and two confirmed running searches. The
+independent observer found none of the four PIDs left at
+its first poll in all three cases.
