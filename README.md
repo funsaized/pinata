@@ -268,7 +268,7 @@ the selection and `Escape` closes the list without losing your draft.
 | Conversation          | Tab                                                                               | Switch between the message box and transcript.                                                          |
 | Conversation          | Ctrl+O / Ctrl+T                                                                   | Toggle tool output / thinking.                                                                          |
 | Transcript            | `d` / `m`                                                                         | Expand details / load older messages.                                                                   |
-| Fleet or conversation | Ctrl+X                                                                            | Stop this worker's active and queued work, including children.                                          |
+| Fleet or conversation | Ctrl+X                                                                            | Request a stop immediately for this worker and its children, including queued work.                     |
 | Fleet or transcript   | Ctrl+B / Ctrl+R                                                                   | Release a foreground wait / recover the original assignment. In the message box these are editing keys. |
 | Fleet or conversation | Ctrl+L                                                                            | Refresh the selected source.                                                                            |
 | Help                  | `?`                                                                               | Show help for the current view. In the message box, use it with an empty draft.                         |
@@ -366,8 +366,13 @@ or to supply dependencies with `after`. Follow-ups run in order and preserve ear
 
 Capacity defaults to unbounded. Set `execution.maxConcurrent` to a positive integer
 to queue ready work; `null` removes the limit. Lowering it leaves active work running.
-Aborting a wait releases the caller without cancelling workers. Cancellation retains
-partial output and checks cleanup separately.
+Aborting a wait releases the caller without cancelling workers.
+
+An accepted cancellation receipt confirms the request. To wait for the results,
+call `pinata_wait` with the exact `targets`. Check `execution.cleanup` on each
+result. Cancellation retains partial output. A queued assignment can settle
+before or after a running worker records a checkpoint. Replay follows journal
+order.
 
 Durable acceptance, backend transport and worker consumption are separate
 observations. After a lost reply, inspect the original receipt before retrying
@@ -1802,8 +1807,8 @@ to hold peer streams until all workers reach the provider. The nested probe
 uses `codemode` and inherited context. The team probe holds the only slot
 while it admits and cancels queued workers. Use `finish` in place of
 `cancel` to run them. The patch probe includes setup, inspection, apply and
-rollback. See `performance-plan.md` for the comparison method, results and
-remaining limits.
+rollback. In a source checkout, see `performance-plan.md` for the comparison
+method, results and remaining limits.
 
 </details>
 
