@@ -14,7 +14,7 @@ import {
   type GrepToolInput,
 } from "@earendil-works/pi-coding-agent";
 import { writePathSyntaxError } from "./guard.ts";
-import { runSearch } from "./ripgrep.ts";
+import { runSearch, type SearchMatch } from "./ripgrep.ts";
 import type { SearchScope } from "./search-host.ts";
 
 const agent = getAgentDir();
@@ -87,25 +87,68 @@ async function search(
   const limit = Math.max(1, legacy ? requested : Math.floor(requested));
   const cwd = !legacy && directory ? root : undefined;
   const request = { args: searchArgs(cwd ? "." : root, input), limit, textLimit, legacy, cwd };
-  const found = await (scope ? scope.run(request, signal) : runSearch(request, signal));
+  const streaming = limit > 1000 || !Number.isFinite(limit);
+  const output = searchOutput(root, directory, streaming);
+  const onMatch = streaming ? output.add : undefined;
+  const found = await (scope
+    ? scope.run(request, signal, onMatch)
+    : runSearch(request, signal, { onMatch }));
   if (!found) return;
   if (!found.count)
     return { content: [{ type: "text", text: "No matches found" }], details: undefined };
-  let long = false;
-  const rows = found.lines.map((match) => {
-    const name = directory ? relative(root, cwd ? resolve(root, match.path) : match.path) : "";
-    const display =
-      name && !name.startsWith("..") ? name.replaceAll("\\", "/") : basename(match.path);
-    const text = truncateLine(match.text);
-    long ||= text.wasTruncated;
-    return `${display}:${match.line}: ${text.text}`;
-  });
+  for (const match of found.lines) output.add(match);
   const clipped = legacy ? found.count >= limit : found.count > limit;
-  return format(rows, clipped ? limit : undefined, long);
+  return output.result(clipped ? limit : undefined);
 }
 
-function format(rows: string[], limit: number | undefined, long: boolean): SearchResult {
-  const truncated = truncateHead(rows.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
+function searchOutput(root: string, directory: boolean, streaming: boolean) {
+  const rows: string[] = [];
+  let previous: string | undefined;
+  let display = "";
+  let nameBytes = 0;
+  let nameLines = 1;
+  let long = false;
+  let totalBytes = -1;
+  let totalLines = 0;
+
+  function add(match: SearchMatch) {
+    if (previous !== match.path) {
+      previous = match.path;
+      const path = !legacy && directory ? resolve(root, match.path) : match.path;
+      const name = directory ? relative(root, path) : "";
+      display = name && !name.startsWith("..") ? name.replaceAll("\\", "/") : basename(match.path);
+      if (streaming) {
+        nameBytes = Buffer.byteLength(display);
+        nameLines = legacy ? display.split("\n").length : 1;
+      }
+    }
+    const text = truncateLine(match.text);
+    long ||= text.wasTruncated;
+    // Keep the first row that overflows so Pi decides exactly where to
+    // truncate. Count both colons, the space and one LF per row except the last.
+    if (totalBytes <= DEFAULT_MAX_BYTES) rows.push(`${display}:${match.line}: ${text.text}`);
+    if (!streaming) return;
+    totalBytes += nameBytes + String(match.line).length + 4 + Buffer.byteLength(text.text);
+    totalLines += nameLines;
+  }
+
+  function result(limit?: number): SearchResult {
+    const truncated = truncateHead(rows.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
+    if (streaming) {
+      truncated.totalLines = totalLines;
+      truncated.totalBytes = totalBytes;
+    } else if (!legacy) truncated.totalLines = rows.length;
+    return format(truncated, limit, long);
+  }
+
+  return { add, result };
+}
+
+function format(
+  truncated: ReturnType<typeof truncateHead>,
+  limit: number | undefined,
+  long: boolean,
+): SearchResult {
   const details: GrepToolDetails = {};
   const notices: string[] = [];
   if (limit !== undefined) {

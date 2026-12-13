@@ -5137,3 +5137,313 @@ truncation across an emoji. See `grep-probe2-*/`,
 and `lab2/{grepprobe,grep-wide}.ts`. All ten focused tests
 passed on each supported Node and `npm run check` passed
 (`lab2/grep-versions-*`).
+
+Keep ripgrep for explicit files too. The ELF check says
+nothing about what a replacement executable does. The 10×
+opportunity on small literal searches would depend on
+recognizing a particular system installation and carrying a
+second matching engine. Those tests also used the older limit
+rules. Don't report the prototype's times as a delivered gain.
+
+### Keep the result page, count the rest
+
+`lab2/grep-wide.ts` generates a single 18.7 MB file with
+100,000 matching lines. Request up to 100,001. Pi shows a
+bounded page, but a complete result includes the actual total
+bytes and lines, and a long line anywhere can change the
+notices. The initial Node 24.19 run in `screen-bulk-output-node/`
+took 356 ms in the SDK and 355 on the branch with 336 and
+316 MiB peak tree RSS. The host parsed every JSON match,
+kept the rows, then formatted the whole result in one turn.
+
+`lab2/bulk-grep.{sh,py}` makes temporary copies of the code.
+It times the SDK, the direct tool, streaming rows to the
+formatter, reusing the last displayed path, changing the
+line-ending check, and yielding after fixed amounts of input
+or a number of matches. The byte counter can skip building
+a string once the first overflowing row is retained.
+
+In `screen-bulk-stream-system/`, formatting on receipt alone
+left a 211 ms gap between ticks on native Pi 1.10. Pausing
+the pipe every 128 KiB and resuming on the next turn brought
+that to 4.6 ms. In seven rotations in `bulk-output-pairs-*/`,
+that pause took the median longest interval from 169 ms in
+the SDK to 7 on Pi 1.10 and from 80 to 9 on Node. Node
+peak RSS fell from 321 to 218 MiB. Full elapsed on Pi 1.10
+was 568 vs 571 ms.
+
+`screen-bulk-reader-*/` and `bulk-reader-pairs-*/` test
+pausing the line reader itself. A pause every 512 matches
+avoids a separate listener to count pipe bytes. In seven
+rotations on Node the tool call alone took 293 ms in the
+SDK, 297 on `1974615`, 244 with the new line-ending check
+and the pause, 238 also reusing the last display path, and
+224 also counting bytes without building hidden rows.
+All variants matched the SDK hash and all children exited.
+
+#### Candidate on a large file
+
+`bulk-candidate-{1.1.0,1.5.0,system,node}/` repeats nine
+rotations on the default PATH. Use the sources and runner
+in `bulk-candidate-scripts/` with each directory's
+`grep-wide.ts`. The `direct` column here is the new code,
+`prior` reverses it to `1974615` and `sdk` calls the Pi
+tool used in v0.2.2. Compare identical inputs and hashes on
+the same host. Identical generated files can be reconstructed
+from the fixture, see `lab2/clean-bulk.py`. Results are
+medians ± population SD in ms. Ratios are the medians and
+ranges of the nine paired ratios from each host's SDK to
+the candidate. Every call returned the exact output, with
+all 100,000 lines accounted for.
+
+| Host | SDK tool | Candidate tool | Paired | Longest 2 ms timer interval | Paired |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pi 1.1 | 281 ± 14 | 207 ± 13 | 1.35× (1.26–1.55) | 84 → 13 | 6.41× (4.73–12.12) |
+| Pi 1.5 | 211 ± 5 | 165 ± 6 | 1.29× (1.23–1.37) | 51 → 9 | 5.86× (4.85–12.00) |
+| Pi 1.10 | 212 ± 7 | 176 ± 5 | 1.20× (1.09–1.25) | 204 → 10 | 18.81× (14.88–43.61) |
+| Node 24.19 | 317 ± 14 | 233 ± 15 | 1.35× (1.25–1.47) | 76 → 11 | 6.77× (3.70–10.54) |
+
+The timer interval measures how long a callback waited, not
+a visible frame or input delivery. The tool timer excludes
+host startup, file creation and shutdown. The resource report
+includes them all, through exit. Medians, same pairs.
+
+| Host | Elapsed ms | CPU ms | Peak sampled tree MiB | Descriptors |
+| --- | ---: | ---: | ---: | ---: |
+| Pi 1.1 | 728 → 686 | 1,113 → 1,169 | 401 → 241 | 23 → 20 |
+| Pi 1.5 | 560 → 559 | 857 → 961 | 176 → 196 | 16 → 14 |
+| Pi 1.10 | 590 → 604 | 896 → 1,039 | 182 → 195 | 16 → 14 |
+| Node 24.19 | 808 → 731 | 1,262 → 1,103 | 324 → 222 | 27 → 27 |
+
+The recent native executables used more peak tree memory.
+The median OS high-water mark for a single process went
+175 → 172 MiB on Pi 1.5 and 163 → 171 on Pi 1.10.
+Their full CPU ratios were 1.05× (0.81–1.10) and 1.00×
+(0.83–1.14). Don't infer a native CPU or memory improvement.
+Node's elapsed, CPU and peak tree memory improved in all
+nine pairs. See `table`, `stats`, `measurements.json` and
+`lab2/bulk-{summary,stats}.py`. There were no survivors.
+
+#### Can a yielding search stop?
+
+`stream-cancel1-*/` aborts seven individual searches and
+another eight together, six rounds on each host. Node also
+stops through the worker search scope. Each process finishes
+with a successful 100,000-line query. Every cancelled query
+reported abort and no child survived the host. The 281 cases
+in `wide-candidate-*/` still matched. See `lab2/grep-stop.ts`
+and `lab2/cancelled-grep`.
+
+`stream-life-*/` repeats 60 rounds, collecting twice between
+rounds. Of 3,600 interrupted queries, none failed an abort
+or stop check. These diagnostics retain the timing samples.
+Medians in the first and last ten rounds in MiB. Timer p95
+is lateness relative to the scheduled abort. Drain p95 starts
+when the abort actually fired. See `lab2/grep-life.ts`,
+`lab2/grep-life-stats.py` and `lab2/stream-life-stats`.
+
+| Host | Collected heap | RSS | Open descriptors after warmup | Timer p95 ms | Drain p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pi 1.1 | 36.1 → 22.9 | 204 → 193 | 13 | 11.6 | 15.6 |
+| Pi 1.5 | 28.0 → 28.3 | 138 → 138 | 7 | 9.4 | 12.0 |
+| Pi 1.10 | 28.6 → 28.8 | 134 → 149 | 7 | 10.3 | 13.4 |
+| Node 24.19 | 36.7 → 31.7 | 195 → 269 | 21 | 25.8 | 13.8 |
+
+Node's RSS was 268, 269 and 269 MiB in the final three
+groups. External memory stayed at 9.5 MiB. The one
+additional descriptor points to `/dev/null`. On all three
+Node versions, launching `/usr/bin/true` with those same
+stdio settings also opened one such descriptor on the
+first spawn and none over the next 19. The Piñata probe
+reported no active resources when idle. See
+`lab2/{process-descriptors.mjs,descriptor-result,process-idle.mjs,descriptor-idle}`.
+The shorter probes counted the directory descriptor during
+inspection. The long run checks each link after closing
+the directory.
+
+#### Do small searches pay for counting the tail?
+
+`bulk-reverse-ctl/` alternates seven pairs at 32 and 64
+against `1974615` on the controlled profile. These calls
+request 20 matches. At 32 the first result took 443 →
+449 ms and wall 497 → 512. Paired ratios were 0.99×
+(0.80–1.17) and 0.98× (0.81–1.15). At 64 they were
+1.09× (0.94–1.16) and 1.11× (0.91–1.15). The full run
+took 11.98 → 11.99 seconds, 0.99× paired. No clear gain.
+
+`lab2/search-format.{ts,py,sh}` isolates the formatter
+on 128 replies of 20 matches each, checking equality.
+After eight warmups, 64 rotations took a median 1.35 →
+1.61 ms on Pi 1.5, 1.96 → 2.18 on Pi 1.10 and 3.50 →
+4.11 on Node. Too small to explain the variation. The
+final small-reply path lets Pi count the full page as
+before, at 1.39, 2.03 and 3.53 ms respectively. See
+`lab2/format-grep-results` and `grep-format-*/`.
+
+For searches over 1,000 matches, keep the per-call
+formatter in the calling process, where that limit already
+selected direct execution. Stop still waits for the same
+process. New tests abort on a scheduled reader yield and
+check truncated lines found only past the page. All
+313 cases including newlines in filenames matched on
+each of four hosts, all 52 focused tests passed on each
+Node and `npm run check` passed (`wide-small-*/`,
+`lab2/grep-stream-full-*`, `lab2/grep-small-check`).
+
+A second comparison with `1974615` varied sharply.
+`bulk-small-ctl/` has nine fresh pairs. At 32 workers
+the paired command ratio was 0.83× (0.74–1.46), with
+only two wins. First result and wall were 0.90× and
+0.89×. Even the very first provider call, before the
+first tool could run, was 0.90×. At 64 those four
+ratios were 0.96×, 0.95×, 0.95× and 0.94×. Combined
+elapsed was 11.97 → 12.10 s, 0.98× paired.
+
+To estimate variation with unchanged code I kept two
+copies of the control and rotated all three 12 times
+at 32. See `bulk-placebo-ctl/placebo`, the inputs and
+`lab2/{third-arm,stream-reversal2}.py`. Medians in ms
+and the median of paired control / candidate ratios.
+Intervals in the file resample whole pairs 5,000 times.
+
+| Metric | Control | Same code | Stream | Paired ratios |
+| --- | ---: | ---: | ---: | ---: |
+| First request | 63.6 | 64.4 | 66.0 | 0.95 / 0.98 |
+| Command p95 | 261 | 261 | 289 | 1.05 / 0.97 |
+| Setup p50 | 47.3 | 51.3 | 60.1 | 0.98 / 1.04 |
+| First result | 433 | 432 | 438 | 1.00 / 1.02 |
+| Wall | 488 | 490 | 501 | 1.01 / 1.02 |
+| CPU | 893 | 895 | 927 | 1.00 / 1.01 |
+| Whole invocation | 8,280 | 8,259 | 8,361 | 0.99 / 0.99 |
+
+Even the two unchanged arms disagreed on the first
+request gap p95 (77 vs 69 ms, paired 1.10×, interval
+1.02–1.19). This rules out a confident attribution to
+formatting. The higher setup and CPU still warrant a
+check with separate code for ordinary replies.
+
+#### Stop consuming data after cancellation
+
+A kill signal can still leave buffered matches. A check
+on each line helps, but the decoder keeps splitting the
+rest of the pipe. Compare discarding that buffer with
+closing the line reader and draining stdout as raw bytes.
+In both cases the caller still waits for the process
+to close. No change to the normal match limit.
+
+`abort-search-screen-*/` tests eight designs including
+a check of the child flag alone and closing stderr too.
+`abort-search-pairs-*/{table,pairs}` repeats the three
+finalists in nine fresh rotations per host, 90 aborts
+and one successful 100,000-match query per process. In
+this comparison the control already streams large replies.
+All 7,290 cancellation checks passed. No leftover process
+or added listener. The one-time Node descriptor remained.
+See `lab2/{grep-dispose.sh,stop-alternatives.py,stop-compare.py,rotated-arm.py}`.
+
+| Host | Abort to close p95, ms | Drain raw | Discard | Paired discard speedup (range) | Abort timer p95, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Node 24 | 11.75 | 6.44 | 4.12 | 2.85× (1.82–3.86) | 19.0 → 19.7 |
+| Pi 1.5 | 10.32 | 6.84 | 6.48 | 1.51× (1.12–1.85) | 7.5 → 5.1 |
+| Pi 1.10 | 9.13 | 6.73 | 6.55 | 1.42× (1.01–1.54) | 6.7 → 5.3 |
+
+Keep the discard. All 27 p95 comparisons improved. Full
+elapsed in ms went 1,742 → 1,694, 1,491 → 1,483 and
+1,520 → 1,497. Process tree CPU went 2,278 → 2,204,
+2,472 → 2,527 and 2,525 → 2,540 ms. RSS went 265 → 219,
+258 → 258 and 272 → 269 MiB. Budget a small CPU cost
+on native Pi. Timing starts with the actual abort for
+the close column. The timer column measures the delay
+before that signal could fire. A regression test stops
+in the first match callback and checks for any later
+delivery, once by abort and once with a formatter error.
+
+`bulk-narrow-ctl/` repeats the ordinary 32-worker workload
+after this change. Nine fresh rotations of `1974615`,
+the shared formatter and a separate map for small results.
+See `lab2/stream-reversal3.py` and the two patches.
+
+| Metric, ms | Prior | Shared | Separate |
+| --- | ---: | ---: | ---: |
+| Setup p50 | 44.9 | 43.1 | 42.4 |
+| Command p95 | 256 | 254 | 253 |
+| Gap p95s | 70 / 67 | 73 / 71 | 77 / 71 |
+| First result | 425 | 416 | 416 |
+| Wall | 482 | 471 | 469 |
+| Loop p99 | 11.3 | 14.3 | 15.3 |
+| Stop p95 | 16.3 | 16.8 | 18.0 |
+| CPU | 886 | 869 | 871 |
+| Through exit | 8,213 | 8,207 | 8,193 |
+
+Keep one formatter. First result improved in eight pairs
+at 1.02× (0.95–1.11), wall in six at 1.01× (0.95–1.11).
+The second gap and loop p99 each got worse in six,
+at 0.93× and 0.73×. With the separate map, first
+result improved in four pairs, loop still got worse in
+six and the first gap in seven. No ordinary launch gain
+claimed. Recheck both gaps on the release comparison.
+
+#### Repeat the 100,000-match probe with cancellation support
+
+`bulk-final-*/{table,stats,measurements.json}` runs the same
+three-way test with the final reader and handler. Nine fresh
+rotations against the SDK path used by v0.2.2 and `1974615`.
+Every host and arm returned the same reply digest. The
+ordinary 313-case oracle also matched in all four
+`wide-last-*/` runs. Tool times in ms are medians ± SD.
+The timer column compares the maximum interval between
+callbacks in each trial.
+
+| Host | SDK | Candidate | Paired tool ratio | Timer ms | Paired timer ratio (range) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pi 1.1 | 267 ± 8 | 190 ± 9 | 1.41× | 78 → 11 | 8.43× (4.60–20.90) |
+| Pi 1.5 | 207 ± 6 | 159 ± 6 | 1.29× | 48 → 9 | 5.28× (4.17–9.92) |
+| Pi 1.10 | 173 ± 6 | 157 ± 5 | 1.12× | 167 → 8 | 20.22× (11.59–38.17) |
+| Node 24.19 | 294 ± 8 | 220 ± 9 | 1.34× | 67 → 11 | 6.12× (4.50–9.51) |
+
+| Host | Elapsed ms | CPU ms | Peak sampled tree MiB | Descriptors |
+| --- | ---: | ---: | ---: | ---: |
+| Pi 1.1 | 674 → 650 | 1,037 → 1,099 | 404 → 244 | 23 → 20 |
+| Pi 1.5 | 530 → 519 | 809 → 910 | 180 → 194 | 16 → 14 |
+| Pi 1.10 | 492 → 516 | 755 → 894 | 185 → 188 | 16 → 14 |
+| Node 24.19 | 757 → 666 | 1,162 → 1,004 | 319 → 219 | 27 → 27 |
+
+Across the four hosts, all 36 pairs improved both tool
+latency and maximum timer interval. Through exit, native
+Pi 1.10 showed a higher median and a paired elapsed ratio
+of 1.02× (0.91–1.14), with six wins. CPU had only four wins.
+Only Node improved elapsed and CPU in all nine pairs.
+
+`npm run check` and 53 focused tests passed on each of
+Node 22.19, 24.19 and 26.14. See
+`lab2/{grep-stop-complete-check,grep-check-final-*}`.
+`lab2/clean-bulk.py` verified and removed 321 redundant
+18.7 MB inputs from the completed comparisons. Each
+`identical-inputs.txt` records the paths and hashes.
+
+#### Can cancellation get lost inside spawn?
+
+Yes. Node's synchronous child process diagnostic fires
+inside `spawn`. An abort in that callback sets the signal
+after the first check but before the child has an abort
+listener. Before the fix the caller reported an abort
+only after the test child exited on its own. A real search
+could stay active much longer. Install the close listener,
+check the signal again and kill immediately if it changed.
+The regression test asserts the exit signal and listener
+cleanup, without a timing threshold.
+
+`lab2/abort-spawn.mjs` uses a 450 ms sleeper in place of
+the search. Node 22.19, 24.19 and 26.14 went from 459, 461,
+456 ms and natural exit to 7, 6, 8 ms and confirmed SIGKILL
+in one deterministic check each. See
+`lab2/abort-spawn-{prior,checked}.log`. The timing tables
+above precede this listener-order fix.
+
+After this change, all 54 focused tests passed on all
+three versions. Each of the four hosts repeated the
+313-case comparison and 90 cancellations with another
+successful whole search. No mismatches, leaked listeners
+or surviving processes. See `lab2/{search-edge.sh,grep-cancel-final*,grep-abort-inside-check}`
+and `grep-cancel-final-{oracle,cancel}-*/`. The check
+still reports the existing five workspace lint warnings.

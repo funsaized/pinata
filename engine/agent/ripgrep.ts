@@ -8,10 +8,9 @@ export type SearchRequest = {
   legacy: boolean;
   cwd?: string;
 };
-export type SearchMatches = {
-  count: number;
-  lines: { path: string; line: number; text: string }[];
-};
+export type SearchMatch = { path: string; line: number; text: string };
+export type SearchMatches = { count: number; lines: SearchMatch[] };
+export type MatchHandler = (match: SearchMatch) => void;
 
 export type SearchReply = { id: number; result?: SearchMatches; error?: string };
 export type SearchDispatch = { id: number; request?: SearchRequest };
@@ -29,6 +28,12 @@ function matchData(line: string): Record<string, unknown> | undefined {
     return;
   }
   if (isObject(event) && event.type === "match" && isObject(event.data)) return event.data;
+}
+
+function lineText(raw: string, legacy: boolean): string {
+  const line = legacy && raw.includes("\r") ? raw.replaceAll("\r", "") : raw;
+  const text = line.endsWith("\n") ? line.slice(0, -1) : line;
+  return text.endsWith("\r") ? text.slice(0, -1) : text;
 }
 
 // Linux only. Arm the parent-death signal, then check that the parent
@@ -51,12 +56,13 @@ export function guarded(command: string, args: string[], cwd?: string): string[]
 export async function runSearch(
   request: SearchRequest,
   signal?: AbortSignal,
-  options?: { supervised: boolean },
+  options?: { supervised?: boolean; onMatch?: MatchHandler },
 ): Promise<SearchMatches | undefined> {
   if (signal?.aborted) throw new Error("Operation aborted");
   const { args, limit, textLimit, legacy, cwd } = request;
   const stopAt = legacy ? limit : limit + 1;
   const supervised = options?.supervised;
+  const onMatch = options?.onMatch;
   const child = spawn(
     supervised ? "/usr/bin/setpriv" : "rg",
     supervised ? guarded("rg", args, cwd) : args,
@@ -70,10 +76,17 @@ export async function runSearch(
   let stderr = "";
   let fallback = false;
   let failed: Error | undefined;
+  let resume: NodeJS.Immediate | undefined;
   const stop = () => {
     if (!child.killed) child.kill("SIGKILL");
   };
-  signal?.addEventListener("abort", stop, { once: true });
+  const cancel = () => {
+    stop();
+    // Discard buffered matches. Still wait for the child's close event.
+    clearImmediate(resume);
+    reader.close();
+    child.stdout.destroy();
+  };
   try {
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
@@ -82,7 +95,7 @@ export async function runSearch(
       failed = error;
     });
     reader.on("line", (line) => {
-      if (found.count >= stopAt || !line.trim()) return;
+      if (failed || signal?.aborted || found.count >= stopAt || !line.trim()) return;
       const match = matchData(line);
       if (!match) return;
       if (++found.count >= stopAt) {
@@ -104,16 +117,37 @@ export async function runSearch(
         fallback = true;
         return;
       }
-      const text = legacy
-        ? lines.text.replaceAll("\r", "").replace(/\n$/, "")
-        : lines.text.replace(/\r?\n?$/, "");
-      found.lines.push({
+      const row = {
         path: path.text,
         line: match.line_number,
-        text: text.slice(0, textLimit),
-      });
+        text: lineText(lines.text, legacy).slice(0, textLimit),
+      };
+      if (!onMatch) {
+        found.lines.push(row);
+        return;
+      }
+      try {
+        onMatch(row);
+      } catch (error) {
+        failed = error instanceof Error ? error : new Error(String(error));
+        stop();
+        return;
+      }
+      // A fast pipe can otherwise drain the entire search before Pi
+      // handles input. The current readline chunk can still finish.
+      if (!resume && found.count % 512 === 0 && !child.killed) {
+        reader.pause();
+        resume = setImmediate(() => {
+          resume = undefined;
+          reader.resume();
+        });
+      }
     });
-    const code = await new Promise<number | null>((resolve) => child.once("close", resolve));
+    const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+    // A synchronous process-start subscriber can abort inside spawn.
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, { once: true });
+    const code = await closed;
     if (signal?.aborted) throw new Error("Operation aborted");
     if ((failed && !child.pid) || (supervised && (code === 126 || code === 127))) return;
     if (failed) throw new Error(`Failed to run ripgrep: ${failed.message}`, { cause: failed });
@@ -121,7 +155,8 @@ export async function runSearch(
       throw new Error(stderr.trim() || `ripgrep exited with code ${code}`);
     return fallback ? undefined : found;
   } finally {
+    clearImmediate(resume);
     reader.close();
-    signal?.removeEventListener("abort", stop);
+    signal?.removeEventListener("abort", cancel);
   }
 }

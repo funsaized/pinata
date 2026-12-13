@@ -43,6 +43,42 @@ test("directory search keeps embedded CRs and looks past the last allowed match"
   }
 });
 
+test("a streaming search can abort while the reader yields", async (t) => {
+  if (spawnSync("rg", ["--version"]).error) return t.skip("ripgrep unavailable");
+  const cwd = await mkdtemp(join(root, "busy-"));
+  await writeFile(join(cwd, "busy.txt"), "match\n".repeat(20_000));
+  const args = ["--no-config", "--json", "--line-number", "--", "match", "."];
+  const controller = new AbortController();
+  const search = runSearch({ args, cwd, limit: 20_000, legacy: false }, controller.signal, {
+    onMatch(match) {
+      if (match.line === 512) queueMicrotask(() => controller.abort());
+    },
+  });
+  await assert.rejects(search, /aborted/i);
+  assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+});
+
+test("a stopped search never delivers a second buffered match", async (t) => {
+  if (spawnSync("rg", ["--version"]).error) return t.skip("ripgrep unavailable");
+  const cwd = await mkdtemp(join(root, "buffered-"));
+  await writeFile(join(cwd, "busy.txt"), "hit\n".repeat(2000));
+  const args = ["--no-config", "--json", "--line-number", "--", "hit", "."];
+  for (const abort of [true, false]) {
+    const controller = new AbortController();
+    let calls = 0;
+    const search = runSearch({ args, cwd, limit: 2000, legacy: true }, controller.signal, {
+      onMatch() {
+        calls++;
+        if (abort) controller.abort();
+        else throw new Error("formatter stopped");
+      },
+    });
+    await assert.rejects(search, abort ? /aborted/i : /formatter stopped/);
+    assert.equal(calls, 1);
+    assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+  }
+});
+
 async function searches(t: TestContext) {
   const dir = await mkdtemp(join(root, "checkout-"));
   const original = { ...process.env };
@@ -122,8 +158,24 @@ else console.log(JSON.stringify({type:"match",data:{path:{text:path},line_number
     if (!ready.has(host)) await once(host, "message", { signal: AbortSignal.timeout(5000) });
     return host;
   };
-  return { run, entered, scopes, hosts, dir, group, start };
+  return { run, entered, scopes, hosts, dir, group, start, children };
 }
+
+test("abort during spawn still stops and reaps the search", { skip: !linux }, async (t) => {
+  const { run, children } = await searches(t);
+  const launches = channel("child_process");
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  launches.subscribe(cancel);
+  try {
+    await assert.rejects(run(0, "hold-at-spawn", controller.signal, 1001), /aborted/);
+    assert.equal(children.length, 1);
+    assert.equal(children[0].signalCode, "SIGKILL");
+    assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+  } finally {
+    launches.unsubscribe(cancel);
+  }
+});
 
 test("a team with no overlapping searches starts no helper", { skip: !linux }, async (t) => {
   const { run, hosts, dir, group, scopes } = await searches(t);

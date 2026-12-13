@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   guarded,
   runSearch,
+  type MatchHandler,
   type SearchDispatch,
   type SearchMatches,
   type SearchReply,
@@ -146,11 +147,15 @@ export class SearchScope {
     this.group = group;
   }
 
-  async run(request: SearchRequest, signal?: AbortSignal): Promise<SearchMatches | undefined> {
+  async run(
+    request: SearchRequest,
+    signal?: AbortSignal,
+    onMatch?: MatchHandler,
+  ): Promise<SearchMatches | undefined> {
     const stopped = this.controller.signal;
     const cancellation = signal ? AbortSignal.any([stopped, signal]) : stopped;
     if (cancellation.aborted) throw new Error("Operation aborted");
-    const result = this.group.search(this, request, cancellation);
+    const result = this.group.search(this, request, cancellation, onMatch);
     this.pending.add(result);
     try {
       return await result;
@@ -219,14 +224,14 @@ export class SearchGroup {
     scope: SearchScope,
     request: SearchRequest,
     signal: AbortSignal,
+    onMatch?: MatchHandler,
   ): Promise<SearchMatches | undefined> {
     clearTimeout(this.idle);
     this.busy++;
     try {
-      // Large result sets needn't cross an IPC channel. Both paths
-      // honor the caller's full limit.
-      if (request.limit > 1000 || !Number.isFinite(request.limit))
-        return await runSearch(request, signal);
+      // Stream large searches in the calling process. Only bounded
+      // replies need to cross the IPC channel.
+      if (onMatch) return await runSearch(request, signal, { onMatch });
       if (!this.host && this.active >= 10 && this.busy >= 2 && !process.env.NODE_OPTIONS)
         this.host = SearchHost.start();
       if (!this.host) return await runSearch(request, signal);

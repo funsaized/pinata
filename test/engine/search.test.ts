@@ -82,6 +82,20 @@ test("worker search aborts before starting", async () => {
   await assert.rejects(execute(tool, { pattern: "abc" }, AbortSignal.abort()), /aborted/i);
 });
 
+test("large searches count matches, bytes and long lines past the displayed page", async (t) => {
+  if (spawnSync("rg", ["--version"]).error) return t.skip("ripgrep unavailable");
+  const path = "résultats.txt";
+  const line = `value ${"🍬".repeat(23)}\r\n`;
+  await writeFile(join(cwd, path), line.repeat(1300) + "value".repeat(108) + "\nvalue");
+  for (const limit of [1000, 1001, 1301, 1302, 2000]) {
+    const input = { path, pattern: "value", limit };
+    const expected = await execute(standard, input);
+    assert(expected.details?.truncation?.truncated);
+    assert.equal(Boolean(expected.details?.linesTruncated), limit > 1300);
+    assert.deepEqual(await execute(tool, input), expected);
+  }
+});
+
 test("a missing PATH installation retains Pi's offline failure", async (t) => {
   if (process.platform === "win32") return t.skip("Windows uses Pi's built-in search");
   process.env.PATH = directory;
