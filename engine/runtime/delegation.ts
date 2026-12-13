@@ -16,7 +16,12 @@ import {
 import { type CoreState } from "../contracts/lifecycle.ts";
 import { type CommandEnvelope } from "../contracts/commands.ts";
 import { childAuthority, descendantWorkers, isDescendant } from "../core/delegation.ts";
-import { occupiedAssignments, outstandingAssignments } from "../core/indexes.ts";
+import {
+  assignmentInputs,
+  assignmentsForWorkers,
+  nestedWorkerIds,
+  occupiedAssignments,
+} from "../core/indexes.ts";
 import { type Runtime } from "./index.ts";
 import { immutable } from "./immutable.ts";
 
@@ -104,13 +109,19 @@ export class ChildBindings {
           return this.read((state) => {
             childAuthority(state, bound);
             const descendants = descendantWorkers(state, bound.worker);
+            // A status query includes notices from earlier assignments, in
+            // delivery order even when an older child finishes last.
+            const inbox =
+              state.latest[bound.worker] === 1
+                ? assignmentInputs(state, assignmentKey(bound))
+                : Object.values(state.inbox);
             return immutable({
               kind: "status" as const,
-              workers: Object.values(state.workers).filter((worker) => descendants.has(worker.id)),
-              assignments: Object.values(state.assignments).filter((assignment) =>
-                descendants.has(assignment.ref.worker),
-              ),
-              notices: Object.values(state.inbox).filter(
+              workers: nestedWorkerIds(state)
+                .filter((id) => descendants.has(id))
+                .map((id) => state.workers[id]),
+              assignments: assignmentsForWorkers(state, descendants, "all"),
+              notices: inbox.filter(
                 (message) => message.kind === "notice" && message.target.worker === bound.worker,
               ),
               maxConcurrent: state.maxConcurrent,
@@ -173,8 +184,8 @@ export class ChildBindings {
         "Child wait targets a worker outside its parent's descendants",
       );
     const workers = requested ?? [...wanted];
-    const selected = outstandingAssignments(state).filter(
-      (assignment) => wanted.has(assignment.ref.worker) && assignment.execution.phase !== "ended",
+    const selected = assignmentsForWorkers(state, wanted, "outstanding").filter(
+      (assignment) => assignment.execution.phase !== "ended",
     );
     const queued = selected.filter((assignment) => assignment.execution.phase === "queued");
     // All roots ask about the same parent in one revision. A successful

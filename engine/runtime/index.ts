@@ -53,7 +53,11 @@ import type { DefinitionSummary } from "../contracts/definition.ts";
 import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
 import { StateSnapshots, validatedTransition } from "../core/snapshot.ts";
-import { outstandingAssignments, snapshotProjection } from "../core/indexes.ts";
+import {
+  assignmentsForWorkers,
+  outstandingAssignments,
+  snapshotProjection,
+} from "../core/indexes.ts";
 import { initialState, ProjectionWriter } from "../core/state.ts";
 import { artifactReader } from "../storage/journal.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
@@ -966,9 +970,10 @@ export class Runtime {
       const selected =
         request.targets ??
         (request.next
-          ? outstandingAssignments(this.state)
-              .filter((assignment) => !wanted || wanted.has(assignment.ref.worker))
-              .map((assignment) => assignment.ref)
+          ? (wanted
+              ? assignmentsForWorkers(this.state, wanted, "outstanding")
+              : outstandingAssignments(this.state)
+            ).map((assignment) => assignment.ref)
           : (request.workers ?? Object.keys(this.state.workers)).map((worker) => ({
               run: this.state.run,
               worker,

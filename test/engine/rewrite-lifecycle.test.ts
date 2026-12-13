@@ -42,6 +42,7 @@ import {
   assignmentEffects,
   assignmentInputs,
   assignmentOrder,
+  assignmentsForWorkers,
   childCompletionId,
   dependentAssignments,
   indexSnapshot,
@@ -796,6 +797,79 @@ function scannedReadiness(state: CoreState): Record<string, ReadinessReason> {
   }
   return reasons;
 }
+
+test("scoped assignment selection preserves order and unconfirmed cleanup", () => {
+  const world = fixture(Array.from({ length: 256 }, (_, index) => ({ id: "w" + index })));
+  for (const id of ["w1", "w0"]) {
+    world.start(ref(id));
+    world.outcome(ref(id));
+    world.cleanup(ref(id), id === "w1" ? "unconfirmed" : "stopped");
+    if (id === "w1") world.settle(ref(id), "interrupted", "unconfirmed");
+    else world.settle(ref(id));
+    world.command("more-" + id, { kind: "follow_up", worker: id, messageId: id, text: "again" });
+  }
+  const wire = structuredClone(world.state);
+  const selected = new Set(["w2", "w1", "w0", "constructor"]);
+  for (const state of [world.state, wire, indexSnapshot(wire)]) {
+    for (const workers of [selected, new Set(Object.keys(state.workers)), new Set<string>()]) {
+      const expected = Object.values(state.assignments).filter((row) =>
+        workers.has(row.ref.worker),
+      );
+      assert.deepEqual(assignmentsForWorkers(state, workers, "all"), expected);
+      assert.deepEqual(
+        assignmentsForWorkers(state, workers, "outstanding"),
+        expected.filter(
+          ({ execution }) => execution.phase !== "ended" || execution.cleanup === "unconfirmed",
+        ),
+      );
+    }
+  }
+  const reads = new Set<string>();
+  const measured = indexSnapshot({
+    ...wire,
+    assignments: new Proxy(wire.assignments, {
+      get(rows, key, receiver) {
+        if (typeof key === "string") reads.add(key);
+        return Reflect.get(rows, key, receiver);
+      },
+    }),
+  });
+  reads.clear();
+  assert.deepEqual(
+    assignmentsForWorkers(measured, selected, "outstanding").map((row) => row.ref),
+    [ref("w1"), ref("w2"), ref("w1", 2), ref("w0", 2)],
+  );
+  assert.equal(reads.size, 5);
+});
+
+test("a named wait can scan a short queue without reading the worker's ended assignments", () => {
+  const world = fixture(Array.from({ length: 64 }, (_, index) => ({ id: "w" + index })));
+  for (let i = 1; i <= 12; i++) {
+    const current = ref("w0", i);
+    world.start(current);
+    world.outcome(current);
+    world.cleanup(current);
+    world.settle(current);
+    world.command("more-" + i, {
+      kind: "follow_up",
+      worker: "w0",
+      messageId: "m" + i,
+      text: "again",
+    });
+  }
+  const state = indexSnapshot(structuredClone(world.state));
+  const first = assignmentKey(ref("w0"));
+  Object.defineProperty(state.assignments, first, {
+    get() {
+      assert.fail("Unexpected access to completed work");
+    },
+  });
+  const rows = assignmentsForWorkers(state, new Set(["w0"]), "outstanding");
+  assert.deepEqual(
+    rows.map((row) => row.ref),
+    [ref("w0", 13)],
+  );
+});
 
 test("indexed inputs follow record order across steering, dispatch and snapshot rebuilds", () => {
   const world = fixture([{ id: "listener" }, { id: "peer" }]);

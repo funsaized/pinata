@@ -3179,6 +3179,90 @@ test(
 );
 
 test(
+  "child status keeps completion order across parent follow-ups and rebuilt snapshots",
+  { timeout: 10_000 },
+  async (t) => {
+    const { runtime, backend, status } = await world(t, { grants: nestedGrants });
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "create",
+          command: {
+            kind: "create",
+            workers: [worker("lead")],
+            config: { execution: { maxConcurrent: 3 } },
+          },
+        },
+        nestedCaller,
+      ),
+    );
+    await backend.waitStarted(ref("lead"));
+    const first = runtime.bindChild(ref("lead"));
+    accepted(
+      await first.execute({
+        requestId: "add",
+        command: { kind: "add", workers: [worker("slow"), worker("fast")] },
+      }),
+    );
+    await backend.waitStarted(ref("slow"));
+    await backend.waitStarted(ref("fast"));
+    const complete = async (id: string) => {
+      await backend.complete(ref(id));
+      await runtime.wait({ workers: [id] }, caller);
+    };
+    await complete("fast");
+    const prior = await first.query({ kind: "status" });
+    assert(prior.kind === "status");
+    assert.deepEqual(
+      prior.notices.map((notice) => notice.target),
+      [ref("lead")],
+    );
+    await complete("lead");
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "more",
+          command: { kind: "follow_up", worker: "lead", messageId: "more", text: "continue" },
+        },
+        nestedCaller,
+      ),
+    );
+    const next = ref("lead", 2);
+    await backend.waitStarted(next);
+    const second = runtime.bindChild(next);
+    accepted(
+      await second.execute({
+        requestId: "add",
+        command: { kind: "add", workers: [worker("late")] },
+      }),
+    );
+    await backend.waitStarted(ref("late"));
+    await complete("late");
+    await complete("slow");
+    const current = await second.query({ kind: "status" });
+    assert(current.kind === "status");
+    assert.deepEqual(
+      current.workers.map((item) => item.id),
+      ["slow", "fast", "late"],
+    );
+    assert.deepEqual(
+      current.notices.map((notice) => notice.target),
+      [ref("lead"), next, ref("lead")],
+    );
+    assert.equal(prior.workers.length, 2);
+    assert.equal(prior.notices.length, 1);
+    await assert.rejects(first.query({ kind: "status" }), { code: "capability_denied" });
+    const saved = await status();
+    for (const state of [saved, structuredClone(saved), indexSnapshot(structuredClone(saved))]) {
+      const bound = new ChildBindings(runtime, async (select) => select(state)).bind(next);
+      assert.deepEqual(await bound.query({ kind: "status" }), current);
+    }
+    await backend.complete(next);
+    await runtime.wait({}, caller);
+  },
+);
+
+test(
   "a child dependent on its active parent reports dependency blocking separately",
   { timeout: 10_000 },
   async (t) => {

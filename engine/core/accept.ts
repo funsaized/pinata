@@ -19,7 +19,7 @@ import type { Config, ModelLayers } from "../contracts/config.ts";
 import { prepareDecisionAnswers } from "./messages.ts";
 import { validateAssignmentGraph } from "./graph.ts";
 import { checkChildCommand } from "./delegation.ts";
-import { outstandingAssignments } from "./indexes.ts";
+import { assignmentsForWorkers, outstandingAssignments } from "./indexes.ts";
 
 export type AcceptanceOptions = {
   workers?: FrozenWorker[];
@@ -48,9 +48,13 @@ export function steeringTargets(
   worker?: string,
 ): ReadonlyMap<string, Assignment> {
   const targets = new Map<string, Assignment>();
-  for (const assignment of outstandingAssignments(state)) {
+  const assignments =
+    worker === undefined
+      ? outstandingAssignments(state)
+      : assignmentsForWorkers(state, new Set([worker]), "outstanding");
+  for (const assignment of assignments) {
     const { ref, execution } = assignment;
-    if (execution.phase === "ended" || (worker !== undefined && ref.worker !== worker)) continue;
+    if (execution.phase === "ended") continue;
     const current = targets.get(ref.worker);
     if (!current || preferredTarget(assignment, current)) targets.set(ref.worker, assignment);
   }
@@ -58,6 +62,10 @@ export function steeringTargets(
 }
 
 export function steerTarget(state: CoreState, worker: string): AssignmentRef | undefined {
+  if (state.latest[worker] === 1) {
+    const only = state.assignments[assignmentKey({ run: state.run, worker, assignment: 1 })];
+    if (only) return only.execution.phase === "ended" ? undefined : only.ref;
+  }
   return steeringTargets(state, worker).get(worker)?.ref;
 }
 

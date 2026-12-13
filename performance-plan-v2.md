@@ -3136,3 +3136,89 @@ tests passed on each of the three Node versions. The tests check
 membership in both worker orders, missing names, cycles, reparenting,
 cancellation, nested grants and inherited models. See
 `lab2/family-walk-*`.
+
+#### Scope status and waits to the relevant assignments
+
+A parent with two descendants should not pay for 10,000 unrelated
+top-level workers on every poll. In two screening rotations
+(`family-catalog/summary`), 50 status calls took 444 ms, 257
+with a list of nested worker IDs, 9.7 remembering one response
+through the next revision, and 2.0 with the ID list and direct
+assignment and inbox lookup. Caching the response holds the
+whole subtree and still charges for all workers on a miss.
+The list holds only IDs. The reducer appends on acceptance,
+snapshots share the frozen list and replay reconstructs it.
+Status still checks the caller each time. Earlier parent
+assignments can receive notices after later ones, so keep
+inbox order across assignments.
+
+`scope-width/summary` compares key construction to filtering
+for 1,000 and 10,000 workers and two longer histories, 1,000 ×
+16 and 128 × 128 assignments. Read left to right from all workers
+through successive halvings down to 1/64. Each cell is a median
+of three loops, useful for choosing a crossover. At 1/16 of the
+active queue with no follow-ups, lookups won on Node 22, 24 and
+26 and Pi 1.5. At 1/16 of a 16-round history they lost on all
+four when selecting active assignments. For historical queries
+Pi's scan was cheaper than Node's relative to lookups. Use
+direct keys up to 1/32 of history or 1/16 of the outstanding
+queue. Charge every assignment of the selected workers. Fall
+back to a scan for larger selections and unindexed state.
+The two paths must agree on acceptance order and include
+unconfirmed cleanup. See `lab2/scope-{width.*,report.py}`.
+
+`family-scope-pairs/` repeated the earlier workload. One
+candidate trial closed at 134 revisions at 10,000 workers and
+one release trial at 132 at 1,000. Admission of a steer does
+not guarantee consumption before the scripted backend stops.
+Keep those runs. For the comparison below, wait for checkpointed
+consumption of both child notices and all 24 steers in order
+and verify each saved input after close.
+
+`family-consumed-pairs/summary` now has exactly 134 revisions in
+each trial. But the set for a single worker cost an extra 0.16 ms
+over 256 selections on the smallest fixture. `family-small/`
+reverses that change in five rotations. For 10,000 selections
+with one unrelated worker, v0.2.2 took 6.87 ms, the general
+lookup 7.99 and omitting the map 8.03. Looking up the only
+assignment directly took 3.93. Extending the shortcut to 16
+assignments took 3.82 here but can penalize workers with long
+histories. Keep the single-assignment case.
+
+#### Nine final pairs with checkpointed inputs
+
+`family-one-pairs/summary` compares the change on `555c1a1`
+with v0.2.2. Same Node 26.14, tmpfs, process rotation and
+units as above. All sizes closed at 134 revisions. At 10,000
+unrelated workers, all nine pairs improved in every row.
+
+| Operation | Count | Sum (ms) | Paired | p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Result | 200 | 686 → 12.2 | 56.52× (46.48–59.51) | 3.66 → 0.078 |
+| Status | 50 | 443 → 2.01 | 216.76× (205.16–237.01) | 10.63 → 0.050 |
+| Named wait | 50 | 200 → 4.23 | 48.30× (45.98–49.41) | 5.46 → 0.100 |
+| Retry | 50 | 177 → 7.19 | 24.32× (21.07–26.69) | 3.65 → 0.167 |
+| Denied read | 50 | 172 → 0.97 | 181.63× (149.91–206.30) | 4.21 → 0.030 |
+| Target selection only | 200 | 88.6 → 0.15 | 570× (448–761) | 0.497 → 0.001 |
+| Durable steer | 24 | 211 → 32.1 | 6.71× (6.19–7.05) | 9.88 → 1.71 |
+
+Status CPU fell from 442 to 2.07 ms, standard deviation of elapsed
+time from 12.9 to 0.09 ms and p99 timer interval from 284 to
+1.38 ms. Waiting for all remaining steering acknowledgments
+took 5.49 → 5.35 ms. The large trial took 4,241 → 2,258 ms
+including warmup (1,006 → 956), stop (263 → 260) and verified
+reopen (890 → 892). Including all three sizes and exit, elapsed
+time fell from 5,127 to 3,076 ms, paired 1.68× (1.64–1.71),
+standard deviation 112 → 83 ms. CPU was 6,636 → 4,529 ms, peak
+tree RSS 534 → 528 MiB, median descriptor peaks both 22.
+No sampled children survived.
+
+At 1,000 unrelated workers, status improved 2.13× and named
+waits 2.50×. At one, the shortcut improved selection 1.63×
+but 64 status calls cost 2.52 → 2.91 ms and 64 waits
+6.13 → 6.37 ms. Steering was flat. A wide subtree still has
+to return all its workers and assignments. `npm run check`
+and 162 focused tests on each Node version passed. See
+`lab2/scope-c-*`, including order across parent follow-ups,
+retained notices, unconfirmed cleanup and a long-history
+worker in a short queue.

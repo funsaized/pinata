@@ -26,6 +26,7 @@ type Draft = Counts & Partial<Record<List, string[]>>;
 type Buckets = readonly Readonly<Record<string, Entry>>[];
 type Indexes = {
   readonly entries: Buckets;
+  readonly nested: readonly string[];
   readonly ordered: readonly string[];
   readonly ready: readonly string[];
   readonly queued: readonly string[];
@@ -36,6 +37,8 @@ const derived = Symbol("assignment indexes");
 const published = new WeakMap<CoreState, Indexes>();
 type IndexedState = CoreState & {
   [derived]?: {
+    workers: CoreState["workers"];
+    latest: CoreState["latest"];
     assignments: CoreState["assignments"];
     attempts: CoreState["attempts"];
     effects: CoreState["effects"];
@@ -227,6 +230,7 @@ function rebuild(state: CoreState): Indexes {
   }
   return Object.freeze({
     entries: updateBuckets(emptyBuckets(ordered.length), entries),
+    nested: Object.freeze(nestedWorkerIds(state)),
     ordered: Object.freeze(ordered),
     ready: Object.freeze(ready),
     queued: Object.freeze(queued),
@@ -239,6 +243,8 @@ function attached(state: IndexedState): Indexes | undefined {
   const saved = state[derived];
   if (
     saved &&
+    saved.workers === state.workers &&
+    saved.latest === state.latest &&
     saved.assignments === state.assignments &&
     saved.attempts === state.attempts &&
     saved.effects === state.effects &&
@@ -294,6 +300,7 @@ export function indexTransition(
 ): CoreState {
   const previous = indexes(state);
   let ordered = previous.ordered;
+  let nested = previous.nested;
   const transition = input.kind === "schedule_occurrence" ? input.acceptance : input;
   // Capture dependency state before the reducer edits a private replay table.
   const changed =
@@ -311,6 +318,9 @@ export function indexTransition(
   const affected = new Set<string>();
   const read = (key: string) => changes.get(key) ?? entryAt(previous.entries, key);
   if (transition?.kind === "accepted") {
+    const children = transition.workers.filter((worker) => worker.parentAssignment);
+    if (children.length)
+      nested = Object.freeze([...nested, ...children.map((worker) => worker.id)]);
     const added = transition.assignments.map((assignment) => assignmentKey(assignment.ref));
     if (added.length) ordered = Object.freeze([...ordered, ...added]);
     for (const key of added) {
@@ -367,7 +377,8 @@ export function indexTransition(
         if (entry.blocked === 0 || entry.blocked + difference === 0) affected.add(key);
       }
   }
-  if (!affected.size && !changes.size) return indexedProjection(next, previous);
+  if (nested === previous.nested && !affected.size && !changes.size)
+    return indexedProjection(next, previous);
   let buckets = previous.entries;
   const directory = emptyBuckets(ordered.length);
   if (buckets.length !== directory.length) {
@@ -379,6 +390,7 @@ export function indexTransition(
   }
   const value = Object.freeze({
     ordered,
+    nested,
     entries: updateBuckets(buckets, changes),
     ready: membership(
       previous.ready,
@@ -430,6 +442,8 @@ function indexedProjection(next: CoreState, value: Indexes): CoreState {
   const result = { ...next };
   Object.defineProperty(result, derived, {
     value: Object.freeze({
+      workers: next.workers,
+      latest: next.latest,
       assignments: next.assignments,
       attempts: next.attempts,
       effects: next.effects,
@@ -439,6 +453,15 @@ function indexedProjection(next: CoreState, value: Indexes): CoreState {
     }),
   });
   return result;
+}
+
+// Parent links are fixed at acceptance. Preserve the worker table's order
+// even when a restored table lists a grandchild before its parent.
+export function nestedWorkerIds(state: CoreState): readonly string[] {
+  const known = attached(state) ?? published.get(state);
+  return (
+    known?.nested ?? Object.keys(state.workers).filter((id) => state.workers[id].parentAssignment)
+  );
 }
 
 export function dependentAssignments(state: CoreState, key: string): Assignment[] {
@@ -497,6 +520,42 @@ export function outstandingAssignments(state: CoreState): Assignment[] {
   if (known.queued.length && known.occupied.length)
     assignments.sort((left, right) => left.sequence - right.sequence);
   return assignments;
+}
+
+export function assignmentsForWorkers(
+  state: CoreState,
+  workers: ReadonlySet<string>,
+  scope: "all" | "outstanding",
+): Assignment[] {
+  if (!workers.size) return [];
+  const known = attached(state) ?? published.get(state);
+  // Constructing keys costs more than scanning existing ones. Count every
+  // follow-up, even when only one worker was requested from a short queue.
+  let remaining = !known
+    ? 0
+    : scope === "all"
+      ? known.ordered.length / 32
+      : (known.queued.length + known.occupied.length) / 16;
+  if (workers.size <= remaining) {
+    for (const worker of workers) {
+      if (Object.hasOwn(state.latest, worker)) remaining -= state.latest[worker];
+      if (remaining < 0) break;
+    }
+    if (remaining >= 0) {
+      const rows: Assignment[] = [];
+      for (const worker of workers) {
+        if (!Object.hasOwn(state.latest, worker)) continue;
+        // Acceptance requires contiguous assignment numbers per worker.
+        for (let assignment = 1; assignment <= state.latest[worker]; assignment++) {
+          const row = state.assignments[assignmentKey({ run: state.run, worker, assignment })];
+          if (scope === "all" || !completed(row)) rows.push(row);
+        }
+      }
+      return rows.sort((left, right) => left.sequence - right.sequence);
+    }
+  }
+  const rows = scope === "all" ? Object.values(state.assignments) : outstandingAssignments(state);
+  return rows.filter((row) => workers.has(row.ref.worker));
 }
 
 export function readiness(state: CoreState): Record<string, ReadinessReason> {

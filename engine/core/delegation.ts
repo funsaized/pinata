@@ -9,7 +9,7 @@ import {
   type CommandEnvelope,
 } from "../contracts/index.ts";
 import { digestValue } from "../contracts/digest.ts";
-import { assignmentAttempts } from "./indexes.ts";
+import { assignmentAttempts, nestedWorkerIds } from "./indexes.ts";
 
 // A targeted request needs only the chain above that worker. Follow the
 // recorded parent links, never a claimed depth or a previous permission.
@@ -28,9 +28,11 @@ export function isDescendant(state: CoreState, parent: string, worker: string): 
 
 export function descendantWorkers(state: CoreState, parent: string): Set<string> {
   const descendants = new Set<string>();
+  const nested = nestedWorkerIds(state);
   for (;;) {
     let added = false;
-    for (const worker of Object.values(state.workers)) {
+    for (const id of nested) {
+      const worker = state.workers[id];
       const ancestor = worker.parentAssignment?.worker;
       if (
         ancestor &&
