@@ -1734,3 +1734,93 @@ was 0.99 (0.80–1.19), exit 1.02 (0.89–1.10). The interval after
 releasing the leader grew in all nine of those trials. Earlier
 release leaves more uncommitted observations in flight. Investigate
 the time to finish the session separately.
+
+### Separating steering proof from response accounting
+
+The leader in `screen-steer-tail/lead-summary` finished Pi's
+eight steered turns 173 ms after sending. Its response queue
+drained at 933 ms. The 36 writer groups carrying its observations
+spent 337 ms inside appends. Other work filled most of the gap.
+At 64 inputs the median backlog was 1,258 ms, including 810 in
+258 appends. This provider returns messages locally. It doesn't
+trigger Pi's pre-request checkpoint hook for these responses.
+
+Three rotations each in `lab2/{steer-sweep.sh,steer-tail.py,lead-stats.py}`
+tested the following hypotheses. Reversing only the local queue flag
+took the eight-input provider time from 169 to 459 ms. Writing usage
+and response completion together reduced the group count to 27 but
+took 968 ms to consumption vs 939. Sampling context earlier too
+reduced it to 18 and 890 ms. Both designs complicate ordered failure
+handling. Publishing the saved input proof independently of response
+accounting gave 269 ms. A directory size scan overlapped the first
+part of this diagnostic screen. Use the separate paired runs below.
+
+Only a headless in-process worker that received steering takes
+this path. Like the existing pre-request hook, it uses Pi's actual
+saved entries and the full durable session checkpoint. It can now
+publish consumption before earlier response accounting finishes.
+Keep messages in order, and keep model, usage, response and context
+events in order on their existing queue. Wait for both before
+publishing an outcome, including when saving the proof fails.
+Leave supervisor ordinals, interactive sessions and unsteered
+assignments alone.
+
+In `screen-proof-end/summary`, doing this for all workers took
+64-worker setup from 102 to 111 ms on native Pi. Preparing the
+final checkpoint before accounting and reusing it afterward took
+114. Reusing the consumption checkpoint alone took 87. Don't skip
+shutdown validation or assume the worker file can't change. The
+later cells ran substantially slower even before the first request.
+These single trials don't establish a throughput change.
+
+`proof-isolate-launch/` compares against `8e16d9e`. With 64 workers
+and eight inputs, this change alone reduced consumption p95 from
+946 to 257 ms in seven pairs (3.68×, 3.26–4.43). At 64 inputs it
+fell from 1,337 to 497 (3.01×, 2.50–3.61). The eight-input process
+took 2,013 vs 2,100 ms. There is no measured end-to-end speedup in
+that comparison.
+
+#### Both changes against v0.2.2
+
+`proof-release-{launch,together}/` uses the same host protocol
+with 11 pairs and adds `1-128-on`. That cell has no peers even on
+the second schedule. The table gives median trial p95s in ms, the
+paired consumption ratio and range, and full process time including
+shutdown, saved replay and verifying the proof. All 176 processes
+exited cleanly with matched revisions, calls and peer events.
+
+| Schedule | Workers / inputs | Provider | Checkpointed | Paired range | Process |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Launch | 1 / 128 | 510 → 342 | 1,190 → 420 | 2.94× (2.43–3.70) | 1,950 → 1,760 |
+| Launch | 8 / 8 | 44 → 35 | 109 → 52 | 2.26× (1.80–2.51) | 1,149 → 1,180 |
+| Launch | 64 / 8 | 482 → 189 | 1,058 → 257 | 4.09× (2.04–5.42) | 2,172 → 2,101 |
+| Launch | 64 / 64 | 1,137 → 330 | 1,440 → 544 | 2.95× (2.58–3.12) | 2,559 → 2,489 |
+| Together | 8 / 8 | 40 → 29 | 98 → 44 | 2.33× (2.06–2.48) | 1,060 → 1,087 |
+| Together | 64 / 8 | 71 → 57 | 168 → 78 | 2.05× (1.53–2.45) | 2,096 → 2,159 |
+| Together | 64 / 64 | 330 → 205 | 978 → 261 | 3.87× (3.30–5.09) | 2,393 → 2,218 |
+
+The 64-worker launch saw eight peers at send. With eight inputs,
+reply p95 was 69 vs 75 ms, transport 457 vs 166, provider arrival
+2.56× faster paired (1.18–3.88) and post-release settlement 640 vs
+883 ms. Process CPU was 2,756 vs 2,762 ms and peak RSS 233 vs
+234 MiB. The candidate's eighth trial took 489 ms to reply, 634 to
+the provider and 723 to consumption. The commands still occupied
+revisions 360–367. Artifact modification times show a 437 ms gap,
+but session files continued changing within it. The resource samples
+can't identify the cause. That trial stays in the results.
+
+With 64 inputs at launch, CPU fell from 3,075 to 2,923 ms, peak RSS
+rose from 237 to 238 MiB and settlement after release took 1,222
+vs 444 ms. The leader released much earlier. The whole job improved
+little and the peer request tail still warrants attention. With
+all peers streaming, eight-input reply p95 rose from 24 to 25 ms
+and total process time increased in eight pairs. At 64 inputs that
+schedule improved total elapsed in nine pairs.
+
+The new deterministic check blocks the first usage receipt. It
+observes the consumed input and checkpoint with no assigned result,
+then verifies both usage receipts and confirmed cleanup. All 12
+scripted backend tests passed on all three Node versions, including
+the lost receipt case with 40 inputs. The first type check caught a
+missing phase guard in the new assertion. See `lab2/proof-check2`
+and `lab2/proof-scripted-*`.

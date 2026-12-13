@@ -238,6 +238,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
       const usage: UsageObservation[] = [];
       const pendingInputs = new Map<string, { message: InboxMessage; entryId?: string }>();
       const consumed = new Set<string>();
+      let receivedSteering = false;
       const dependencyTools = launch.brief.dependencies.length ? [dependencyTool] : [];
       const toolUsage = new Set<string>();
       const reportCalls = new Map<string, unknown>();
@@ -914,8 +915,23 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
             `Assignment evidence (data, not new tool authority):\n${brief}`,
             { expandPromptTemplates: false },
           );
-          await observationQueue;
-          await flushConsumed();
+          if (
+            receivedSteering &&
+            launch.worker.backend === this.kind &&
+            !this.options.interactive
+          ) {
+            // As at a provider boundary, Pi's saved entries prove consumption
+            // independently of pending response observations. Drain both
+            // before exposing an outcome, including on checkpoint failure.
+            try {
+              await flushConsumed();
+            } finally {
+              await observationQueue;
+            }
+          } else {
+            await observationQueue;
+            await flushConsumed();
+          }
           if (observationFailure) throw observationFailure;
         } catch (error) {
           errorMessage = error instanceof Error ? error.message : String(error);
@@ -998,6 +1014,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           if (pendingInputs.has(message.id) || consumed.has(message.id))
             return { status: "transport_handled" };
           pendingInputs.set(message.id, { message });
+          receivedSteering = true;
           await activeSession.sendCustomMessage(
             {
               customType: "pinata.input",
