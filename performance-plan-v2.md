@@ -2540,3 +2540,84 @@ file syncs from 3.28 to 7.77 s and directory syncs from 4.93
 to 10.24 s on those controls. CPU changed from 34.88 to 36.62
 s. These trials don't establish a regression due to overlap.
 Neither screen justifies a more complex failure protocol.
+
+### How much of a directory entry needs an await?
+
+The Node 26 launch profile in `burn-b2/` still charged 23 ms to
+Pi's listing loop and 11 to the replacement stat operation between
+the first and last provider requests. The release made a kernel
+call for each row. The first v2 version avoided that for ordinary
+entries but still constructed the full path, looked up each name
+again, allocated promises and resumed the SDK loop for every row.
+
+`list-choice2/` compares three rotations on Btrfs with Node
+26.14. Each uses the same tool fixture as `tools-yield/` and
+checks the hash of the full serialized return values. Times are
+per batch of 30 calls with 500 entries or 10 with 5,000 entries.
+See `lab2/{list-screen.sh,ls-fast.py}`. The first generated
+function in `list-choice/` had an extra return keyword.
+
+| Variant | 500 entries, ms | CPU ms | 5,000 entries, ms | CPU ms | Wide p99 timer delay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| b2f8a45 | 35.9 | 49.8 | 112.9 | 139.2 | 4.0 |
+| Change only the readdir callback | 37.1 | 51.2 | 112.0 | 140.3 | 3.1 |
+| Read entry types and format rows directly | 12.2 | 18.0 | 35.7 | 51.1 | 1.9 |
+| Sort by name without cached lowercase keys | 12.8 | 18.6 | 34.1 | 49.5 | 1.9 |
+| Format all rows without yielding | 10.4 | 15.7 | 31.5 | 47.5 | 3.9 |
+
+The direct prototype deferred links and partial listings to the
+existing implementation. Keep a yield while processing the rows.
+Retain Pi for aliases, tiny limits and inaccessible directories.
+Use Pi's original definition and renderers. Handle links and
+ambiguous names by following and checking the actual path. Keep
+the worker's plugin precedence and Windows dispatch unchanged.
+
+The native compatibility probe found a difference the pinned
+dependency didn't expose. Pi 1.10 truncates a limit of 17.5 to
+17. Pi 1.5 doesn't. Delegate noninteger limits to the installed
+tool. `ls-oracle/` retains the mismatch. In `ls-oracle{2,3}/`, all
+156 inputs and one abort matched on each of Pi 1.1, 1.5, 1.10
+and Node 22.19, 24.19, 26.14 with SDK 1.5. These include aliases,
+broken links, missing paths, invalid UTF-8, case, Unicode
+and combined limits. All six processes in each verification
+exited cleanly. All 23 focused tests passed per Node version,
+including abort listener counts. See `lab2/list-{oracle.*,yield-*}`.
+
+`list-final/ratios` has the first 11 pairs against v0.2.2. The
+paired speedups were 21.40× and 20.61× within the tool, time
+through exit 1.56× and 2.56×. Timer p99 rose from 1.16 to 1.51 and
+1.31 to 2.74 ms. `list-prior/` compares with the branch before the
+change in seven pairs. The tool still improved 3.31× and 2.71×,
+and timers improved relative to that version.
+
+In `list-turns/table` I tried yielding around the sort and the
+formatter, sorting with cached lowercase keys, and merging
+separately sorted blocks. In four rotations with 5,000 entries
+the merge took 46 ms and cached keys 35 ms. Neither improved on
+indexed iteration with yields, at 33 ms for the batch. Keep
+256-row intervals and separate the expensive steps. A single
+native sort can still block control on a very wide directory.
+
+| Final listing vs v0.2.2 | Batch ms, SD | Paired speedup, range | First call ms | Batch CPU ms | Exit ms | Process tree peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 entries × 30 | 257 → 12.4, 11.2 → 1.2 | 20.66×, 16.18–23.42 | 11.55 → 2.17 | 295 → 20 | 707 → 461 | 151 → 143 |
+| 5,000 × 10 | 734 → 31.6, 24.2 → 2.0 | 23.35×, 21.85–27.66 | 83.09 → 5.53 | 834 → 46 | 1,139 → 436 | 178 → 144 |
+| Return one entry × 30 | 11.85 → 11.67, 0.56 → 1.27 | 1.02×, 0.79–1.09 | 2.50 → 2.35 | 21 → 19 | 463 → 474 | 143 → 143 |
+
+`list-release/ratios` covers 11 new interleaved fresh process
+pairs on Node 26.14 and Btrfs. Each side uses the same Pi
+definition with the same directory contents. The v0.2.2 worker
+invokes the SDK directly. The batch includes executing the tool,
+checking and hashing its replies. It excludes host startup.
+Including startup, exit and setup, the first two paired ratios
+were 1.53× and 2.64×. Tree CPU was 927 → 657 and 1,399 → 603 ms.
+The p99 timer readings were 1.18 → 1.38 and 1.38 → 2.27 ms.
+The extra pause remains visible at 1 ms sampling resolution.
+After collection all batch heap changes were within 0.1 MiB at
+the median. Every output hash matched, including truncation
+metadata. No process remained.
+
+Reversing only this change in nine pairs at `b2f8a45` gave
+36.33 → 11.21 ms (3.25× paired, 2.88–3.40) and 125.42 → 35.78
+(3.50×, 3.18–4.17). Timer p99 was 2.10 → 1.29 and 3.95 → 2.62 ms.
+See `list-reverse/ratios` and `lab2/list-{turns.*,screen.sh,ratios.py}`.
