@@ -4257,3 +4257,70 @@ Through exit, 15,458 ± 391 → 14,727 ± 99 ms (1.04×,
 Median peak descriptors were 37 on both. Each pair improved
 peak RSS, overall elapsed and the longest case. All hosts
 exited without sampled survivors.
+
+### Can a saved projection share its private history?
+
+The saved reader now has a resumable loop over the same
+revision checks, reducer and indexes as synchronous replay.
+The reader alone owns the frames returned by its scan. It
+can retain rows from those transitions and freeze them before
+publication. It copies tables on the first edit of a suffix,
+including responses inside attempts. It never marks raw
+history as a live validated transition. Other callers retain
+their detached records. Only a full replay uses the existing
+in-place path for scalar observations.
+
+The loop offers a handoff every 64 records and around large
+acceptances. The source gives the host a turn after 2 ms at
+one of these points. A large individual transition can still
+block much longer. Concurrent callers never see a partial view.
+
+`saved-steps-scan/summary` reverses the two source changes
+against `7b5129c` without the inbox change. Five fresh Node
+26.14 rotations of the official saved workload on the original
+retained histories. All 60 final state digests matched. SHA-256
+of the manifest and journal matched before and after each group.
+See `lab2/replay-steps.sh` and `lab2/history-step-summary.py`.
+
+| First verified open, ms | Prior | Resume and share | Resume but clone | Share synchronously |
+| --- | ---: | ---: | ---: | ---: |
+| 10k long | 111 | 111 | 107 | 112 |
+| 100k fixed | 552 | 557 | 553 | 548 |
+| 100k mixed | 1,051 | 997 | 1,090 | 985 |
+
+In the mixed case, paired first-open speedup was 1.06×
+(0.99–1.09). First full status cost 10.2 → 17.4 ms, CPU
+through open 1,490 → 1,507, peak RSS through open 263 →
+244 MiB. Through exit 1,388 → 1,318 ms, 1.06× (0.98–1.07).
+The fixed history already had a specialized reducer for
+repeated observations. Whole-process speedup was 1.01×
+(0.98–1.04), and at 10k long 0.97× (0.96–1.01). No broad
+history speedup from this change alone.
+
+In `saved-final-scale/summary`, seven pairs reversing only
+the reader on `eae6058`, the 10,000-child reopen and snapshot
+fell from 1,656 ± 43 to 1,297 ± 33 ms, paired 1.28×
+(1.20–1.38). The longest timer interval including the last
+replay fell from 927 ± 26 to 216 ± 11 ms (4.29×,
+3.85–4.74). Time beyond 16 ms fell from 2,042 to 1,371 ms,
+with 28 → 29 such intervals. Whole-run p99 was 14.50 →
+14.63 ms, improving in five pairs. Settlement p99 was
+12.60 → 12.74. Neither percentile is a clear win.
+
+The median paired ratios for admission, cancel and finish
+were within 0.3% of parity. Through exit elapsed time went
+from 7,820 to 7,393 ms (1.05×, 1.03–1.08), CPU 11,401 →
+10,716 ms, peak RSS 551 → 496 MiB. All three improved in
+every pair. The post-GC heap reading of 123 MiB in both arms
+includes an extra timer turn, allowing weakly held history
+to expire. Do not compare it with the earlier 246 MiB
+reading taken in the same job as the last saved open.
+
+New cases suspend a suffix during response replay, leave it
+unfinished, resume independently and reject a bad revision.
+Another requests events before the first snapshot, attempts
+mutation, appends a wide cancellation and opens two concurrent
+readers. The previous snapshot, current state, old event and
+detached receipt stay consistent. The check and 255 tests
+per supported runtime passed (`lab2/saved-steps-*`,
+`lab2/inbox-direct-*`).

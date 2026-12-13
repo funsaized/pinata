@@ -33,6 +33,7 @@ import {
   ProjectionCursor,
   ProjectionWriter,
   reduce,
+  replaySaved,
   replayTail,
   replayTransitions,
 } from "../../engine/core/state.ts";
@@ -1404,6 +1405,32 @@ test("private replay checks every response and capacity change without deep copy
   assert.equal(limited.maxConcurrent, 1);
   assert.deepEqual(readyAssignments(limited), []);
   assert.deepEqual(checkpoint, saved);
+});
+
+test("suspending, abandoning or rejecting a saved suffix leaves earlier attempts intact", () => {
+  const world = fixture([{ id: "one" }]);
+  const attemptId = world.start(ref("one"));
+  world.commit({ kind: "response_observed", attemptId, responseId: "r", status: "started" });
+  const prefix = world.state;
+  const original = structuredClone(prefix);
+  world.commit({ kind: "response_observed", attemptId, responseId: "r", status: "completed" });
+  for (let i = 0; i < 140; i++) world.commit({ kind: "capacity_changed", maxConcurrent: i + 1 });
+  const tail = world.history.slice(prefix.revision).map((transition, i) => ({
+    record: { revision: prefix.revision + i + 1, transition },
+  }));
+  const abandoned = replaySaved("run", tail, prefix);
+  assert.equal(abandoned.next().done, false);
+  assert.deepEqual(prefix, original);
+  const resumed = replaySaved("run", tail, prefix);
+  let next = resumed.next();
+  while (!next.done) {
+    assert.deepEqual(prefix, original);
+    next = resumed.next();
+  }
+  assert.deepEqual(next.value, world.state);
+  assert.throws(() => Array.from(replaySaved("run", [...tail, tail[0]], prefix)), /not contiguous/);
+  assert.throws(() => replaySaved("another", tail, prefix).next(), /another run/);
+  assert.deepEqual(prefix, original);
 });
 
 test("private replay isolates caller records and previous checkpoints through errors", () => {

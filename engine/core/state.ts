@@ -13,7 +13,7 @@ import { reduceApplication } from "./application.ts";
 import { validateAcceptance } from "./invariants.ts";
 import { reduceLifecycle, type UpdateEntry } from "./lifecycle.ts";
 import { validateExecutionTransition, validateSettlement } from "./execution.ts";
-import { isValidatedTransition, type StateSnapshots } from "./snapshot.ts";
+import { isLargeAcceptance, isValidatedTransition, type StateSnapshots } from "./snapshot.ts";
 import { childCompletionId, indexPublished, indexSnapshot, indexTransition } from "./indexes.ts";
 
 export type { CoreState, EffectState } from "../contracts/index.ts";
@@ -67,12 +67,34 @@ const setOwned: UpdateEntry = (record, key, value) => {
   return record;
 };
 
+type ReplayFrame = { record: { revision: number; transition: Transition } };
+
+function replayRecord(
+  state: CoreState,
+  { transition, revision }: ReplayFrame["record"],
+  update: UpdateEntry,
+  input: "copy" | "consume",
+): CoreState {
+  // Only a full replay owns every table. These events retain scalar
+  // values and leave every scheduling index and table identity intact.
+  if (
+    update === setOwned &&
+    ((transition.kind === "capacity_changed" &&
+      (typeof transition.maxConcurrent === "number" || transition.maxConcurrent === null)) ||
+      (transition.kind === "response_observed" && typeof transition.status === "string"))
+  )
+    return reduceTransition(state, transition, revision, update, "in-place");
+  return indexTransition(state, transition, () =>
+    reduceTransition(state, transition, revision, update, input),
+  );
+}
+
 // No intermediate revision escapes. The ordinary reducer still detaches
 // transitions and validates them in order. Index maintenance observes each
 // change before the next transition, just as it does on a live run.
 export function replayTransitions(
   run: string,
-  frames: readonly { record: { revision: number; transition: Transition } }[],
+  frames: readonly ReplayFrame[],
   // A starting projection must come from earlier semantic replay.
   options: { through?: number; from?: CoreState } = {},
 ): CoreState {
@@ -85,43 +107,46 @@ export function replayTransitions(
     through > frames.length
   )
     throw new DomainError("conflict", "Replay cursor does not belong to this journal");
-  for (let index = state.revision; index < through; index++) {
-    const { transition, revision } = frames[index].record;
-    // Only private replay owns the whole projection. These events retain
-    // scalar values and leave every scheduling index and table identity
-    // intact. Still run the usual revision and response lifecycle checks.
-    if (
-      (transition.kind === "capacity_changed" &&
-        (typeof transition.maxConcurrent === "number" || transition.maxConcurrent === null)) ||
-      (transition.kind === "response_observed" && typeof transition.status === "string")
-    ) {
-      reduceTransition(state, transition, revision, setOwned, state);
-      continue;
-    }
-    state = indexTransition(state, transition, () =>
-      reduceTransition(state, transition, revision, setOwned),
-    );
-  }
+  for (let index = state.revision; index < through; index++)
+    state = replayRecord(state, frames[index].record, setOwned, "copy");
   return state;
 }
 
 // The starting projection may still have readers. Copy each table only
 // on its first change, including response tables nested inside attempts.
-export function replayTail(
-  previous: CoreState,
-  frames: readonly { record: { revision: number; transition: Transition } }[],
-): CoreState {
+function tailUpdates(): UpdateEntry {
   const owned = new WeakSet<object>();
-  const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+  return <T>(table: Record<string, T>, key: string, value: T) => {
     const next = owned.has(table) ? table : { ...table };
     owned.add(next);
     return setOwned(next, key, value);
   };
+}
+
+export function replayTail(previous: CoreState, frames: readonly ReplayFrame[]): CoreState {
+  const update = tailUpdates();
   let state = previous;
-  for (const { record } of frames) {
-    state = indexTransition(state, record.transition, () =>
-      reduceTransition(state, record.transition, record.revision, update),
-    );
+  for (const { record } of frames) state = replayRecord(state, record, update, "copy");
+  return state;
+}
+
+// The saved source owns the scanned frames. It can share rows between
+// its private history and projection, freezing them before publication.
+// A previous view can still be read at any suspension point.
+export function* replaySaved(
+  run: string,
+  frames: readonly ReplayFrame[],
+  previous?: CoreState,
+): Generator<void, CoreState> {
+  const update = previous ? tailUpdates() : setOwned;
+  let state = previous ?? indexSnapshot(initialState(run));
+  if (state.run !== run) throw new DomainError("conflict", "Replay belongs to another run");
+  for (let i = 0; i < frames.length; i++) {
+    const { record } = frames[i];
+    const large = isLargeAcceptance(record.transition);
+    if (large) yield;
+    state = replayRecord(state, record, update, "consume");
+    if (large || (i + 1) % 64 === 0) yield;
   }
   return state;
 }
@@ -248,12 +273,13 @@ function reduceTransition(
   value: Transition,
   revision: number,
   update: UpdateEntry,
-  next: CoreState = { ...state },
+  mode: "copy" | "consume" | "in-place" = "copy",
 ): CoreState {
   if (revision !== state.revision + 1)
     throw new DomainError("conflict", "Journal revision is not contiguous");
+  const next = mode === "in-place" ? state : { ...state };
   const transition =
-    next === state || isValidatedTransition(value) ? value : structuredClone(value);
+    mode !== "copy" || isValidatedTransition(value) ? value : structuredClone(value);
   next.revision = revision;
   switch (transition.kind) {
     case "message_sent":

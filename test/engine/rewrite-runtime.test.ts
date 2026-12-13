@@ -1054,6 +1054,64 @@ test("only the exact published snapshot shares private scheduling indexes", asyn
   }
 });
 
+test("large saved views freeze events even before the first snapshot and isolate later readers", async (t) => {
+  const world = await fixture(t);
+  const workers = Array.from({ length: 257 }, (_, i) => worker("w" + i));
+  accepted(
+    await world.runtime.execute(
+      { requestId: "start", command: { kind: "create", workers } },
+      caller,
+    ),
+  );
+  const first = await openSavedSource(world.directory);
+  const events = await first.request({ method: "query", input: { kind: "events", since: 0 } });
+  assert(
+    events.status === "ok" &&
+      events.response.method === "query" &&
+      events.response.result.kind === "events",
+  );
+  const event = events.response.result.events[0];
+  assert(event.kind === "committed" && event.transition.kind === "accepted");
+  const acceptedWorker = event.transition.workers[256];
+  assert.throws(() => acceptedWorker.grants.tools.push("extra"), TypeError);
+  const receipt = await first.request({
+    method: "query",
+    input: { kind: "receipt", requestId: "start" },
+  });
+  assert(
+    receipt.status === "ok" &&
+      receipt.response.method === "query" &&
+      receipt.response.result.kind === "receipt",
+  );
+  const copy = receipt.response.result.receipt;
+  assert(copy?.status === "accepted");
+  copy.resolved[256].grants.tools.push("extra");
+  accepted(
+    await world.runtime.execute(
+      { requestId: "stop", command: { kind: "cancel", scope: "run" } },
+      caller,
+    ),
+  );
+  const [second, third] = await Promise.all([
+    openSavedSource(world.directory),
+    openSavedSource(world.directory),
+  ]);
+  const previous = first.snapshot().snapshot;
+  assert.equal(previous.revision, 1);
+  assert.deepEqual(previous.cancelled, {});
+  const stored = previous.receipts.start.receipt;
+  assert.deepEqual(stored.resolved[256].grants.tools, grants.tools);
+  const current = second.snapshot().snapshot;
+  assert.equal(current, third.snapshot().snapshot);
+  assert.equal(current.revision, 2);
+  assert.equal(Object.keys(current.cancelled).length, workers.length);
+  assert.equal(current.workers.w256, acceptedWorker);
+  assert.throws(() => current.receipts.stop.receipt.assignments.pop(), TypeError);
+  const live = await world.runtime.query({ kind: "status" }, caller);
+  assert(live.kind === "status");
+  assert.deepEqual(current, live.state);
+});
+
 test("saved snapshots and tail queries share only frozen data and preserve live event identities", async (t) => {
   const world = await fixture(t);
   accepted(await world.runtime.execute(create, caller));

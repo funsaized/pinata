@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import {
   assignmentKey,
   configSchema,
@@ -14,7 +15,7 @@ import {
   type RuntimeEvent,
   type SurfaceReply,
 } from "../contracts/index.ts";
-import { replayTransitions, replayTail } from "../core/state.ts";
+import { replaySaved } from "../core/state.ts";
 import { snapshotProjection } from "../core/indexes.ts";
 import { MessageQueries } from "../core/messages.ts";
 import {
@@ -105,10 +106,21 @@ async function readView(directory: string): Promise<Inspection> {
     remember(prior, suffix.check);
     return { view: prior, owner: suffix.owner };
   }
-  const state =
-    prior && suffix
-      ? replayTail(prior.state, suffix.frames)
-      : replayTransitions(inspected.manifest.run, inspected.frames);
+  const replay = replaySaved(
+    inspected.manifest.run,
+    inspected.frames,
+    suffix ? prior?.state : undefined,
+  );
+  let until = performance.now() + 2;
+  let step = replay.next();
+  while (!step.done) {
+    if (performance.now() >= until) {
+      await setImmediate();
+      until = performance.now() + 2;
+    }
+    step = replay.next();
+  }
+  const state = step.value;
   const history = inspected.frames.map(({ digest, record }) => ({
     digest,
     transition: record.transition,
