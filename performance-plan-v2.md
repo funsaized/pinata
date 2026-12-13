@@ -3418,3 +3418,49 @@ loop runs between samples. It can miss a final synchronous stall.
 Admission was slower in six pairs. Investigate admission, peak
 stall and checkpoint work separately. `npm run check` and all
 220 focused tests passed on each Node version. See `lab2/many-a-*`.
+
+#### Count live checks without pinning prior saved histories
+
+Keep one weak reference per recent index. The reader keeps the
+index alive. The index can reach the full view only through a
+weak reference and only a lookup of that directory needs the
+view. This keeps the eight-entry limit, the 128 MiB allowance
+for journal prefixes and the exception for the newest run.
+Eviction drops the verification data even for an open reader.
+Every new group still verifies the manifest, committed bytes,
+owner and referenced evidence.
+
+In `reader-window2/`, keep a 10,000-revision run open and
+visit twelve distinct 1,000-revision runs. Drop the short-lived
+readers and collect between visits. Skipping liveness checks
+entirely counted dead runs against the limit. It cost 114 ms
+to reopen the original instead of 6.4. Checking only under
+pressure worked here but still touched all views at the limit.
+A separate liveness marker and a weak index each preserved hits.
+In `reader-saved-views/` both avoided the old snapshot. The weak
+index took 93–94 MiB immediately after collection against
+127–128 with the previous approach. It needs no separate marker.
+
+`reader-window-proof/summary` compares the implementation to
+`44c8514` in seven fresh Node 26 pairs. Reopen took 7.04 → 7.02 ms
+(paired 0.99×, range 0.96–1.07). All 14 processes recovered
+the same snapshot, collected all twelve temporary snapshots,
+kept the original plus seven active peers and evicted the
+least recent run on the next insertion. A deterministic test
+also checks nine live sources after eviction. The 94 focused
+tests passed on all three Node versions, as did `npm run check`.
+See `lab2/reader-window.ts`, `lab2/reader-window.py`,
+`lab2/compare-ref.py` and `lab2/reader-idx-*`. The first
+`reader-window/` harness failed to load due to a duplicate
+import. It contributes no timings.
+
+Repeating the full mixed sequence against the release
+(`many-index-pairs/summary`, seven pairs), the last collection
+with the fixture still held measured 90.8 → 93.7 MiB. The
+35 MiB gap is gone. Peak RSS still increased in every pair
+(414 → 456 MiB), so this change does not resolve the peak.
+Whole-process elapsed was 15,442 → 7,571 ms (paired 2.04×,
+2.00–2.07, standard deviation 241 → 165 ms), CPU 20,016 →
+10,836 ms and descriptors 37 → 37. The existing settlement
+changes account for the speed difference. The saved-reader
+change limits temporary retention.

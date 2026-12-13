@@ -78,6 +78,26 @@ test("switching between live saved readers rechecks both histories and keeps sep
   assert.equal((await openSavedSource(b)).snapshot().revision, 0);
 });
 
+test("switching among nine live runs drops the least recent index and preserves every reader", async (t) => {
+  const root = await temporary(t);
+  const paths = await Promise.all(
+    Array.from({ length: 9 }, (_, i) => save(root, `run-${i}`, join(root, `run-${i}`))),
+  );
+  const readers = [];
+  for (const path of paths.slice(0, 8)) readers.push(await openSavedSource(path));
+  const first = readers[0].snapshot().snapshot;
+  const second = readers[1].snapshot().snapshot;
+  assert.equal((await openSavedSource(paths[0])).snapshot().snapshot, first);
+  readers.push(await openSavedSource(paths[8]));
+  assert.equal((await openSavedSource(paths[0])).snapshot().snapshot, first);
+  const reopened = (await openSavedSource(paths[1])).snapshot().snapshot;
+  assert.notEqual(reopened, second);
+  assert.deepEqual(reopened, second);
+  for (const [i, reader] of readers.entries()) {
+    assert.equal(reader.snapshot().snapshot.run, `run-${i}`);
+  }
+});
+
 test("saved readers can share a pending open but must see edits after verification starts", async (t) => {
   const root = await temporary(t);
   const directory = await save(root, "simultaneous");

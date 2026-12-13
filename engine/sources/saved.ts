@@ -34,33 +34,38 @@ type SavedView = {
   state: CoreState;
   snapshot?: CoreState;
   history: Array<{ digest: string; transition: Transition }>;
+  index?: SavedIndex;
 };
 
+type SavedIndex = { view: WeakRef<SavedView>; check?: SavedCheck };
 type Inspection = { view: SavedView; owner?: Owner };
 
-// Keep the newest check even for a very large run. Bound extra request
-// indexes by the journal bytes they cover. No cache entry owns a reader.
-let recent = new Map<string, WeakRef<SavedView>>();
-const checks = new WeakMap<SavedView, SavedCheck>();
+// A reader owns its index. Counting live indexes must not dereference
+// unrelated views and keep their full histories alive through this job.
+let recent = new Map<string, WeakRef<SavedIndex>>();
 const scheduled = new Map<string, Promise<Inspection>>();
 const reading = new Map<string, Promise<Inspection>>();
 
 function remember(view: SavedView, check: SavedCheck): void {
-  const next = new Map([[check.directory, new WeakRef(view)]]);
+  // Always keep the newest check. Bound extra request indexes by the
+  // journal bytes they cover, even when readers remain open.
+  view.index = { view: new WeakRef(view), check };
+  const next = new Map([[check.directory, new WeakRef(view.index)]]);
   let bytes = check.size;
   for (const [directory, reference] of recent) {
     const other = reference.deref();
-    if (!other || other === view) continue;
-    const prior = checks.get(other);
-    if (!prior) continue;
-    if (directory === check.directory || next.size >= 8 || bytes + prior.size > 128 * 1024 * 1024) {
-      checks.delete(other);
+    if (!other?.check) continue;
+    if (
+      directory === check.directory ||
+      next.size >= 8 ||
+      bytes + other.check.size > 128 * 1024 * 1024
+    ) {
+      other.check = undefined;
       continue;
     }
     next.set(directory, reference);
-    bytes += prior.size;
+    bytes += other.check.size;
   }
-  checks.set(view, check);
   recent = next;
 }
 
@@ -86,8 +91,9 @@ function inspect(directory: string): Promise<Inspection> {
 }
 
 async function readView(directory: string): Promise<Inspection> {
-  const prior = recent.get(directory)?.deref();
-  const previous = prior && checks.get(prior);
+  const index = recent.get(directory)?.deref();
+  const prior = index?.view.deref();
+  const previous = prior && index?.check;
   const suffix = previous ? await recheckSavedStore(previous) : undefined;
   const inspected = suffix ?? (await inspectSavedStore(directory));
   if (inspected.tail.length)
