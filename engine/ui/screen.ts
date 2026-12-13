@@ -13,7 +13,7 @@ import {
 import { assignmentKey, type AssignmentRef, type SurfaceReply } from "../contracts/index.ts";
 import { createPaint, readPalette, type Paint, type PaletteName } from "./palette.ts";
 import { palettePicker } from "./name-picker.ts";
-import { renderScreen } from "./render.ts";
+import { screenRows } from "./render.ts";
 import { ScreenRouter } from "./router.ts";
 import { conversationAutocomplete, parseConversationCommand } from "./conversation-commands.ts";
 import type { ConversationPresentation } from "./conversation.ts";
@@ -136,20 +136,20 @@ export class PinataScreen implements Component, Focusable {
     this.router.setCovered(covered || height < 2);
     if (covered) this.router.setInspectorVisible(false);
     if (this.palettePicker) return this.palettePicker.render(width);
+    const paint = this.paint();
+    const innerWidth = Math.max(1, width - 2);
     if (this.runPicker && this.options.runs) {
       this.router.setInspectorVisible(false);
       return renderRuns(this.runPicker, {
-        width: Math.max(1, width - 2),
+        width: innerWidth,
         height,
         workspace: this.options.runs.workspace,
         current: this.router.source.location?.directory,
-        paint: this.paint(),
-      }).map((line) => this.paint()("background", padded(" " + line, width)));
+        paint,
+      }).map((line) => paint("background", padded(" " + line, width)));
     }
-    const renderedEditor =
-      this.router.screen === "conversation" && this.router.selected && !covered
-        ? this.editor.render(Math.max(1, width))
-        : [];
+    const conversation = this.router.screen === "conversation" && this.router.selected && !covered;
+    const renderedEditor = conversation ? this.editor.render(Math.max(1, width)) : [];
     const editorBudget = Math.max(0, height - 3);
     const cursor = renderedEditor.findIndex((line) => line.includes(CURSOR_MARKER));
     this.editorOffset = Math.max(
@@ -161,18 +161,18 @@ export class PinataScreen implements Component, Focusable {
     const tutorial = hint
       ? lines(hint, width - 2)
           .slice(0, 2)
-          .map((row) => this.paint()("accent.yellow", row))
+          .map((row) => paint("accent.yellow", row))
       : [];
     const available = Math.max(0, height - editor.length - 1 - tutorial.length);
     const rows = available
-      ? renderScreen(this.router, {
+      ? screenRows(this.router, {
           outerWidth: width,
-          width: Math.max(1, width - 2),
+          width: innerWidth,
           height: available,
-          presentation: this.options.presentation?.(),
+          presentation: conversation ? this.options.presentation?.() : undefined,
           conversationKeys: resolveConversationKeys(this.router.keys, this.options.keybindings),
           commandMenu: this.editor.isShowingAutocomplete() && !this.router.transcriptFocus,
-          paint: this.paint(),
+          paint,
           ascii: this.options.ascii ?? asciiMode(),
           hitRows: this.hitRows,
           fleetRegions: this.fleetRegions,
@@ -187,15 +187,16 @@ export class PinataScreen implements Component, Focusable {
       ...Array.from({ length: Math.max(0, available - rows.length) }, () => ""),
     );
     rows.splice(Math.max(0, rows.length - 1), 0, ...tutorial);
-    for (let index = 0; index < rows.length; index++) rows[index] = " " + rows[index];
-    rows.push("");
-    this.editorTop = rows.length;
-    return [...rows, ...editor].map((line, index) =>
-      this.paint()(
+    const frame = rows.map((line) =>
+      paint(
         "background",
-        padded(line, width, index < rows.length ? this.router : undefined),
+        width > 2 ? " " + padded(line, innerWidth, this.router) + " " : padded(" " + line, width),
       ),
     );
+    frame.push(paint("background", padded("", width)));
+    this.editorTop = frame.length;
+    for (const line of editor) frame.push(paint("background", padded(line, width)));
+    return frame;
   }
   invalidate(): void {
     this.editor.invalidate();

@@ -9,6 +9,22 @@ import { Box, Markdown, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ConversationPresentation, ConversationSurface } from "../ui/conversation.ts";
 import { displayText, fit } from "../ui/text.ts";
 
+// Reading the palette shouldn't initialize a language grammar. Include colors
+// that a single code sample would miss, such as comments and diff lines.
+const syntax = [
+  "syntaxKeyword",
+  "syntaxType",
+  "syntaxNumber",
+  "syntaxString",
+  "syntaxComment",
+  "syntaxFunction",
+  "syntaxPunctuation",
+  "syntaxVariable",
+  "syntaxOperator",
+  "toolDiffAdded",
+  "toolDiffRemoved",
+] as const;
+
 // Presentation only: retained messages never create a Pi session or execute tools.
 export function piConversationPresentation(
   hostTheme?: Pick<Theme, "bg" | "fg">,
@@ -51,7 +67,9 @@ export function piConversationPresentation(
       markdown.codeBlock("theme"),
       hostTheme?.fg("thinkingText", "theme") ?? "",
       hostTheme?.bg("userMessageBg", hostTheme.fg("userMessageText", "theme")) ?? "",
-      highlightCode("const value = 'text';", "typescript").join(""),
+      hostTheme
+        ? syntax.map((token) => hostTheme.fg(token, "theme")).join("")
+        : highlightCode("const value = 'text';", "typescript").join(""),
       ...Object.values(foregrounds).map((token) => hostTheme?.fg(token, "theme") ?? ""),
       hostTheme?.fg("customMessageText", "theme") ?? "",
       ...Object.values(backgrounds).map((token) => hostTheme?.bg(token, "theme") ?? ""),

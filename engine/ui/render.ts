@@ -233,6 +233,12 @@ function treeLines(state: CoreState, nodes: TreeNode[], options: TreeOptions): s
   return output;
 }
 export function fleetWidget(state: CoreState, settings: TreeOptions): string[] {
+  return widgetRows(state, settings).map((line) =>
+    settings.paint("background", padded(line, settings.width)),
+  );
+}
+
+function widgetRows(state: CoreState, settings: TreeOptions): string[] {
   const options = { ...settings, ascii: settings.ascii ?? asciiMode() };
   const completing = options.completions;
   completing?.begin("main/" + options.width, options.motion ?? "off");
@@ -282,7 +288,7 @@ export function fleetWidget(state: CoreState, settings: TreeOptions): string[] {
   if (queued)
     output.push(options.paint("muted", `${options.ascii ? "`- o" : "└─ ○"} ${queued} queued`));
   output.push("");
-  return output.map((line) => options.paint("background", padded(line, options.width)));
+  return output;
 }
 
 type Shortcut = [key: string, label: string];
@@ -427,6 +433,14 @@ function conversationFocus(
 
 export function renderScreen(router: ScreenRouter, options: RenderOptions): string[] {
   const width = Math.max(1, options.width);
+  return screenRows(router, options).map((line) =>
+    options.paint("background", padded(line, width, router)),
+  );
+}
+
+// The overlay adds its own margins and editor before painting the background.
+export function screenRows(router: ScreenRouter, options: RenderOptions): string[] {
+  const width = Math.max(1, options.width);
   const height = Math.max(1, options.height);
   const { paint } = options;
   const conversationKeys = options.conversationKeys ?? resolveConversationKeys(router.keys);
@@ -438,16 +452,12 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     options.fleetRegions.filters = [];
   }
   if (router.inspection)
-    return inspectRows(router.viewState, router.inspection, width, height, paint).map((line) =>
-      paint("background", padded(line, width)),
-    );
+    return inspectRows(router.viewState, router.inspection, width, height, paint);
   if (router.actions || router.help) {
     router.completions.clear();
-    return (
-      router.actions
-        ? actionsPanel(router, width, height, paint)
-        : helpPanel(router, width, height, paint, conversationKeys)
-    ).map((line) => paint("background", padded(line, width)));
+    return router.actions
+      ? actionsPanel(router, width, height, paint)
+      : helpPanel(router, width, height, paint, conversationKeys);
   }
 
   const ascii = options.ascii ?? asciiMode();
@@ -457,7 +467,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     output.push(paint("accent.pink", productName(ascii) + sep + "Agents"));
   const footer: string[] = [];
   if (router.screen === "main")
-    return fleetWidget(router.viewState, {
+    return widgetRows(router.viewState, {
       ...options,
       width,
       mode: router.mode,
@@ -690,9 +700,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     ...output.slice(0, bodyHeight),
     ...Array.from({ length: Math.max(0, bodyHeight - output.length) }, () => ""),
     ...footer,
-  ]
-    .slice(0, height)
-    .map((line) => paint("background", padded(line, width, router)));
+  ].slice(0, height);
 }
 
 // Cache wrapping per view, not globally across sessions. Eviction bounds retained text.

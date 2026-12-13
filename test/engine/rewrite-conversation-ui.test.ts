@@ -865,6 +865,12 @@ test("native card ink stays with the host background after Markdown and palette 
         token === "toolTitle" ? `\u001b[38;5;215m${text}\u001b[39m` : hostTheme.fg(token, text),
     });
     assert.notEqual(changed.cacheKey, presentation.cacheKey);
+    const comments = piConversationPresentation({
+      ...hostTheme,
+      fg: (token, text) =>
+        token === "syntaxComment" ? `\u001b[38;5;179m${text}\u001b[39m` : hostTheme.fg(token, text),
+    });
+    assert.notEqual(comments.cacheKey, presentation.cacheKey);
     assert(
       renderConversation(entries, { width: 60, paint, expanded: false, presentation: changed })
         .join("")

@@ -1035,3 +1035,66 @@ application before accepting that cost.
   snapshot replacement, selection, tree identity, full frame hashes,
   time to first view and retained heap. The first study rejected
   caching all lowercase text. Target under 10 ms per edit at 50k.
+
+### Painting a frame once
+
+On the release, both the body and the overlay applied the full
+background and foreground to each row, including every embedded
+reset. Paint the padded line once at the outer boundary. The direct
+renderer still returns complete rows. The overlay now builds Pi
+presentation only for visible conversations. Native theme checks
+read the syntax colors directly, including comments and diff lines,
+without highlighting a synthetic TypeScript snippet.
+
+`ui-pty-pass/` isolated padding and deferring presentation.
+Across five pairs, composing a burst fell from 120 to 98 ms and
+the terminal received 297 vs 270 kB. The first Enter took 11.4
+instead of 6.9 ms. It now paid to load the TypeScript grammar.
+In `ui-pty-restore/` three diagnostic pairs restored eager theme
+sampling on Fleet. The first Enter was back within 0.5 ms of the
+release, at a cost of 15.5 ms for the first Fleet frame.
+
+`ui-pty-tokens/` uses the actual colors. Five alternating pairs
+per mode, fresh Pi 1.5.0 processes, Node 24.19 driver. Each session
+resizes through 120, 60 and 30 columns with eight concurrent
+streams. The provider is offline. Pool 225 requesting keys per
+side per mode. Key time starts at component input and ends at
+the TUI request. Stream age starts at the worker tick and ends
+when the synchronized update arrives on the PTY. Neither measures
+the pixels on a user's display. The last two columns give medians
+per session. Times are milliseconds.
+
+| Profile | Request p95 | Output age p95 | Total composition | Terminal kB |
+| --- | ---: | ---: | ---: | ---: |
+| Steady, reduced motion | 2.94 → 3.16 | 4.23 → 3.98 | 110 → 91 | 202 → 189 |
+| Burst, full motion | 2.97 → 3.01 | 4.33 → 4.05 | 118 → 92 | 297 → 269 |
+| Background, motion off | 3.24 → 3.08 | 4.92 → 4.76 | 63 → 49 | 150 → 141 |
+
+All 979 candidate foreground markers arrived. All requests stayed
+under 4.2 ms against the 100 ms p95 target. Trigger timing varies by
+a tick or two. In a burst both sides had a median 6,144 events.
+The paired ratio for composition was 1.30× (1.19–1.33), CPU 1.04×
+(1.01–1.07) and bytes 1.10× (1.10–1.13). The byte saving falls just
+short of 10%. Timed holds keep full elapsed near 3.6 s. Peak
+family RSS varied. In steady mode it grew from 209 to 232 MiB,
+in burst from 215 to 218 and in background it fell from 206 to
+199. No observed subprocess survived. See `lab2/pty-bars.py`,
+`ui-pty-tokens/paired` and `ui-pty-tokens/table`.
+
+I inspected `ui-shots1/sample-{0,1,2}.png` against the component
+rows. Fleet's split view stacks at 60, the tool failure and custom
+card remain readable against One Light and the current draft
+survives the switch to 30. The native custom body on a dark card
+went from about 1.07 to 4.84 luminance contrast in that capture.
+These colors depend on the active Pi theme.
+
+There is still a cold tradeoff. A burst's first Fleet composition
+fell from 17.1 to 7.1 ms. First Enter to a composed TypeScript
+transcript rose from 6.9 to 11.4 ms. Their sum fell from 24.1
+to 18.3 ms. Changing just the fence language to text on both
+sides of a separate five-pair diagnostic (`ui-pty-text/paired`)
+gave 6.2 to 7.1 ms on Enter and 22.6 to 14.3 ms for the sum.
+Keep the change for the lower total cost and more accurate
+theme checks. Don't count this as faster cold syntax highlighting.
+`lab2/ui-tests5` passed 151 checks including coverage for background
+painting and syntax-only theme changes.
