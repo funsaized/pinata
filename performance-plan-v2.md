@@ -443,3 +443,100 @@ medians were 39.5 and 41.6 ms, paired 1.02× (0.75–1.21). No clear
 small-file gain. All 67 focused tests passed, including a custom reader
 that mutates a byte outside the requested page, repairs it and attempts
 to reuse the same digest for a different assignment.
+
+### How much of capture can run before enrollment?
+
+`screen-guard/` repeated the 64-worker Pi experiment with explicit
+ordering checks. Issuing the whole instruction capture at once gave
+86 ms setup, but could publish a snapshot even after enrollment failed.
+Waiting for the enrollment receipt before any artifact write gave 107
+ms, against 105 on the unmodified tool branch. Combining identical
+pending puts still gave 107 ms. Reading the immutable loadout earlier
+gave 96 ms. Starting discovery alongside the definition read gave 111.
+A search thread plus delayed enrollment reached 63 ms and 615 ms
+command p95. A patch matched two sites and stopped the last experiment.
+The corrected version in `screen-guard2/` also changed how reservations
+join observations. It reached 43 ms and 671 ms. Keeping the durable
+enrollment boundary gave at least 80 ms setup. None met both limits.
+Retain enrollment before worker effects.
+
+### Checking the settlement result in isolation
+
+`lab2/compare.sh` and `lab2/last.py` isolate the final stages in
+`screen-last/summary`. Two rotations with the tool changes on both
+sides, Node 26.14, Btrfs. The control queues took 26.59 and 30.01 s.
+The outcome, its own session checkpoint and finalization in one
+record group took 31.97 and 29.77 s. The first result arrived at
+1,874 and 1,116 ms vs 862 and 886. Including both cleanup observations
+took 28.18 and 31.73 s. Combining the cleanup intent as well took
+29.97 and 26.04 s, despite 4,673 and 4,462 journal syncs vs 5,661
+and 5,887. Issuing response observations at once took 29.90 and
+28.22 s. It can also acknowledge a closed response after its usage
+was rejected. All ten queues retained 26,001 revisions, closed and
+released their resources. Reject all four designs. The evidence does
+not justify changing error or cancellation boundaries.
+
+### Switching and concurrent saved readers
+
+`history-base/` contains new fixed and mixed histories at 1k, 10k
+and 100k revisions. Fixed runs have one completed worker followed by
+capacity changes. Mixed runs have 40 responses per worker, with 1,000
+workers at 100k. `history-before/` rechecks the projection digest and
+journal on both fresh read-only and owning opens. The owner still
+writes a checkpoint and releases its claim at close.
+
+On the release, opening run B dropped the verified prefix for run A,
+even with A still open. Also, concurrent readers could each verify and
+replay the entire run. In `read-first/`, keeping A's verification state
+cut six switches between 10k and 1k from 346 to 14 ms. Sharing the first
+open alone took 343. For eight simultaneous readers of a mixed 10k
+journal, sharing cut 1,239 to 226 ms. Retention alone took 1,246.
+Starting the readers one event loop turn apart beat the pending group.
+Waiting for the first open and rechecking the prefix brought that case
+from 1,331 to 296 ms. These are single runs with prototype patches.
+
+Keep a weak reference to the newest verified view of up to eight runs.
+Limit the combined journal size covered by live indexes to 128 MiB,
+or one larger run as before. This is a bound on indexed input bytes,
+not the heap used by the reader. Discard the old request set on eviction.
+Share a check only before its manifest read. Later callers for that run
+wait for the preceding attempt, then perform a fresh check even if that
+attempt failed. Verify the manifest, journal bytes, references, chunks
+and current owner. Every caller gets separate capabilities, queries and
+cursors. The on-disk format is unchanged.
+
+`lab2/read-pairs.sh` ran five alternating fresh-process pairs on Node
+26.14 and Btrfs. Each reader opens a source, gets its snapshot and reads
+the last ten events. Switching starts with both sources open. Cold means
+no saved view in the process. Staggered reads start one turn apart.
+The outer column also includes process startup, preparation, explicit
+GC, digest checks and exit. See `read-pairs/stats` and the individual
+resource reports for spread, CPU, descriptors, memory and timers.
+
+| Work                                | Release ms | Branch ms |               Paired |      Outer ms | Peak RSS in MiB |
+| ----------------------------------- | ---------: | --------: | -------------------: | ------------: | --------------: |
+| Six switches, fixed 10k and 1k      |        352 |      13.8 | 25.10× (22.41–31.52) |     691 → 349 |       176 → 124 |
+| Four switches, mixed and fixed 100k |      4,593 |       173 | 27.23× (25.99–28.60) | 7,697 → 3,157 |       582 → 334 |
+| 64 cold readers, mixed 1k           |        981 |        52 | 19.23× (17.73–19.69) |   1,198 → 247 |        235 → 96 |
+| 16 cold readers, mixed 10k          |      2,284 |       215 | 10.46× (10.16–10.89) |   2,593 → 485 |       328 → 124 |
+| 16 staggered, mixed 10k             |      2,332 |       223 |  10.37× (9.98–10.73) |   2,636 → 510 |       328 → 125 |
+| 16 warm readers, mixed 10k          |         86 |         9 |   9.67× (8.83–10.14) |     569 → 495 |       139 → 126 |
+| Eight cold readers, fixed 100k      |      7,153 |     1,005 |    7.00× (6.80–7.49) | 7,461 → 1,212 |       695 → 227 |
+| Six serial opens, mixed 10k         |        253 |       253 |    0.99× (0.95–1.05) |     461 → 474 |       128 → 128 |
+
+At 100k the four switches read 187 MiB on each side. CPU fell from
+5,601 to 264 ms. Standard deviations for elapsed time were 79 and
+6 ms. Maximum timer gaps fell from 470 to 4 ms. Initial preparation
+took 2,452 and 2,497 ms, so the paired gain through exit was 2.38×.
+The single-run project catalog already keeps open sources. These
+numbers represent independent requests to reopen, not moving focus
+between two existing tabs. A single cold reader still pays full replay.
+
+`lab2/read-red` and `lab2/read-tests` show the two new failures before
+implementation and 94 passing tests afterward. One test changes the
+manifest between readers. The late request sees the invalid manifest.
+The timing harness retained its final reader on both sides. Repeating
+the test outside that stack in `read-lifetime/` cleared every weak
+reference in six rounds of 24 readers. With one reader deliberately
+held per run, collected heap at round six was 19.5 vs 20.9 MiB.
+Releasing them left 12.8 vs 13.7 MiB and 21 descriptors on both sides.

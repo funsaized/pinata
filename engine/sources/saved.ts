@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import {
   assignmentKey,
   configSchema,
@@ -35,22 +36,69 @@ type SavedView = {
   history: Array<{ digest: string; transition: Transition }>;
 };
 
-// A second reader can reuse the most recent verified projection while its
-// source is still alive. Never share a reader, its cursors or its authority.
-let recent: WeakRef<SavedView> | undefined;
-const checks = new WeakMap<SavedView, SavedCheck>();
+type Inspection = { view: SavedView; owner?: Owner };
 
-async function readView(directory: string): Promise<{ view: SavedView; owner?: Owner }> {
-  const prior = recent?.deref();
+// Keep the newest check even for a very large run. Bound extra request
+// indexes by the journal bytes they cover. No cache entry owns a reader.
+let recent = new Map<string, WeakRef<SavedView>>();
+const checks = new WeakMap<SavedView, SavedCheck>();
+const scheduled = new Map<string, Promise<Inspection>>();
+const reading = new Map<string, Promise<Inspection>>();
+
+function remember(view: SavedView, check: SavedCheck): void {
+  const next = new Map([[check.directory, new WeakRef(view)]]);
+  let bytes = check.size;
+  for (const [directory, reference] of recent) {
+    const other = reference.deref();
+    if (!other || other === view) continue;
+    const prior = checks.get(other);
+    if (!prior) continue;
+    if (directory === check.directory || next.size >= 8 || bytes + prior.size > 128 * 1024 * 1024) {
+      checks.delete(other);
+      continue;
+    }
+    next.set(directory, reference);
+    bytes += prior.size;
+  }
+  checks.set(view, check);
+  recent = next;
+}
+
+// Share only requests that arrived before the manifest read. A later
+// group waits for the first replay, then opens and verifies the files
+// again even if the previous attempt failed. Other runs never wait.
+function inspect(directory: string): Promise<Inspection> {
+  const pending = scheduled.get(directory);
+  if (pending) return pending;
+  const previous = reading.get(directory);
+  const start = async () => {
+    scheduled.delete(directory);
+    try {
+      return await readView(directory);
+    } finally {
+      if (reading.get(directory) === result) reading.delete(directory);
+    }
+  };
+  const result = previous ? previous.then(start, start) : Promise.resolve().then(start);
+  scheduled.set(directory, result);
+  reading.set(directory, result);
+  return result;
+}
+
+async function readView(directory: string): Promise<Inspection> {
+  const prior = recent.get(directory)?.deref();
   const previous = prior && checks.get(prior);
-  const suffix = previous?.directory === directory ? await recheckSavedStore(previous) : undefined;
+  const suffix = previous ? await recheckSavedStore(previous) : undefined;
   const inspected = suffix ?? (await inspectSavedStore(directory));
   if (inspected.tail.length)
     throw new StorageError(
       "conflict",
       "Saved run has an unresolved journal tail; retain and reconcile it before viewing a complete snapshot",
     );
-  if (prior && suffix && !suffix.frames.length) return { view: prior, owner: suffix.owner };
+  if (prior && suffix && !suffix.frames.length) {
+    remember(prior, suffix.check);
+    return { view: prior, owner: suffix.owner };
+  }
   const state =
     prior && suffix
       ? replayTail(prior.state, suffix.frames)
@@ -64,17 +112,12 @@ async function readView(directory: string): Promise<{ view: SavedView; owner?: O
     state,
     history: prior && suffix ? prior.history.concat(history) : history,
   };
-  // Retain one set of request IDs for duplicate detection. Readers of an
-  // older snapshot need only their own projection and event history.
-  const replaced = recent?.deref();
-  if (replaced) checks.delete(replaced);
-  checks.set(view, inspected.check);
-  recent = new WeakRef(view);
+  remember(view, inspected.check);
   return { view, owner: inspected.owner };
 }
 
 export async function openSavedSource(directory: string): Promise<RuntimeSource> {
-  const { view, owner } = await readView(directory);
+  const { view, owner } = await inspect(resolve(directory));
   const { state } = view;
   const ownerEpoch = owner?.epoch ?? `saved/${view.history.at(-1)?.digest ?? "empty"}`;
   // A saved projection never changes. Keep its private indexes out of the

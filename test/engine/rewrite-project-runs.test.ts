@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -11,6 +12,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -53,6 +55,61 @@ function capacity(maxConcurrent: number) {
     transition,
   };
 }
+
+test("switching between live saved readers rechecks both histories and keeps separate snapshots", async (t) => {
+  const root = await temporary(t);
+  const a = await save(root, "first");
+  const b = await save(root, "second");
+  const first = await openSavedSource(a);
+  const second = await openSavedSource(b);
+  const store = await DurableStore.open({ directory: a });
+  await store.append(capacity(7));
+  await store.close();
+  const updated = await openSavedSource(a);
+  assert.equal(updated.snapshot().snapshot.maxConcurrent, 7);
+  assert.equal(updated.snapshot().snapshot.workers, first.snapshot().snapshot.workers);
+  assert.equal(first.snapshot().revision, 0);
+  assert.equal(second.snapshot().revision, 0);
+  assert.notEqual(first.snapshot().snapshot, second.snapshot().snapshot);
+  assert.equal((await openSavedSource(b)).snapshot().snapshot, second.snapshot().snapshot);
+  await appendFile(join(a, "journal.jsonl"), "{");
+  await assert.rejects(openSavedSource(a), /unresolved journal tail/);
+  assert.equal(updated.snapshot().revision, 1);
+  assert.equal((await openSavedSource(b)).snapshot().revision, 0);
+});
+
+test("saved readers can share a pending open but must see edits after verification starts", async (t) => {
+  const root = await temporary(t);
+  const directory = await save(root, "simultaneous");
+  const manifest = join(directory, "run.json");
+  const original = await readFile(manifest);
+  const read = readFile;
+  let opens = 0;
+  let late: Promise<void> | undefined;
+  const hook = t.mock.method(fs.promises, "readFile", async (path: string) => {
+    const bytes = await read(path);
+    if (path === manifest && ++opens === 1) {
+      await writeFile(manifest, "{}");
+      late = assert.rejects(openSavedSource(directory), /manifest/);
+    }
+    return bytes;
+  });
+  try {
+    syncBuiltinESMExports();
+    const [a, b] = await Promise.all([openSavedSource(directory), openSavedSource(directory)]);
+    assert(late);
+    await late;
+    assert.notEqual(a, b);
+    assert.notEqual(a.capabilities, b.capabilities);
+    assert.equal(a.snapshot().snapshot, b.snapshot().snapshot);
+    assert.equal(opens, 2);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await writeFile(manifest, original);
+  assert.equal((await openSavedSource(directory)).snapshot().revision, 0);
+});
 
 test("a new saved reader verifies the journal, manifest and current owner before reusing state", async (t) => {
   const root = await temporary(t);
