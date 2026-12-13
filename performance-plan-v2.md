@@ -956,3 +956,43 @@ step got slower for 2 and 4 MiB files, from 219 to 254 and 382
 to 466 ms. Even with that cost, every 4 MiB pair finished earlier.
 This is one part of worker preparation. It doesn't reduce Git's
 own verification or the small-file sync cost.
+
+#### Fewer allocations for verified small-file reads
+
+Keep the asynchronous reads and both scans. Use Node's descriptor
+callbacks through `promisify` so each file needs no JavaScript
+`FileHandle` wrapper. The open flags, identity checks before and after
+the read, SHA and Git digests, close and cancellation boundaries
+stay the same. The change is local to capture.
+
+Eleven fresh Node 26.14 pairs on Btrfs with the release on both
+sides except for this change. The first five showed an 8% median
+first-freeze regression. Six more, starting in the opposite order,
+showed a gain. The release standard deviation was 803 ms for this
+phase. There's no reliable improvement in cold freeze. The second
+freeze and both previews improved in every pair. See
+`work-pairs-calls2/combined`, `work-pairs-calls/` and
+`lab2/work-{read,results}.py`. Values are medians in milliseconds.
+
+| 10,000 dirty files with setup | Release | Descriptor callbacks | Paired ratio and range |
+| ----------------------------- | ------: | -------------------: | ---------------------: |
+| First freeze                  |   5,338 |                5,238 |      1.02× (0.91–1.38) |
+| Second freeze                 |   1,698 |                1,535 |      1.13× (1.01–1.24) |
+| Preparation                   |   5,002 |                4,478 |      1.11× (0.96–1.33) |
+| Preview                       |   1,608 |                1,368 |      1.15× (1.10–1.26) |
+| Changed preview               |   1,505 |                1,330 |      1.13× (1.02–1.28) |
+| Apply                         |   2,371 |                2,115 |      1.14× (0.97–1.44) |
+| Rollback                      |     401 |                  398 |      1.01× (0.85–1.13) |
+| Through exit                  |  20,491 |               18,457 |      1.12× (0.99–1.21) |
+| Family CPU                    |  30,236 |               28,824 |      1.05× (1.04–1.10) |
+
+Preparation uses the frozen manifest and never calls this reader.
+Its wide spread illustrates how much noise remains from other work.
+Peak family RSS rose from 437 to 444 MiB. Both sides peaked at 108
+open descriptors. All helpers closed. The release's large gains in
+shared capture and Git batching remain separate.
+
+`lab2/capture-check` passed with the existing five warnings.
+`lab2/capture-24.19.0` covers 238 checks including cancellation,
+path replacement, application faults and rollback. Node 22.19
+and 26.14 passed 25 capture and copy checks each.

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, open, readdir, readlink, rm } from "node:fs/promises";
+import { close, constants, fstat, lstat, open, readFile, type BigIntStats } from "node:fs";
+import { mkdir, readdir, readlink, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import {
   canonicalJson,
   digestValue,
@@ -23,6 +24,14 @@ import {
   validateManifestPath,
   workspacePath,
 } from "./paths.ts";
+
+// Keep the two full observations asynchronous without allocating a
+// FileHandle and its listeners for every path on both passes.
+const inspectPath = promisify(lstat);
+const openFile = promisify(open);
+const inspectFile = promisify(fstat);
+const readContents = promisify(readFile);
+const closeFile = promisify(close);
 
 export function validateManifest(input: unknown): WorkspaceManifest {
   const manifest = workspaceManifestSchema.parse(input);
@@ -79,7 +88,7 @@ async function filePaths(root: string, paths: string[]): Promise<string[]> {
   const visit = async (path: string): Promise<void> => {
     const absolute =
       path === "." ? root : await workspacePath(root, path, { allowLeafSymlink: true });
-    const info = await lstat(absolute);
+    const info = await inspectPath(absolute);
     if (!info.isDirectory()) {
       selected.push(path);
       return;
@@ -99,25 +108,25 @@ async function readEntry(
 ): Promise<{ bytes: Buffer; changed: boolean }> {
   if (before.isSymbolicLink()) {
     const bytes = Buffer.from(await readlink(path));
-    return { bytes, changed: !sameFileState(before, await lstat(path, { bigint: true })) };
+    return { bytes, changed: !sameFileState(before, await inspectPath(path, { bigint: true })) };
   }
   const flags =
     process.platform === "win32"
       ? constants.O_RDONLY
       : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-  const file = await open(path, flags);
+  const fd = await openFile(path, flags);
   try {
-    const opened = await file.stat({ bigint: true });
+    const opened = await inspectFile(fd, { bigint: true });
     // Inspect the opened object before reading any bytes. A pathname can change
     // into a symlink after lstat; outside content must never enter the artifact store.
     if (!opened.isFile() || !sameFileState(before, opened))
       return { bytes: Buffer.alloc(0), changed: true };
-    const bytes = await file.readFile();
-    const after = await file.stat({ bigint: true });
-    const current = await lstat(path, { bigint: true });
+    const bytes = await readContents(fd);
+    const after = await inspectFile(fd, { bigint: true });
+    const current = await inspectPath(path, { bigint: true });
     return { bytes, changed: !sameFileState(before, after) || !sameFileState(before, current) };
   } finally {
-    await file.close();
+    await closeFile(fd);
   }
 }
 
@@ -166,13 +175,13 @@ async function scan(
     if (indexEntry?.mode === "160000") {
       let objectId = indexEntry.objectId;
       try {
-        const directory = await lstat(absolute);
+        const directory = await inspectPath(absolute);
         if (!directory.isDirectory() || directory.isSymbolicLink())
           throw new DomainError(
             "capability_denied",
             `Submodule root is not a real directory: ${path}`,
           );
-        const metadata = await lstat(join(absolute, ".git"));
+        const metadata = await inspectPath(join(absolute, ".git"));
         if (metadata.isSymbolicLink())
           throw new DomainError("capability_denied", `Submodule metadata is a link: ${path}`);
         if (metadata.isFile() || metadata.isDirectory()) {
@@ -188,7 +197,7 @@ async function scan(
     }
     let before: BigIntStats;
     try {
-      before = await lstat(absolute, { bigint: true });
+      before = await inspectPath(absolute, { bigint: true });
     } catch (error) {
       if (!isMissing(error)) throw error;
       // Tracked deletions are ordinary checkout state. A just-enumerated
