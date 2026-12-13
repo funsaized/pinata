@@ -67,12 +67,22 @@ function copyFrozen(value: object, copies: WeakMap<object, object>): object {
 }
 
 export class StateSnapshots {
-  private readonly rows = new WeakMap<object, object>();
+  // A table name means the key itself was parsed by that table's row
+  // schema and frozen. Other keys map to their detached snapshot copies.
+  private readonly rows = new WeakMap<object, object | (typeof snapshotTables)[number]>();
   private readonly tableCopies = new WeakMap<object, object>();
   private publication?: CoreState;
 
   changed(table: object): void {
     this.tableCopies.delete(table);
+  }
+
+  current(state: CoreState): boolean {
+    return this.publication === state;
+  }
+
+  validated(row: object, table: (typeof snapshotTables)[number]): boolean {
+    return this.rows.get(row) === table;
   }
 
   published(state: CoreState, transition: Transition): void {
@@ -82,16 +92,34 @@ export class StateSnapshots {
     if (!isValidatedTransition(transition)) return;
     if ("requestId" in transition && "receipt" in transition) {
       const row = state.receipts[transition.requestId];
-      if (row?.receipt === transition.receipt) this.rows.set(row, Object.freeze({ ...row }));
+      if (row?.receipt === transition.receipt) {
+        const copy = Object.freeze({ ...row });
+        this.rows.set(row, copy);
+        const keys = Object.keys(copy);
+        if (
+          transition.kind === "accepted" &&
+          copy.receipt === transition.receipt &&
+          copy.payloadDigest === transition.payloadDigest &&
+          keys.length === 2 &&
+          keys[0] === "payloadDigest" &&
+          keys[1] === "receipt"
+        )
+          this.rows.set(copy, "receipts");
+      }
     }
     if (transition.kind !== "accepted") return;
-    for (const worker of transition.workers) this.rows.set(worker, worker);
-    for (const assignment of transition.assignments) this.rows.set(assignment, assignment);
-    for (const message of transition.messages) this.rows.set(message, message);
+    for (const worker of transition.workers) this.rows.set(worker, "workers");
+    for (const assignment of transition.assignments) this.rows.set(assignment, "assignments");
+    for (const message of transition.messages) this.rows.set(message, "inbox");
+  }
+
+  checkpointRow<T extends object>(row: T): T {
+    return this.captureRow(row);
   }
 
   private captureRow<T extends object>(row: T, copies?: WeakMap<object, object>): T {
     let captured = this.rows.get(row);
+    if (typeof captured === "string") return row;
     if (!captured) {
       captured = copyFrozen(row, copies ?? new WeakMap());
       this.rows.set(row, captured);

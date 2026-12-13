@@ -1,7 +1,13 @@
 import { setImmediate } from "node:timers/promises";
 import { coreStateSchema, type CoreState } from "../contracts/lifecycle.ts";
 import type { Checkpoint } from "../contracts/storage.ts";
-import { isFrozenSnapshot, isRowTable, snapshotTables } from "../core/snapshot.ts";
+import {
+  isFrozenSnapshot,
+  isRowTable,
+  snapshotTables,
+  type StateSnapshots,
+} from "../core/snapshot.ts";
+import { StorageError } from "./io.ts";
 
 type Table = (typeof snapshotTables)[number];
 type Captured = {
@@ -15,9 +21,9 @@ const end = Buffer.from("}");
 const emptyTables = Object.fromEntries(snapshotTables.map((name) => [name, {}]));
 const rowsPerBatch = 64;
 
-// V1 state tables are independent records. Validate all metadata and every
-// new row with the ordinary schema. Reuse a row's exact encoded bytes only
-// for the same table, key and deeply frozen snapshot value in this store.
+// V1 state tables are independent records. Validate all metadata and any
+// rows not already checked by that exact schema. Encoded bytes are reusable
+// only for the same table, key and deeply frozen row in this store.
 export class CheckpointEncoder {
   private readonly rows = new WeakMap<object, CachedRow>();
 
@@ -28,22 +34,22 @@ export class CheckpointEncoder {
     return next.value;
   }
 
-  async captureForWrite(state: CoreState): Promise<Captured> {
-    const steps = this.build(state);
-    let until = performance.now() + 5;
-    let next = steps.next();
-    while (!next.done) {
-      if (performance.now() >= until) {
-        await setImmediate();
-        until = performance.now() + 5;
-      }
-      next = steps.next();
+  async captureForWrite(state: CoreState, snapshots?: StateSnapshots): Promise<Captured> {
+    const steps = this.build(state, snapshots);
+    for (;;) {
+      if (snapshots && !snapshots.current(state))
+        throw new StorageError("conflict", "Checkpoint projection changed during capture");
+      const until = performance.now() + 2;
+      do {
+        const next = steps.next();
+        if (next.done) return next.value;
+      } while (performance.now() < until);
+      await setImmediate();
     }
-    return next.value;
   }
 
-  private *build(state: CoreState): Generator<void, Captured> {
-    if (!isFrozenSnapshot(state)) {
+  private *build(state: CoreState, snapshots?: StateSnapshots): Generator<void, Captured> {
+    if (!snapshots && !isFrozenSnapshot(state)) {
       const snapshot = coreStateSchema.parse(state);
       return {
         run: snapshot.run,
@@ -66,7 +72,7 @@ export class CheckpointEncoder {
       const keys = Object.keys(state[field]);
       const first = parts.length;
       for (let offset = 0; offset < keys.length; offset += rowsPerBatch) {
-        this.appendRows(parts, field, state[field], keys, offset);
+        this.appendRows(parts, field, state[field], keys, offset, snapshots);
         yield;
       }
       // Each cached entry includes its separator. Drop just the first
@@ -90,19 +96,25 @@ export class CheckpointEncoder {
     table: CoreState[Table],
     keys: string[],
     offset: number,
+    snapshots?: StateSnapshots,
   ): void {
     const stop = Math.min(keys.length, offset + rowsPerBatch);
     const pending: (Buffer | string)[] = [];
     let changes: Record<string, object> | undefined;
     for (let index = offset; index < stop; index++) {
       const key = keys[index];
-      const row = table[key];
+      const row = snapshots ? snapshots.checkpointRow(table[key]) : table[key];
       const saved = this.rows.get(row);
-      if (saved && saved.table === name && saved.key === key) {
+      let bytes = saved?.table === name && saved.key === key ? saved.bytes : undefined;
+      if (!bytes && key !== "__proto__" && snapshots?.validated(row, name)) {
+        bytes = Buffer.from("," + JSON.stringify(key) + ":" + JSON.stringify(row));
+        this.rows.set(row, { table: name, key, bytes });
+      }
+      if (bytes) {
         // Append the cached prefix directly. After a miss retain order
         // until the new rows have been checked together.
-        if (changes) pending.push(saved.bytes);
-        else parts.push(saved.bytes);
+        if (changes) pending.push(bytes);
+        else parts.push(bytes);
         continue;
       }
       changes ??= Object.create(null) as Record<string, object>;
@@ -119,7 +131,7 @@ export class CheckpointEncoder {
       // Honor keys excluded by the schema, including __proto__.
       if (!Object.hasOwn(parsed, entry)) continue;
       const bytes = Buffer.from("," + JSON.stringify(entry) + ":" + JSON.stringify(parsed[entry]));
-      this.rows.set(table[entry], { table: name, key: entry, bytes });
+      this.rows.set(changes[entry], { table: name, key: entry, bytes });
       parts.push(bytes);
     }
   }

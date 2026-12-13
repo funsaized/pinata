@@ -810,11 +810,15 @@ export class Runtime {
   }
 
   private async checkpoint(force = false): Promise<void> {
-    // Closing a short run needs only one encoding and no reusable snapshot.
     const once = force && !this.checkpointAttemptRevision;
     this.checkpointAttemptRevision = this.state.revision;
     try {
-      await this.store.checkpoint(once ? this.state : this.snapshot());
+      // A small run closing before its first periodic checkpoint has no
+      // later use for cached rows. Larger receipts need a sliced write.
+      if (once && this.state.nextSequence <= 32) await this.store.checkpoint(this.state);
+      else if (this.snapshots.current(this.state))
+        await this.store.checkpoint(this.state, this.snapshots);
+      else await this.store.checkpoint(this.snapshot());
     } catch (error) {
       this.diagnostic({
         kind: "execution_failed",

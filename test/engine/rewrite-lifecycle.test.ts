@@ -5,6 +5,7 @@ import {
   backendOutcomeSchema,
   commandEnvelopeSchema,
   contextUsageSchema,
+  coreStateSchema,
   digestValue,
   frozenWorkerSchema,
   reportedResultSchema,
@@ -35,7 +36,8 @@ import {
   replayTail,
   replayTransitions,
 } from "../../engine/core/state.ts";
-import { StateSnapshots } from "../../engine/core/snapshot.ts";
+import { StateSnapshots, validatedTransition } from "../../engine/core/snapshot.ts";
+import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import {
   occupiedAssignments,
   readiness,
@@ -1037,6 +1039,66 @@ test("rebuilt evidence keeps record and attempt order through the next edit", ()
     assert.deepEqual(assignmentEffects(snapshot, key), Object.values(snapshot.effects));
     assert.deepEqual(assignmentEffects(snapshot, assignmentKey(ref("empty"))), []);
     assert.deepEqual(readiness(snapshot), scannedReadiness(snapshot));
+  }
+});
+
+test("a live checkpoint matches a full parse at each publication, including staged edits", async () => {
+  const world = fixture(Array.from({ length: 129 }, (_, i) => ({ id: `worker-${i}` })));
+  for (const id of ["a", "2", "constructor", "__proto__", "λ"]) {
+    world.command(id, { kind: "steer", worker: "worker-0", messageId: id, text: id });
+  }
+  world.start(ref("worker-0"));
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const writer = new ProjectionWriter(initialState("run"), snapshots);
+  const publish = world.history.map((change) => writer.stage(validatedTransition(change)));
+  const retained = [];
+  for (const apply of publish) {
+    const current = apply();
+    const header = {
+      schemaVersion: 1 as const,
+      revision: current.revision,
+      digest: digestValue(current.revision),
+      projection: "core" as const,
+    };
+    const expected = Buffer.from(
+      JSON.stringify({ ...header, snapshot: coreStateSchema.parse(current) }),
+    );
+    const saved = await encoder.captureForWrite(current, snapshots);
+    assert.deepEqual(saved.encode(header), expected);
+    assert.deepEqual(encoder.capture(snapshots.capture(current)).encode(header), expected);
+    retained.push({ saved, header, expected });
+  }
+  for (const { saved, header, expected } of retained)
+    assert.deepEqual(saved.encode(header), expected);
+});
+
+test("checkpoint validation applies only to the exact typed row and receipt", async () => {
+  const transition = validatedTransition(fixture([{ id: "example" }]).history[0]);
+  assert(transition.kind === "accepted");
+  const snapshots = new StateSnapshots();
+  const encoder = new CheckpointEncoder();
+  const original = reduce(initialState("run"), transition, 1);
+  snapshots.published(original, transition);
+  await encoder.captureForWrite(original, snapshots);
+  const wrongTable = { ...original, inbox: {} };
+  Object.assign(wrongTable.inbox, { bad: transition.workers[0] });
+  const changedWorker = { ...original, workers: {} };
+  Object.assign(changedWorker.workers, {
+    example: Object.freeze({ ...transition.workers[0], depth: -1 }),
+  });
+  const invalidReceipt = {
+    ...original,
+    receipts: { create: { ...original.receipts.create, payloadDigest: "bad" } },
+  };
+  const extra = {
+    ...original,
+    receipts: { create: { ...original.receipts.create, extra: true } },
+  };
+  for (const state of [wrongTable, changedWorker, invalidReceipt, extra]) {
+    assert.throws(() => coreStateSchema.parse(state));
+    snapshots.published(state, transition);
+    await assert.rejects(encoder.captureForWrite(state, snapshots), { name: "ZodError" });
   }
 });
 

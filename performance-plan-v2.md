@@ -3694,3 +3694,241 @@ fully attribute the difference to collection. See
 `lab2/mail-cooling.ts`. Keep the reader for the measured poll
 and whole-process gains. Retain the small send, interval and
 reopen regressions as limits.
+
+### Two long stalls in the first periodic checkpoint
+
+`mail-blocks/` repeats the 10,000-peer and 3,000-send cases
+with a timer, checkpoint marks, GC entries and 30 trailing
+polls of each kind. Five diagnostic pairs against v0.2.2 at
+`2111da1`. Record every interval of at least 3 ms while
+sending, and measure counts and excess from all intervals.
+See `lab2/mail-blocks.py`, `lab2/checkpoint-trace.py`,
+`lab2/check-traces.py`, `mail-blocks/projection` and
+`mail-blocks/summary`.
+
+For 256 sends, the number of samples fell from 338 to 150.
+Intervals above 5 ms fell from 61 to 28. The sum of their
+excess over 5 ms fell from 98 to 79 ms. The two intervals
+above 10 ms stayed, with 55 ms of excess on each side.
+At 150 observations the second-longest interval sets p99.
+That explains why p99 rose from 7 to 33 ms. It still hurts
+interaction. For an arrival uniformly distributed over send
+time, the estimated wait beyond 5 ms until the next timer
+callback grew from 0.95 to 3.08 ms. This estimate sums half
+the squared excess of each interval and divides by total
+time. It measures timer service, not input delivery. For
+3,000 sends, summed excess over 5 ms rose from 8 to 12 ms.
+The maximum interval rose from 7.8 to 8.7 ms.
+
+Sends 242 and 243 straddled revision 256. The first trigger
+included snapshot capture and the beginning of encoding.
+During the second send, the next journal append waited behind
+the checkpoint. The single acceptance receipt contained all
+10,002 assignments plus their resolved grants. The checkpoint
+in `branch-1.json.trace` was 14,789,544 bytes.
+
+| Checkpoint stage in ms | Release | 2111da1 |
+| --- | ---: | ---: |
+| Entire turn including snapshot | 225 | 227 |
+| Capture snapshot | 17.2 | 17.6 |
+| Wait for turn | 0.14 | 0.13 |
+| Metadata and start of tables | 6.9 | 6.9 |
+| Workers | 63.9 | 62.6 |
+| Assignments | 41.6 | 40.5 |
+| Inbox | 33.9 | 34.3 |
+| Receipts | 41.8 | 40.7 |
+| Assemble | 6.0 | 5.6 |
+| Write through completion | 7.3 | 8.2 |
+
+#### Can the encoder avoid making a second representation?
+
+`pack-screen/` reruns the prior study's exact 26,001 revisions
+and 101 checkpoint positions. The implementation at `2111da1`
+took 854 ms in copy, validation and assembly combined. Grouping
+row bytes into shared buffers with individual slices reduced
+assembly from 137 to 100 ms. Validation rose from 368 to 413.
+Storing whole blocks with a full block miss on any edit
+cut assembly to 88 but pushed validation to 546. The best
+combination packed slices, reused whole unchanged tables and
+avoided spreading the final vector. Its 792 ms merely matched
+the release, with peak RSS of 342 vs 310 MiB. All eighteen
+processes reproduced the same 639,251,084 bytes by SHA-256.
+Reject extra caches for this evidence. See `lab2/pack-audit.sh`,
+`lab2/pack-variants.py` and `lab2/pack-report.py` for the two
+rotations, including direct reversals.
+
+#### Separating capture, validation and yielding
+
+In `check-speeds/projection`, two trials per arm, adding an
+extra turn before encoding or reducing the slice to 2 ms on its
+own left a 42–44 ms maximum interval. Reusing only validated
+worker, input and assignment rows took the checkpoint from 216
+to 161 ms. Reusing only the exact accepted receipt took 199.
+Together they took 127. Timer p99 fell from 33.7 to 12.1 ms.
+Adding the shorter slice and initial yield left a 27 ms maximum
+interval. Copying the entire projection before encoding still
+cost 17 ms. In `proof-many/` the same validation change lost
+both trials for 3,000 cancellations followed by 1,024 executed
+children (6,742 → 6,890 ms). A first-write win alone is
+insufficient. See `lab2/check-speeds.py`.
+
+`check-borrow/projection` used three rotations at `4149a3f`
+and traced each stage. The runtime cannot publish the next
+transition while the checkpoint holds its serialized store
+turn. Read rows within that turn and obtain their detached
+copies one at a time. Keep the synchronous input contract for
+anyone handing a mutable state to the store.
+
+| Design | Whole checkpoint (ms) | Timer p99 / max (ms) | Excess beyond 5 ms (ms) |
+| --- | ---: | ---: | ---: |
+| Before | 215 | 34.1 / 42.9 | 77.6 |
+| Copy rows during encoding | 221 | 16.7 / 38.4 | 63.8 |
+| Read raw private rows | 204 | 15.5 / 42.0 | 58.2 |
+| Validated and detached rows | 120 | 13.2 / 15.1 | 25.2 |
+| Also slice at 2 ms | 114 | 10.5 / 12.7 | 16.2 |
+| Also split the latest-assignment table | 128 | 8.0 / 10.7 | 9.7 |
+
+Reject the raw-row path. It misses the detached receipt, exposes
+the encoder to mutable rows and leaves the large stall. In
+`check-many/`, three exploratory rotations of 3,000 cancelled
+and 1,024 executing children, the combined approach with 2 ms
+slices won all three, 6,772 → 6,558 ms through exit and
+9,990 → 9,560 CPU ms. Splitting the latest table added
+complexity for a narrow benefit. Keep it as a comparison. See
+`lab2/table-speed.py`.
+
+`lab2/table-brand.py` tested retaining the validated table name
+in the existing snapshot row map. Its `expand` variant also
+applied the same processing when the host closed before its
+first periodic checkpoint. On three short runs with 10,000
+extra peers, close took 261 → 140 ms. The largest timer interval
+during close fell from 125 to 31 ms (`check-brand/`).
+`check-wide/` repeated 10,000 child cancellations in three pairs
+at `4149a3f`. Exit took 9,995 → 9,348 ms and timer p99 fell
+from 31 to 14 ms. The maximum remained 578 → 576 ms. Queue
+admission and verification still need their own traces.
+
+#### Seven direct reversals and short-run sizing
+
+`row-snap-probe/` interleaves the implementation with a
+reversal of all four changed source files to `4149a3f`.
+`lab2/mail-timer.ts` adds a second 1 ms timer through final
+snapshot verification, splitting intervals at phase boundaries.
+It runs 30 checks per query. Each fresh Node 26.14 process
+runs all four cases on tmpfs.
+
+| Case and measure (ms) | Before | After | Paired median (range) |
+| --- | ---: | ---: | ---: |
+| 10,000 peers, 256 sends | 331 | 220 | 1.51× (1.43–1.57) |
+| Send timer p99 | 29.78 | 9.04 | 3.27× (2.69–3.98) |
+| Send timer maximum | 43.46 | 15.48 | 2.95× (2.25–3.47) |
+| Total excess over 5 ms | 79.8 | 17.0 | 5.01× (3.81–6.64) |
+| 10,001 peers, 64 sends, close | 249 | 127 | 2.05× (1.79–2.10) |
+| Maximum interval at close | 132.03 | 17.32 | 7.39× (6.86–8.06) |
+| 1 peer, 3,000 sends, maximum interval | 9.39 | 6.28 | 1.52× (1.35–1.91) |
+| All cases through exit | 5,928 | 5,700 | 1.05× (1.03–1.06) |
+
+CPU fell from 8,896 to 8,414 ms, peak RSS from 749 to 560 MiB,
+both in all seven pairs. Two peers with 64 sends took 153 →
+159 ms end to end. Close there lost six pairs, 18.6 → 20.8 ms.
+
+`row-threshold/` reverses just the runtime choice for a first
+checkpoint on close in nine rotations. Each scripted run ends
+at revision 38 after four sends. With 1, 8 and 32 extra peers
+the two maximum intervals were 5.44 → 5.51, 1.35 → 1.78 and
+1.81 → 1.82 ms. At 64, 128, 256, 512, 1,024 and 4,096, both
+close and maximum interval improved in every pair. At 4,096,
+close took 97 → 55 ms and the maximum interval 49 → 13 ms.
+Across the sequence peak RSS rose from 300 to 331 MiB. Keep
+the original one-shot close before the first periodic write
+on runs with fewer than 32 assignments. There is no change to
+capacity, checkpoint frequency or configured limits.
+
+#### Projection ownership and byte checks
+
+Only a live writer's current publication can use its snapshot
+cache. Check the publication before encoding and after each
+yield. A different publication fails the attempt. Store
+serialization still orders checkpoints, appends and close.
+Ownership, revision, file replacement, directory sync and
+recovery checks stay in place. Public snapshots and raw store
+inputs retain their existing isolation.
+
+The cache stores a table name for an exact, frozen worker,
+assignment or initial input from a validated acceptance. A
+receipt additionally requires its matching digest, the same
+validated receipt object and both wrapper keys in schema
+order. Other rows still pass through the ordinary table
+schema. A shared row at a different key must be encoded at
+that key. Continue to let the schema handle `__proto__`.
+After each batch of at most 64 rows, yield if 2 ms have
+elapsed. This cannot interrupt a single long row or a
+metadata parse.
+
+`row-audit/` compared every live encoding with an independent
+full parse. `row-live-pairs/` then rotated the release,
+`4149a3f` and the live implementation seven times each against
+the original journal and batch sizes. All produced the expected
+aggregate SHA-256 for 639,251,084 snapshot bytes. This encoder
+test includes replay, schema validation of each detached
+transition and hashing the encoded snapshots. It excludes
+writing checkpoint files and syncing them. See
+`lab2/pack-live.sh` and `lab2/pack-pairs.py`.
+
+| 101 checkpoints, ms | Release | Branch | Paired median (range) |
+| --- | ---: | ---: | ---: |
+| First | 54.48 | 23.93 | 2.32× (2.11–2.42) |
+| p50 | 7.12 | 4.61 | 1.52× (1.32–1.68) |
+| p95 | 11.80 | 7.27 | 1.57× (1.26–1.83) |
+| All captures through assembly | 803 | 517 | 1.55× (1.44–1.65) |
+| Entire process | 1,808 | 1,493 | 1.20× (1.14–1.24) |
+
+Against the preceding branch, combined capture and encoding
+improved 1.49× (1.43–1.58). Row copies now happen inside
+encoding, so the separate copy and validation columns no
+longer have comparable boundaries. Against the release,
+elapsed standard deviation fell from 57 to 30 ms and process
+CPU from 2,209 to 1,870 ms. Peak RSS rose from 303 to 310 MiB,
+with four losses. Both peaked at 21 descriptors. No sampled
+children survived.
+
+#### Release comparison including file writes
+
+`row-released/summary` compares the combined message and
+checkpoint changes against v0.2.2 using the same four cases
+and timers as `row-snap-probe`. Seven interleaved Node 26
+pairs on tmpfs, ms. The largest runs here have one running
+sender, a queued recipient and the stated extra peers.
+
+| Measure | Release | Branch | Paired median (range) |
+| --- | ---: | ---: | ---: |
+| 2 peers, 64 sends through verification | 153 | 151 | 1.04× (0.91–1.08) |
+| 10,000 peers, 256 sends | 1,150 | 213 | 5.29× (5.00–5.70) |
+| Send p95 | 5.51 | 0.53 | 9.98× (6.66–13.82) |
+| Timer p99 while sending | 7.09 | 9.41 | 0.77× (0.67–0.95) |
+| Timer maximum | 43.06 | 15.43 | 2.90× (2.44–3.27) |
+| Total excess over 5 ms | 89.70 | 15.60 | 5.98× (4.46–8.31) |
+| 10,001 peers, 64 sends, close | 253 | 122 | 2.06× (1.91–2.41) |
+| Maximum interval at close | 122.61 | 16.72 | 7.36× (6.97–9.04) |
+| 1 peer, 3,000 sends, verified reopen | 1,560 | 110 | 14.09× (13.32–14.76) |
+| All four cases through exit | 10,555 | 5,675 | 1.86× (1.79–1.95) |
+
+At 10,000 peers, intervals above 5 ms dropped from 53 to 3,
+estimated wait beyond 5 ms from 0.94 to 0.26 ms and total
+excess beyond 10 ms from 54 to 5.4 ms. Timer p99 remains
+worse in all pairs. At 3,000 sends p99 grew from 1.87 to
+2.34 ms, maximum fell from 7.44 to 6.09 and total excess over
+5 ms fell from 9.7 to 2.5 ms. The two-peer send timer rose
+from 1.18 to 1.72 ms. Process elapsed standard deviation fell
+from 230 to 122 ms and CPU from 13,529 to 8,391 ms. Peak RSS
+rose from 531 to 568 MiB (six losses), despite improving
+against the previous branch. Both peaked at 22 descriptors.
+No sampled children survived.
+
+`npm run check` passed. All 249 focused tests passed on each
+of the three Node versions (`lab2/row-live-*`). Tests check
+checkpoint bytes after each staged publication, retained
+encodings, incorrect table and receipt evidence, untrusted
+frozen rows and a changed publication across a yield. Existing
+tests still force write and sync failures, ownership loss,
+reader and retry progress and shutdown behind a checkpoint.

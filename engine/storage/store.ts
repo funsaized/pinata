@@ -15,7 +15,7 @@ import {
   type Transition,
 } from "../contracts/index.ts";
 import { replayTransitions } from "../core/state.ts";
-import { isFrozenSnapshot, isValidatedTransition } from "../core/snapshot.ts";
+import { isFrozenSnapshot, isValidatedTransition, type StateSnapshots } from "../core/snapshot.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
 import {
   digestBytes,
@@ -507,13 +507,16 @@ export class DurableStore {
     });
   }
 
-  checkpoint(state?: CoreState): Promise<void> {
-    // Raw input must be validated and detached before returning to its caller.
-    // A proven frozen snapshot can wait its turn and yield during encoding.
-    const frozen = state && isFrozenSnapshot(state) ? state : undefined;
-    const captured = state && !frozen ? this.checkpoints.capture(state) : undefined;
+  checkpoint(state?: CoreState, snapshots?: StateSnapshots): Promise<void> {
+    // The runtime cannot publish another revision until its next append
+    // passes this store turn. Detach the current projection one row at a
+    // time. Raw caller input still needs a synchronous copy and validation.
+    const deferred = state && (snapshots || isFrozenSnapshot(state));
+    const captured = state && !deferred ? this.checkpoints.capture(state) : undefined;
     return this.serialize(async () => {
-      const snapshot = frozen ? await this.checkpoints.captureForWrite(frozen) : captured;
+      const snapshot = deferred
+        ? await this.checkpoints.captureForWrite(state, snapshots)
+        : captured;
       await this.assertOwner();
       if (
         snapshot &&

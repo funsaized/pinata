@@ -1549,6 +1549,29 @@ test("sliced checkpoints yield between batches and keep exact v1 bytes after edi
   }
 });
 
+test("a checkpoint cannot mix rows from two publications across a yield", async (t) => {
+  const state = initialState("storage-run");
+  state.effects.original = { effect: entry().transition.effect, status: "intent" };
+  const snapshots = new StateSnapshots();
+  const change = { kind: "capacity_changed" as const, maxConcurrent: 3 };
+  snapshots.published(state, change);
+  const encoder = new CheckpointEncoder();
+  let clock = 0;
+  const now = t.mock.method(performance, "now", () => (clock += 10));
+  try {
+    const pending = encoder.captureForWrite(state, snapshots);
+    const later = { ...state, revision: 1, maxConcurrent: 3 };
+    snapshots.published(later, change);
+    await assert.rejects(pending, { code: "conflict" });
+    await assert.rejects(encoder.captureForWrite(state, snapshots), { code: "conflict" });
+    const saved = await encoder.captureForWrite(later, snapshots);
+    const header = { schemaVersion: 1 as const, revision: 1, digest: digestValue(change) };
+    assert.deepEqual(saved.encode(header), encoder.capture(later).encode(header));
+  } finally {
+    now.mock.restore();
+  }
+});
+
 test("the writer checks its claim after cooperative encoding before replacing the projection", async (t) => {
   const directory = await temporaryStore(t);
   const store = await DurableStore.open({ directory, manifest: manifest(directory) });
