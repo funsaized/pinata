@@ -1792,6 +1792,42 @@ test("staging messages leaves committed tables untouched and preserves inbox and
   assert.equal(Object.keys(before.receipts).length, 1);
 });
 
+test("a long inbox preserves old projections, late numeric keys and current dispatch state", () => {
+  const world = fixture([{ id: "listener" }, { id: "peer" }]);
+  const key = assignmentKey(ref("listener"));
+  const check = (state: CoreState) => {
+    const expected = Object.values(state.inbox).filter((row) => row.target.worker === "listener");
+    const rows = assignmentInputs(state, key);
+    assert.deepEqual(rows, expected);
+    rows.reverse();
+    assert.deepEqual(assignmentInputs(state, key), expected);
+  };
+  const send = (id: string) =>
+    world.command(id, { kind: "steer", worker: "listener", messageId: id, text: id });
+  for (let i = 0; i < 390; i++) send("first-" + i);
+  const retained = world.state;
+  const messageId = "first-1";
+  world.commit({ kind: "inbox_state", messageId, attemptId: "one", state: "dispatch_intent" });
+  check(world.state);
+  for (const id of ["__proto__", "003", "4294967294", "2", "0", "constructor"]) send(id);
+  for (let i = 0; i < 150; i++) send("next-" + i);
+  check(retained);
+  assert.equal(retained.inbox[messageId].state, "recorded");
+  assert.equal(world.state.inbox[messageId].state, "dispatch_intent");
+  const frames = world.history.map((transition, i) => ({
+    record: { transition, revision: i + 1 },
+  }));
+  for (const state of [
+    world.state,
+    indexSnapshot(structuredClone(world.state)),
+    replayTail(retained, frames.slice(retained.revision)),
+    replayTransitions("run", frames),
+  ]) {
+    check(state);
+    assert.deepEqual(assignmentInputs(state, key), assignmentInputs(world.state, key));
+  }
+});
+
 test("a rejected follow-up restores the cursor's private edits before a retry", () => {
   const world = fixture([{ id: "listener" }]);
   const cursor = new ProjectionCursor(world.state);

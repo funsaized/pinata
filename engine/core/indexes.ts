@@ -21,7 +21,12 @@ export type ReadinessReason =
 
 type List = "dependencies" | "dependents" | "attempts" | "effects" | "inbox";
 type Counts = { blocked: number; unresolved: number };
-type Entry = Readonly<Counts & Record<List, readonly string[]>>;
+type InputPage = {
+  readonly ids: readonly string[];
+  readonly count: number;
+  readonly previous?: InputPage;
+};
+type Entry = Readonly<Counts & Record<List, readonly string[]> & { inputPrefix?: InputPage }>;
 type Draft = Counts & Partial<Record<List, string[]>>;
 type Buckets = readonly Readonly<Record<string, Entry>>[];
 type Indexes = {
@@ -96,6 +101,7 @@ function updateBuckets(buckets: Buckets, changes: ReadonlyMap<string, Entry | Dr
       attempts: Object.freeze(entry.attempts ?? empty.attempts),
       effects: Object.freeze(entry.effects ?? empty.effects),
       inbox: Object.freeze(entry.inbox ?? empty.inbox),
+      inputPrefix: "inputPrefix" in entry ? entry.inputPrefix : undefined,
       blocked: entry.blocked,
       unresolved: entry.unresolved,
     });
@@ -162,11 +168,26 @@ function addInputs(entries: Map<string, Entry>, previous: Buckets, messages: Inb
   }
   for (const [key, ids] of additions) {
     const entry = entries.get(key) ?? entryAt(previous, key);
-    // Only a new array index can precede existing keys in Object.values(inbox).
-    let inbox = entry.inbox.length ? [...entry.inbox, ...ids] : ids;
-    if (inbox.length > 1 && ids.some(isArrayIndex))
-      inbox = Object.keys(Object.fromEntries(inbox.map((id) => [id, true])));
-    entries.set(key, { ...entry, inbox });
+    let inputPrefix = entry.inputPrefix;
+    let inbox: string[];
+    if (ids.some(isArrayIndex)) {
+      // Array indices precede other keys in Object.values(inbox).
+      const pages = [entry.inbox];
+      for (let page = inputPrefix; page; page = page.previous) pages.push(page.ids);
+      const all = pages.reverse().flat().concat(ids);
+      inbox = Object.keys(Object.fromEntries(all.map((id) => [id, true])));
+      inputPrefix = undefined;
+    } else if (entry.inbox.length >= 128) {
+      // A parent can receive thousands of completion notices. Seal its
+      // existing tail without copying the prefix or keeping any old rows.
+      inputPrefix = Object.freeze({
+        ids: entry.inbox,
+        count: (inputPrefix?.count ?? 0) + entry.inbox.length,
+        previous: inputPrefix,
+      });
+      inbox = ids;
+    } else inbox = entry.inbox.length ? [...entry.inbox, ...ids] : ids;
+    entries.set(key, { ...entry, inbox, inputPrefix });
   }
 }
 
@@ -474,7 +495,22 @@ export function childCompletionId(notificationId: string): string {
 }
 
 export function assignmentInputs(state: CoreState, key: string): InboxMessage[] {
-  return entryAt(indexes(state).entries, key).inbox.map((id) => state.inbox[id]);
+  const entry = entryAt(indexes(state).entries, key);
+  if (!entry.inputPrefix) return entry.inbox.map((id) => state.inbox[id]);
+  // Fill the result from the newest block backwards. Look up the
+  // current row even for messages that arrived many revisions ago.
+  const messages: InboxMessage[] = [];
+  messages.length = entry.inputPrefix.count + entry.inbox.length;
+  let offset = messages.length;
+  let ids = entry.inbox;
+  let page: InputPage | undefined = entry.inputPrefix;
+  for (;;) {
+    offset -= ids.length;
+    for (let i = 0; i < ids.length; i++) messages[offset + i] = state.inbox[ids[i]];
+    if (!page) return messages;
+    ids = page.ids;
+    page = page.previous;
+  }
 }
 
 export function assignmentAttempts(state: CoreState, key: string): AttemptState[] {

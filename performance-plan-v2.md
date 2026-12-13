@@ -4166,3 +4166,94 @@ reject a reordered prefix for reuse, read reordered keys on a
 fresh scan and subscribe before the admission and cancellation
 sync barriers. The runtime keeps its serialized turn. Requests
 queued behind an admission still wait for its durable outcome.
+
+#### Do pages penalize repeated scans?
+
+`inbox-hot/` drives the real projection writer from a scripted
+parent and checks every selected input, including late numeric
+and prototype names. This isolates index costs. It excludes
+journal, tools and provider time from the timed writer loop.
+Three rotations on Node 26.14.
+
+| Method | 3,000 steers with reads | Of which reads | 500 reads of 10,000 IDs |
+| --- | ---: | ---: | ---: |
+| Prior | 266 | 112 | 106 |
+| Array of frozen blocks, flatten each time | 427 | 284 | 288 |
+| Linked blocks, copy into one ID vector | 292 | 145 | 141 |
+| Linked, cache the ID vector | 312 | 160 | 109 |
+| Linked, fill the message array directly | 244 | 100 | 89 |
+
+The apparent gain at 3,000 did not survive the move to a
+typed helper. `pages-final-hot/summary` reversed the index
+changes against `7b5129c` in seven fresh pairs. Reading
+after each of 3,000 steers took 106 → 118 ms across the
+loop and 250 → 254 including the writes. Reads were slower
+in all seven pairs. At 10,000, reading after every 64th
+steer, the same times were 22 → 20 and 505 → 430 (1.17×,
+1.05–1.19). The 500 unchanged reads took 107 → 106. Isolate
+the allocation and mapping differences before deciding.
+
+The same revision with blocks in `pages-final-mixed/summary`
+tested 128, 1,000 and 3,000 cancellations, 1,024 executing
+children and 10,000 cancellations on each fresh host. Seven
+Node 26.14 pairs. Elapsed for the first four through teardown
+went from 169 → 170, 670 → 665, 1,859 → 1,829 and 4,248 →
+4,277 ms. For the last case, 8,292 → 7,864 ms, paired 1.06×
+(0.99–1.11). Reopen went from 1,971 to 1,655 (1.20×,
+1.14–1.28). Cancel ack rose 251 → 255, p99 timer interval
+13.89 → 14.81 and close 64 → 68. Peak RSS fell in every
+pair, 1,134 ± 68 → 614 ± 27 MiB. After collecting with the
+last reader still held the heap measured 245.8 → 246.1 MiB.
+Overall elapsed through exit was 15,432 → 15,029 (1.03×,
+0.99–1.07), CPU 22,977 → 23,008 ms. The large benefit is
+avoiding allocation at peak. Do not claim a retained heap gain.
+
+In `ids-revisit/` three fresh rotations put the old flat
+array at 106 ms of reads, the typed version with a callback
+at 113, preallocation with the Array constructor at 114,
+a local inbox variable at 111, scanning in reverse order at
+112 and double the block size at 112. Caching flattened
+prefixes took 134. Looking up each ID directly in the current
+inbox took 95, or 94 with the Array constructor. Use direct
+lookup and fill the result array backwards by block so the
+order *within* each block never changes. Only a newly arriving
+array-index key can require reordering older keys. In that case
+flatten once and restore the exact object enumeration order.
+
+With direct lookup, `ids-verified-hot/summary` on the same
+seven-pair protocol measures 108 ± 2 → 96 ± 3 ms for the
+3,000 reads and 252 → 234 for writes and reads together,
+paired 1.08× (1.05–1.16). With 10,000 steers and a read every
+64th time the loop took 506 → 427 ms, paired 1.19×
+(1.13–1.27). The 500 subsequent scans of the same 10,000
+messages took 105 → 86 ms (1.23×, 1.19–1.30). Including the
+short cases and host shutdown, elapsed time was 1,214 ± 59 →
+1,095 ± 45 ms, 1.11× (1.08–1.16). CPU went from 1,524 to
+1,394 ms, peak RSS from 182.6 to 183.4 MiB.
+
+The retained page stores the IDs, a cumulative count and an
+optional link. It contains no message rows or reference to the
+earlier projection. Lookups always return a new array of the
+current rows. Regression coverage crosses three blocks, retains
+a revision, changes dispatch on an early ID, adds numeric and
+prototype names, then checks rebuilding, full replay and tail
+replay against scans. `lab2/inbox-direct-*` records 255 tests on
+each supported runtime and a passing check, including the saved
+reader below. `ids-verified-*` isolates the inbox implementation
+on `7b5129c`.
+
+The independent mixed rerun in `ids-verified-mixed/summary`
+measured 173 → 169, 680 → 674, 1,836 → 1,857 and
+4,253 → 4,199 ms on the first four cases. At 10,000 the
+admission and cancel acknowledgment were 791 → 785 and
+246 → 247 ms. Finish fell from 5,373 to 4,985, close 69
+to 66 and reopen 1,948 to 1,628. Through teardown, 8,349 →
+7,649 ms, paired 1.09× (1.07–1.17). The original p99 and max
+intervals still rose, 14.43 → 14.99 and 214 → 223 ms.
+
+Through exit, 15,458 ± 391 → 14,727 ± 99 ms (1.04×,
+1.04–1.11). CPU 22,974 → 22,386 ms. Peak RSS 1,030 ± 60
+→ 589 ± 24 MiB and final collected heap 245.8 → 246.1.
+Median peak descriptors were 37 on both. Each pair improved
+peak RSS, overall elapsed and the longest case. All hosts
+exited without sampled survivors.
