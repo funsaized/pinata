@@ -9,7 +9,7 @@ import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { guarded } from "../../engine/agent/ripgrep.ts";
+import { guarded, runSearch } from "../../engine/agent/ripgrep.ts";
 import { SearchGroup } from "../../engine/agent/search-host.ts";
 
 const root = await mkdtemp(join(tmpdir(), "pinata-search-group-"));
@@ -24,6 +24,24 @@ test.after(async () => {
 
 const linux = process.platform === "linux";
 const supported = linux && spawnSync("/usr/bin/setpriv", guarded("/usr/bin/true", [])).status === 0;
+
+test("directory search keeps embedded CRs and looks past the last allowed match", async (t) => {
+  if (spawnSync("rg", ["--version"]).error) return t.skip("ripgrep unavailable");
+  const cwd = await mkdtemp(join(root, "search here "));
+  const path = join(cwd, "target.txt");
+  const args = ["--no-config", "--json", "--line-number", "--", "value", "."];
+  const request = { args, cwd, limit: 1, legacy: false };
+  for (const supervised of supported ? [true, false] : [false]) {
+    await writeFile(path, "value\rmiddle\r\n");
+    const exact = await runSearch(request, undefined, { supervised });
+    assert.equal(exact?.count, 1);
+    assert.equal(exact.lines.length, 1);
+    assert.equal(exact.lines[0].text, "value\rmiddle");
+    await writeFile(path, "value\rmiddle\r\nvalue again\n");
+    const extra = await runSearch(request, undefined, { supervised });
+    assert.deepEqual(extra, { count: 2, lines: exact.lines });
+  }
+});
 
 async function searches(t: TestContext) {
   const dir = await mkdtemp(join(root, "checkout-"));

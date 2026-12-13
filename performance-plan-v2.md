@@ -4956,3 +4956,184 @@ After the ordinary and failure checks, exit the Pi process
 with the helper and two confirmed running searches. The
 independent observer found none of the four PIDs left at
 its first poll in all three cases.
+
+#### How close would removing both queues come?
+
+`lab2/remove-wait.py` subtracts intervals per worker and then
+recomputes the percentiles. It does not change the work or
+move one worker's time to another. Use this arithmetic to
+locate a limit. It cannot account for new contention, batching
+or idle time after a change. See `lab2/wait-removed` for
+all eight traces and command p95 before and after removing
+the interval from admission to reservation as well.
+
+| Setup p50 / p95, ms in two traces | First at 64 | Second at 64 |
+| --- | ---: | ---: |
+| `depth-text/`, measured | 86 / 134 | 88 / 132 |
+| Subtract wait to enter the enrollment and model turns | 48 / 84 | 45 / 105 |
+| Subtract only wait for their journal appends to reach storage | 76 / 116 | 78 / 120 |
+| Subtract both waits | 38 / 66 | 31 / 99 |
+| Also subtract the interval starting with the instruction put | 23 / 34 | 16 / 64 |
+
+Even taking out the whole runtime queue alone leaves both
+medians above 40 ms. Removing both waits in the earlier
+`trace-depth-rel/` profiles of v0.2.2 would have left 68 and
+75 ms. The service cost of a turn now has more room to fit.
+The second trace's enrollment and model turns alone still
+took 58 ms at p95 without either queue.
+
+#### Change the cutoff for a group of observations
+
+`screen-flush-window/gaps` runs `lab2/flush-window.py` on
+64 workers on the controlled profile. All variants apart
+from the control check the instruction version. Each change
+groups consecutive submissions without crossing a writer or
+reordering commands. Setup was 89 ms in the control and
+71 with the version check alone. A fixed limit of 12, 20,
+24, 28, 36, 40, 48, 64 or 96 plans took 60–77 ms. Even the
+best setup at 96 gave gap p95s of 66 / 75 vs 54 / 55 and
+loop p99 of 16 vs 8.
+
+Allowing four more plans from the same kind of start
+observation gave 69 ms. Closing after 24 plans unless the
+following calls were start or local state observations,
+with a maximum of 32, gave 65. The latter took command
+p95 from 550 to 512 and wall from 903 to 883, but the
+gaps grew to 68 / 69 and loop p99 to 13. These are single
+trials. Keep the existing bound and grouping rule.
+
+#### What arrives in a single turn?
+
+`lab2/message-turn.py` records dispatches and confirmed
+replies inside the native host. `screen-message-turn/` failed
+during instrumentation. In `screen-message-turn2/pressure`,
+the helper handled 119 searches in a 64-worker launch. At
+reply time, 3 / 8 / 10 requests were outstanding at p50 /
+p95 / maximum including that request. Each took 8.5 / 14.1 /
+15.2 ms, but **76 of the 118 intervals** between replies
+were at most 25 µs. Dispatching approved work to a second
+process can still deliver a burst of work to the main loop.
+
+I tested handing a confirmed reply to the next turn only
+when more requests were outstanding, letting the helper
+check the path type first. The intervals at or below 25 µs
+fell to 58. In this one trial the command took 479 ms at
+p95, gaps 56 / 52 and first result 649. A zero-delay timer
+on every reply with local path checks took 446, 59 / 55 and
+642. The unmodified control was unusually slow at 662, 71 /
+69 and 883. See `lab2/pressure-report.py` and the patches
+for all 20 runs, including a separate microtask and changes
+to the helper start threshold. Repeat without tracing.
+
+Seven rotating trials each at 64 workers, medians in ms.
+Control here means `907e31f`. Path checks run in the helper
+for rows marked remote. Pending hands a reply to the next
+turn if another search is outstanding. See
+`search-timing-{ctl,disk}/{gaps,ratios,*.stats}`.
+
+| Profile and change | Setup | Command p95 | Gap p95s | First result | Wall | Loop p99 | Stop p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Controlled, control | 87 | 588 | 58 / 59 | 788 | 952 | 10.5 | 30.8 |
+| Remote | 84 | 595 | 72 / 64 | 811 | 981 | 13.6 | 35.7 |
+| Remote, pending | 85 | 563 | 60 / 62 | 754 | 935 | 10.5 | 31.0 |
+| Timer | 83 | 563 | 64 / 66 | 780 | 938 | 10.2 | 29.3 |
+| Btrfs, control | 131 | 762 | 49 / 50 | 1,020 | 1,341 | 10.1 | 48.3 |
+| Remote | 125 | 726 | 52 / 52 | 980 | 1,304 | 9.1 | 53.8 |
+| Remote, pending | 129 | 716 | 48 / 51 | 996 | 1,327 | 9.9 | 51.8 |
+| Timer | 123 | 713 | 52 / 56 | 988 | 1,328 | 8.4 | 52.0 |
+
+The timer improved first result in all disk pairs but by only
+1.02× (1.01–1.10). CPU for the entire process tree increased
+in six of seven pairs on each profile. Full elapsed was
+9.99 vs 10.00 seconds on disk and 8.94 vs 8.87 on tmpfs.
+Remote with pending improved first result in four of seven
+on tmpfs, 1.08× (0.72–1.26). Keep the 2.37-second disk
+cell in the distribution. In that trial both journal and
+artifact sync p95 reached 11 ms vs 1–2 ms in the other six
+for this variant. Host CPU was 2,309 ms, within the range
+of the others. The measurements don't identify the cause.
+
+Reject these variants. Also leave the native launcher out of
+the product. The best earlier version saved about 100 ms in
+large launches, but some smaller runs got slower and the
+helper relies on version-specific behavior of the bundled
+runtime. The extra scheduling changes haven't protected the
+time between requests or the total cost of the process tree.
+The Linux Node path remains independent.
+
+### Can an explicit file search avoid starting a process?
+
+The directory workload doesn't answer this question.
+`lab2/file-needle.{ts,py,sh}` times Pi's built-in definition
+directly (the tool used by v0.2.2), the branch at `907e31f`
+and competing scanners. It excludes session creation. After
+one cold call, make 64 queries with different terms and limits
+on a 40-line TypeScript file, 64 on a 4,600-line log, then
+64 alternating between both with eight outstanding at a time.
+Compare the entire outputs and then exercise 22 more cases,
+abort, missing tools and two replacement executables.
+
+In `screen-file-needle/` on Node 24.19 with the default PATH,
+the three sets took 507 / 530 / 443 ms in Pi and 279 / 288 /
+203 on the branch. Finding the needle in a decoded string and
+working out line boundaries only around matches took 12 /
+39 / 18. The timed hashes agreed. The additional checks caught
+four mistakes.
+
+- U+2028 and U+2029 in a line affected what Pi's line reader
+  could decode from ripgrep's JSON.
+- The scanner worked even when Pi should fail offline.
+- Checking for an executable bypassed a replacement script.
+- Reading an ELF header excluded the script but bypassed a
+  different compiled program.
+
+`lab2/bounded-needle.{py,sh}` also checks for PATH entries
+before the system executable, opens a regular file of at
+most 256 KiB and rechecks size and timestamps. Revert to
+ripgrep on a change, ambiguous encoding or nonliteral pattern.
+`screen-bounded/` stopped at a patch error. On the corrected
+Node run with PATH `/usr/local/bin:/usr/bin:/bin`, byte
+searches with these checks took 19 / 31 / 9 ms against 309 /
+306 / 215. All checks passed. See `screen-bounded2/table`.
+These are single trials on a different installation of
+ripgrep. The default PATH here selects another executable
+and the conservative scanner would skip every call.
+
+#### A difference between installed Pi versions
+
+`screen-path-{1.1.0,1.5.0,system}/table` first caught the
+difference on installed native Pi 1.10.0. The discrepancy
+was already present at `907e31f`. `lab2/needle-random.ts`
+ran 783 cases, including generated Unicode strings, edited
+files, limits, symlinks, aliases and a script or compiled
+binary earlier in the path. In `needle-inputs-*/` all
+matched Pi 1.1 and 1.5 on their own hosts, but **571**
+differed on Pi 1.10. Embedded carriage returns and an exact
+number of matches were common in these inputs.
+
+`grep-probe-*/` compares just the branch and SDK. Pi 1.1
+differed on two invalid arguments containing NUL and Pi
+1.10 on 20 of 81 cases. The installed changelog and the
+locally cached 1.5.2 implementation in `sdk-search/` put
+the change at **1.5.1**. Newer Pi roots directory searches
+at the requested path, drops leading `./` from globs,
+rounds fractional limits down, removes only the line ending
+and waits for one more match before reporting a cutoff.
+
+I changed the search request to preserve those distinctions.
+The helper still checks its parent after arming the death
+signal. Only then may it change directories. Pi handles
+invalid arguments containing NUL and pre-1.4 installations
+with a ripgrep config. Check both the child and direct paths
+for a search root containing spaces and for exactly one vs
+two matches at a limit of one.
+
+All 81 targeted, 783 generated and 281 additional cases
+matched separately on native Pi 1.1, 1.5 and 1.10 and the
+locked SDK on Node 24.19. The last set includes relative
+globs on symlinked directories, non-UTF-8 filenames and
+truncation across an emoji. See `grep-probe2-*/`,
+`needle-fixed-*/`, `grep-wide-*/`, `lab2/updated.sh`
+and `lab2/{grepprobe,grep-wide}.ts`. All ten focused tests
+passed on each supported Node and `npm run check` passed
+(`lab2/grep-versions-*`).

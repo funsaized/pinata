@@ -46,6 +46,9 @@ test("worker search matches Pi for filters, context, aliases, byte and match lim
     { pattern: "^-search", path: name },
     { pattern: "-search", path: name },
     { pattern: "hello", ignoreCase: true, limit: 2 },
+    { pattern: "llo", path: name, limit: 1.5 },
+    { pattern: "Hey", path: name, limit: 1 },
+    { pattern: "Hello12", path: name, limit: 1 },
     { pattern: "llo", path: name, context: 2, limit: 1 },
     { pattern: "llo", path: name, limit: 124 },
     { pattern: "🍬", path: name },
@@ -64,7 +67,11 @@ test("worker search matches Pi for filters, context, aliases, byte and match lim
     );
     assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
   }
-  for (const input of [{ pattern: "(" }, { pattern: "hello", path: "missing" }]) {
+  for (const input of [
+    { pattern: "(" },
+    { pattern: "hello", path: "missing" },
+    { pattern: "a\0" },
+  ]) {
     const expected = await execute(standard, input).catch((error) => error.message);
     assert.equal(typeof expected, "string");
     await assert.rejects(execute(tool, input), { message: expected });
