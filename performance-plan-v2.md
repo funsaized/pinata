@@ -2288,3 +2288,84 @@ and `lab2/indexed-restore-*`. The new test opens the same
 checkpoint twice, exercises edits, repeated IDs and invalid
 appends, then saves the original and both branches independently.
 The focused suites passed 38 tests on each supported Node line.
+
+### The 16 MiB boundary
+
+`restore-over/` extends the previous test to 100,000 entries
+(about 30 MB). In five pairs on Node 26.14, v0.2.2 took 876 ms
+per cycle and `16236e4` took 858. The file exceeded the limit on
+retaining a validation index. The full process took 5,735 →
+5,721 ms. Sampled peak tree RSS fell from 772 to 708 MiB, but
+the full parse returned on every open and save.
+
+In three rotations in `restore-limit/`, limiting the ID count
+and length rather than file bytes cut a cycle from 847 to 486 ms.
+`index-memory/memory.csv` accounts for its cost. The probe uses
+a minimal session file owner and a hashing sink so the collector
+can distinguish the index from SDK entries and retained blobs.
+On all three runtimes, a live manager with 100,000 short IDs held
+about 4.8 MiB more heap after collection. The extra heap disappeared
+on release. Multiplying that by every idle manager is unwarranted.
+
+`restore-soft/` tests whether only a weak hint is enough above the
+limit. The original took 869 ms per cycle across three more
+rotations. A weak set of IDs took 711, a weak reference to the
+whole index 489. At the end of a validation, keep a strong index
+only for prefixes up to 16 MiB. For longer prefixes the session
+manager itself holds only a weak reference. When revalidating
+exactly the same prefix length, reuse its freshly checked digest.
+Never reuse it for different bytes. `index-memory-soft/memory.csv`
+shows 1, 21 and 1 KiB difference between holding and releasing the
+100,000-entry manager on Node 22.19, 24.19 and 26.14 respectively.
+All managers became unreachable in the probe. See
+`lab2/{restore-large.py,restore-weak.py,retain-index.ts,retain-index.sh}`.
+
+`weak-head/ratios` compares this implementation with the release
+in seven fresh pairs. On the same 100k workload the initial
+checkpoint took 841 → 834 ms. Opening Pi took 562 → 321 ms and
+saving the new checkpoint took 351 → 150 ms. Mean cycle time per
+process fell from 915 to 470 ms (SD 80 → 24), paired 1.93×
+(1.69–2.39). The full process including setup and verification
+took 5,928 → 4,256 ms, paired 1.42× (1.33–1.51), and 8,975 →
+7,131 CPU ms. Peak tree RSS fell from 747 to 729 MiB and collected
+heap was about 93 MiB on both. Although p99 timer delay fell from
+211 to 32 ms, the maximum was 298 → 297 ms. The driver includes
+the independent parse used to check correctness. Do not infer
+input latency from this timer.
+
+A forced miss exposed a cost. `weak-loss/ratios` uses a fresh
+artifact reader and forced collection on each restore (five pairs
+against `16236e4`). Open took 540 → 590 ms, slower in every pair.
+Saving still improved from 386 to 193 ms. At 10k where the original
+already indexed the file, the cycle ratio was 1.007× in nine
+ordinary pairs (`weak-counted/`).
+
+The missing index meant checking another SHA-256 on the first
+load. In three rotations in `hash-cold-screen/`, checking a whole
+digest took 571 ms to open and 159 to save. Keeping the prefix
+digest via a copy of the in-progress hash took 564 and 172. Simply
+deferring the index cost 572 and 419. Keep the prefix. This checks
+all bytes of every chunk and the full content digest. It preserves
+reuse if the last record changes. Older single-file checkpoints
+use the original independent checks. See `lab2/restore-hash.py`.
+
+| Final design, Node 26.14, Btrfs | Open ms | Save ms | Cycle ms, SD | Paired cycle speedup, range |
+| --- | ---: | ---: | ---: | ---: |
+| 100k, forced miss vs 16236e4, 9 pairs | 525 → 525 | 345 → 148 | 872 → 677, 12 → 16 | 1.28×, 1.24–1.35 |
+| 100k, ordinary vs v0.2.2, 7 | 532 → 302 | 343 → 145 | 879 → 448, 20 → 7 | 1.96×, 1.90–2.04 |
+| 10k durable vs v0.2.2, 7 | 55 → 32 | 36 → 21 | 92 → 53, 2 → 1 | 1.71×, 1.66–1.75 |
+| 10k process port vs v0.2.2, 7 | 57 → 34 | 39 → 22 | 96 → 56, 2 → 3 | 1.74×, 1.62–1.90 |
+
+These are session **entries**. See `lab2/hash-pairs.sh` and
+`{hash-fresh,hash-reuse,hash-mid}/ratios`. Each process runs four
+restores, appends replies, saves and checks the results. In the
+ordinary 100k pairs the full process took 5,863 → 4,184 ms and
+8,682 → 6,796 CPU ms. Peak RSS was 735 → 663 MiB, collected heap
+93 → 93 MiB, p99 timer delay 206 → 18 ms, maximum 282 → 287 ms.
+With forced misses total elapsed was 5,769 → 5,081 ms, CPU
+8,524 → 7,469 ms, peak RSS 661 → 667 MiB and collected heap 39 MiB
+on both. The result depends on how long the collector leaves the
+hint alive. Pi's session load and the full read and write still
+scale with history. On Node 22.19, 24.19 and 26.14 all 96 focused
+tests passed, including a bad content digest over intact chunks
+and the historical format (`lab2/hash-checkpoint-*`).

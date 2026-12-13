@@ -21,6 +21,7 @@ import {
   materializeConversation,
   parseConversationManifest,
   readConversationPage,
+  readPiSession,
   storeConversation,
   verifyConversation,
 } from "../../engine/storage/conversation.ts";
@@ -407,6 +408,12 @@ test("chunked Pi checkpoints share immutable prefixes and restore exact bytes th
   const firstManifest = parseConversationManifest(await artifacts.read(first.artifact));
   assert(firstManifest && firstManifest.chunks.length >= 3);
   const firstBytes = await materializeConversation(first.artifact, artifacts);
+  const beforeLast = firstBytes.subarray(0, firstBytes.lastIndexOf(10, firstBytes.length - 2) + 1);
+  const restoredPrefix = await readPiSession(first.artifact, artifacts);
+  assert.deepEqual(restoredPrefix.prefix, {
+    size: beforeLast.length,
+    digest: digestBytes(beforeLast),
+  });
   const entry = manager.getEntries()[100];
   manager.branch(entry.id);
   manager.appendMessage({ role: "user", content: "Branched question", timestamp: 500 });
@@ -435,11 +442,22 @@ test("chunked Pi checkpoints share immutable prefixes and restore exact bytes th
   assert.equal(restored.getLeafId(), second.branch);
   assert.deepEqual(restored.getEntries(), JSON.parse(JSON.stringify(manager.getEntries())));
   const legacy = await artifacts.put(original);
+  assert.deepEqual(await readPiSession(legacy, artifacts), { bytes: original });
   const oldFormat = await openConversation({
     ...launch,
     continuation: { ...second, artifact: legacy },
   });
   assert.deepEqual(oldFormat.getEntries(), restored.getEntries());
+  // All chunk hashes remain valid. A matching prefix cannot vouch for the
+  // complete content named by the manifest.
+  const manifest = Buffer.from(await artifacts.read(second.artifact)).toString("utf8");
+  const changed = await artifacts.put(
+    Buffer.from(manifest.replace(secondManifest.content.digest, "0".repeat(64))),
+  );
+  await assert.rejects(
+    openConversation({ ...launch, continuation: { ...second, artifact: changed } }),
+    /content digest/,
+  );
   const broken = secondManifest.chunks[1].artifact;
   for (const missing of [false, true]) {
     const damaged: ArtifactPort = {

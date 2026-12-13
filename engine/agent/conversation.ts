@@ -4,8 +4,13 @@ import { dirname, join } from "node:path";
 import type { SessionLaunch } from "./dependencies.ts";
 import { CURRENT_SESSION_VERSION, SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
-import { DomainError, type ArtifactPort, type SessionCheckpoint } from "../contracts/index.ts";
-import { materializeConversation, storeConversation } from "../storage/conversation.ts";
+import {
+  DomainError,
+  type ArtifactPort,
+  type ArtifactRef,
+  type SessionCheckpoint,
+} from "../contracts/index.ts";
+import { readPiSession, storeConversation } from "../storage/conversation.ts";
 import { digestBytes, syncDirectory, writeSynced } from "../storage/io.ts";
 
 const entryTypes = new Set([
@@ -38,7 +43,7 @@ const entrySchema = z.looseObject({
 type ValidationIndex = {
   prefix?: { id: string; ids: Set<string>; size: number; digest: string };
 };
-const indexes = new WeakMap<object, ValidationIndex>();
+const indexes = new WeakMap<object, ValidationIndex | WeakRef<ValidationIndex>>();
 // A restore can reuse the last checkpoint's entry IDs. Never keep a session
 // or its index alive for a potential follow-up.
 const published = new WeakMap<
@@ -46,25 +51,34 @@ const published = new WeakMap<
   { worker: string; digest: string; index: WeakRef<ValidationIndex> }
 >();
 
+function rememberIndex(manager: object, index: ValidationIndex): void {
+  if (!index.prefix) return;
+  // Keep the same bound on strongly retained prefixes. For larger files
+  // the collector can discard the IDs even while the session is open.
+  indexes.set(manager, index.prefix.size <= 16 * 1024 * 1024 ? index : new WeakRef(index));
+}
+
 // Pi owns the payload grammar. Validate framing/version/identity before asking its
 // supported loader to restore bytes; never silently drop malformed JSONL lines.
 export function validateConversation(bytes: Uint8Array): { id: string; entries: number } {
   return validateRecords(Buffer.from(bytes));
 }
 
-function validateRecords(bytes: Buffer, index?: ValidationIndex): { id: string; entries: number } {
+function validateRecords(
+  bytes: Buffer,
+  index?: ValidationIndex,
+  verified?: ArtifactRef,
+): { id: string; entries: number } {
   if (bytes.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Saved Pi conversation has an incomplete record");
   // Take exclusive ownership of the prior IDs. Failed validation must never
   // leave a partially updated set available for a later checkpoint.
   const prior = index?.prefix;
   if (index) index.prefix = undefined;
+  const digestAt = (size: number) =>
+    verified?.size === size ? verified.digest : digestBytes(bytes.subarray(0, size));
   const prefix =
-    prior &&
-    prior.size < bytes.length &&
-    digestBytes(bytes.subarray(0, prior.size)) === prior.digest
-      ? prior
-      : undefined;
+    prior && prior.size < bytes.length && digestAt(prior.size) === prior.digest ? prior : undefined;
   try {
     const lines = bytes.toString("utf8", prefix?.size ?? 0, bytes.length - 1).split("\n");
     let id = prefix?.id;
@@ -88,12 +102,12 @@ function validateRecords(bytes: Buffer, index?: ValidationIndex): { id: string; 
       last = entry.id;
     }
     const entries = ids.size;
-    // Reparse the final record even when only its last byte changes. Bound
-    // the optional index and still accept arbitrarily large conversations.
-    if (index && last && entries > 128 && bytes.length <= 16 * 1024 * 1024) {
-      const size = bytes.lastIndexOf(10, bytes.length - 2) + 1;
+    // Reparse the final record even when only its last byte changes.
+    if (index && last && entries > 128) {
+      const size = verified?.size ?? bytes.lastIndexOf(10, bytes.length - 2) + 1;
       ids.delete(last);
-      index.prefix = { id, ids, size, digest: digestBytes(bytes.subarray(0, size)) };
+      const digest = size === prefix?.size ? prefix.digest : digestAt(size);
+      index.prefix = { id, ids, size, digest };
     }
     return { id, entries };
   } catch (cause) {
@@ -126,12 +140,12 @@ export async function openConversation(launch: SessionLaunch): Promise<SessionMa
     recent?.worker === launch.worker.id && recent.digest === checkpoint.artifact.digest
       ? recent.index.deref()
       : undefined;
-  const bytes = await materializeConversation(checkpoint.artifact, launch.artifacts);
+  const { bytes, prefix } = await readPiSession(checkpoint.artifact, launch.artifacts);
   // Move, never share, the set. Another restore or a save on the original
   // manager can race this one. validateRecords checks the prefix bytes again.
   const index: ValidationIndex = { prefix: source?.prefix };
   if (source) source.prefix = undefined;
-  const saved = validateRecords(bytes, index);
+  const saved = validateRecords(bytes, index, prefix);
   if (saved.id !== checkpoint.id)
     throw new DomainError(
       "context_unavailable",
@@ -147,7 +161,7 @@ export async function openConversation(launch: SessionLaunch): Promise<SessionMa
       "Saved conversation entries or branch checkpoint are unavailable",
     );
   manager.branch(checkpoint.branch);
-  if (index.prefix) indexes.set(manager, index);
+  rememberIndex(manager, index);
   return manager;
 }
 
@@ -171,13 +185,14 @@ export async function checkpointConversation(
   }
   await syncDirectory(dirname(path));
   const bytes = await readFile(path);
-  const index = indexes.get(manager) ?? {};
+  const prior = indexes.get(manager);
+  const index = (prior instanceof WeakRef ? prior.deref() : prior) ?? {};
   const saved = validateRecords(bytes, index);
   if (saved.id !== manager.getSessionId())
     throw new DomainError("context_unavailable", "Saved conversation identity changed");
   const artifact = await storeConversation(bytes, { kind: "pi", session: saved.id }, artifacts);
   if (index.prefix) {
-    indexes.set(manager, index);
+    rememberIndex(manager, index);
     published.set(artifacts, { worker, digest: artifact.digest, index: new WeakRef(index) });
   }
   return { id: saved.id, worker, artifact, format: "pi", branch, producerVersion: VERSION };

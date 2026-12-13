@@ -219,21 +219,33 @@ export async function materializeConversation(
   reference: ArtifactRef,
   artifacts: Reader,
 ): Promise<Buffer> {
+  return (await readPiSession(reference, artifacts)).bytes;
+}
+
+export async function readPiSession(
+  reference: ArtifactRef,
+  artifacts: Reader,
+): Promise<{ bytes: Buffer; prefix?: ArtifactRef }> {
   const bytes = await readBytes(reference, artifacts);
   const manifest = parseConversationManifest(bytes);
-  if (!manifest) return bytes;
+  if (!manifest) return { bytes };
   if (manifest.metadata.kind !== "pi")
     throw new DomainError("context_unavailable", "Expected a Pi conversation checkpoint");
   const chunks: Buffer[] = [];
   for (const chunk of manifest.chunks) chunks.push(await readBytes(chunk.artifact, artifacts));
   const restored = Buffer.concat(chunks, manifest.content.size);
-  if (digestBytes(restored) !== manifest.content.digest)
+  // Check the complete session and the bytes up to its last record in
+  // one pass. Only the latter can supply IDs for a later checkpoint.
+  const size = restored.lastIndexOf(10, restored.length - 2) + 1;
+  const hash = createHash("sha256").update(restored.subarray(0, size));
+  const prefix = { size, digest: hash.copy().digest("hex") };
+  if (hash.update(restored.subarray(size)).digest("hex") !== manifest.content.digest)
     throw new DomainError(
       "context_unavailable",
       "Conversation chunks do not match the saved content digest",
     );
   // The caller validates Pi's version and complete branch grammar before opening.
-  return restored;
+  return { bytes: restored, prefix };
 }
 
 export async function readConversationPage(
