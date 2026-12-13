@@ -2369,3 +2369,174 @@ hint alive. Pi's session load and the full read and write still
 scale with history. On Node 22.19, 24.19 and 26.14 all 96 focused
 tests passed, including a bad content digest over intact chunks
 and the historical format (`lab2/hash-checkpoint-*`).
+
+### Returning to the launch queue
+
+A correction to the timing experiments under “How much is waiting
+for another turn?”. All `+artifact` replacements there and the
+related shortcuts below in `screen-obs-{coop,adapt}/` performed
+file and directory syncs but omitted artifact fault callbacks,
+including measurement callbacks. They also simplified error paths.
+The journal callbacks remained. Treat those timings only as bounds
+on potential work removal. They cannot establish a gate result.
+
+The `16236e4` control in `screen-obs-coop/` reached command p95
+at 636 ms, setup p50 at 99 and first settlement at 859. Grouping
+three completion observations reduced journal groups from 103 to
+90. First settlement improved to 772, but setup took 113 and stop
+p95 rose from 36 to 51. Issuing them in parallel took stop to 68.
+A cooperative queue which checks a 1 ms slice between continuations
+and gives the writer and setup priority took 580, 92 and 757 with
+the regular asynchronous store. Loop p99 fell from 10.5 to 5.6 ms.
+
+Giving that scheduler blocking storage and starting sessions during
+enrollment reached 242, 33 and 725 (`lab2/obs-coop.py`). In
+`screen-obs-adapt/`, repeating that combination took 258, 35 and
+721. Restricting the overlap to reading resources took 257, 48 and
+711. Waiting for enrollment before reading anything took 337, 65
+and 962. Reversing just the journal write or just artifact storage
+took command p95 back to 600 or 567. Leaving journal file sync
+asynchronous took 241. Removing the time slice took the p99 loop
+pause to 96 ms. These are single trials. See `lab2/obs-adapt.py`.
+
+### Speeding up the front can still delay replies
+
+`screen-io-second/` restores every measurement and fault callback.
+See `lab2/{io-second,setup-gaps}.py`. A name collision with an
+earlier scheduling flag ended `screen-io-slice/` on the third
+variant. The rerun rotates through the changes on tmpfs at 64.
+The blocking experiment retains the real journal file sync on its
+asynchronous path. It still simplifies the error paths, so these
+results only screen mechanisms. Times are ms. Each row is a single
+trial using Pi 1.5, Node 24.19 and the same faults and warmup.
+
+| Change | Setup | Request 1 p95 | Gaps p95 | Request 3 p95 | First result | Loop p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16236e4 | 89 | 605 | 58 / 63 | 683 | 795 | 12 |
+| Priority slices, early capture, blocking store calls | 48 | 269 | 192 / 184 | 576 | 719 | 11 |
+| Also start session before enrollment | 40 | 273 | 205 / 184 | 575 | 733 | 9 |
+| Instead wait for enrollment on all reads | 53 | 291 | 211 / 177 | 612 | 787 | 13 |
+| Keep all syncs async | 54 | 322 | 182 / 180 | 593 | 761 | 9 |
+| Restore async ownership checks | 65 | 450 | 139 / 146 | 587 | 731 | 11 |
+| Restore async write via handle | 89 | 529 | 62 / 62 | 605 | 714 | 7 |
+| Restore async write via callback | 83 | 512 | 73 / 70 | 594 | 729 | 10 |
+
+The gaps in `gaps` use each worker's provider timestamps, then
+take percentiles. They can't be recovered by subtracting the two
+endpoint percentiles. The priority rule gave the writer, session
+creation and the prompt first choice on each 1 ms slice. That
+left active work waiting even on a mostly responsive event loop.
+
+On Btrfs, the same experiment delayed the very first request
+from 144 to 208 ms and first result from 1,055 to 1,289 ms despite
+a command p95 of 776 → 580. The gaps grew from 51 / 51 to 258 /
+178. Loop p99 doubled from 11 to 22 ms. Keeping all syncs async
+gave 610 ms command p95, 101 ms setup, 108 / 103 gaps, 1,044 to
+first settlement and 11 loop p99. At 32 workers that last design
+gave 61 ms setup against 152. Reject blocking storage on the
+coordinator. See `screen-io-real/{summary,gaps}`.
+
+### Follow the idle time
+
+`burn-b2/` includes CPU profiles for 64 workers and for 1,000
+queued on Node 26.14 and 24.19. `lab2/{burn.sh,burn.py,idle.py}`
+align the local profiler with request timestamps, from command to
+last settlement. During the Node 26 launch between first and last
+provider calls (913 ms), there were about 158 ms idle. Around
+44 ms went to direct searches still running before the search
+host started, 29 to checking that the host still had the right
+environment, 38 to project instructions and 29 to asynchronous
+stat calls. The 1,000-assignment trace spent 15.43 of 29.32 s
+idle. Journal file sync intervals covered 6.00 s, artifact file
+syncs 3.54 s and artifact directory syncs 5.32 s. Intervals
+include callback delay, can overlap, and can include CPU work.
+
+`screen-balance/` changes who gets the next turn in the isolated
+scheduler (`lab2/balance.py`). Up to 50 ms of priority for active
+tools, then the earliest wait, gave 517 ms command p95, 105 ms
+setup, 93 and 85 ms gaps, and 829 ms to first result. With a
+0.3 ms slice the gaps fell to 77 and 69 at a cost of 113 ms setup.
+At 3 ms setup fell to 56 but gaps were 117 and 110, with loop p99
+at 18 ms. Yielding after every continuation raised journal groups
+from 104 to 489 and setup to 150 ms. The unmodified control at
+`b2f8a45` took 671 ms command p95, 110 ms setup, 63 and 64 ms
+between requests and 892 ms to first result. No steady choice
+of priority gave every ready worker enough service.
+
+`burn-b2/*/idle` classifies those intervals by *outstanding*
+method calls. On Node 26 the writer had both an artifact put
+and journal append pending (without a checkpoint) for 19.82 s,
+including 10.24 s idle. On Node 24 it was 21.17 s with 9.77 s
+idle. At 64 on Node 26 it was 1,353 and 362 ms respectively.
+The store still runs them in order. The potential gain from
+overlapping their work is at most part of those figures.
+
+#### Handing off the filesystem calls
+
+`channel-runtime1/` uses a dedicated thread with an empty
+environment, a message channel, and a shared counter to signal
+completion. Startup took 11, 23 and 29 ms on native Pi 1.5,
+installed Pi and Node 24.19. A 0.1 ms wait limit was enough for
+1,600, 1,600 and 1,600 of 1,600 cached six-byte reads. The
+median read including the round trip took 17, 15 and 19 µs.
+Those limits constrain a single requested wait. Actual wakeup
+can be later. See `lab2/channel{.sh,-ping.mjs,-check.ts}`.
+
+`screen-lane/` exercises that protocol in the actual benchmark.
+Unlike the earlier thread it can return a ready reply without
+another event loop turn. The same thread handles no sessions,
+extensions or tools and joins before close. It checks owner and
+journal identity, reads back publications, stats references, scans
+instruction candidates, writes journal bytes and optionally handles
+syncs. These experiments keep fault hooks but simplify errors.
+They assume a single open store. With the ordinary async syncs
+it took command p95 to 580 ms against 569 and setup to 92 against
+92. Adding the syncs gave 276, but 145 ms loop p99 and 1,060 ms to
+first result against 11 and 771. Polling ready replies at each
+scheduled continuation, with no blocked wait, took 698, 103 and
+876 ms for command, setup and first result. Allowing a 25 µs wait
+gave 582, 107 and 860. Reject the bridge. See
+`lab2/{lane.py,lane-front.js,lane-worker.mjs}`.
+
+#### Does overlapping writes actually help?
+
+The first study's writer prototype lets a new publication start
+after the prior journal append has checked its references and
+identities. That can overlap the write and both syncs while the
+put still awaits its own turn to return. `lab2/cascade.py`
+retests that mechanism and compares more permissive schedules.
+It preserves hook calls, stores and verifies the real data and
+keeps the gate and timing report unchanged. Some variants can
+start writes before confirming earlier success. Only run these
+against disposable fixtures. The scripts and patches are evidence,
+not a proposed change to the recovery protocol.
+
+| Pi, tmpfs, one 64-worker trial | Setup | Command p95 | Gaps p95 | First result | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| b2f8a45 | 98 | 650 | 82 / 89 | 858 | 1,016 |
+| Callback reads, grouped reference and stat checks, handle writes | 93 | 570 | 61 / 58 | 753 | 897 |
+| Open after journal identity checks | 79 | 546 | 79 / 66 | 748 | 899 |
+| Also join duplicates and accept puts until the owner check | 102 | 634 | 86 / 90 | 868 | 1,016 |
+| Let those groups start at journal queue entry | 81 | 535 | 65 / 64 | 718 | 872 |
+| Remove all dependencies before staging each group | 102 | 640 | 82 / 100 | 848 | 985 |
+
+See `screen-cascade/{summary,gaps}`. The group in the next-to-last
+row starts when the journal operation gets its turn. Reaching the
+front of the queue does not mean it's safe to write.
+
+In `queue-cascade/summary`, the unmodified Node 26 run of
+1,000 assignments on Btrfs took 27.03 s. Starting the next
+publication after the journal identity checks took 36.72 s.
+The cheaper reads and stat checks took 35.01 s. Opening at
+queue entry and joining duplicates took 35.16 s. An independent
+artifact queue took 34.29 s. Running every group in parallel
+took 45.99 s. Every case produced 26,001 frames and 8,007
+artifact file and directory syncs.
+
+There was substantial drift. After the final variant the same
+unmodified control took 44.17 s (`queue-bracket/summary`).
+Journal sync intervals rose from 5.52 to 12.33 s, artifact
+file syncs from 3.28 to 7.77 s and directory syncs from 4.93
+to 10.24 s on those controls. CPU changed from 34.88 to 36.62
+s. These trials don't establish a regression due to overlap.
+Neither screen justifies a more complex failure protocol.
