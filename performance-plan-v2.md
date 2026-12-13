@@ -996,3 +996,42 @@ shared capture and Git batching remain separate.
 `lab2/capture-24.19.0` covers 238 checks including cancellation,
 path replacement, application faults and rollback. Node 22.19
 and 26.14 passed 25 capture and copy checks each.
+
+### Narrow terminals and native cards
+
+I reproduced both defects in the release. At 30 columns the saved
+conversation in `screen-old/narrow.txt` showed only `-4/1` and clipped
+the focus hint after “rea”. At 60, a dark Pi card in a One Light
+overlay inherited dark text, including after inline formatting reset
+the foreground. See `v2-old-pty/base-1-burst-reduced/frames.json`.
+
+Prioritize the worker and assignment number, read-only access, status
+and the whole percentage. Shorten labels first, then put the status
+and access on a second row. Keep both ends of similar IDs. Give
+unconfirmed cleanup its own line when necessary. Use Pi's foreground
+tokens with its backgrounds, including after Markdown resets. Include
+the tokens in layout invalidation. The CLI keeps its own colors.
+
+`lab2/ui-red` reproduces the failures. `lab2/ui-tests2` passed 150
+focused checks including 100.0%, a long ID on assignment 999, ASCII
+fallback, palette changes and resize. `lab2/ui-check2` passed. I read
+the restored name, read-only badge, percentage and transcript position
+in `screen-new1/narrow.txt`. All 95 retained file digests stayed
+unchanged. The first native prototype increased burst terminal volume
+from 287 to 301 kB in a single screen. Look for duplicate palette
+application before accepting that cost.
+
+#### Next experiments
+
+- Compare one final paint of the padded line with nested backgrounds.
+  Avoid creating native Markdown and syntax themes on unrelated Fleet
+  frames. Hold colors, labels, input semantics and marker coverage
+  constant. Aim for 10% fewer bytes in a light overlay and no slower
+  requests or delayed foreground markers.
+- With 50,000 prior assignments `ui-nav-release/base-1.cpuprofile`
+  caught the search callback in 268 samples. Typing p95 was 26.5 ms
+  vs 0.4 ms on arrows. Compare avoiding case conversion with different
+  ways of retaining matches. Check folded Unicode, edits, backspace,
+  snapshot replacement, selection, tree identity, full frame hashes,
+  time to first view and retained heap. The first study rejected
+  caching all lowercase text. Target under 10 ms per edit at 50k.

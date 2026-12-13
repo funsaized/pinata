@@ -13,6 +13,7 @@ export type ConversationPresentation = {
   markdown: MarkdownTheme;
   cacheKey: string;
   outputPad?: number;
+  cardText?(role: "title" | "hint" | "custom", text: string): string;
   surface?(kind: ConversationSurface, rows: string[], width: number): string[];
   user: ((text: string, width: number) => string[]) & {
     // Optional height of one unwrapped line in this specific card renderer.
@@ -297,6 +298,10 @@ function renderEntries(
     while (rows.at(-1) === "") rows.pop();
     output.push(...options.presentation.surface(kind, rows, width), "");
   };
+  const card = options.presentation?.cardText;
+  const title = (text: string, fallback: "error" | "strong" | "accent") =>
+    card ? paint("strong", card("title", text)) : paint(fallback, text);
+  const hint = (text: string) => card?.("hint", text) ?? paint("muted", text);
   const expansionHint = toolHint ? `${uiText(" · ")}${toolHint} to expand` : "";
   for (let index = block.from; index < block.end; index++) {
     const value = entries[index];
@@ -321,7 +326,9 @@ function renderEntries(
     if (role === "toolResult") {
       const report = object(object(message.details)?.report);
       if (message.toolName === "submit_result" && report && !message.isError) {
-        output.push(paint("strong", paint("accent", "Worker report")));
+        output.push(
+          paint("strong", card?.("custom", "Worker report") ?? paint("accent", "Worker report")),
+        );
         if (typeof report.summary === "string") output.push(...markdown(report.summary), "");
         const assessment = object(report.assessment);
         if (Array.isArray(assessment?.findings)) {
@@ -353,9 +360,9 @@ function renderEntries(
       const call = links().calls.get(String(message.toolCallId));
       const label = call?.label ?? displayText(String(message.toolName ?? "tool"));
       output.push(
-        paint(
-          message.isError ? "error" : "strong",
+        title(
           fit(`${label}${message.isError ? uiText(" · failed") : ""}`, toolWidth),
+          message.isError ? "error" : "strong",
         ),
       );
       if (expanded && call?.args !== undefined) {
@@ -373,7 +380,7 @@ function renderEntries(
           ? parseJson(raw)
           : undefined;
       if (structured !== undefined && !expanded) {
-        output.push(paint("muted", fit(`JSON output${expansionHint}`, toolWidth)));
+        output.push(hint(fit(`JSON output${expansionHint}`, toolWidth)));
       } else {
         const body =
           call?.path && message.toolName === "read" && options.presentation
@@ -384,11 +391,10 @@ function renderEntries(
         const previewRows = dependency ? 4 : 10;
         output.push(...(expanded ? body : body.slice(0, previewRows)));
         if (!expanded && dependency)
-          output.push(paint("muted", fit(`Retained evidence${expansionHint}`, toolWidth)));
+          output.push(hint(fit(`Retained evidence${expansionHint}`, toolWidth)));
         else if (!expanded && body.length > previewRows)
           output.push(
-            paint(
-              "muted",
+            hint(
               fit(
                 `${uiText("…")} ${body.length - previewRows} more lines${expansionHint}`,
                 toolWidth,
@@ -411,7 +417,13 @@ function renderEntries(
           output.push(
             paint(
               "strong",
-              role === "assistant" ? "Assistant" : role === "user" ? "You" : displayText(role),
+              role === "custom" && card
+                ? card("custom", displayText(role))
+                : role === "assistant"
+                  ? "Assistant"
+                  : role === "user"
+                    ? "You"
+                    : displayText(role),
             ),
           );
         if (role === "user" || role === "assistant") paragraph(body);
@@ -430,11 +442,11 @@ function renderEntries(
           const callStart = output.length;
           const label = links().calls.get(String(item.id))?.label ?? displayText(String(item.name));
           if (expanded) {
-            output.push(paint("strong", fit(label, toolWidth)));
+            output.push(title(fit(label, toolWidth), "strong"));
             if (item.arguments !== undefined)
               output.push(...code(JSON.stringify(item.arguments, null, 2), "json"), "");
           } else if (item.name !== "submit_result") {
-            output.push(paint("accent", fit(label, toolWidth)));
+            output.push(title(fit(label, toolWidth), "accent"));
           }
           if (output.length > callStart) {
             surface(callStart, "pending");

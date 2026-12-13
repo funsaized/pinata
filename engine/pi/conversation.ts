@@ -20,6 +20,11 @@ export function piConversationPresentation(
     error: "toolErrorBg",
     custom: "customMessageBg",
   } as const;
+  const foregrounds = {
+    title: "toolTitle",
+    hint: "toolOutput",
+    custom: "customMessageLabel",
+  } as const;
   const markdown = { ...getMarkdownTheme(), codeBlockIndent: options.codeBlockIndent };
   const outputPad = options.outputPad ?? 1;
   function user(text: string, width: number) {
@@ -47,14 +52,26 @@ export function piConversationPresentation(
       hostTheme?.fg("thinkingText", "theme") ?? "",
       hostTheme?.bg("userMessageBg", hostTheme.fg("userMessageText", "theme")) ?? "",
       highlightCode("const value = 'text';", "typescript").join(""),
+      ...Object.values(foregrounds).map((token) => hostTheme?.fg(token, "theme") ?? ""),
+      hostTheme?.fg("customMessageText", "theme") ?? "",
       ...Object.values(backgrounds).map((token) => hostTheme?.bg(token, "theme") ?? ""),
     ].join("/"),
     ...(hostTheme
       ? {
+          cardText: (role, text) => hostTheme.fg(foregrounds[role], text),
           surface(kind: ConversationSurface, rows: string[], width: number): string[] {
-            // Match Pi's tool/custom-message shells, including full-width backgrounds.
+            // Inline styles reset the foreground. Restore the native card's
+            // ink there, before the enclosing Piñata palette handles resets.
+            const ink = kind === "custom" ? "customMessageText" : "toolOutput";
             const box = new Box(width > 2 ? outputPad : 0, 0, (text) =>
-              hostTheme.bg(backgrounds[kind], text),
+              hostTheme.bg(
+                backgrounds[kind],
+                text
+                  .replaceAll("\u001b[22;39m", "\u001b[22m\u001b[39m")
+                  .split("\u001b[39m")
+                  .map((part) => hostTheme.fg(ink, part))
+                  .join(""),
+              ),
             );
             box.addChild({
               render: (contentWidth) =>
@@ -79,9 +96,7 @@ export function piConversationPresentation(
     code(text, language, width) {
       return (
         language === "text"
-          ? displayText(text)
-              .split("\n")
-              .map((line) => hostTheme?.fg("toolOutput", line) ?? line)
+          ? displayText(text).split("\n")
           : highlightCode(displayText(text), language)
       )
         .flatMap((line) => wrapTextWithAnsi(line, width))

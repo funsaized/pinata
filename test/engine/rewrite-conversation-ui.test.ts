@@ -799,3 +799,76 @@ test("addressed follow-ups show the exact assignment and keep the retry token in
     } else assert.doesNotMatch(content, /[{}]|token|input|request|older run/);
   }
 });
+
+test("native card ink stays with the host background after Markdown and palette changes", () => {
+  initTheme("dark", false);
+  const entries = [
+    { message: { role: "custom", content: "Retained `code` and details" } },
+    {
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "ls", id: "pending", arguments: { path: "src" } }],
+      },
+    },
+    {
+      message: {
+        role: "toolResult",
+        toolName: "read",
+        toolCallId: "ok",
+        content: "JSON output fixture",
+      },
+    },
+    {
+      message: {
+        role: "toolResult",
+        toolName: "grep",
+        toolCallId: "bad",
+        isError: true,
+        content: "No match",
+      },
+    },
+  ];
+  for (const [palette, index] of [
+    ["one-light", 231],
+    ["pinata", 16],
+  ] as const) {
+    const paint = createPaint(palette);
+    const hostTheme: Pick<Theme, "bg" | "fg"> = {
+      bg: (_token, text) => `\u001b[48;5;${index === 231 ? 16 : 231}m${text}\u001b[49m`,
+      fg: (_token, text) => `\u001b[38;5;${index}m${text}\u001b[39m`,
+    };
+    const presentation = piConversationPresentation(hostTheme);
+    const rows = renderConversation(entries, {
+      width: 60,
+      paint,
+      expanded: false,
+      presentation,
+    }).map((row) => paint("background", row));
+    for (const label of [
+      "Retained",
+      "and details",
+      "ls src",
+      "read",
+      "JSON output fixture",
+      "grep",
+      "No match",
+    ]) {
+      const line = rows.find((row) => stripTerminalSequences(row).includes(label));
+      assert(line, label);
+      const before = line.slice(0, line.indexOf(label));
+      const ink = before.split("\u001b[").findLast((part) => /^(?:38;[25];[\d;]+|39)m/.test(part));
+      assert(ink?.startsWith(`38;5;${index}m`), label);
+    }
+    const changed = piConversationPresentation({
+      ...hostTheme,
+      fg: (token, text) =>
+        token === "toolTitle" ? `\u001b[38;5;215m${text}\u001b[39m` : hostTheme.fg(token, text),
+    });
+    assert.notEqual(changed.cacheKey, presentation.cacheKey);
+    assert(
+      renderConversation(entries, { width: 60, paint, expanded: false, presentation: changed })
+        .join("")
+        .includes("\u001b[38;5;215m"),
+    );
+  }
+});

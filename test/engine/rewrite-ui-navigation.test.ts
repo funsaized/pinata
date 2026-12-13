@@ -642,3 +642,103 @@ test("offline demo consumes a correction, releases review and preserves the coor
     }
   });
 });
+
+test("a 30-column conversation keeps worker, access, read-only state and the full context percentage", async (t) => {
+  const source = new UiSource(uiState(1));
+  source.capabilities.control = false;
+  source.capabilities.live = false;
+  source.state.workers["worker-1"].workspace = "worktree";
+  const key = assignmentKey(ref());
+  source.state.assignments[key].execution = {
+    phase: "ended",
+    reason: "completed",
+    cleanup: "confirmed",
+  };
+  source.state.contextUsage[key] = {
+    tokens: 100,
+    window: 100,
+    percent: 100,
+    source: "fixture",
+    timestamp: 0,
+  };
+  const { router, screen, terminal } = await setup(t, source);
+  router.navigate("conversation", ref());
+  await tick();
+  router.transcriptFocus = true;
+  router.conversation().follow = false;
+  terminal.rows = 18;
+  for (const outer of [120, 60, 30, 60, 30, 120]) {
+    terminal.columns = outer;
+    const rows = screen.render(outer).map(stripTerminalSequences);
+    assert.match(rows[0], /worker-1\/1.*read-only/);
+    assert.match(rows[0], /completed|done/);
+    assert.match(rows[1], /worktree.*write.*100\.0%/);
+    assert.match(rows.join("\n"), /TRANSCRIPT.*history/);
+    assert(rows.every((row) => visibleWidth(row) <= outer));
+  }
+  router.conversation().newOutput = true;
+  for (const ascii of [true, false]) {
+    for (const width of [28, 29, 30, 31, 32, 36, 40, 49, 50, 58, 118]) {
+      const rows = renderScreen(router, {
+        width,
+        height: 18,
+        paint: createPaint("one-light"),
+        ascii,
+      }).map(stripTerminalSequences);
+      assert.match(rows[0], /worker-1\/1.*read-only/);
+      assert.match(rows[1], /worktree.*write.*100\.0%/);
+      assert.match(rows.join("\n"), /TRANSCRIPT.*new/);
+      assert(rows.every((row) => visibleWidth(row) <= width));
+    }
+  }
+});
+
+test("a narrow transcript shows unconfirmed cleanup along with the read-only badge", async (t) => {
+  const source = new UiSource(uiState(1));
+  source.capabilities.control = false;
+  source.state.assignments[assignmentKey(ref())].execution = {
+    phase: "ended",
+    reason: "interrupted",
+    cleanup: "unconfirmed",
+  };
+  const { router } = await setup(t, source);
+  router.navigate("conversation", ref());
+  await tick();
+  const rows = renderScreen(router, {
+    width: 28,
+    height: 14,
+    paint: createPaint("terminal-default"),
+  });
+  assert.match(rows[1], /interrupted.*read-only/);
+  assert.match(rows.slice(0, 3).join("\n"), /cleanup unconfirmed/);
+  assert.match(rows[0], /worker.+1\/1/);
+});
+
+test("a long read-only history keeps both ends of the worker ID on a narrow terminal", async (t) => {
+  const source = new UiSource(uiState(1));
+  source.capabilities.control = false;
+  const { workers, assignments, latest } = source.state;
+  const selected = { ...ref(), worker: "indexer-for-parser-files-77", assignment: 999 };
+  workers[selected.worker] = { ...workers["worker-1"], id: selected.worker };
+  assignments[assignmentKey(selected)] = {
+    ...assignments[assignmentKey(ref())],
+    ref: selected,
+    sequence: 999,
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+  };
+  latest[selected.worker] = 1000;
+  const { router } = await setup(t, source);
+  router.navigate("conversation", selected);
+  await tick();
+  for (const ascii of [true, false]) {
+    const rows = renderScreen(router, {
+      width: 28,
+      height: 14,
+      paint: createPaint("terminal-default"),
+      ascii,
+    });
+    assert.match(rows[0], /^index.*77\/999 of 1000/);
+    assert.match(rows[1], /completed.*read-only/);
+    assert(rows.every((row) => visibleWidth(row) <= 28));
+  }
+});
