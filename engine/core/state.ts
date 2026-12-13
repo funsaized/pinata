@@ -87,6 +87,17 @@ export function replayTransitions(
     throw new DomainError("conflict", "Replay cursor does not belong to this journal");
   for (let index = state.revision; index < through; index++) {
     const { transition, revision } = frames[index].record;
+    // Only private replay owns the whole projection. These events retain
+    // scalar values and leave every scheduling index and table identity
+    // intact. Still run the usual revision and response lifecycle checks.
+    if (
+      (transition.kind === "capacity_changed" &&
+        (typeof transition.maxConcurrent === "number" || transition.maxConcurrent === null)) ||
+      (transition.kind === "response_observed" && typeof transition.status === "string")
+    ) {
+      reduceTransition(state, transition, revision, setOwned, state);
+      continue;
+    }
     state = indexTransition(state, transition, () =>
       reduceTransition(state, transition, revision, setOwned),
     );
@@ -237,11 +248,12 @@ function reduceTransition(
   value: Transition,
   revision: number,
   update: UpdateEntry,
+  next: CoreState = { ...state },
 ): CoreState {
   if (revision !== state.revision + 1)
     throw new DomainError("conflict", "Journal revision is not contiguous");
-  const next = { ...state };
-  const transition = isValidatedTransition(value) ? value : structuredClone(value);
+  const transition =
+    next === state || isValidatedTransition(value) ? value : structuredClone(value);
   next.revision = revision;
   switch (transition.kind) {
     case "message_sent":
@@ -453,7 +465,7 @@ function reduceTransition(
       next.maxConcurrent = transition.maxConcurrent;
       return next;
     default:
-      return reduceLifecycle(state, transition, revision, update);
+      return reduceLifecycle(state, transition, next, update);
   }
 }
 

@@ -44,10 +44,10 @@ export type UpdateEntry = <T>(
 export function reduceLifecycle(
   state: CoreState,
   transition: LifecycleTransition,
-  revision: number,
+  next: CoreState,
   update: UpdateEntry,
 ): CoreState {
-  const next = { ...state, revision };
+  const { revision } = next;
   switch (transition.kind) {
     case "control_accepted": {
       if (

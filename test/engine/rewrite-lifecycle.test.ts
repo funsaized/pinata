@@ -1125,6 +1125,46 @@ test("assignment indexes match scans across generated histories, cancellation an
   assert.deepEqual(replay, world.state);
 });
 
+test("private replay checks every response and capacity change without deep copying each event", (t) => {
+  const world = fixture([{ id: "one" }, { id: "two" }]);
+  const attemptId = world.start(ref("one"));
+  const checkpoint = world.state;
+  for (let i = 0; i < 32; i++) {
+    const responseId = i === 0 ? "constructor" : String(i);
+    world.commit({ kind: "response_observed", attemptId, responseId, status: "started" });
+    world.commit({ kind: "capacity_changed", maxConcurrent: i % 2 ? null : 1 });
+    world.commit({ kind: "response_observed", attemptId, responseId, status: "completed" });
+  }
+  const frames = world.history.map((transition, index) => ({
+    record: { revision: index + 1, transition },
+  }));
+  const saved = structuredClone(checkpoint);
+  const copies = t.mock.method(globalThis, "structuredClone");
+  const state = replayTransitions("run", frames, { from: checkpoint });
+  assert.equal(copies.mock.callCount(), 1, "only the starting state needs a deep copy");
+  copies.mock.restore();
+  assert.deepEqual(state, world.state);
+  assert.deepEqual(readiness(state), readiness(world.state));
+  assert.deepEqual(assignmentAttempts(state, assignmentKey(ref("one"))), [
+    state.attempts[attemptId],
+  ]);
+  const { transition, revision } = frames[checkpoint.revision].record;
+  const partial = frames.slice(0, checkpoint.revision);
+  const replay = (last: Transition, at: number) =>
+    replayTransitions("run", [...partial, { record: { transition: last, revision: at } }], {
+      from: checkpoint,
+    });
+  assert(transition.kind === "response_observed");
+  assert.throws(() => replay(transition, revision + 1), /not contiguous/);
+  assert.throws(() => replay({ ...transition, status: "completed" }, revision), /not ordered/);
+  const limit: Transition = { kind: "capacity_changed", maxConcurrent: 1 };
+  const limited = replay(limit, revision);
+  limit.maxConcurrent = null;
+  assert.equal(limited.maxConcurrent, 1);
+  assert.deepEqual(readyAssignments(limited), []);
+  assert.deepEqual(checkpoint, saved);
+});
+
 test("private replay isolates caller records and previous checkpoints through errors", () => {
   const world = fixture([{ id: "one" }, { id: "two", after: ["one"] }]);
   const first = ref("one");

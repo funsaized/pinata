@@ -540,3 +540,67 @@ the test outside that stack in `read-lifetime/` cleared every weak
 reference in six rounds of 24 readers. With one reader deliberately
 held per run, collected heap at round six was 19.5 vs 20.9 MiB.
 Releasing them left 12.8 vs 13.7 MiB and 21 descriptors on both sides.
+
+### First verified replay
+
+Every cold reader still has to verify the journal and its references.
+Full replay already owns every table, yet it copied the outer state,
+cloned the input and visited the scheduler on every response event and
+capacity change. Neither event changes the index. The only new values
+retained are scalar. Reuse the private projection in just these cases.
+Keep the ordinary revision and lifecycle checks. Clone a starting
+checkpoint once. Tail replay and live callers still see their previous
+state unchanged.
+
+In three rotations in `private-replay/table.txt`, mixed 100k open took
+1,608 ms on the release, 1,511 with the private projection but deep
+copies, 1,362 with shallow copies and 1,423 without a copy. Fixed 100k
+took 974, 896, 810 and 809 ms. The last variant also led on the long
+single-worker run. The first study left this idea in the lab. Restricting
+it to two transitions keeps the implementation small enough to test
+against the live reducer.
+
+`lab/history.sh` used seven release fixtures from `history-base/` on
+Btrfs. Each Node 26.14 process opens the same run, compares the state
+and checks the journal and manifest digests. Saved opens have no writer.
+Owner opens include checkpoint verification and recovery. Times are
+medians in ms. The paired columns give the median ratio and range.
+`replay-pairs/` has five pairs. `replay-extra/` adds six where timings
+varied. `lab2/replay-both.py` combines them in `lab2/replay-stats`.
+
+| Shape and revisions | Pairs |         Saved |            Paired |         Owner |            Paired |
+| ------------------- | ----: | ------------: | ----------------: | ------------: | ----------------: |
+| Fixed 1k            |     5 |       64 → 65 | 1.07× (0.92–1.14) |       68 → 60 | 1.16× (0.96–1.25) |
+| Mixed 1k            |    11 |       60 → 59 | 1.03× (0.84–1.17) |       71 → 69 | 1.05× (0.92–1.14) |
+| Fixed 10k           |    11 |     170 → 147 | 1.14× (0.98–1.27) |     173 → 156 | 1.10× (0.95–1.29) |
+| Mixed 10k           |     5 |     222 → 195 | 1.14× (0.99–1.23) |     261 → 232 | 1.05× (1.01–1.21) |
+| Long 10k            |     5 |     176 → 163 | 1.08× (1.03–1.22) |     202 → 179 | 1.13× (1.03–1.24) |
+| Fixed 100k          |    11 |   1,070 → 954 | 1.20× (0.92–1.62) |   1,080 → 972 | 1.23× (0.89–1.30) |
+| Mixed 100k          |    11 | 1,702 → 1,400 | 1.16× (1.06–1.52) | 2,061 → 1,852 | 1.12× (1.06–1.25) |
+
+On mixed 100k, saved open CPU went from 2,290 to 1,927 ms, peak RSS
+from 256 to 254 MiB and standard deviation from 185 to 154 ms.
+Through exit took 2,042 and 1,744 ms. The corresponding owner figures
+were 2,680 to 2,531 ms CPU, 347 to 341 MiB, 288 to 226 ms standard
+deviation and 2,474 to 2,253 ms through exit. No clear win at 1k.
+The new regression test counted 97 deep copies before and one after.
+It checks response ordering, a skipped revision, a special property
+name, capacity, readiness and checkpoint isolation after failed replay.
+All 188 focused tests passed. See `lab2/fold-{red,check,tests}`.
+
+### Stopping the search process and buffering its output
+
+`lab2/reap.sh` compares line buffering, earlier pipe closure, a search
+thread and the number of internal ripgrep threads. Each request still
+runs a separate search. In one native Pi 1.5.0 run on tmpfs, line
+buffering took command p95 from 652 to 610 ms and two internal threads
+took 580 ms. The best combination, one helper with one internal thread,
+reached 500 ms but still took 76 ms in setup. Node needed 2,386 vs
+2,031 ms CPU and 341 vs 301 MiB peak RSS for a 1,211 to 1,122 ms change.
+See `screen-reap-{pi,node}/summary`.
+
+Three more rotations on Btrfs took native Pi p95 from 911 to 765 ms,
+setup from 163 to 133 and first settlement from 1,168 to 1,005.
+Notification p95 rose from 55 to 58 ms. The last rotation overlapped
+short test commands. See `screen-reap-disk/summary`. These screens
+do not justify a second process owner or a change to search parallelism.
