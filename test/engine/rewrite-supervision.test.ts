@@ -21,6 +21,7 @@ import {
   stopSupervisor,
   SupervisorLaunchError,
   type LaunchOptions,
+  type SupervisedProcess,
   type SupervisorEvent,
   type SupervisorIdentity,
 } from "../../engine/backends/supervision/index.ts";
@@ -45,9 +46,15 @@ const posix = process.platform === "linux" || process.platform === "darwin";
 const supported = posix || process.platform === "win32";
 const executeFile = promisify(execFile);
 
-async function temporaryDirectory(t: TestContext): Promise<string> {
+async function temporaryDirectory(
+  t: TestContext,
+  beforeRemove?: () => Promise<void>,
+): Promise<string> {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-rewrite-supervision-")));
-  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  t.after(async () => {
+    await beforeRemove?.();
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
   return directory;
 }
 
@@ -90,10 +97,14 @@ async function retainFixtureCleanup(t: TestContext, pid: number): Promise<void> 
 }
 
 async function launch(t: TestContext, mode: string, options: Partial<LaunchOptions> = {}) {
-  const directory = await temporaryDirectory(t);
+  let handle: SupervisedProcess | undefined;
+  // Windows keeps the worker's current directory locked until the worker exits.
+  const directory = await temporaryDirectory(t, async () => {
+    await handle?.stop({ reason: "Fixture cleanup", graceMs: 10, confirmationMs: 1000 });
+  });
   const events: SupervisorEvent[] = [];
   let enrolled = false;
-  const handle = await launchSupervised({
+  handle = await launchSupervised({
     directory,
     command: process.execPath,
     args: [fixtureFile, mode],
@@ -108,9 +119,6 @@ async function launch(t: TestContext, mode: string, options: Partial<LaunchOptio
       events.push(event);
     },
     ...options,
-  });
-  t.after(async () => {
-    await handle.stop({ reason: "Fixture cleanup", graceMs: 10, confirmationMs: 1000 });
   });
   return { directory, handle, events };
 }
@@ -157,6 +165,7 @@ test(
       publisher.close();
       reader.close();
     }
+    assert.equal((await handle.stop({ graceMs: 10 })).status, "stopped");
   },
 );
 
@@ -308,6 +317,7 @@ test(
       publisher.close();
       observer.close();
     }
+    assert.equal((await handle.stop({ graceMs: 10 })).status, "stopped");
   },
 );
 

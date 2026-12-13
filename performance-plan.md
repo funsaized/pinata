@@ -2,8 +2,9 @@
 
 This review compares `perf/system-20261212` with `feature/nested-model-selection`
 at `4f0109f44792d3857668d6faeffa9945c7d5800e`. The final measurements
-use `a55effccf275013c3cd5201e939554c9d5415961`. Later changes cover documentation only.
-All providers were scripted or served on loopback. No paid models ran.
+use `a55effccf275013c3cd5201e939554c9d5415961`. Later changes cover
+documentation and test cleanup. The benchmarks used only scripted
+or loopback providers. The separate live CI check tests the Pi contract.
 
 [Results](#result-at-a-glance) ·
 [Backlog](#remaining-work-in-priority-order) ·
@@ -124,10 +125,10 @@ includes children the operating system accounts for at exit.
    those turns, then measure launch, tool replies, first settlement,
    controls and event-loop lag together. Keep the original 40 ms setup
    limit including tolerance and the 100 ms UI request target.
-2. **Check other platforms on the PR.** Exercise native macOS and
-   Windows, including file replacement, process ownership, job
-   cleanup and package installation. Keep native APFS timings separate.
-   Recheck strict budgets on controlled hardware.
+2. **Repeat the timings on controlled hardware.** Keep native APFS
+   timings separate. The [macOS and Windows checks](https://github.com/funsaized/pinata/pull/38/checks)
+   exercise file replacement, process ownership, job cleanup and
+   package installation. They leave the strict timing question open.
 3. **Track the cost of finishing a worker.** Compare the heaps after
    repeated 1,000-task queues on a single host. The first queue retained
    an extra 9.5 MiB after collection. Separate live session data from
@@ -214,9 +215,18 @@ version each time. Each test checked the typed report, usage,
 confirmed cleanup and pane output. Both sessions returned to their
 original workspace lists and both temporary servers exited cleanly.
 
-These checks cover the local Linux jobs. Native macOS, APFS and Windows
-still need their own runners. No live model quality, token savings or
-power-loss behavior can be inferred from these tests.
+These local Linux checks cannot establish live model quality, token
+savings or power-loss behavior.
+
+The [first PR run](https://github.com/funsaized/pinata/actions/runs/49090086304)
+passed on Linux and macOS. All four Windows jobs timed out after
+two supervision tests tried to remove a running worker's current
+directory (`EBUSY`). Linux allowed the same removal and both tests
+passed. The fixture now stops the worker before removing its directory.
+Both tests check the stop receipt. On Linux with Node 22, 24 and 26,
+each worker exited before removal even after an injected assertion
+failure. See `merge-38-win/` and the
+[PR checks](https://github.com/funsaized/pinata/pull/38/checks).
 
 ### What the final review caught
 
