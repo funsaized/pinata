@@ -2621,3 +2621,171 @@ Reversing only this change in nine pairs at `b2f8a45` gave
 36.33 → 11.21 ms (3.25× paired, 2.88–3.40) and 125.42 → 35.78
 (3.50×, 3.18–4.17). Timer p99 was 2.10 → 1.29 and 3.95 → 2.62 ms.
 See `list-reverse/ratios` and `lab2/list-{turns.*,screen.sh,ratios.py}`.
+
+#### Does a faster listing speed up the team?
+
+Reverse just the formatter and row loop against `b2f8a45`. In
+`ls-runtime/summary`, nine fresh-process pairs inside Pi 1.5's
+own runtime cut 128 listings of 200 files from 44 to 21 ms
+sequentially, 28 to 12 ms eight at a time and 27 to 10 ms with
+32 calls in flight. At 32 the reply p95 was 6.80 → 2.28 ms and
+the p95 interval of a 1 ms timer was 6.52 → 2.24 ms. With four
+concurrent listings of 5,000 files the latter rose from 4.75 to
+5.57 ms. The full process took 629 → 521 ms and 188 → 157 MiB
+peak, including both directory sizes. See `lab2/list-runtime.*`.
+
+On the official Pi fanout workload the first seven pairs were
+worrying. At 64 the command p95 rose from 577 to 679 ms, and the
+first result from 763 to 930 ms. Starting in the other order for
+12 more pairs gave 624 → 599 and 841 → 801. Preserve both series
+in `ls-service{,2}/`. At 32 the paired wall ratio in those 12
+trials ranged from 0.77× to 1.26×. No change of profiles, storage
+or setup between the series. Both use Node 24.19, Pi 1.5 and tmpfs.
+
+| All 19 pairs, ms | Command p95 (SD) | Setup p50 | Gaps p95 | First settlement | Stop p95 | Wall | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 284 → 296 (38 → 43) | 47 → 48 | 83 / 79 → 81 / 76 | 461 → 463 | 18 → 17 | 516 → 519 | 943 → 941 |
+| 64 | 615 → 621 (92 → 92) | 95 → 100 | 68 / 67 → 61 / 62 | 832 → 830 | 30 → 32 | 998 → 1,011 | 1,695 → 1,703 |
+
+`ls-service-all/stats` combines matching pairs with
+`lab2/merge-stats.py`. At 64 the p95 gaps improved in 15 and 13
+pairs. The first settlement improved in eight. The two-scenario
+wrapper took 11.83 → 11.98 s including warmup, reporting and
+shutdown. Keep the independent win for tool calls. Don't attribute
+a gain in launch or settlement to this change. The slower command
+and stop medians still count against the full branch.
+
+### Reading a page without keeping every line
+
+At v0.2.2, the worker calls Pi's SDK directly. It decodes the
+whole file, splits it into lines, slices the requested range and
+joins it. Truncation splits the selected text again. In the
+400 µs Node 26.14 profile of three default reads of a 21 MB
+log, 961 samples were in GC, 390 in the read callback and 136
+in the second split. The maximum 1 ms timer interval reached
+232 ms. For three explicit 80-line pages it reached 113 ms.
+See `read-sdk/`. These timings include profiler overhead.
+
+Try to keep the loop available between reads and beat the default
+by 10× on the million-line log. Require the same byte counts, line
+counts, notices, content, structured output and error messages.
+A page near EOF still needs the total number of lines. A limit
+can select a region far larger than the reply budget.
+
+| Two rotations, Node 26 on Btrfs | Log, three default reads | Three pages | Page timer max |
+| --- | ---: | ---: | ---: |
+| Read everything and count LF without splitting | 130 | 110 | 22 |
+| Same file bytes, decode in blocks with yields | 104 | 103 | 1.8 |
+| Find LF in a Buffer, validate UTF-8 separately | 158 | 150 | 5.7 |
+| Stream 256 KiB at a time | 65 | 66 | 1.9 |
+
+See `read-screen/summary` and `lab2/fast-text.ts`. A 64 KiB
+block took 74 ms for the pages. At 1 MiB it took 92. In three
+more rotations (`read-overlap/`) reading a single block ahead of
+the decoder cut the default log reads from 58 to 44 ms. Decoding
+only the selected bytes after scanning for separators saved time
+on Unicode pages (37 → 22 ms), but counted the lines twice in a
+default read and took 83 ms there. Keep the single-pass decoder.
+
+`read-first-scan/` added a stat before dispatching small reads to
+Pi. A hundred reads of 100 bytes took 15.6 → 17.7 ms. Scanning those
+with the same explicit file handle and size check used for the
+log took 21.9 ms in `read-choice/`. Running the path checks in
+parallel took 19.6. Reading a small file in one operation after
+the regular readability and MIME checks took 15.2. Keep that
+path for files smaller than a block. Use the same formatter.
+
+#### Cancellation and retention changed the design
+
+Racing a pending read against the signal returned quickly. In
+`read-hold-before/`, there were still 39 open descriptors against
+18 at rest when all 32 aborted calls rejected. Close the file
+before returning, including after a short read or exception.
+`read-hold-drain/` reached 18 immediately at rejection on all three
+Node versions. After firing the abort the final acknowledgement
+took 0.92–1.33 ms on local storage. A blocked filesystem operation
+can still delay that response.
+
+The first retention test hashed the replies before keeping them.
+All 256 took less than 0.4 MiB of additional collected heap. But
+serializing the strings released their references to the larger
+decoded blocks. Keeping the same five-line pages live *without*
+stringifying them retained 35.4 MiB on each Node version against
+0.25–0.32 MiB for Pi. Copy just the returned slices. That took
+the change in collected heap to 0.23–0.28 MiB. Results, counts at
+every 64 pages, handles at cancellation and after release are in
+`read-hold-{live,fix}/`. Use `LIVE_PAGES=1` in `lab2/hold-pages.sh`.
+
+`read-plan/` and `read-native-speed/` have nine pairs before that
+fix. The former reached 12.14× for default reads in Node and
+2.15× including startup and exit. The latter reached 6.51× for
+default reads inside Pi 1.5. Neither includes the cost of copying
+the slices. Use the following runs for comparisons.
+
+#### Reply compatibility
+
+Reuse the SDK definition, schema, renderers, MIME detector and
+truncation logic. Give the installed tool images, missing or
+aliased paths, unusual offsets and limits and special files.
+Use the original dispatch on Windows, with external extension
+paths and in interactive workers where image settings can change.
+Keep the current worker's authority and working directory. No
+index or file state survives the call.
+
+`read-{shape,oracle-first,oracle-new}/` compared 98 inputs on
+each of Pi 1.1, 1.5 and 1.10 and Node 22.19, 24.19 and 26.14 with
+the locked SDK. `read-fuzz/` runs 1,000 cases per runtime against
+the corrected implementation. All 6,000 comparisons matched,
+including deterministic invalid UTF-8, split code points, CRLF,
+adjacent byte and line limits, images, aliases, fractional inputs
+and out-of-range offsets. See `lab2/read-{native,fuzz}.{ts,sh}`.
+
+#### Copy the reply and charge for it
+
+`read-release/summary` compares the v0.2.2 SDK call with the
+worker definition, including copying the selected slices. These
+are 11 fresh, alternating pairs per row on Node 26.14, SDK 1.5
+and Btrfs. The batch includes executing the tool and hashing the
+whole reply. It excludes launching the host. Elapsed through exit
+and process tree peak include loading, collection and shutdown.
+Each row reads one fixture repeatedly. Explicit pages request
+80 lines, starting at 65%, 5% and 91% in the first three calls.
+There is no reuse of file contents between calls.
+
+| Batch | Wall ms (SD) | Paired speedup, range | CPU ms | Timer p99 ms | Through exit ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 M lines, default × 3 | 556 → 45 (15 → 3) | 12.14×, 10.67–13.63 | 975 → 64 | 183 → 1.41 | 986 → 459 | 576 → 158 |
+| Same log, page × 3 | 155 → 44 (11 → 3) | 3.64×, 3.02–4.18 | 217 → 62 | 30 → 1.62 | 576 → 451 | 283 → 158 |
+| 2 M short lines, page × 3 | 337 → 63 (7 → 4) | 5.35×, 4.54–5.68 | 393 → 78 | 121 → 1.61 | 760 → 469 | 329 → 158 |
+| 65,536 Unicode lines, page × 6 | 94 → 38 (3 → 3) | 2.63×, 2.22–2.68 | 136 → 46 | 12.6 → 1.75 | 505 → 445 | 207 → 159 |
+| 128,000 CRLF lines, page × 6 | 100 → 28 (2 → 4) | 3.51×, 2.65–3.79 | 149 → 42 | 8.9 → 1.76 | 512 → 439 | 239 → 158 |
+| 64 oversized lines, page × 3 | 54 → 16 (2 → 2) | 3.44×, 2.52–3.93 | 54 → 21 | 13.6 → 1.75 | 461 → 422 | 218 → 158 |
+| 9,600 short lines, page × 40 | 19.1 → 18.1 (1.2 → 0.7) | 1.04×, 0.96–1.27 | 20 → 25 | 1.99 → 1.76 | 428 → 427 | 146 → 152 |
+| 100-byte file, default × 100 | 15.1 → 15.3 (1.0 → 0.7) | 0.98×, 0.89–1.22 | 16.9 → 17.1 | 1.98 → 1.72 | 422 → 422 | 141 → 141 |
+
+The first default log call took 199 → 21 ms. Including process
+startup and exit the speedup was 2.17× (2.10–2.27) and CPU was
+1,600 → 617 ms. With 1 ms sampling, timer p99 improved 126×
+paired (106–165). That's a pause during three reads. It doesn't
+measure keyboard latency or the speed of a whole assignment.
+The small page case increased CPU and peak memory. The tiny file
+cost another 2 µs per call at the median. All reply hashes matched.
+See `lab2/read-{driver.mjs,compare.sh,compare.py}`.
+
+`read-pi-release/summary` runs the same tools in the Pi 1.5
+executable. In 11 fresh pairs default reads took 236 → 36 ms
+(SD 13 → 2, 6.48× paired, 5.72–7.85). Log pages took 79 → 37 ms
+(2.20×). The timer interval p95 was 70 → 1.86 and 27 → 2.01 ms.
+Eight concurrent Unicode reads took 65 → 40 ms to reply at p95.
+The tiny file still cost 0.146 → 0.161 ms at p95. Through exit,
+including the seven batches in each process, elapsed fell from
+939 to 600 ms (1.57×), CPU from 1,182 to 678 ms and peak memory
+from 660 to 208 MiB. Every hash matched and every process exited
+without survivors. No provider requests in either series. See
+`lab2/read-runtime.*`.
+
+All 130 focused reader, listing, execution, model, authority,
+resource and backend tests passed on each Node version. The
+test includes overlapping pages, a UTF-8 code point across two
+reads, edited files, long first lines, GIF fallback and abort.
+`npm run check` passed with the same five workspace warnings.

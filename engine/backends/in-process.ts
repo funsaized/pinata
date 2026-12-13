@@ -41,6 +41,7 @@ import { checkpointConversation, openConversation } from "../agent/conversation.
 import { guardToolCall } from "../agent/guard.ts";
 import { reportTool, workerExtension } from "../agent/extension.ts";
 import { listTool } from "../agent/list.ts";
+import { readTool } from "../agent/read.ts";
 import { SearchGroup, type SearchScope } from "../agent/search-host.ts";
 import { searchTool } from "../agent/search.ts";
 import { memoryTools } from "../agent/memory.ts";
@@ -387,6 +388,13 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         if (builtinTools) {
           if (launch.worker.tools.includes("grep")) pi.registerTool(searchTool(launch.cwd, search));
           if (launch.worker.tools.includes("ls")) pi.registerTool(listTool(launch.cwd));
+          if (!this.options.interactive && launch.worker.tools.includes("read"))
+            pi.registerTool(
+              readTool(launch.cwd, {
+                autoResizeImages: settings.getImageAutoResize(),
+                resizeOptions: model.inputLimits?.images?.resize,
+              }),
+            );
         }
         if (processes) {
           if (launch.worker.tools.includes("bash"))
