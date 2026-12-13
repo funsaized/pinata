@@ -400,3 +400,46 @@ readers the same operation took 6,150 and 57 ms, paired 105.89×
 402 and 57 ms. The whole command took 6,812 and 381 ms, paired
 18.45× (17.21–19.84). These figures include the shared cold read
 above. They do not multiply the earlier ratios.
+
+### Why a small page could keep megabytes alive
+
+V8 can represent a substring as a view of its parent. In
+`page-live/`, 32 independent reads of the first page of an 18 MB
+dependency kept 552 MiB of external memory alive after collection.
+Both the release and the first index prototype still decoded a whole
+string for each page beyond the cache limit. The simpler remedy in
+`page-detach/` copied the returned text. That brought external memory
+down to 2.75 MiB, but took 1,508 ms against 1,601 ms on the release.
+
+Keep only the small index when the source exceeds the limit. Check
+the full input against the digest on every independent read. Attach
+the verified bytes to the index for this call alone. The cache still
+holds at most 32 entries and charges metadata against its 16 MiB limit.
+The reader copies an uncached malformed UTF-8 slice to release its
+parent. Valid UTF-8 uses the indexed path for large results.
+
+Five Node 26.14 pairs in `page-metadata/stats` retained 2.70 MiB of
+external memory in that test. Peak RSS fell from 1,318 to 253 MiB and
+CPU from 1,985 to 614 ms. Elapsed time fell from 1,569 to 459 ms,
+paired 3.43× (2.75–3.54), and through exit from 2,029 to 817 ms.
+The first reply **slowed** from 58 to 65 ms and maximum timer delay
+rose from 50 to 54 ms. Large first reads still need to validate the
+whole result and now also build an index.
+
+To remove retained pages from the comparison, consume each page
+immediately and check its exact bytes and the full digest. The same
+directory includes five alternating pairs per size. Times are ms.
+Standard deviations for 12 MB were 748 and 50 ms.
+
+| Stream | Release | Indexed |               Paired |   Through exit | Peak RSS in MiB | Max timer delay |
+| ------ | ------: | ------: | -------------------: | -------------: | --------------: | --------------: |
+| 6 MB   |   5,721 |     370 | 15.54× (14.58–15.69) |    5,967 → 602 |       303 → 156 |         20 → 18 |
+| 12 MB  |  23,755 |   1,394 | 16.49× (16.14–17.16) | 24,092 → 1,690 |       415 → 240 |         38 → 34 |
+
+Copying every returned string slowed the 1.2 MB traversal in all five
+pairs (41 to 44 ms). Restricting the copy to uncacheable malformed
+text gave mixed results in `page-narrow/stats`. Across nine pairs the
+medians were 39.5 and 41.6 ms, paired 1.02× (0.75–1.21). No clear
+small-file gain. All 67 focused tests passed, including a custom reader
+that mutates a byte outside the requested page, repairs it and attempts
+to reuse the same digest for a different assignment.

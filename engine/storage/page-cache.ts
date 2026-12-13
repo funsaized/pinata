@@ -3,13 +3,22 @@ import { DomainError, type ArtifactRef } from "../contracts/common.ts";
 import { FileComparison, fileVerifier, type FileVerifier } from "./journal.ts";
 import { digestBytes, StorageError } from "./io.ts";
 
-type Snapshot<T> = { bytes: Buffer; value: T; file?: FileComparison };
+type Reopen<T> = (bytes: Buffer) => T;
+type Snapshot<T> = { bytes: Buffer; value: T; file?: FileComparison } | { reopen: Reopen<T> };
 type Entry<T> = { size: number; readers: WeakMap<ArtifactPort, Snapshot<T>> };
 const byteLimit = 16 * 1024 * 1024;
-type Decoder<T> = (bytes: Buffer, available: number) => { value: T; decodedBytes: number };
+type Decoder<T> = (
+  bytes: Buffer,
+  available: number,
+) => {
+  value: T;
+  decodedBytes: number;
+  // Only detached metadata can outlive an oversized input.
+  reopen?: Reopen<T>;
+};
 
 // A port can return the same mutable array on every read. Compare every byte
-// against a private verified copy before reusing its decoded representation.
+// against a private verified copy or recheck the digest before using an index.
 // Reader lifetime owns the content. The shared limits include abandoned cursors.
 export class VerifiedPages<T> {
   private readonly entries = new Map<string, Entry<T>>();
@@ -23,7 +32,8 @@ export class VerifiedPages<T> {
 
   async read(artifacts: ArtifactPort, reference: ArtifactRef): Promise<T> {
     const { digest, size } = reference;
-    const previous = this.entries.get(digest)?.readers.get(artifacts);
+    const cached = this.entries.get(digest)?.readers.get(artifacts);
+    const previous = cached && "bytes" in cached ? cached : undefined;
     const read = artifacts.read;
     const file = fileVerifier(read);
     const load = async () => {
@@ -62,7 +72,13 @@ export class VerifiedPages<T> {
   ): T {
     const entry = this.entries.get(digest);
     const cached = entry?.readers.get(artifacts);
-    if (entry && cached && cached.bytes.length === size && cached.bytes.equals(input)) {
+    if (
+      entry &&
+      cached &&
+      "bytes" in cached &&
+      cached.bytes.length === size &&
+      cached.bytes.equals(input)
+    ) {
       this.entries.delete(digest);
       this.entries.set(digest, entry);
       return cached.value;
@@ -73,26 +89,38 @@ export class VerifiedPages<T> {
       if (fromFile) throw new StorageError("conflict", `Referenced artifact is corrupt: ${digest}`);
       throw new DomainError("context_unavailable", "Retained artifact integrity failure");
     }
+    if (entry && cached && "reopen" in cached) {
+      this.entries.delete(digest);
+      this.entries.set(digest, entry);
+      return cached.reopen(bytes);
+    }
     // Use readFile for files that fit in one block. Reserve scratch space only
     // when a block can replace repeated allocations of a larger buffer.
     const block = FileComparison.blockSize;
     const remaining = byteLimit - bytes.length;
     const reserve = fromFile && size > block && remaining >= block ? block : 0;
-    const { value, decodedBytes } = this.decode(bytes, remaining - reserve);
+    const { value, decodedBytes, reopen } = this.decode(bytes, remaining - reserve);
     const content = bytes.length + decodedBytes;
-    if (content <= byteLimit && size >= 12_000) {
-      const file = reserve && content + block <= byteLimit ? new FileComparison(bytes) : undefined;
-      const cost = content + (file ? block : 0);
-      if (entry) this.evict(digest);
-      while (this.entries.size >= 32 || this.retained + cost > byteLimit) {
-        const oldest = this.entries.keys().next().value;
-        if (oldest === undefined) break;
-        this.evict(oldest);
-      }
-      const readers = new WeakMap([[artifacts, { bytes, value, file }]]);
-      this.entries.set(digest, { size: cost, readers });
-      this.retained += cost;
+    if (size < 12_000 || decodedBytes > byteLimit) return value;
+    const file = reserve && content + block <= byteLimit ? new FileComparison(bytes) : undefined;
+    let snapshot: Snapshot<T>;
+    let cost: number;
+    if (content <= byteLimit) {
+      snapshot = { bytes, value, file };
+      cost = content + (file ? block : 0);
+    } else if (reopen) {
+      snapshot = { reopen };
+      cost = decodedBytes;
+    } else return value;
+    if (entry) this.evict(digest);
+    while (this.entries.size >= 32 || this.retained + cost > byteLimit) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.evict(oldest);
     }
+    const readers = new WeakMap([[artifacts, snapshot]]);
+    this.entries.set(digest, { size: cost, readers });
+    this.retained += cost;
     return value;
   }
 

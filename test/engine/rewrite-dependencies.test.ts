@@ -25,6 +25,48 @@ import {
   installDependencyProvider,
 } from "./fixtures/rewrite-dependency-provider.ts";
 
+test("an index without its source rechecks the full dependency and its identity", async () => {
+  const result: AssignmentResult = {
+    ref: { run: "run", worker: "base", assignment: 1 },
+    summary: "é🍬" + "a".repeat(16 * 1024 * 1024) + "last",
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+    artifacts: [],
+    usage: { expectedAttempts: [], observations: [], complete: true },
+  };
+  const bytes = Buffer.from(canonicalJson(result));
+  const artifact = { digest: createHash("sha256").update(bytes).digest("hex"), size: bytes.length };
+  const other = { ...result.ref, assignment: 2 };
+  let reads = 0;
+  const launch = {
+    brief: {
+      task: "consume",
+      context: [],
+      dependencies: [result.ref, other].map((ref) => ({ ref, artifact, result })),
+    },
+    artifacts: {
+      put: async () => artifact,
+      read: async () => {
+        reads++;
+        return bytes;
+      },
+    },
+  };
+  const read = (offset: number, ref = result.ref) =>
+    readDependency(launch, { kind: "result", ref, offset });
+  const page = await read(0);
+  assert(page.kind === "result");
+  const offset = page.total - 200;
+  const tail = await read(offset);
+  assert(tail.kind === "result");
+  assert.equal(tail.text, bytes.toString().slice(offset));
+  await assert.rejects(read(offset, other), /different assignment identity/);
+  bytes[1] ^= 1;
+  await assert.rejects(read(offset), /integrity failure/);
+  bytes[1] ^= 1;
+  assert.deepEqual(await read(offset), tail);
+  assert.equal(reads, 5);
+});
+
 test("large results retain exact offsets across split pairs, escaped pages and edits", async () => {
   const result: AssignmentResult = {
     ref: { run: "run", worker: "base", assignment: 1 },

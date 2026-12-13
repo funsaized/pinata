@@ -25,28 +25,36 @@ type IndexedResult = {
   offsets: Uint32Array;
 };
 
-const verified = new VerifiedPages<{ key: string; source: string | IndexedResult }>(
-  (bytes, available) => {
-    const text = bytes.toString("utf8");
-    const result = resultSchema.parse(JSON.parse(text));
-    const key = assignmentKey(result.ref);
-    const decodedBytes = 2 * (text.length + key.length);
-    // Larger results can fit as verified UTF-8 plus two offsets per page.
-    // Preserve Buffer's replacement semantics for malformed historical UTF-8.
-    const blocks = 1 + Math.floor(text.length / resultPageLength);
-    const cost = 2 * key.length + 2 * blocks * Uint32Array.BYTES_PER_ELEMENT;
-    if (decodedBytes <= available || available < 0 || !isUtf8(bytes))
-      return { value: { key, source: text }, decodedBytes };
-    const units = new Uint32Array(blocks);
-    const offsets = new Uint32Array(blocks);
-    for (let i = 1; i < blocks; i++) {
-      units[i] = endOfPage(text, 0, i * resultPageLength);
-      offsets[i] = offsets[i - 1] + Buffer.byteLength(text.slice(units[i - 1], units[i]));
-    }
-    const source = { bytes, length: text.length, units, offsets };
-    return { value: { key, source }, decodedBytes: cost };
-  },
-);
+// Capture only the index. A page must never keep a whole oversized
+// dependency alive after its reader has dropped the original bytes.
+function indexedReader(key: string, length: number, units: Uint32Array, offsets: Uint32Array) {
+  return (bytes: Buffer) => ({ key, source: { bytes, length, units, offsets } });
+}
+
+const verified = new VerifiedPages<{
+  key: string;
+  source: string | IndexedResult;
+  detach?: boolean;
+}>((bytes, available) => {
+  const text = bytes.toString("utf8");
+  const result = resultSchema.parse(JSON.parse(text));
+  const key = assignmentKey(result.ref);
+  const decodedBytes = 2 * (text.length + key.length);
+  // Larger results can fit as verified UTF-8 plus two offsets per page.
+  // Preserve Buffer's replacement semantics for malformed historical UTF-8.
+  const blocks = 1 + Math.floor(text.length / resultPageLength);
+  const cost = 2 * key.length + 2 * blocks * Uint32Array.BYTES_PER_ELEMENT;
+  if (decodedBytes <= available || !isUtf8(bytes))
+    return { value: { key, source: text, detach: decodedBytes > available }, decodedBytes };
+  const units = new Uint32Array(blocks);
+  const offsets = new Uint32Array(blocks);
+  for (let i = 1; i < blocks; i++) {
+    units[i] = endOfPage(text, 0, i * resultPageLength);
+    offsets[i] = offsets[i - 1] + Buffer.byteLength(text.slice(units[i - 1], units[i]));
+  }
+  const reopen = indexedReader(key, text.length, units, offsets);
+  return { value: reopen(bytes), decodedBytes: cost, reopen };
+});
 
 function endOfPage(text: string, offset: number, length: number): number {
   const end = Math.min(text.length, offset + length);
@@ -117,7 +125,7 @@ export async function readDependency(
       "capability_denied",
       "Only this assignment's frozen dependency results are available",
     );
-  const { source, key } = await verified.read(launch.artifacts, dependency.artifact);
+  const { source, key, detach } = await verified.read(launch.artifacts, dependency.artifact);
   if (key !== requested)
     throw new DomainError(
       "context_unavailable",
@@ -148,7 +156,11 @@ export async function readDependency(
       text: text.slice(offset, end),
       ...(start + end < source.length ? { next: start + end } : {}),
     };
-    if (Buffer.byteLength(canonicalJson(page)) <= contentBytes) return page;
+    if (Buffer.byteLength(canonicalJson(page)) <= contentBytes) {
+      // An uncached malformed input would otherwise stay alive via this slice.
+      if (detach) page.text = Buffer.from(page.text).toString("utf8");
+      return page;
+    }
     length = Math.floor(length / 2);
     if (length < 4)
       throw new DomainError(
