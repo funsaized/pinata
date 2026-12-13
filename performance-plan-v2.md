@@ -4324,3 +4324,141 @@ readers. The previous snapshot, current state, old event and
 detached receipt stay consistent. The check and 255 tests
 per supported runtime passed (`lab2/saved-steps-*`,
 `lab2/inbox-direct-*`).
+### Can the decoder give another turn back?
+
+`decode-turn/summary` rotates three versions on `907e31f` with
+the same 10,000 children. For a line at least 1 MiB long,
+`lab2/decode-turn.py` yields between JSON decoding and schema
+validation. With no extra pause, an immediate or a timer,
+reopen took 1,285, 1,283 and 1,341 ms respectively. The longest
+timer intervals were 207, 215 and 215 ms. Full-run p99 went
+from 14.54 to 14.98 and 15.33 ms, slower in all three rotations.
+Drop both variants. Checking a single wide transition still
+takes much longer than yielding between ordinary records.
+### Ten thousand queued children against v0.2.2
+
+`teams-release-final/summary` compares `d5175bc` with
+`907e31f`. Seven alternating pairs used fresh Node 26.14
+processes, tmpfs, the same lockfile and one active scripted
+parent. The parent adds 10,000 children. With one execution
+slot the children remain queued until run cancellation.
+All 14 runs reached 10,022 revisions with one backend start
+and one released workspace. The harness checked 10,001
+cancelled results with confirmed cleanup, closed the host,
+opened the saved run, checked inbox order and matched each
+recorded notice to its child and result artifact.
+
+Reproduce with `source "$R/env.sh"` and
+`REF=907e31f SCENARIO=family-latency COUNT=10000/1 bash "$R/lab2/family-ack.sh" teams-release-repeat 7 base branch`.
+Use `lab2/family-report.py` on that output directory.
+Numbers are medians ± population standard deviation across
+runs. Ratios are paired medians and ranges. Settlement
+latencies start at the cancel request and use each run's
+child percentiles. Times in ms.
+
+| Stage | v0.2.2 | Branch | Paired speedup |
+| --- | ---: | ---: | ---: |
+| Add children | 1,003 ± 19 | 810 ± 20 | 1.22× (1.20–1.29) |
+| Cancel acknowledgment | 419 ± 13 | 248 ± 6 | 1.70× (1.54–1.82) |
+| First child settled | 453 ± 14 | 283 ± 6 | 1.60× (1.48–1.75) |
+| Child p50 | 18,928 ± 349 | 2,581 ± 20 | 7.28× (7.17–7.70) |
+| Child p95 | 42,177 ± 634 | 4,667 ± 38 | 9.06× (8.88–9.35) |
+| Child p99 | 44,535 ± 661 | 4,810 ± 39 | 9.27× (9.09–9.56) |
+| Cancel through all results | 45,217 ± 661 | 4,956 ± 39 | 9.13× (8.95–9.42) |
+| Host close | 80 ± 3 | 62 ± 1 | 1.26× (1.22–1.40) |
+| First verified reopen and snapshot | 40,332 ± 495 | 1,322 ± 27 | 30.36× (29.11–32.07) |
+| Entire process through exit | 86,767 ± 930 | 7,480 ± 69 | 11.68× (11.43–11.91) |
+| CPU through exit | 93,905 ± 917 | 10,774 ± 124 | 8.67× (8.50–8.92) |
+
+Peak sampled tree RSS fell from 1,426 ± 97 to 487 ± 16 MiB,
+paired ratio 2.89× (2.39–3.02). Both peaked at 37 descriptors
+and left no sampled processes. Collected heap after checking
+the saved results rose from 122.01 to 123.18 MiB. All seven
+pairs show this small increase.
+
+A 1 ms timer runs from before creation until the first turn
+after the snapshot. Each interval counts in the phase that
+saw the callback. The process timing also includes the checks,
+collection and teardown. Across the timed phases, p99 fell
+from 88.07 to 14.48 ms. Maximum fell from 39,443 ± 480 to
+216 ± 13 ms, paired 179× (164–201). Total time in excess
+of 16 ms per interval fell from 72,055 to 1,406 ms. During
+settlement, 499 intervals above 50 ms became one.
+
+Splitting work exposes more pauses during admission,
+cancellation and reopen. Reopen p99 rose in every pair,
+4.51 → 15.35 ms, with three → four intervals over 50 ms.
+The release spends most of that phase in a single long
+pause. A percentile over callbacks gives that pause just
+one vote. Neither a healthy p99 nor a large reduction in the
+maximum means the user can interact during a wide record.
+Even now, the longest admission interval was 196 ms and
+the longest cancel interval was 68 ms.
+### Which work overlaps the 40 ms budget?
+
+I regrouped `depth-text/` by backend start order instead of
+request time. See `lab2/{phase-density,queue-residence}.py` and
+`depth-text/{density,residence}`. These are the earlier
+instrumented runs at `5a9bba9`. In the second 64-worker run,
+the first three groups of four had mean setup of 30, 31 and
+35 ms. Groups five and six took 115 and 132 ms, even as the
+average number of workers in setup fell from 13 to 12.
+An average of 12 peers were now awaiting a second or third
+provider call. Later groups still took 70–105 ms.
+
+For the 52 and 51 journal submissions through the last first
+request, compare work already running when the store received
+the append with work queued ahead of it.
+
+| Storage operation | Already running, ms | Queued ahead, ms |
+| --- | ---: | ---: |
+| Publish at least one new artifact | 176 / 124 | 1 / 18 |
+| Check repeat publications | 18 / 19 | 39 / 53 |
+| Checkpoint | 0 / 5 | 39 / 32 |
+
+These durations include unrelated CPU time during a wait.
+In the second trace, reservation turns overlapped 5.9 ms of
+each enrollment and 6.6 ms of model recording, on average.
+Moving all of that work out of the way at zero cost would
+still leave about 70 ms mean setup. Test both queue position
+and service time. Look for a simultaneous drop in setup,
+provider p95, time to first result and wall time. Check both
+request gaps and controls before accepting a candidate.
+#### Can a repeat publication pass the queue?
+
+`screen-proof-lane/gaps` tests twelve variants of
+`lab2/proof-lane.py`, single 64-worker launches on the
+controlled profile from `907e31f`. Starting owner and version
+checks together in order took 79 ms setup against 82.
+Starting checks earlier while waiting for a turn to return
+took 80. Keeping a second full check took 74. Letting a
+caller see already-published data while an earlier write
+remained pending gave 62, but the second request came
+later (gap p95 of 65 vs 61) and the full cell still took
+880 vs 883 ms. That last variant breaks the failure fence.
+Don't change the order of puts. Joining duplicates already
+in the same open group, accepting calls until the owner
+check and grouping dispatch checks took 487 vs 548 ms to
+command p95 but left setup at 81 and both gaps longer.
+#### When should the next reservation join the writer?
+
+`screen-arrival/gaps` and `lab2/arrival.py` test the same
+profile. After a worker enters backend setup, let the pump
+wait for one concrete point in the current write before
+joining the queue for its next turn. Leave the choice of
+ready assignments, reservation size, execution capacity and
+dispatch of every reserved assignment alone.
+
+| Next opportunity, one trial | Setup | Command p95 | Gaps p95 | First result | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 91 | 583 | 62 / 59 | 773 | 941 |
+| Before submitting the append | 84 | 544 | 57 / 59 | 734 | 879 |
+| After checking the owner before writing | 56 | 515 | 60 / 63 | 693 | 853 |
+| After writing bytes | 77 | 532 | 55 / 56 | 710 | 897 |
+| After syncing the file | 64 | 535 | 69 / 67 | 727 | 903 |
+| Runtime tail, then storage tail | 50 | 608 | 54 / 54 | 655 | 881 |
+| Join the next observation group after the runtime tail | 69 | 567 | 54 / 56 | 691 | 865 |
+
+The control took longer than in the preceding screen. Repeat
+the promising boundaries. Reject any design that needs to
+wait for two more turns on a slow disk just to pass setup.
