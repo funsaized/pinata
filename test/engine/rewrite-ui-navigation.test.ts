@@ -785,3 +785,35 @@ test("overlay frames paint once and supply Pi styles to Fleet previews and conve
   screen.render(60);
   assert.equal(presentations, 0);
 });
+
+test("a 30-column disconnect keeps drafts and shows the complete reconnect command when available", async (t) => {
+  for (const reconnect of [true, false]) {
+    const source = new UiSource(uiState(1));
+    if (reconnect)
+      Object.assign(source, {
+        async reconnect() {
+          source.epoch = "new-owner";
+          for (const notify of source.connections) notify(true);
+        },
+      });
+    const { router, screen } = await setup(t, source);
+    router.navigate("conversation", ref());
+    await tick();
+    router.setDraft("Retained draft");
+    for (const notify of source.connections) notify(false);
+    const frame = (width: number) => stripTerminalSequences(screen.render(width).join("\n"));
+    assert.match(
+      frame(30),
+      reconnect ? /Disconnected\. \/reconnect/ : /Disconnected\. Drafts kept/,
+    );
+    assert.match(frame(120), /pending receipt IDs are retained/);
+    assert.equal(frame(120).includes("/reconnect"), reconnect);
+    if (reconnect) await router.reconnect();
+    else for (const notify of source.connections) notify(true);
+    assert.match(frame(30), /Reconnected\. Drafts kept\./);
+    assert.deepEqual(router.selected, ref());
+    assert.equal(router.draft, "Retained draft");
+    router.notice = "A new status";
+    assert.match(frame(30), /A new status/);
+  }
+});

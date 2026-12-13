@@ -603,7 +603,9 @@ export function screenRows(router: ScreenRouter, options: RenderOptions): string
     }
   }
   if (router.notice || router.screen === "conversation")
-    footer.push(fit(paint(router.noticeTone, safePreview(router.notice)), width, router));
+    footer.push(
+      fit(paint(router.noticeTone, safePreview(router.noticeForWidth(width))), width, router),
+    );
   const inspectorFocus = router.screen === "fleet" && router.inspectorFocus;
   const dependencyFocus = router.focusedDependency;
   const focusedGroup = dependencyFocus === "prerequisites" || dependencyFocus === "dependents";

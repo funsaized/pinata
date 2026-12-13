@@ -106,6 +106,7 @@ export class ScreenRouter {
   discoveryError?: string;
   private openedFleet = false;
   private noticeText = "";
+  private compactNotice?: string;
   noticeTone: "success" | "warning" = "warning";
   fleetScroll = 0;
   fleetPageSize = 1;
@@ -220,6 +221,11 @@ export class ScreenRouter {
   get notice(): string {
     return this.noticeText;
   }
+  noticeForWidth(width: number): string {
+    return this.compactNotice && width < this.noticeText.length
+      ? this.compactNotice
+      : this.noticeText;
+  }
   get project(): string | undefined {
     return this.options.project;
   }
@@ -227,6 +233,7 @@ export class ScreenRouter {
     this.delivery = undefined;
     this.stopping = undefined;
     this.noticeText = text;
+    this.compactNotice = undefined;
     this.noticeTone = "warning";
   }
 
@@ -243,9 +250,14 @@ export class ScreenRouter {
         this.progress.clear();
       }
       this.cancelPreview();
-      this.notice = connected
-        ? "Reconnected to the owning runtime; retained drafts are unchanged"
-        : "Connection unavailable. /reconnect refreshes authority; drafts and pending receipt IDs are retained";
+      if (connected) this.notice = "Reconnected. Drafts kept.";
+      else {
+        const retry = this.source.reconnect ? " /reconnect refreshes access." : "";
+        this.notice = "Disconnected." + retry + " Drafts and pending receipt IDs are retained.";
+        this.compactNotice = this.source.reconnect
+          ? "Disconnected. /reconnect"
+          : "Disconnected. Drafts kept.";
+      }
       this.changed();
       if (connected) {
         this.receive(this.source.snapshot());

@@ -1184,3 +1184,47 @@ p95 and 60× for assignment switching.
 `lab2/widget-tests2` and `lab2/ui-tests6` cover the finished
 ancestor, zero unrelated reads, reordering on a new snapshot,
 filter changes and navigating from Fleet to the transcript.
+
+### Reconnect, resize and launch under load
+
+On a real Pi PTY, the scripted source in `ui-connect1/` drops
+the connection during a burst, then publishes a snapshot from a
+new owner. The 30-column notice showed `/rec`. The compact version
+shows `Disconnected. /reconnect` when the source can reconnect.
+The wider notice keeps the pending receipt reminder. Passive
+sources only report the disconnection and retained drafts.
+`ui-connect2/table` and `ui-connect-shots/` show the transition
+at all three widths, with the selection unchanged and the draft
+retained. The connection is simulated. This exercises the viewer
+port, separate from the installed supervisor reattachment test.
+`lab2/connect-tests` passed 155 checks and `lab2/connect-check`
+passed.
+
+`lab2/screens.sh` drives isolated tmux sessions. I read the draft,
+focus, workspace and controls after a 120 → 60 → 30 → 120 resize,
+checked the dependency handoff, follow-up, stopped run and the
+ASCII whole-fleet stop prompt, and inspected the saved run after
+scrolling and refreshing. The viewer preserved all 95 file digests
+and wrote 112,701 bytes (`saved-v2/`). The first HTML export used
+the wrong default background under One Light where tmux omits
+trailing spaces. The corrected export is in `ui-tmux2/`.
+
+`ui-live-pairs/` drives a second workload in Pi itself. Seven pairs
+run the attached ux-8 case with scripted tools and 3,000 activity
+events. Four arrow keys go through the PTY while the workers run.
+`lab2/live-trace.py` records the cursor's current revision without
+retaining the projection. `lab/live-stats.py` reconstructs all 40
+terminal rows at each synchronized update and checks them against
+the actual component. All 14 cases matched every frame. Each worker
+had a visible running and completed state. See `stats`, `table`
+and the individual `joins.json` files.
+
+Per-run median composition fell from 42.1 to 35.1 ms (1.19×,
+1.09–1.56). Time from composition to the PTY at p95 fell from
+1.27 to 1.16 ms. Full elapsed was 10.80 vs 10.76 s, CPU 5.92 vs
+5.85 s, peak RSS 721 vs 723 MiB. The cost before composition
+warrants more work. Committed revision to PTY p95 rose from 28.2
+to 40.4 ms. The slowest of four keys per run took a median 5.6 vs
+11.0 ms to appear. Of this, waiting for input dispatch took 3.6
+vs 8.9 ms. The paired ratios vary from 0.28 to 2.46. Repeat after
+addressing the startup and tool bursts. No case failed a gate.
