@@ -312,6 +312,44 @@ test("steering and follow-up messages commit atomically and duplicate message ID
   assert.equal(status.state.revision, 2);
 });
 
+test("large acceptance and queued cancellation publish only after their own sync barriers", async (t) => {
+  const visible: number[] = [];
+  const committed: number[] = [];
+  const world = await fixture(t, {
+    fault(point) {
+      if (point !== "journal.sync.before") return;
+      const stop = world.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "snapshot") visible.push(event.snapshot.revision);
+      });
+      stop();
+    },
+  });
+  const workers = Array.from({ length: 513 }, (_, i) => worker("peer-" + i));
+  const stop = world.runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind === "committed") committed.push(event.revision);
+  });
+  const [first, middle, last] = await Promise.all([
+    world.runtime.execute({ requestId: "all", command: { kind: "create", workers } }, caller),
+    world.runtime.query({ kind: "status" }, caller),
+    world.runtime.execute({ requestId: "stop", command: { kind: "cancel", scope: "run" } }, caller),
+  ]);
+  stop();
+  accepted(first);
+  accepted(last);
+  assert.equal(first.assignments.length, workers.length);
+  assert.deepEqual(last.resolved, first.resolved);
+  assert.deepEqual(visible, [0, 1]);
+  assert.deepEqual(committed, [1, 2]);
+  assert(middle.kind === "status");
+  assert.equal(middle.state.revision, 1);
+  assert.deepEqual(middle.state.cancelled, {});
+  await world.reopen();
+  const final = await world.runtime.query({ kind: "status" }, caller);
+  assert(final.kind === "status");
+  assert.equal(Object.keys(final.state.cancelled).length, workers.length);
+  assert.deepEqual(final.state.receipts.stop.receipt, last);
+});
+
 test("subscriptions replay committed IDs, isolate failing hooks and preserve immutable state", async (t) => {
   const world = await fixture(t);
   accepted(await world.runtime.execute(create, caller));

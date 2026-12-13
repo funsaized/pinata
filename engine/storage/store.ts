@@ -15,7 +15,12 @@ import {
   type Transition,
 } from "../contracts/index.ts";
 import { replayTransitions } from "../core/state.ts";
-import { isFrozenSnapshot, isValidatedTransition, type StateSnapshots } from "../core/snapshot.ts";
+import {
+  isFrozenSnapshot,
+  isLargeAcceptance,
+  isValidatedTransition,
+  type StateSnapshots,
+} from "../core/snapshot.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
 import {
   digestBytes,
@@ -27,6 +32,7 @@ import {
   type FaultHook,
 } from "./io.ts";
 import { CheckpointEncoder } from "./checkpoint.ts";
+import { digestLargeRecord } from "./large-record.ts";
 import { fileBatches } from "./file-batches.ts";
 import { inspectStore, verifyArtifact, verifyArtifactBytes } from "./journal.ts";
 import { isConversationManifest, parseConversationManifest } from "./conversation.ts";
@@ -442,7 +448,9 @@ export class DurableStore {
         for (const artifact of record.artifacts) await this.verifyReference(artifact);
         const frame: JournalFrame = {
           record,
-          digest: digestValue(record),
+          digest: isLargeAcceptance(record.transition)
+            ? await digestLargeRecord(record)
+            : digestValue(record),
           commit: "pinata.commit.v1",
         };
         staged.set(input.requestId, frame);

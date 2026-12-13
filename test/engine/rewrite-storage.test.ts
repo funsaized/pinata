@@ -325,6 +325,80 @@ test("journal verification matches canonical hashes for flat records and reorder
   assert.deepEqual((await inspectStore(directory)).frames, frames);
 });
 
+test("large team records retain the canonical digest across batches and saved prefixes", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const ids = ['"\\\t\n', "鳴🪅", "e\u0301", "\ud800", "__proto__", "1"];
+  const refs = Array.from({ length: 513 }, (_, i) => ({
+    run: "storage-run",
+    worker: "worker-" + i,
+    assignment: i + 1,
+  }));
+  const resolved = refs.map((ref, i) => ({
+    ref,
+    workspace: "shared",
+    backend: "in-process",
+    lifetime: "attached",
+    grants: {
+      access: "read",
+      tools: ids.slice(0, i % ids.length),
+      workspaces: ["shared"],
+      inheritContext: Boolean(i % 2),
+      memory: { scope: "none", access: "read" },
+      delegation: {
+        maxDepth: 1,
+        agents: [],
+        tools: [],
+        workspaces: [],
+        models:
+          i % 2 ? [{ provider: "local", id: ids[i % ids.length], thinking: "high" }] : undefined,
+      },
+    },
+  }));
+  function request(kind: "accepted" | "control_accepted", revision: number) {
+    const requestId = kind + ids[revision];
+    const payloadDigest = digestValue(requestId);
+    const receipt = { status: "accepted", requestId, revision, assignments: refs, resolved };
+    const details =
+      kind === "accepted"
+        ? {
+            workers: [],
+            assignments: [],
+            messages: [],
+            maxConcurrent: null,
+            modelLayers: { "10": "project", "2": "personal", constructor: "run" },
+          }
+        : { action: { kind: "cancel", targets: refs } };
+    const transition = validatedTransition({ kind, requestId, payloadDigest, receipt, ...details });
+    return { transition, payloadDigest, requestId };
+  }
+  const [initial] = await store.appendBatch([request("accepted", 1)], { shareTransitions: true });
+  const prefix = await inspectSavedStore(directory);
+  const control = await store.append(request("control_accepted", 2));
+  await store.close();
+  for (const frame of [initial, control]) assert.equal(frame.digest, digestValue(frame.record));
+  const suffix = await recheckSavedStore(prefix.check);
+  assert.equal(suffix?.frames[0].digest, control.digest);
+  const path = join(directory, "journal.jsonl");
+  const lines = [initial, control].map((frame) =>
+    JSON.stringify({
+      ...frame,
+      record: Object.fromEntries(Object.entries(frame.record).reverse()),
+    }),
+  );
+  await writeFile(path, lines.join("\n") + "\n");
+  assert.deepEqual(
+    (await inspectStore(directory)).frames.map((frame) => frame.digest),
+    [initial.digest, control.digest],
+  );
+  assert.equal(await recheckSavedStore(prefix.check), undefined);
+  lines[0] = JSON.stringify(initial);
+  lines[1] = lines[1].replace("worker-512", "worker-513");
+  await writeFile(path, lines.join("\n") + "\n");
+  await assert.rejects(inspectStore(directory), /Corrupt committed journal frame/);
+  await assert.rejects(recheckSavedStore(prefix.check), /Corrupt committed journal frame/);
+});
+
 test("full and incremental journal verification reject malformed links and extra fields", async (t) => {
   const directory = await temporaryStore(t);
   const store = await DurableStore.open({ directory, manifest: manifest(directory) });

@@ -1,5 +1,6 @@
 import type { LaunchInfo } from "../contracts/runtime.ts";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { ZodError } from "zod";
 import type { BackendObservation, SessionCheckpoint } from "../contracts/backend.ts";
 import {
@@ -52,7 +53,7 @@ import type { JournalFrame, Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
 import { messageTarget, prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
-import { StateSnapshots, validatedTransition } from "../core/snapshot.ts";
+import { isLargeAcceptance, StateSnapshots, validatedTransition } from "../core/snapshot.ts";
 import {
   assignmentsForWorkers,
   outstandingAssignments,
@@ -368,6 +369,9 @@ export class Runtime {
           return this.snapshots.receipt(previous);
         }
         const prepared = await this.prepare(request, caller, parentCheckpoint);
+        // Keep the serialized turn, but let timers and input run between
+        // preparing, validating and projecting a large team.
+        if (isLargeAcceptance(prepared)) await delay(0);
         await this.commit({
           requestId: request.requestId,
           payloadDigest,
@@ -738,6 +742,7 @@ export class Runtime {
       const requests = typeof operation === "function" ? operation(writer.current) : [operation];
       for (const input of requests) {
         const transition = validatedTransition(input.transition);
+        if (isLargeAcceptance(transition)) await delay(0);
         const pending = staged.get(input.requestId);
         const previous = pending
           ? {

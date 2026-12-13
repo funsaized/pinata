@@ -4073,3 +4073,96 @@ on both current and retained projections.
 Only the receipt comparison enters this commit. `npm run check`
 and 250 focused tests per Node version passed
 (`lab2/receipt-matches-*`, 22.19.0, 24.19.0, 26.14.0).
+
+### Separating inbox copies from the shrinking queue
+
+`inbox-variants/` uses the experimental reader and extra timer
+above. Two rotations each, 10,000 cancelled children, with
+the same message checks, timestamps and digest rules. Times
+are ms through process exit.
+
+| Copy method | Exit | Peak RSS MiB | Replay 2,000–4,000 | Replay 8,000–10,000 |
+| --- | ---: | ---: | ---: | ---: |
+| Spread the old IDs | 8,406 | 949 | 93 | 205 |
+| Omit the array freeze (diagnostic) | 8,360 | 962 | 96 | 215 |
+| Frozen arrays of 128 IDs | 7,637 | 536 | 62 | 39 |
+| Link immutable blocks of 128 | 7,620 | 511 | 61 | 40 |
+| Link and slice the queue on removal | 13,180 | 511 | 846 | 159 |
+
+Concatenating IDs took 8,399 ms and copying into a pre-sized
+array 8,798. The linked variant with 32 and 512 IDs per block
+took 7,606 and 7,628. Key difference from the previous page
+screen at 3,000 is the memory cost at 10,000. A first-key
+shortcut saved about 49 ms with linked blocks. Do not add
+a special case for that. Slicing the frozen queue made it
+much slower. Preserve freezing and measure blocks alone.
+
+### Large admission and control in the engine
+
+`wide-real/summary` reverses the runtime, scanner and writer
+changes together against `668436d` in seven fresh Node 26.14
+pairs on tmpfs. This still uses the original timer endpoint.
+Only accepted and control receipts with at least 256 resolved
+assignments use the new path. The 64-child cold hash in
+`wide-hash-screen/` took 0.74 → 0.79 ms even though repeated
+hashing was faster.
+
+| 10,000 children, ms | Before ± SD | After ± SD | Paired ratio and range |
+| --- | ---: | ---: | ---: |
+| Admission | 860 ± 28 | 727 ± 22 | 1.17× (1.12–1.27) |
+| Cancel acknowledgment | 299 ± 7 | 248 ± 7 | 1.20× (1.18–1.27) |
+| Cancel through results | 5,444 ± 103 | 5,399 ± 119 | 0.99× (0.98–1.02) |
+| Close | 63 ± 4 | 66 ± 5 | 0.96× (0.87–1.11) |
+| Reopen | 2,239 ± 139 | 2,040 ± 47 | 1.09× (0.94–1.13) |
+| p99 timer interval | 14.41 ± 0.38 | 15.23 ± 0.37 | 0.94× (0.88–0.98) |
+| Max interval before final replay | 465 ± 12 | 214 ± 4 | 2.19× (2.08–2.29) |
+
+At 64 and 1,024 children, elapsed through teardown went from
+125 → 124 ms and 698 → 710. Including those cases and exit,
+9,699 ± 206 → 9,500 ± 183 ms, 1.03× (0.99–1.05). CPU fell
+from 14,871 to 14,341 ms in all seven pairs. RSS peaked at
+1,000 vs 981 MiB, with wide variation. Collected heap after
+the final reader was 244 MiB on both sides. Both had 37 peak
+descriptors and no survivors.
+
+#### What happened to p99?
+
+Five more fresh pairs at 10,000 only, with a timer after the
+last snapshot in `wide-latency/summary`. Charge the interval
+to the phase in which the timer fires. Time beyond 16 ms is
+the sum of max(0, interval − 16 ms). This is a diagnostic,
+not a change to the render or setup budgets.
+
+| Phase | Intervals >16 ms | Time beyond 16 ms | Longest interval |
+| --- | ---: | ---: | ---: |
+| Admission | 4 → 5 | 785 → 560 | 515 → 197 |
+| Cancellation | 4 → 5 | 255 → 171 | 181 → 69 |
+| Settlement | 18 → 18 | 107 → 108 | 66 → 69 |
+| Reopen | 3 → 3 | 1,842 → 1,531 | 1,336 → 1,301 |
+| Whole case | 31 → 33 | 3,045 → 2,429 | 1,336 → 1,301 |
+
+Admission and cancel each add an interval above 50 ms by
+splitting longer ones. Both phases cut the longest wait in
+every pair. The median p99 across trials was 14.58 → 14.55 ms
+but four of five pairwise p99s rose. Keep this tradeoff visible
+and check the combined change. The longest pause is still replay.
+
+#### Compatibility and fault evidence
+
+`wide-proof/record-proof.mjs` and the three Node logs check
+ten admission or control frames against v0.2.2's canonical
+function and their recorded digests. They include the original
+queue of 1,000 and the nested fixtures up to 10,000. An extra
+96,030 deterministic JSON rows per runtime stress nested keys,
+array boundaries, escaping, negative zero and Unicode. While
+hashing the 10,001-target cancellation I changed the owner
+token at the first yield. Each runtime fenced the writer with
+no journal write or publication. Retained under `record-fault-*`.
+
+`lab2/wide-record-*` records a passing check and 252 tests on
+each supported Node. New cases compare canonical bytes across
+batches, reject a changed last batch after a verified prefix,
+reject a reordered prefix for reuse, read reordered keys on a
+fresh scan and subscribe before the admission and cancellation
+sync barriers. The runtime keeps its serialized turn. Requests
+queued behind an admission still wait for its durable outcome.

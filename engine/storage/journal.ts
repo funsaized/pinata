@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { digestValue } from "../contracts/digest.ts";
+import { isLargeAcceptance } from "../core/snapshot.ts";
+import { digestLargeRecord } from "./large-record.ts";
 import {
   digestSchema,
   journalFrameSchema,
@@ -311,8 +313,11 @@ async function scanJournal(
       let frame: JournalFrame;
       try {
         frame = linkedFrame.parse(JSON.parse(line.toString("utf8")));
+        const digest = isLargeAcceptance(frame.record.transition)
+          ? await digestLargeRecord(frame.record)
+          : recordDigest(frame.record);
         if (
-          frame.digest !== recordDigest(frame.record) ||
+          frame.digest !== digest ||
           frame.record.previousDigest !== previousDigest ||
           frame.record.revision !== priorRevisions + frames.length + 1 ||
           prefix?.check.requests.has(frame.record.requestId) ||

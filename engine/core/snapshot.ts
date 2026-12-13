@@ -21,6 +21,13 @@ export function isValidatedTransition(value: unknown): value is Transition {
   return value !== null && typeof value === "object" && validated.has(value);
 }
 
+export function isLargeAcceptance(transition: Transition): boolean {
+  return (
+    (transition.kind === "accepted" || transition.kind === "control_accepted") &&
+    transition.receipt.resolved.length >= 256
+  );
+}
+
 // The reducer replaces a row on every edit, including the enclosing
 // attempt when a response changes. The writer can edit tables in place.
 export const snapshotTables = [
