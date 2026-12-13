@@ -1,3 +1,4 @@
+import { outstandingAssignments } from "../core/indexes.ts";
 import { currentAction, renderFleet, type FleetRegions } from "./fleet.ts";
 import { actionsPanel, helpPanel } from "./panels.ts";
 import { conversationLayout, type ConversationPresentation } from "./conversation.ts";
@@ -14,7 +15,6 @@ import {
 import {
   assignmentDecisions,
   assignmentDetails,
-  assignments,
   executionLabel,
   contextLabel,
   needsAttention,
@@ -242,7 +242,7 @@ function widgetRows(state: CoreState, settings: TreeOptions): string[] {
   const options = { ...settings, ascii: settings.ascii ?? asciiMode() };
   const completing = options.completions;
   completing?.begin("main/" + options.width, options.motion ?? "off");
-  const all = assignments(state);
+  const all = outstandingAssignments(state);
   const active = all.filter(
     (assignment) => !["queued", "ended"].includes(assignment.execution.phase),
   ).length;
@@ -256,6 +256,13 @@ function widgetRows(state: CoreState, settings: TreeOptions): string[] {
     completing?.end();
     return [];
   }
+  // A successful settlement leaves the scheduling index before its
+  // animation ends. Include only those finishing rows for this frame.
+  if (completing?.size)
+    for (const key of completing.finishing()) {
+      const done = state.assignments[key];
+      if (done && isFinished(done)) all.push(done);
+    }
   const nodes = assignmentTree(state, {
     ascii: options.ascii,
     activeOnly: true,
@@ -264,6 +271,7 @@ function widgetRows(state: CoreState, settings: TreeOptions): string[] {
     attention: true,
     limit: 4,
     trailing: queued > 0 || visibleCount > 4,
+    rows: all,
   }).slice(0, 8);
   const heading = completing?.batchCount
     ? completing.heading(Boolean(options.ascii), options.paint) +

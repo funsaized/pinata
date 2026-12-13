@@ -68,6 +68,9 @@ export class CompletionRows {
     return count;
   }
 
+  *finishing() {
+    for (const [key, accent] of this.accents) if (accent.effect === "finish") yield key;
+  }
   has(key: string): boolean {
     return this.accents.get(key)?.effect === "finish";
   }

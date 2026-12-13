@@ -6,7 +6,7 @@ import { createPaint } from "../../engine/ui/palette.ts";
 import { fleetWidget, renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { PinataScreen } from "../../engine/ui/screen.ts";
-import { MemoryTerminal, UiSource, uiState } from "./rewrite-ui-fixture.ts";
+import { MemoryTerminal, tick, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 const ref = (worker = 1, assignment = 1): AssignmentRef => ({
   run: "ui-run",
@@ -358,4 +358,79 @@ test("search preserves the exact ancestor chain, branch order and a collapsed se
   router.moveFleetBranch("left");
   assert.deepEqual(router.selected, ref(3));
   assert(router.selectedBranchCollapsed);
+});
+
+test("widget frames and assignment switches ignore unrelated history but retain finished ancestors", async (t) => {
+  const state = uiState(130);
+  const first = state.assignments[assignmentKey(ref(2))];
+  for (const row of Object.values(state.assignments))
+    row.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  const current = ref(2, 2);
+  state.assignments[assignmentKey(current)] = {
+    ...first,
+    ref: current,
+    after: [first.ref],
+    sequence: state.nextSequence++,
+    execution: { phase: "running" },
+  };
+  state.latest[current.worker] = 2;
+  state.workers[current.worker].parentAssignment = ref();
+  const router = new ScreenRouter(new UiSource(state));
+  t.after(() => router.dispose());
+  let reads = 0;
+  for (const row of Object.values(router.state.assignments).slice(2, 130)) {
+    for (const field of ["ref", "execution"] as const) {
+      const value = row[field];
+      Object.defineProperty(row, field, {
+        get() {
+          reads++;
+          return value;
+        },
+      });
+    }
+  }
+  const frame = fleetWidget(router.viewState, { width: 120, paint }).join("\n");
+  assert.match(frame, /worker-1\/1.*completed.*\n.*worker-2\/2.*running/);
+  assert.equal(reads, 0, "compact widget");
+  router.navigate("conversation", current);
+  for (const direction of [1, -1]) {
+    router.cycleAssignment(direction);
+    assert.deepEqual(router.selected, ref(2));
+    router.cycleAssignment(direction);
+    assert.deepEqual(router.selected, current);
+    await tick();
+  }
+  assert.equal(reads, 0, "adjacent assignment and wraparound");
+});
+
+test("Fleet switches to the last visible assignment in worker order and refreshes it on a snapshot", async (t) => {
+  const source = new UiSource(uiState(3));
+  const state = source.state;
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", ref(3));
+  router.cycleWorker(1);
+  assert.deepEqual(router.selected, ref());
+  const next = ref(1, 2);
+  state.latest[next.worker] = 2;
+  state.assignments[assignmentKey(next)] = {
+    ...state.assignments[assignmentKey(ref())],
+    ref: next,
+    after: [ref()],
+    sequence: state.nextSequence++,
+    task: "later",
+  };
+  await source.emit(source.snapshot());
+  router.cycleWorker(-1);
+  assert.deepEqual(router.selected, ref(3));
+  router.cycleWorker(1);
+  assert.deepEqual(router.selected, next);
+  router.search = "Inspect";
+  router.cycleWorker(-1);
+  router.cycleWorker(1);
+  assert.deepEqual(router.selected, ref());
+  router.cycleAssignment(-1);
+  assert.equal(router.screen, "conversation");
+  assert.deepEqual(router.selected, next);
 });

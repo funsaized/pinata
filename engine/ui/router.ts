@@ -38,7 +38,6 @@ import {
 import { ProjectionCursor } from "../core/state.ts";
 import { type RuntimeSource, surfaceError } from "../sources/runtime.ts";
 import {
-  assignments,
   fleetFilters,
   matchesFleetFilter,
   isFinished,
@@ -125,6 +124,7 @@ export class ScreenRouter {
   private readonly dependencyHistory: FleetLocation[] = [];
   private conversationFleetLocation?: FleetLocation;
   private restoredExpandedGroups?: ReadonlySet<DependencyGroup>;
+  private readonly workerOrder = new WeakMap<TreeNode[], AssignmentRef[]>();
   private readonly positions = new WeakMap<TreeNode[], Map<Assignment, number>>();
   private openRows?: Assignment[];
   private finishedAlerts?: Set<Assignment>;
@@ -831,34 +831,45 @@ export class ScreenRouter {
     return true;
   }
   cycleWorker(direction: number): void {
-    const visible = this.screen === "fleet" ? this.fleetAssignments() : undefined;
-    const workers = visible
-      ? [...new Set(visible.map((assignment) => assignment.ref.worker))]
-      : Object.keys(this.viewState.workers);
+    if (this.screen === "fleet") {
+      const nodes = this.fleetNodes(this.fleetCache?.ascii);
+      let visible = this.workerOrder.get(nodes);
+      if (!visible) {
+        // Preserve the first appearance of each worker in the tree but
+        // visit its last visible assignment. New filters produce new nodes.
+        const last = new Map<string, AssignmentRef>();
+        for (const { assignment } of nodes) last.set(assignment.ref.worker, assignment.ref);
+        visible = [...last.values()];
+        this.workerOrder.set(nodes, visible);
+      }
+      if (!visible.length) return;
+      const index = this.selected
+        ? visible.findIndex((ref) => ref.worker === this.selected?.worker)
+        : 0;
+      this.navigate(this.screen, visible[(index + direction + visible.length) % visible.length]);
+      return;
+    }
+    const workers = Object.keys(this.viewState.workers);
     if (!workers.length) return;
     const selected = this.selected ? workers.indexOf(this.selected.worker) : 0;
     const worker = workers[(selected + direction + workers.length) % workers.length];
     this.navigate(this.screen, {
       run: this.viewState.run,
       worker,
-      assignment:
-        visible?.filter((assignment) => assignment.ref.worker === worker).at(-1)?.ref.assignment ??
-        this.viewState.latest[worker],
+      assignment: this.viewState.latest[worker],
     });
   }
   cycleAssignment(direction: number): void {
     if (!this.selected) return;
-    const history = assignments(this.viewState).filter(
-      (assignment) => assignment.ref.worker === this.selected?.worker,
-    );
-    const current = history.findIndex(
-      (assignment) =>
-        assignmentKey(assignment.ref) === assignmentKey(this.selected as AssignmentRef),
-    );
-    this.navigate(
-      "conversation",
-      history[(current + direction + history.length) % history.length]?.ref,
-    );
+    const { worker, assignment } = this.selected;
+    // The reducer accepts exactly latest + 1 and never renumbers history.
+    const latest = this.viewState.latest[worker];
+    if (!latest) return;
+    const next = (assignment - 1 + direction) % latest;
+    this.navigate("conversation", {
+      ...this.selected,
+      assignment: (next < 0 ? next + latest : next) + 1,
+    });
   }
   // A reveal, collapse or filter creates new nodes. Within that projection
   // the same lookup drives navigation, selection and the visible row window.

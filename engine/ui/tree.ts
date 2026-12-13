@@ -95,16 +95,17 @@ export function assignmentTree(
     trailing?: boolean;
     include?: ReadonlySet<string>;
     completing?: CompletionRows;
+    rows?: readonly Assignment[];
   } = {},
 ): TreeNode[] {
-  const all = assignments(state);
+  const all = options.rows ?? assignments(state);
   const selected = options.selected ? assignmentKey(options.selected) : undefined;
   let chosen = all.filter((assignment) => {
     if (options.completing?.has(assignmentKey(assignment.ref))) return true;
     if (options.include) return options.include.has(assignmentKey(assignment.ref));
     const phase = assignment.execution.phase;
     if (options.finished === false && isFinished(assignment)) return false;
-    if (assignmentKey(assignment.ref) === selected) return true;
+    if (selected && assignmentKey(assignment.ref) === selected) return true;
     if (options.activeOnly)
       return (
         (phase !== "queued" && phase !== "ended") ||
@@ -113,6 +114,7 @@ export function assignmentTree(
     return options.queued || phase !== "queued";
   });
 
+  if (options.rows) chosen.sort((a, b) => a.sequence - b.sequence);
   if (options.limit) {
     let remaining = options.limit - (options.completing?.size ?? 0);
     chosen = options.completing?.size

@@ -1122,3 +1122,65 @@ CPU 1,432 vs 1,310 ms, peak RSS 216 vs 207 MiB and volume 296
 vs 263 kB. Median steady peak still rose by 12 MiB. Background
 CPU rose 2%. The renderer does less work and writes fewer bytes.
 Input latency varied by mode.
+
+### Four active rows on a long run
+
+The main Pi widget enumerated and sorted the whole run twice on
+each render. Alt+Left sorted it again to find one preceding
+assignment. In `ui-cycle-rel/base-1.cpuprofile`, 3,089 of 7,794
+samples landed in `assignments`. The compact widget alone read
+896 fields from 128 irrelevant rows (`lab2/widget-red2`).
+
+`ui-widget-design/` rotates six designs three times. At 50,000
+completed assignments, sorting once cut widget p95 from 45.6
+to 29.9 ms. Starting with the existing queue and occupancy
+indexes took 0.22 ms. Include any visible finish animations
+explicitly and let the tree restore their parents. Uncertain
+cleanup still occupies a slot. A synchronous Pi render now reads
+the cursor without retaining an extra revision.
+
+The reducer accepts consecutive assignment numbers and records the
+last for each worker. Use both directions with wraparound in constant
+time. For Shift+Right in Fleet, the first appearance determines order
+and the last visible assignment determines the target. Grouping on
+every key took 1.50 ms at p95 vs 0.35 with one list per visible tree.
+The weak key follows selection, filtering and snapshot replacement.
+
+`ui-cycle-pairs2/table.txt` covers seven fresh alternating pairs on
+Node 24.19. Start with 16 current assignments, eight working and
+eight queued. Add completed history. Render 45 compact frames across
+120, 60 and 30 columns, switch assignments 45 times, switch workers
+18 times in conversations and 30 times in Finished. The scripted
+source returns one retained message on the next switch. Charge
+through the composed frame including the request. All selected
+references, filters, scroll positions and plain frames hashed
+identically. This measures composition in memory, separate from the
+PTY experiment. Table entries give median p95 in ms.
+
+| History | Widget after first | Assignment switch | Shift+Right in Fleet |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 1.12 → 0.42 | 0.69 → 0.44 | 0.82 → 1.51 |
+| 10,000 | 7.21 → 0.24 | 2.65 → 0.21 | 2.35 → 1.02 |
+| 50,000 | 44.23 → 0.17 | 17.58 → 0.27 | 5.08 → 0.38 |
+
+At 50k the paired medians were 271× (235–349), 68× (60–112)
+and 12.85× (10.54–15.93). The first widget alone fell from 35.5
+to 0.34 ms. Including fixture construction and the initial projection,
+the whole 50k sequence took 2,715 vs 276 ms (9.88×, 9.08–10.76).
+The initial 208 ms is now three quarters of the cost. Switching
+workers within conversations at that size took 0.24 vs 0.29 ms.
+At 1,024 the slowest Fleet switches moved into the first four keys.
+Time to request still fell from 0.16 to 0.05 ms at p95.
+
+Across all three sizes through process exit, elapsed fell from 3,546
+to 669 ms (5.27×, 5.09–5.41), CPU from 3,959 to 1,061 ms, sampled
+peak RSS from 342 to 225 MiB and collected heap at 50k held at
+33.6 MiB above the starting point. Both sides peaked near 20 open
+descriptors. No observed process survived. `ui-cycle-pairs2/all`
+includes paired spread. `ui-cycle-pairs/` was the first seven pairs
+before restoring Fleet's native preview. It gave 264× for widget
+p95 and 60× for assignment switching.
+
+`lab2/widget-tests2` and `lab2/ui-tests6` cover the finished
+ancestor, zero unrelated reads, reordering on a new snapshot,
+filter changes and navigating from Fleet to the transcript.
