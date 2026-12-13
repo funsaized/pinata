@@ -743,7 +743,7 @@ test("a long read-only history keeps both ends of the worker ID on a narrow term
   }
 });
 
-test("overlay frames apply one background per row and only load Pi presentation for visible transcripts", async (t) => {
+test("overlay frames paint once and supply Pi styles to Fleet previews and conversations", async (t) => {
   const router = new ScreenRouter(new UiSource());
   const terminal = new MemoryTerminal();
   const tui = new TuiAltScreen(terminal);
@@ -776,7 +776,7 @@ test("overlay frames apply one background per row and only load Pi presentation 
       backgrounds = presentations = 0;
       const rows = screen.render(width);
       assert.equal(backgrounds, rows.length);
-      assert.equal(presentations, page === "conversation" ? 1 : 0);
+      assert.equal(presentations, page === "main" ? 0 : 1);
       assert(rows.every((row) => visibleWidth(row) === width));
     }
   }

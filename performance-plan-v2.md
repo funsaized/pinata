@@ -1041,7 +1041,7 @@ application before accepting that cost.
 On the release, both the body and the overlay applied the full
 background and foreground to each row, including every embedded
 reset. Paint the padded line once at the outer boundary. The direct
-renderer still returns complete rows. The overlay now builds Pi
+renderer still returns complete rows. An early cut built Pi
 presentation only for visible conversations. Native theme checks
 read the syntax colors directly, including comments and diff lines,
 without highlighting a synthetic TypeScript snippet.
@@ -1054,7 +1054,7 @@ In `ui-pty-restore/` three diagnostic pairs restored eager theme
 sampling on Fleet. The first Enter was back within 0.5 ms of the
 release, at a cost of 15.5 ms for the first Fleet frame.
 
-`ui-pty-tokens/` uses the actual colors. Five alternating pairs
+`ui-pty-tokens/` uses the actual colors in that early cut. Five alternating pairs
 per mode, fresh Pi 1.5.0 processes, Node 24.19 driver. Each session
 resizes through 120, 60 and 30 columns with eight concurrent
 streams. The provider is offline. Pool 225 requesting keys per
@@ -1098,3 +1098,27 @@ Keep the change for the lower total cost and more accurate
 theme checks. Don't count this as faster cold syntax highlighting.
 `lab2/ui-tests5` passed 151 checks including coverage for background
 painting and syntax-only theme changes.
+
+
+#### Keep Markdown in Fleet too
+
+Review caught a missed caller. The inspector uses Pi Markdown to
+show the last retained message or a result. Skipping presentation
+in every Fleet view lost the host's formatting. Pass the host theme
+to both the inspector and the conversation. A new check renders a
+heading with an unmistakable theme override and finds it in the
+overlay. `lab2/ui-tests6` passed all 158 focused cases.
+`lab2/ui-check6` passed with the five existing warnings.
+
+`ui-pty-preview/` repeats the five pairs per mode with this fix
+and the indexed widget below. All 979 tracked updates arrived.
+The p95s for request and synchronized output were 2.96 and
+3.91 ms in steady mode, 3.45 and 4.46 in burst, 3.21 and 4.63
+with background traffic. The corresponding burst release values
+were 3.07 and 4.58 ms. The first Enter cost remains (6.9 to
+10.7 ms). The slowest candidate draft arrived in 9.83 ms.
+Burst composition took 134 vs 102 ms (1.31×, 1.20–1.35), family
+CPU 1,432 vs 1,310 ms, peak RSS 216 vs 207 MiB and volume 296
+vs 263 kB. Median steady peak still rose by 12 MiB. Background
+CPU rose 2%. The renderer does less work and writes fewer bytes.
+Input latency varied by mode.

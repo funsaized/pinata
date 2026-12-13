@@ -169,7 +169,10 @@ export class PinataScreen implements Component, Focusable {
           outerWidth: width,
           width: innerWidth,
           height: available,
-          presentation: conversation ? this.options.presentation?.() : undefined,
+          presentation:
+            conversation || (!covered && this.router.screen === "fleet")
+              ? this.options.presentation?.()
+              : undefined,
           conversationKeys: resolveConversationKeys(this.router.keys, this.options.keybindings),
           commandMenu: this.editor.isShowingAutocomplete() && !this.router.transcriptFocus,
           paint,

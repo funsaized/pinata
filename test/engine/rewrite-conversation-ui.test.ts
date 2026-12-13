@@ -7,7 +7,12 @@ import {
   type ExtensionAPI,
   type MessageRenderer,
 } from "@earendil-works/pi-coding-agent";
-import { Markdown, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  Markdown,
+  stripTerminalSequences,
+  TuiAltScreen,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
 import { piConversationPresentation } from "../../engine/pi/conversation.ts";
 import {
   conversationLayout,
@@ -15,8 +20,11 @@ import {
   renderConversation,
 } from "../../engine/ui/conversation.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
+import { ScreenRouter } from "../../engine/ui/router.ts";
+import { PinataScreen } from "../../engine/ui/screen.ts";
 import { displayText } from "../../engine/ui/text.ts";
 import { ConversationViewport } from "../../engine/ui/viewport.ts";
+import { MemoryTerminal, UiSource } from "./rewrite-ui-fixture.ts";
 
 test("literal paragraphs match Pi at wrap boundaries and send markup through the normal renderer", () => {
   const values = [
@@ -877,4 +885,28 @@ test("native card ink stays with the host background after Markdown and palette 
         .includes("\u001b[38;5;215m"),
     );
   }
+});
+
+test("the Fleet inspector keeps the host Markdown theme for a retained preview", (t) => {
+  initTheme("dark", false);
+  const router = new ScreenRouter(new UiSource());
+  const native = piConversationPresentation();
+  native.markdown.heading = (text) => "Native " + text;
+  const tui = new TuiAltScreen(new MemoryTerminal());
+  tui.requestRender = () => {};
+  const screen = new PinataScreen({ tui, router, main() {}, presentation: () => native });
+  t.after(() => {
+    screen.dispose();
+    router.dispose();
+  });
+  router.navigate("fleet");
+  assert(router.selected);
+  router.preview().result = {
+    kind: "conversation_preview",
+    ref: router.selected,
+    source: "assignment",
+    complete: true,
+    message: { text: "# Heading", truncated: false },
+  };
+  assert.match(stripTerminalSequences(screen.render(120).join("\n")), /Native .*Heading/);
 });
