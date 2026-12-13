@@ -122,6 +122,7 @@ export class ExecutionCoordinator {
   private readonly active = new Map<string, ActiveAssignment>();
   private readonly tasks = new Set<Promise<void>>();
   private dispatchCheck = Promise.resolve();
+  private runCancellation?: Promise<void>;
   private pumpScheduled = false;
   private pumping = false;
   private closing = false;
@@ -296,6 +297,16 @@ export class ExecutionCoordinator {
     });
   }
 
+  // A queued run cancellation can make every new dispatch unnecessary.
+  // Only the committed transition aborts work. A rejected command or a
+  // retry releases the wait just like an accepted command.
+  deferDispatch(turn: Promise<void>): void {
+    this.runCancellation = turn;
+    void turn.then(() => {
+      if (this.runCancellation === turn) this.runCancellation = undefined;
+    });
+  }
+
   private track(operation: Promise<void>): void {
     const tracked = operation.catch((error: unknown) => {
       this.halted = true;
@@ -359,6 +370,7 @@ export class ExecutionCoordinator {
       while (!this.closing && !this.halted && this.host.read(hasQueuedAssignments)) {
         const selected = await this.host.transaction(async (transaction) => {
           if (this.closing || this.halted) return [];
+          if (this.runCancellation) return { wait: this.runCancellation };
           const state = transaction.state();
           const cancelled = this.queuedCancellations(state);
           if (cancelled.length) return { cancelled };
@@ -398,6 +410,11 @@ export class ExecutionCoordinator {
           if (transitions.length) await transaction.commitAll(transitions);
           return reservations;
         });
+        if ("wait" in selected) {
+          // Never wait for a subsequent command inside a transaction.
+          await selected.wait;
+          continue;
+        }
         if ("cancelled" in selected) {
           // The sole pump owns these queued assignments. Cancellation is
           // permanent and no attempt can start while the artifacts sync.
@@ -719,6 +736,7 @@ export class ExecutionCoordinator {
       { kind: "workspace_prepared", attemptId, prepared },
       { kind: "effect_observed", effectId: `${attemptId}/prepare`, status: "completed" },
     ]);
+    if (this.runCancellation) await this.runCancellation;
     if (active.controller.signal.aborted) return;
 
     // The assignment and settled dependencies are immutable. Steering can
@@ -806,7 +824,10 @@ export class ExecutionCoordinator {
   private checkDispatchOwner(): Promise<void> {
     // Concurrent filesystem reads can complete out of order. Check each
     // ready effect in turn, leaving actual preparation and launch concurrent.
-    const checked = this.dispatchCheck.then(() => this.host.assertOwner());
+    const checked = this.dispatchCheck.then(async () => {
+      if (this.runCancellation) await this.runCancellation;
+      await this.host.assertOwner();
+    });
     this.dispatchCheck = checked.then(
       () => {},
       () => {},
@@ -931,14 +952,10 @@ export class ExecutionCoordinator {
         if (cause instanceof PreparationFailure) {
           active.prepared = cause.prepared;
           const prepared = active.prepared;
-          if (prepared)
-            await this.host.transaction(async (transaction) => {
-              if (!transaction.state().attempts[active.attemptId].prepared)
-                await transaction.commit({
-                  kind: "workspace_prepared",
-                  attemptId: active.attemptId,
-                  prepared,
-                });
+          if (prepared && !this.host.read((state) => state.attempts[active.attemptId].prepared))
+            await this.host.record((state) => {
+              if (state.attempts[active.attemptId].prepared) return;
+              return { kind: "workspace_prepared", attemptId: active.attemptId, prepared };
             });
         }
         outcome = {
@@ -961,22 +978,26 @@ export class ExecutionCoordinator {
                 `Preparation or backend launch did not prove cleanup: ${error}`,
               );
       }
-      await this.host.transaction(async (transaction) => {
+      // Resolve only outstanding intents. Each attempt keeps its effect and
+      // input order when several cancelled launches reach the writer together.
+      await this.host.recordAll((state) => {
+        const transitions: Transition[] = [];
         for (const stage of ["prepare", "launch"] as const) {
           const effectId = `${active.attemptId}/${stage}`;
-          const effect = transaction.state().effects[effectId];
+          const effect = state.effects[effectId];
           if (effect?.status === "intent")
-            await transaction.commit({
+            transitions.push({
               kind: "effect_observed",
               effectId,
               status: cleanup?.status === "stopped" ? "failed" : "uncertain",
               detail: error,
             });
         }
-        for (const message of assignmentInputs(transaction.state(), assignmentKey(ref))) {
+        for (const message of assignmentInputs(state, assignmentKey(ref))) {
           if (message.state === "dispatch_intent")
-            await transaction.commit(inputState(active, message, "uncertain"));
+            transitions.push(inputState(active, message, "uncertain"));
         }
+        return transitions;
       });
     }
     if (!outcome) throw new Error("Execution finished without an outcome observation");
@@ -984,6 +1005,10 @@ export class ExecutionCoordinator {
   }
 
   private stoppedReason(ref: AssignmentRef): Promise<"cancelled" | "failed"> {
+    // Cancellation is permanent for this assignment. Otherwise wait for
+    // commands already queued before deciding whether this was a failure.
+    if (this.host.read((state) => Object.hasOwn(state.cancelled, assignmentKey(ref))))
+      return Promise.resolve("cancelled");
     return this.host.transaction(async (transaction) =>
       Object.hasOwn(transaction.state().cancelled, assignmentKey(ref)) ? "cancelled" : "failed",
     );

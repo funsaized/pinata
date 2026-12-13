@@ -375,7 +375,18 @@ export class Runtime {
       }
     };
     const { command, requestId } = request;
-    if (command.kind !== "send" && command.kind !== "steer") return this.serialize(execute);
+    if (command.kind !== "send" && command.kind !== "steer") {
+      const response = this.serialize(execute);
+      if (
+        command.kind === "cancel" &&
+        command.scope === "run" &&
+        caller.kind === "coordinator" &&
+        caller.run === this.state.run &&
+        !Object.hasOwn(this.state.receipts, requestId)
+      )
+        this.execution?.deferDispatch(this.pending);
+      return response;
+    }
     const units =
       command.text.length +
       (command.messageId ?? requestId).length +

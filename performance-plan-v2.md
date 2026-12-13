@@ -1918,3 +1918,94 @@ input usage, release of any prepared workspace and confirmed
 shutdown. All 119 execution and lifecycle tests passed on Node
 22.19, 24.19 and 26.14. See `lab2/dispatch-tests-*` and
 `lab2/dispatch-check`.
+
+#### Pause dispatch, retain the observations
+
+`abort-batch-screen/` and `abort-choose/` isolate pausing before
+dispatch, deferring new reservations and launch capture, sharing
+a write for unresolved effects and input states, and holding new
+execution artifacts. In the latter screen the pause and grouped
+observations improved both acknowledgment and wait in all seven
+pairs at three interruption points. Holding artifacts also helped
+first activity, but needs a second publication path to avoid
+blocking a preceding transaction on a later control. It had one
+555 ms wait at provider entry 32. The draft files incorrectly sum
+acknowledgment with the whole wait. Use the corrected `.pairs`
+files and `lab2/abort-pairs.py`. Wait already includes acknowledgment.
+
+The implementation waits outside the transaction queue. Only a
+coordinator cancelling the run can defer new work. Only a committed
+transition aborts it. Active backends and observers can still call
+the runtime. A rejected or duplicate cancellation frees dispatch.
+The owner check stays immediately before each dispatch. A cancelled
+assignment can read its permanent reason without waiting behind
+later writers. Other failures still check the queue. Outstanding
+intents from one failed launch keep their effect and input order
+inside the existing writer group.
+
+`abort-run-dispatch/` compares the implementation against v0.2.2.
+Eleven interleaved fresh pairs per trigger, Node 26.14, Btrfs,
+64 in-process assignments. Medians in ms. The ratio column gives
+paired acknowledgment speedup and range. Wait runs from request
+through settled results. Exit includes startup, replay and shutdown.
+The last column is peak family RSS in MiB.
+
+| Trigger | Ack | Ratio | Wait | Close | Exit | CPU | RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Workspace 16 | 55.9 → 24.4 | 2.38× (1.99–2.78) | 272 → 178 | 8.2 → 5.9 | 1,067 → 975 | 1,414 → 1,282 | 209 → 202 |
+| First activity | 74.4 → 71.2 | 1.09× (0.94–1.16) | 327 → 293 | 7.2 → 7.3 | 1,315 → 1,278 | 1,739 → 1,683 | 212 → 210 |
+| Request 32, codemode off | 60.0 → 39.8 | 1.53× (1.26–1.91) | 402 → 342 | 9.3 → 8.6 | 1,577 → 1,464 | 2,125 → 1,930 | 223 → 221 |
+
+The first activity improvement is small and won eight of eleven
+acknowledgments. The other two won eleven. The slowest late wait
+regressed from 455 to 548 ms. In candidate 10 a 163 ms gap
+between assignment state and cleanup had regular 20 ms samples
+with a filesystem request outstanding. No proof of which syscall
+or why it waited. `stats` gives medians, p95s, standard deviations,
+ranges and pair counts.
+
+The journals in all 66 trials have 64 settlements and the same
+0, 9 and 33 attempted requests by phase. `accounting` and
+`lab2/abort-evidence.py` count a usage observation and two response
+records per request. Median complete assignments shifted from
+51 to 63, 39 to 46 and 25 to 23. In the last case more attempts
+ended before receiving a final total. Keep them incomplete. The
+earlier stop also avoided starting some backends. Every prepared
+workspace was released. Replay matched the live state. No tasks,
+leases or active reservations remained.
+
+`abort-23-dispatch/table.txt` repeated the original 23 interruption
+points on eight workers. All 46 fresh hosts passed. Six more
+deterministic tests cover stale and repeated requests at preparation
+and launch, interrupted writes and failed directory sync. Before
+shutdown the interrupted launches published no uncertain transitions.
+The store retained its owner and the one or two complete frames
+that reached disk. All 172 execution, lifecycle and storage tests
+passed on each installed Node version. See `lab2/abort-selection-*`.
+
+### Checking the same session at shutdown
+
+`sweep-completion2/` follows eight concurrent sessions for 64
+rounds on `6611b94`. The first patch script collided with another
+edit in the combined variant. These single runs compare means
+over rounds 49–64 in ms and full workload wall time in seconds.
+The strongest diagnostics deliberately omit validation. None of
+them changes the delivered checkpoint protocol.
+
+| Experiment | To provider | To settlement | Wall |
+| --- | ---: | ---: | ---: |
+| Existing checks | 111 | 312 | 20.42 |
+| Reuse outcome without a stop checkpoint | 111 | 300 | 21.02 |
+| Keep only the outcome transcript | 116 | 319 | 21.36 |
+| Save session and transcript together at stop | 112 | 307 | 20.45 |
+| Reread the previous immutable bytes on a digest hit | 110 | 291 | 21.45 |
+| Group manifests, join duplicates, check versions | 111 | 304 | 20.18 |
+| Also seed links and overlap reads and saves | 110 | 281 | 19.58 |
+| Omit the second save, reference checks and most readback | 99 | 275 | 18.36 |
+
+Even the last variant grew from 83 to 99 ms to the provider.
+Keep the second checkpoint. Concurrent transcript construction can
+sample the session before publication, and a matching leaf alone
+cannot prove the underlying bytes are unchanged. Continue with the
+shared writer and the cost of restoring long records. Scripts and
+per-variant diffs are in the result directory.

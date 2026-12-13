@@ -2719,7 +2719,128 @@ test(
   },
 );
 
+for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
+  test(
+    `a cancelled launch retains its unpublished evidence after failure at ${point}`,
+    { timeout: 10_000 },
+    async (t) => {
+      let cancelled = false;
+      const failed = deferred<void>();
+      const published: string[] = [];
+      const { runtime, backend, directory } = await world(t, {
+        expectFence: true,
+        fault(at) {
+          if (cancelled && at === point) {
+            failed.resolve();
+            throw new Error("Injected failure after cancellation");
+          }
+        },
+      });
+      const response = new Promise<CommandReceipt>((resolve) => {
+        t.after(
+          runtime.subscribe({}, caller, (event) => {
+            if (event.kind !== "committed") return;
+            const change = event.transition;
+            if (cancelled) published.push(change.kind);
+            if (change.kind === "control_accepted") cancelled = true;
+            if (change.kind === "effect_intent" && change.effect.kind === "launch")
+              resolve(
+                runtime.execute(
+                  { requestId: "cancel", command: { kind: "cancel", scope: "run" } },
+                  caller,
+                ),
+              );
+          }),
+        );
+      });
+      accepted(await runtime.execute(createBase, caller));
+      const receipt = await response;
+      accepted(receipt);
+      await failed.promise;
+      await assert.rejects(runtime.close(), { code: "commit_unknown" });
+      assert.equal(backend.launches.length, 0);
+      assert.deepEqual(published, []);
+      const inspection = await inspectStore(directory);
+      assert(inspection.owner);
+      const retained = inspection.frames
+        .slice(receipt.revision)
+        .map(({ record }) => record.transition);
+      assert.deepEqual(
+        retained.map((transition) => transition.kind),
+        point === "journal.write.after" ? ["effect_observed"] : ["effect_observed", "inbox_state"],
+      );
+      assert.equal(retained[0].kind, "effect_observed");
+      assert.equal(retained[0].status, "failed");
+      if (retained.length > 1) {
+        assert.equal(retained[1].kind, "inbox_state");
+        assert.equal(retained[1].state, "uncertain");
+      }
+    },
+  );
+}
+
 for (const kind of ["prepare", "launch"] as const) {
+  for (const stale of [false, true]) {
+    test(
+      `a ${stale ? "stale" : "repeated"} run cancellation at ${kind} intent releases dispatch`,
+      { timeout: 10_000 },
+      async (t) => {
+        const { runtime, backend, workspace } = await world(t);
+        const cancel = {
+          requestId: "cancel",
+          command: { kind: "cancel", scope: "run" },
+          ...(stale ? { expectedRevision: 0 } : {}),
+        };
+        const replies = new Promise<CommandReceipt[]>((resolve) => {
+          const unsubscribe = runtime.subscribe({}, caller, (event) => {
+            if (
+              event.kind !== "committed" ||
+              event.transition.kind !== "effect_intent" ||
+              event.transition.effect.kind !== kind
+            )
+              return;
+            unsubscribe();
+            resolve(
+              Promise.all([runtime.execute(cancel, caller), runtime.execute(cancel, caller)]),
+            );
+          });
+          t.after(unsubscribe);
+        });
+        accepted(
+          await runtime.execute(
+            {
+              requestId: "create",
+              command: { kind: "create", workers: [worker("a"), worker("b")] },
+            },
+            caller,
+          ),
+        );
+        const [first, second] = await replies;
+        assert.deepEqual(first, second);
+        if (stale) {
+          assert.equal(first.status, "rejected");
+          assert.equal(first.error.code, "conflict");
+          await backend.complete(ref("a"));
+          await backend.complete(ref("b"));
+        } else {
+          accepted(first);
+          assert.equal(first.assignments.length, 2);
+        }
+        const { results } = await runtime.wait({}, caller);
+        assert.equal(results.length, 2);
+        for (const result of results) {
+          assert.equal(result.execution.phase, "ended");
+          assert.equal(result.execution.reason, stale ? "completed" : "cancelled");
+          assert.equal(result.execution.cleanup, "confirmed");
+        }
+        assert.equal(backend.launches.length, stale ? 2 : 0);
+        if (!stale && kind === "prepare") assert.equal(workspace.prepared.length, 0);
+        assert.equal((await runtime.close()).status, "closed");
+        assert.deepEqual(workspace.released.toSorted(), workspace.prepared.toSorted());
+      },
+    );
+  }
+
   test(
     `cancellation during the ${kind} ownership check leaves no unconfirmed activity`,
     { timeout: 10_000 },
