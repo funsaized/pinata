@@ -30,6 +30,7 @@ import {
   observeProcesses,
   observeScope,
   remainingActivity,
+  StopObservations,
 } from "../../engine/backends/supervision/processes.ts";
 import { ControlClient } from "../../engine/backends/supervision/client.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
@@ -416,6 +417,82 @@ for (const disconnectedStops of [1, 2])
       }
     },
   );
+
+test(
+  "stop checks share only a pending enumeration and recover from an earlier scan failure",
+  { skip: process.platform !== "linux", timeout: 15_000 },
+  async (t) => {
+    const observations = new StopObservations();
+    let started = () => {};
+    let release = () => {};
+    const reading = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let scans = 0;
+    const mock = t.mock.method(fs.promises, "readdir", async (path: string) => {
+      assert.equal(path, "/proc");
+      if (++scans === 1) {
+        started();
+        await held;
+        throw new Error("process table unavailable");
+      }
+      return fs.readdirSync(path);
+    });
+    syncBuiltinESMExports();
+    try {
+      const early = Promise.allSettled([observations.scan(), observations.scan()]);
+      await reading;
+      const late = Promise.all([observations.scan(), observations.scan()]);
+      await setImmediate();
+      await setImmediate();
+      assert.equal(scans, 1);
+      release();
+      for (const result of await early) {
+        assert(result.status === "rejected");
+        assert.match(result.reason.message, /process table unavailable/);
+      }
+      const [first, second] = await late;
+      assert.equal(scans, 2);
+      assert.equal(first, second);
+      assert(first.some((row) => row.pid === process.pid));
+      assert.notEqual(await observations.scan(), first);
+      assert.equal(scans, 3);
+    } finally {
+      release();
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+test(
+  "an acknowledged stop and closed guardian still require independent process evidence",
+  { skip: process.platform !== "linux", timeout: 15_000 },
+  async (t) => {
+    const { handle, events } = await launch(t, "hold");
+    await until(() => output(events).includes("payload"), "payload readiness");
+    const mock = t.mock.method(fs.promises, "readdir", async (path: string) => {
+      if (path === "/proc") throw new Error("blocked final scan");
+      return fs.readdirSync(path);
+    });
+    syncBuiltinESMExports();
+    try {
+      const receipt = await handle.stop({ graceMs: 10 });
+      await handle.closed;
+      assert(receipt.status === "unconfirmed");
+      assert.match(receipt.reasons.join(" "), /blocked final scan/);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    await until(() => stopped(handle.identity.process.pid), "guardian shutdown");
+    const recovered = await reconcileSupervisor(handle.identity, { reason: "Repeat final scan" });
+    assert.equal(recovered.status, "stopped", JSON.stringify(recovered));
+  },
+);
 
 test(
   "Linux identifies one process without enumerating the host and keeps full scans for membership",

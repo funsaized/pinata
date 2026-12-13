@@ -707,3 +707,61 @@ write times, not sync receipts. Test process scanning separately.
 All three Node versions passed the final package smoke with the
 additional check that npm preserved the original file list, sizes and
 modes. See `loader-pkg-*/package.log`.
+
+### Concurrent supervisor stops
+
+Each POSIX guardian waits for its grace period before arming the
+stop record. During that time the host repeatedly scanned every
+process, once per stopping supervisor. Earlier work found little
+benefit from waiting for disconnect with a single payload. At 32
+payloads the host could spend the entire grace period scanning.
+
+In `stop-designs/`, two diagnostic rotations at 32 took 461 ms on
+the release, 562 waiting for disconnect, 659 checking guardian PIDs
+first and 406 sharing scans requested on the same turn. Waiting and
+sharing together took 387. Scans that started on adjacent turns still
+ran at the same time. In `stop-serial/`, three more rotations compared
+queueing the next scan behind the current one. At 32 the release took
+509 ms. Queueing took 361. Also waiting up to one poll interval past
+grace, with disconnect as an earlier wake, took 323. Extending that
+wait by up to 100 or 250 ms took 392 and 341. Keep the short wait.
+
+The guardian's grace period, monitoring, authority and stop procedure
+are unchanged. The host still requires a new observation, matching
+armed record, immutable evidence and no remaining activity. Only
+requests already waiting before enumeration starts can share a scan.
+Each caller verifies its own guardian, identities, evidence and receipt.
+Late arrivals get a new scan even after a failure. Windows keeps its
+independent Job Object and process checks.
+
+`lab2/stop-pairs.sh` launches lightweight Node payloads under real
+supervision. It waits for every payload to report readiness, requests
+all stops together and requires stopped receipts. It checks the armed
+records, evidence digests and former guardian identities. Seven
+alternating Node 24.19 pairs on Linux, about 710 processes on the
+machine before each trial. Scan counts cover confirmation in the host,
+excluding each guardian's own monitoring. The timer samples at 1 ms.
+See `stop-pairs/summary` and `stop-pairs64/summary`.
+
+| Payloads | Last confirmed ms |            Paired | Host scans | Host CPU ms | Loop p99 ms | Through exit ms | Peak family MiB |
+| -------- | ----------------: | ----------------: | ---------: | ----------: | ----------: | --------------: | --------------: |
+| 1        |         175 → 168 | 1.04× (1.02–1.08) |      5 → 1 |     92 → 34 | 2.26 → 1.91 |       449 → 434 |       209 → 210 |
+| 8        |         214 → 206 | 1.09× (1.04–1.21) |     16 → 2 |    229 → 84 | 6.14 → 2.37 |       510 → 519 |   1,121 → 1,122 |
+| 32       |         501 → 321 | 1.52× (1.45–1.91) |     32 → 4 |   555 → 225 | 20.4 → 4.37 |   1,237 → 1,062 |   4,272 → 4,278 |
+| 64       |         960 → 538 | 1.78× (1.51–1.90) |     64 → 6 |   990 → 396 | 39.0 → 5.35 |   2,312 → 1,978 |   8,506 → 8,524 |
+
+At 64, stop standard deviation fell from 59 to 51 ms. Through exit
+includes launch, checks and fixture work. Total family CPU went from
+36.87 to 35.43 s. Median active host descriptors were 214 on both
+sides. At exit the probes saw one extra descriptor per host on both
+sides and no surviving children. At eight, startup was 12 ms slower
+and whole process time rose despite faster stops. All four sizes
+used slightly more peak RSS. A smaller process table will cost less
+to scan.
+
+`lab2/stop-tests` covers authenticated reconnect, lost guardians,
+resistant descendants and disallowed stop evidence. A new test fails
+a scan while the next callers are waiting. Another blocks enumeration
+after an acknowledged stop. Cleanup stays unconfirmed until independent
+reconciliation succeeds. The Linux run passed 48 tests and skipped seven
+Windows cases. See `lab2/stop-check` for the repository checks.
