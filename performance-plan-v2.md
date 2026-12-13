@@ -1228,3 +1228,52 @@ to 40.4 ms. The slowest of four keys per run took a median 5.6 vs
 11.0 ms to appear. Of this, waiting for input dispatch took 3.6
 vs 8.9 ms. The paired ratios vary from 0.28 to 2.46. Repeat after
 addressing the startup and tool bursts. No case failed a gate.
+
+### Editing a search across finished work
+
+A folded string per assignment would save concatenation at the cost of
+a second copy of the tasks. At 50,000 rows the weak map added 4.5 MiB
+and barely moved typing p95 (23.6 to 22 ms). An array added 3.1 MiB
+and took 17.4 ms. See `ui-search-modes/table.txt`. I tried another
+15 combinations over three rotations in `ui-search-two/table.txt`.
+Checking the task directly before folding or joining the fields took
+14.8 ms. Saving the pre-search tree and one prior result helped
+Backspace and Escape but left typing at 20.2 ms. The largest remaining
+waste was rebuilding a finished tree when a query eliminated only
+unfinished rows.
+
+The router now reuses layout and navigation if the visible assignments
+match by identity in order, with no reveal or collapse. While editing
+it keeps one tree for Escape and one previous set of matches for
+Backspace. A new snapshot or assignment invalidates both. Only a
+space can span the lowercase IDs and task, and the search narrows
+previous matches only when the folded prefix still matches.
+
+Nine alternating process pairs in `ui-search-pairs/{table.txt,all}`
+render 16 current workers with 1, 1,024, 10,000 and 50,000 earlier
+assignments. The larger three cases type three queries with common,
+rare and absent results, backspace once per query, escape, resize
+and navigate the tail. The table shows median per-process p95 in ms
+for the largest case. Three samples make p95 the slowest edit for
+Backspace and Escape. These are input to composed frame, except
+for the request row.
+
+| Operation                | Release | Candidate | Paired ratio |       Range |
+| ------------------------ | ------: | --------: | -----------: | ----------: |
+| First finished view      |   21.99 |     24.19 |        0.92× |   0.83–1.13 |
+| Typing to render request |   16.82 |      5.42 |        3.07× |   1.48–3.66 |
+| Typing                   |   21.90 |      6.80 |        3.22× |   1.35–3.39 |
+| Backspace                |    9.51 |      0.80 |       12.08× | 10.19–18.70 |
+| Escape                   |   17.33 |      0.36 |       48.28× | 41.15–55.10 |
+
+At 1,024 rows typing went from 1.40 to 0.89 ms and at 10,000
+from 7.47 to 2.84 ms. Underlying history still costs 32.66 MiB
+collected at 50,000. The four sizes together through exit took
+1,003 vs 781 ms (1.30×, 1.22–1.31), CPU 1,445 vs 1,150 ms and
+peak observed RSS 316 vs 255 MiB. Both peaked at 20 descriptors.
+All frame and selection hashes matched. A separate seeded comparison
+of 9,000 edits, branch changes, snapshots, resizes and navigation
+steps also matched the release with Unicode queries and nested rows
+(`ui-search-churn/diff`). The new reuse test failed before the
+change. `lab2/search-tests` passed 161 checks and `lab2/search-check`
+passed.

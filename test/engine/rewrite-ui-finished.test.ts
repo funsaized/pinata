@@ -434,3 +434,94 @@ test("Fleet switches to the last visible assignment in worker order and refreshe
   assert.equal(router.screen, "conversation");
   assert.deepEqual(router.selected, next);
 });
+
+test("editing Fleet search reuses the same visible tree, one previous query and the unfiltered view", async (t) => {
+  const state = uiState(5);
+  for (const [index, row] of Object.values(state.assignments).entries()) {
+    if (index === 4) continue;
+    row.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+    row.task = "module " + (index < 2 ? "parser" : "server");
+  }
+  const source = new UiSource(state);
+  const router = new ScreenRouter(source);
+  await router.start();
+  const tui = new TuiAltScreen(new MemoryTerminal());
+  tui.requestRender = () => {};
+  const screen = new PinataScreen({ router, tui, main() {} });
+  t.after(() => {
+    screen.dispose();
+    router.dispose();
+  });
+  router.navigate("fleet");
+  router.setFilter("finished");
+  const all = router.fleetNodes();
+  screen.handleInput("/");
+  screen.handleInput("module");
+  assert.equal(router.fleetNodes(), all, "only an unfinished row was excluded");
+  assert.equal(router.matchingAssignments().length, 4);
+  screen.handleInput(" p");
+  const pair = router.matchingAssignments();
+  assert.equal(pair.length, 2);
+  screen.handleInput("x");
+  assert.equal(router.matchingAssignments().length, 0);
+  screen.handleInput("\x7f");
+  assert.equal(router.matchingAssignments(), pair);
+  screen.handleInput("\x1b");
+  assert.equal(router.fleetNodes(), all);
+
+  screen.handleInput("/");
+  screen.handleInput("server");
+  state.assignments[assignmentKey(ref(5))].execution = {
+    phase: "ended",
+    reason: "completed",
+    cleanup: "confirmed",
+  };
+  state.revision++;
+  await source.emit(source.snapshot());
+  screen.handleInput("\x1b");
+  assert.deepEqual(
+    router.fleetAssignments().map((row) => row.ref),
+    [ref(), ref(2), ref(3), ref(4), ref(5)],
+  );
+});
+
+test("Fleet search matches folded text across worker, agent and Unicode task boundaries", (t) => {
+  const state = uiState(4);
+  const tasks = ["ΣΟΣ review", "İstanbul", "test É 🧁", "ΟΣΑ"];
+  for (const [index, row] of Object.values(state.assignments).entries()) row.task = tasks[index];
+  const router = new ScreenRouter(new UiSource(state));
+  t.after(() => router.dispose());
+  router.searching = true;
+  const rows = Object.values(state.assignments);
+  for (const query of [
+    "worker",
+    "WORKER-1 F",
+    "1 fixture ΣΟΣ",
+    "fixture ",
+    "ΣΟ",
+    "ΣΟΣ",
+    "οσ",
+    "ος",
+    "ΟΣΑ",
+    "ΟΣ",
+    "i",
+    "i\u0307",
+    "İSTANBUL",
+    "é",
+    " É ",
+    "🧁",
+    "fix",
+    "ture t",
+    " ",
+    "",
+  ]) {
+    router.search = query;
+    const expected = rows.filter(({ ref, task }) =>
+      [ref.worker, state.workers[ref.worker].agent, task]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.toLowerCase()),
+    );
+    assert.deepEqual(router.matchingAssignments(), expected, query);
+  }
+});

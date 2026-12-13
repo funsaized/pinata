@@ -140,7 +140,9 @@ export class ScreenRouter {
     revealed?: AssignmentRef;
     nodes: TreeNode[];
   };
+  private beforeSearch?: ScreenRouter["fleetCache"];
   private searchCache?: {
+    prior?: { search: string; matched: Assignment[] };
     workers: CoreState["workers"];
     assignments: CoreState["assignments"];
     search: string;
@@ -665,7 +667,7 @@ export class ScreenRouter {
         this.revealedAssignment = undefined;
         const key = assignmentKey(parent);
         this.collapsed.add(key);
-        this.fleetCache = undefined;
+        this.clearFleetTree();
         if (this.fleetIndex(parent) < 0) this.revealedAssignment = parent;
         this.navigate("fleet", parent);
       } else if (
@@ -940,9 +942,13 @@ export class ScreenRouter {
     }
     return this.finishedAlerts.size;
   }
+  private clearFleetTree(): void {
+    this.fleetCache = undefined;
+    this.beforeSearch = undefined;
+  }
   private refreshFleetRows(edited?: Assignment): void {
     this.searchCache = undefined;
-    this.fleetCache = undefined;
+    this.clearFleetTree();
     this.openRows = undefined;
     if (!edited) {
       this.finishedAlerts = undefined;
@@ -968,6 +974,13 @@ export class ScreenRouter {
     const needsHistory =
       this.search || completing || this.filter === "finished" || this.filter === "attention";
     const matched = needsHistory ? this.matchingAssignments() : this.unfinishedAssignments();
+    // Keep the tree Esc can restore only while editing. Both trees expire
+    // on a new snapshot, assignment change or branch toggle.
+    if (this.searching) this.beforeSearch ??= this.fleetCache;
+    else if (this.beforeSearch) {
+      if (this.beforeSearch.matched === matched) this.fleetCache = this.beforeSearch;
+      this.beforeSearch = undefined;
+    }
     const cached = this.fleetCache;
     const { messages, cancelled, latest } = this.viewState;
     if (
@@ -987,6 +1000,20 @@ export class ScreenRouter {
         matchesFleetFilter(this.viewState, assignment, this.filter) ||
         (completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
     );
+    // The query may have removed rows only from other filters. Reuse
+    // the layout and navigation indexes when every visible row is identical.
+    if (
+      cached?.ascii === ascii &&
+      cached.filter === this.filter &&
+      !this.revealedAssignment &&
+      !cached.revealed &&
+      !this.collapsed.size &&
+      cached.nodes.length === include.length &&
+      include.every((row, index) => row === cached.nodes[index].assignment)
+    ) {
+      this.fleetCache = { ...cached, messages, cancelled, latest, matched, completing };
+      return cached.nodes;
+    }
     const revealedPath = new Set<string>();
     let revealed = this.revealedAssignment;
     if (revealed) {
@@ -1053,19 +1080,38 @@ export class ScreenRouter {
         : undefined;
     const search = this.search.toLowerCase();
     if (cached?.search === search) return cached.matched;
+    if (cached?.prior?.search === search) {
+      const { matched } = cached.prior;
+      this.searchCache = { ...cached, search, matched, prior: undefined };
+      return matched;
+    }
     const all =
       cached?.all ?? assignmentOrder(this.viewState).map((key) => this.viewState.assignments[key]);
     // Only a prefix extension after case folding can narrow the last result.
     // Reuse its identity when all rows match so typing keeps the same tree.
-    const source = cached && search.startsWith(cached.search) ? cached.matched : all;
+    const narrower = cached && search.startsWith(cached.search);
+    const source = narrower ? cached.matched : all;
+    const withinField = !search.includes(" ");
     const filtered = search
       ? source.filter((assignment) => {
-          const worker = this.viewState.workers[assignment.ref.worker];
-          return `${worker.id} ${worker.agent} ${assignment.task}`.toLowerCase().includes(search);
+          const { task, ref } = assignment;
+          if (task.includes(search)) return true;
+          const worker = this.viewState.workers[ref.worker];
+          // IDs are lowercase ASCII. Only a query with a space can
+          // cross the separator between an ID and the task.
+          if (withinField)
+            return (
+              worker.id.includes(search) ||
+              worker.agent.includes(search) ||
+              task.toLowerCase().includes(search)
+            );
+          return `${worker.id} ${worker.agent} ${task}`.toLowerCase().includes(search);
         })
       : all;
     const matched = filtered.length === source.length ? source : filtered;
     this.searchCache = {
+      prior:
+        this.searching && narrower ? { search: cached.search, matched: cached.matched } : undefined,
       assignments: this.viewState.assignments,
       workers: this.viewState.workers,
       search,
@@ -1119,7 +1165,7 @@ export class ScreenRouter {
   collapse(value: boolean): void {
     if (!this.selected) return;
     const key = assignmentKey(this.selected);
-    this.fleetCache = undefined;
+    this.clearFleetTree();
     if (value) this.collapsed.add(key);
     else this.collapsed.delete(key);
     this.refreshView();
