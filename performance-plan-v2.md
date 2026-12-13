@@ -765,3 +765,194 @@ a scan while the next callers are waiting. Another blocks enumeration
 after an acknowledged stop. Cleanup stays unconfirmed until independent
 reconciliation succeeds. The Linux run passed 48 tests and skipped seven
 Windows cases. See `lab2/stop-check` for the repository checks.
+
+I repeated the packed worker handoff and shutdown after the supervisor
+change. See `process-poststop/{pairs,stop-phases}`, seven pairs per cache
+condition. Cold first request took 976 → 952 ms, cancellation 218 → 213
+and wall time 2,851 → 2,771. Warm first request took 894 → 859 ms,
+cancellation 225 → 221 and wall time 2,744 → 2,630. Cold cancellation
+ratios spanned 0.89–1.11 and warm 0.92–1.09. This single-worker result
+doesn't show a reliable latency win. Warm family CPU fell from 2,011 to
+1,666 ms, peak RSS from 415 to 356 MiB. All runs reattached, confirmed
+cleanup and left no descendants. Both sides used 81 open descriptors
+and three processes while detached.
+
+### Slicing the writer and sharing discovery
+
+These diagnostic runs use the controlled Pi fixture and the tool
+changes on both sides. `screen-slices/summary` records 15 separate
+64-worker trials. The control reached the provider at 746 ms p95,
+recorded the first result at 962 ms and had 15 ms loop p99. Synchronous
+file operations with real syncs reached 282 ms p95. But setup still
+took 125 ms, the first result took 1,010 and loop p99 rose to 100.
+Yielding between every group took 799 ms to reach the provider.
+Yielding within writes after 1.5 ms of work took 576 ms, with 81 ms
+setup and 23 ms loop p99. Leaving syncs asynchronous took 592, 96 and 19. Overlapping reservation and discovery while limiting outstanding
+preparations reached 62 ms setup and the first result at 756, but
+provider p95 rose to 729. None preserves responsive control under a
+slow filesystem. Keep blocking I/O off the coordinator thread.
+
+In `screen-cohort/summary`, sharing the first authorized instruction
+sample within a microtask reached 657 ms with 104 ms setup. Waiting
+until the next turn took 1,032 and 149. The control took 841 and 139.
+Sharing encoded content took 679 and 110. Directory enumeration took
+795 and 117 and could miss case aliases. Every worker still needs its
+own second observation before accepting the capture. These single
+trials test mechanisms. They cannot rank close alternatives.
+
+### Why the eighth worker waits longer in a continuing session
+
+The release trace in `trace-history-rel/` follows eight independent
+workers for 128 rounds on Node 26.14 and Btrfs. It measures each
+command's own provider request and settlement. The following means
+cover 128 calls per window, in milliseconds. See `8-128.stats` and
+`lab2/history-trace-table.py`.
+
+| Interval               | Rounds 2–17 | 56–71 | 113–128 |
+| ---------------------- | ----------: | ----: | ------: |
+| Command to acceptance  |        10.1 |  15.1 |    15.0 |
+| Acceptance to setup    |        48.5 |  69.8 |    68.3 |
+| Setup to provider      |        44.2 |  65.8 |    65.4 |
+| Command to provider    |       102.8 | 150.7 |   148.7 |
+| Provider to settlement |       157.1 | 246.5 |   253.7 |
+
+With one worker, command to provider grew from 28.1 to 34.6 ms.
+With eight, the store was busy 95–97% of each window. Its operation
+count rose from 2,024 to 2,602. Mean service time grew from 2.37 to
+2.73 ms and waiting time from 2.52 to 4.21 ms. Command verification
+rose from 0.12 to 2.22 ms, launch verification from 0.89 to 4.11,
+restoring the session through instruction discovery from 5.61 to
+12.77. These are nested spans. Longer work after one request also
+holds up other workers' preparation and enrollment.
+
+The first worker switched to chunked storage at round 32, with 132
+entries in 83,620 bytes. At round 128 it had 516 entries in 303,705
+bytes. In `sweep-screen2/` a 64-round experiment kept every session
+as raw bytes. Late median time to the provider fell from 132 to 117
+ms and settlement from 341 to 276. Early provider p95 jumped from
+128 to 552 ms. Retained artifact bytes rose from 27.0 to 48.9 MB.
+That design rewrites old messages every turn. Keeping earlier
+validated links across sessions barely moved elapsed time. The
+first experiment stopped when a patch expected a reader available
+only on the branch. `sweep-screen3/` tests corrected designs with
+concurrent chunk reads, seeded validation, grouped writes and
+reference checks. Late provider means were still above 120 ms.
+Keep the immutable chunks and investigate the continuation work
+between checkpoints.
+
+### Cost of independent worktrees
+
+`work-before/` reproduces the official 10,000-file operations on
+v0.2.2 with the durable store, setup, Node 26.14, Git 2.56.1 and
+Btrfs. Dirty first and second freeze took 5,840 and 1,751 ms.
+Preparation took 5,608, release 3, resume 348, preview 1,643,
+changed preview 1,668, apply 2,749, retry 320 and rollback 403.
+The whole process used 32.59 CPU seconds in 21.47 seconds. Committed
+first freeze and preparation took 5,350 and 4,854 ms. No worker
+or provider runs in this probe.
+
+`work-profile/` counts calls in a separate dirty run. First freeze
+opened 20,000 source files for two authenticated observations and
+ran 20,022 blob syncs. Preparation made 20,030 realpath calls, read
+20,238 blob files and synced 10,000 new files and 10,000 directories.
+Compare a directory sync per batch, distinct preflight and mutation
+checks, write-through descriptors, and a separate execution lane
+for small-file reads. A run without sync estimates a lower bound
+only. Reject any design that skips durable publication, crosses
+optional artifact ports or aliases worker destinations.
+
+#### Which calls can the checkout avoid?
+
+I tried sharing a directory barrier only after every file write and
+sync in a group had drained. Two rotations on 3,000 dirty files with
+setup took 2,539 ms to prepare on the tool and stop branch, 2,522
+sharing the directory barrier, 2,601 sharing the path checks on
+each side of directory creation and 2,504 combining the two.
+Using the runtime's flush-on-close operation took 2,763 and
+write-through descriptors 2,506. These deltas are small compared
+with the noise. Removing file and directory sync in a disposable
+copy still took 1,497 ms to prepare and 1,168 to freeze. The
+24-thread libuv comparison used 19.97 CPU seconds instead of
+14.86 for the script without an experimental patch. Reject the
+extra barriers and global pool changes. See
+`work-{surgery,uv24}/summary` and `lab2/work-lab.py`.
+
+`work-reads/` and `work-reads2/` separate verification from
+publication. On 10,000 files the diagnostic synchronous reader cut
+process CPU from 32.29 to 24.92 s, but could block control for the
+duration of a filesystem call. A dedicated thread per scan used
+29.24 CPU seconds and took 1,529 ms to preview, against 1,889 for
+the control. Starting the next read before the prior publication
+completed raised peak descriptors from 108 to 140. Preallocating
+small buffers and reading the known length didn't reliably beat
+the standard read. Wrapping descriptor callbacks with promises
+looked simpler than nesting callbacks for every operation. Compare
+it independently against the release before choosing.
+
+#### Copying large assets
+
+The small files above are short source lines. A separate probe
+exercises the production materializer, then checks each file's
+digest, mode and inode, edits every destination and verifies the
+source again. The probe never uses a mutable source as a hard link.
+It measures materialization apart from the checks, process startup
+and exit. `work-clone/` uses the same input files for all variants,
+three different orders. Each trial runs in a fresh Node 26.14
+process on Btrfs. At 512 × 64 KiB, forced reflinks took 330 ms
+against 288 ms for the ordinary worker path. At 4 × 64 MiB those
+times were 294 and 1,023. Omitting only the second digest pass
+took 764. An ordinary kernel copy took 293. The API alone can't
+tell us whether the filesystem shared extents.
+
+`work-clone-alt/` adds a private staging directory. At 4 × 64 MiB,
+an in-memory implementation hashing 512 KiB at a time took 481 ms,
+streaming to staging took 371 and requesting a native copy then
+verifying the destination took 292. The control took 815. With
+64 × 4 MiB those times were 419, 704, 324 and 569 ms respectively.
+The native copy cut peak memory and eliminated the long single
+hashing turn. Test the crossover on a separate size before using
+this for smaller files.
+
+The candidate requests a copy-on-write clone via Linux file
+descriptors only for regular files of at least 2 MiB. Only an exact
+file reader registered by storage can take this path. A wrapped reader,
+a different platform or an unsupported operation uses the normal
+artifact port. Exclusive creation sets the worker file's permissions.
+The kernel copy can reset them to the store's mode, so restore the
+original mode on the new inode. Hash the private copy through EOF in
+512 KiB blocks, sync the file and check cancellation and identity
+again. Link that verified inode into place without replacement. Remove
+the private name and sync the destination directory before reporting
+success. Every worker gets an independent file.
+
+In `lab2/copy-red`, cancelling at the last hook still published the file
+and a staging replacement was deleted on failure. The final check now
+catches both cases and preserves a changed stage. Tests also change the
+last byte of the source, race destination creation, compare checkout
+modes and use an artifact port that permits tree validation but denies
+materialization. See `lab2/copy-tests1` for 231 focused cases and
+`lab2/copy-int3-*` for the final six checks on Node 22.19, 24.19 and
+26.14. These are Linux results.
+
+`work-clone-pairs/summary` has seven alternating pairs. The longest
+loop pause copying four 64 MiB files fell from 60 to 4.7 ms. I added
+a final parent check and repeated all four sizes in eleven more pairs.
+See `work-clone-final/summary`. The table shows this second run.
+Wall includes loading, editing every destination, checking the originals
+again and exiting. The 64 KiB case uses the original code path.
+
+| Files        |   Copy ms |  Paired and range |    CPU ms | Peak MiB | Max loop ms | Through exit ms |
+| ------------ | --------: | ----------------: | --------: | -------: | ----------: | --------------: |
+| 512 × 64 KiB | 221 → 225 | 1.01× (0.77–1.20) | 279 → 281 |  96 → 96 |   4.6 → 4.8 |       502 → 511 |
+| 64 × 2 MiB   | 255 → 158 | 1.81× (0.84–2.99) | 450 → 271 | 116 → 98 |   7.5 → 4.5 |       622 → 553 |
+| 64 × 4 MiB   | 568 → 297 | 1.86× (1.67–4.46) | 766 → 398 | 139 → 98 |   8.6 → 4.2 |     1,092 → 900 |
+| 4 × 64 MiB   | 586 → 289 | 2.17× (1.37–4.25) | 562 → 282 | 150 → 86 |  59.9 → 4.4 |   1,358 → 1,045 |
+
+The 64 MiB copy standard deviation fell from 248 to 36 ms.
+The maximum loop pause improved 13.88× paired (11.48–16.24).
+Through exit the gain was 1.32× (1.13–1.88). Both processes used
+21 descriptors and left no children. The edit and verification
+step got slower for 2 and 4 MiB files, from 219 to 254 and 382
+to 466 ms. Even with that cost, every 4 MiB pair finished earlier.
+This is one part of worker preparation. It doesn't reduce Git's
+own verification or the small-file sync cost.

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { digestValue } from "../contracts/digest.ts";
 import {
+  digestSchema,
   journalFrameSchema,
   manifestSchema,
   type ArtifactRef,
@@ -100,16 +101,30 @@ async function verifyReferences(
 // Only a reader created here can hand raw file bytes directly to a verifier.
 // Custom ports, including wrappers, must still perform their own read.
 export type FileVerifier = (ref: ArtifactRef, previous?: FileComparison) => Promise<Buffer>;
-const fileReaders = new WeakMap<ArtifactPort["read"], FileVerifier>();
+const fileReaders = new WeakMap<
+  ArtifactPort["read"],
+  { directory: string; verify: FileVerifier }
+>();
 
 export function artifactReader(directory: string): ArtifactPort["read"] {
   const read = (ref: ArtifactRef) => verifyArtifactBytes(directory, ref);
-  fileReaders.set(read, (ref, previous) => readBytes(directory, ref, previous));
+  fileReaders.set(read, {
+    directory,
+    verify: (ref, previous) => readBytes(directory, ref, previous),
+  });
   return read;
 }
 
 export function fileVerifier(read: ArtifactPort["read"]): FileVerifier | undefined {
-  return fileReaders.get(read);
+  return fileReaders.get(read)?.verify;
+}
+
+// The caller must verify the bytes it copied before exposing a destination.
+export function artifactFile(read: ArtifactPort["read"], digest: string): string | undefined {
+  const reader = fileReaders.get(read);
+  if (reader && digestSchema.safeParse(digest).success)
+    return join(reader.directory, "artifacts", digest);
+  return undefined;
 }
 
 // A cursor cannot pin the path or trust a timestamp. Reopen it for every

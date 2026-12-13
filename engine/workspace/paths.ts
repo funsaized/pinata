@@ -1,9 +1,20 @@
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DomainError } from "../contracts/index.ts";
 import { mapFileBatch } from "../storage/file-batches.ts";
 import { isMissing } from "../storage/io.ts";
+
+export function sameFileState(left: BigIntStats, right: BigIntStats): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.mode === right.mode &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
 
 export async function canonicalWorkspace(path: string): Promise<string> {
   const root = await realpath(path);

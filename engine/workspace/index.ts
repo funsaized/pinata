@@ -45,6 +45,7 @@ import {
   readIncluded,
 } from "./include.ts";
 import { completionCheckpoint, retainWorktreeHead, workspaceRefPrefix } from "./checkpoints.ts";
+import { copyLargeFile } from "./copy.ts";
 import { canonicalWorkspace, workspacePath } from "./paths.ts";
 import { repository } from "./location.ts";
 import { manifestAtTree } from "./tree.ts";
@@ -865,23 +866,46 @@ export class WorkspaceLayer implements WorkspacePort {
           await mkdir(path);
           return;
         }
-        const bytes = await artifacts.read(entry.blob);
-        if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
-          throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
-        await this.options.fault?.(`workspace.file.${entry.path}.before`);
-        signal.throwIfAborted();
-        if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
-        else {
-          const file = await open(
+        const mode = entry.mode === "100755" ? 0o755 : 0o644;
+        let checked = false;
+        let copied = false;
+        if (entry.mode !== "120000" && entry.blob.size >= 2 * 1024 * 1024) {
+          copied = await copyLargeFile({
+            read: artifacts.read,
+            blob: entry.blob,
             path,
-            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-            entry.mode === "100755" ? 0o755 : 0o644,
-          );
-          try {
-            await file.writeFile(bytes);
-            await file.sync();
-          } finally {
-            await file.close();
+            mode,
+            signal,
+            beforeWrite: async () => {
+              await this.options.fault?.(`workspace.file.${entry.path}.before`);
+              if ((await workspacePath(root, entry.path)) !== path)
+                throw new DomainError("conflict", "Workspace moved while copying a file");
+              checked = true;
+            },
+          });
+        }
+        if (!copied) {
+          const bytes = await artifacts.read(entry.blob);
+          if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
+            throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
+          if (!checked) await this.options.fault?.(`workspace.file.${entry.path}.before`);
+          signal.throwIfAborted();
+          if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
+          else {
+            const file = await open(
+              path,
+              constants.O_WRONLY |
+                constants.O_CREAT |
+                constants.O_EXCL |
+                (constants.O_NOFOLLOW ?? 0),
+              mode,
+            );
+            try {
+              await file.writeFile(bytes);
+              await file.sync();
+            } finally {
+              await file.close();
+            }
           }
         }
         await syncDirectory(dirname(path));

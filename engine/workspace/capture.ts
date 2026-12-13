@@ -17,7 +17,12 @@ import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { digestBytes, isMissing, publishImmutable } from "../storage/io.ts";
 import { GitCommands, gitLine, nulPaths } from "./git.ts";
 import { repository } from "./location.ts";
-import { inspectWorkspaceFiles, validateManifestPath, workspacePath } from "./paths.ts";
+import {
+  inspectWorkspaceFiles,
+  sameFileState,
+  validateManifestPath,
+  workspacePath,
+} from "./paths.ts";
 
 export function validateManifest(input: unknown): WorkspaceManifest {
   const manifest = workspaceManifestSchema.parse(input);
@@ -86,17 +91,6 @@ async function filePaths(root: string, paths: string[]): Promise<string[]> {
   };
   for (const path of paths) await visit(path);
   return [...new Set(selected)].sort();
-}
-
-function sameFileState(left: BigIntStats, right: BigIntStats): boolean {
-  return (
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.mode === right.mode &&
-    left.size === right.size &&
-    left.mtimeNs === right.mtimeNs &&
-    left.ctimeNs === right.ctimeNs
-  );
 }
 
 async function readEntry(

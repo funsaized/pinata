@@ -18,6 +18,7 @@ import {
   type CleanupReceipt,
   type WorkspaceRequest,
 } from "../../engine/contracts/index.ts";
+import { artifactReader } from "../../engine/storage/journal.ts";
 import { type FaultHook } from "../../engine/storage/io.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { readManifest } from "../../engine/workspace/capture.ts";
@@ -1005,5 +1006,52 @@ test(
       world.layer.prepare({ ...request, ref: { ...request.ref, assignment: 2 } }, signal),
       /incomplete/,
     );
+  },
+);
+
+test(
+  "worktree preparation verifies large files and respects a wrapped reader",
+  { timeout: 30000 },
+  async (t) => {
+    const events: string[] = [];
+    const world = await fixture(t, {
+      fault(point) {
+        if (point.startsWith("workspace.file.large.bin.")) events.push(point);
+      },
+    });
+    const bytes = Buffer.alloc(2 * 1024 * 1024 + 31, 65);
+    await writeFile(join(world.root, "large.bin"), bytes);
+    const signal = new AbortController().signal;
+    const request = await world.request("large", "worktree");
+    const read = artifactReader(world.directory);
+    const artifacts = { read, put: world.artifacts.put.bind(world.artifacts) };
+    const prepared = await world.layer.prepare({ ...request, artifacts }, signal);
+    await world.layer.release({ ref: request.ref, prepared, cleanup: world.cleanup, artifacts });
+    assert.deepEqual(events, ["workspace.file.large.bin.before", "workspace.file.large.bin.after"]);
+    assert.deepEqual(await readFile(join(prepared.cwd, "large.bin")), bytes);
+    await writeFile(join(prepared.cwd, "large.bin"), "worker edit");
+    assert.deepEqual(await readFile(join(world.root, "large.bin")), bytes);
+    const next = await world.request("wrapped", "worktree");
+    let reads = 0;
+    const wrapped: ArtifactPort = {
+      ...artifacts,
+      async read(ref) {
+        if (ref.size === bytes.length && ++reads === 2) throw new Error("Reader denied checkout");
+        return read(ref);
+      },
+    };
+    const error = await world.layer
+      .prepare({ ...next, artifacts: wrapped }, signal)
+      .catch((e: unknown) => e);
+    assert(error instanceof PreparationFailure && error.prepared);
+    assert.match(error.message, /Reader denied checkout/);
+    assert.equal(reads, 2);
+    await assert.rejects(readFile(join(error.prepared.cwd, "large.bin")), { code: "ENOENT" });
+    await world.layer.release({
+      ref: next.ref,
+      prepared: error.prepared,
+      cleanup: error.cleanup,
+      artifacts: wrapped,
+    });
   },
 );
