@@ -1,6 +1,6 @@
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef } from "../contracts/common.ts";
-import { FileComparison, readForVerification } from "./journal.ts";
+import { FileComparison, fileVerifier, type FileVerifier } from "./journal.ts";
 import { digestBytes, StorageError } from "./io.ts";
 
 type Snapshot<T> = { bytes: Buffer; value: T; file?: FileComparison };
@@ -12,6 +12,7 @@ const byteLimit = 16 * 1024 * 1024;
 // Reader lifetime owns the content. The shared limits include abandoned cursors.
 export class VerifiedPages<T> {
   private readonly entries = new Map<string, Entry<T>>();
+  private readonly pending = new WeakMap<FileVerifier, Map<string, Promise<T>>>();
   private readonly decode: (bytes: Buffer) => { value: T; decodedBytes: number };
   private retained = 0;
 
@@ -22,11 +23,42 @@ export class VerifiedPages<T> {
   async read(artifacts: ArtifactPort, reference: ArtifactRef): Promise<T> {
     const { digest, size } = reference;
     const previous = this.entries.get(digest)?.readers.get(artifacts);
-    const { bytes: input, fromFile } = await readForVerification(
-      artifacts,
-      { digest, size },
-      previous?.file,
-    );
+    const read = artifacts.read;
+    const file = fileVerifier(read);
+    const load = async () => {
+      const input = file
+        ? await file({ digest, size }, previous?.file)
+        : await read.call(artifacts, { digest, size });
+      return this.verify(artifacts, digest, size, input, file !== undefined);
+    };
+    if (!file || previous) return load();
+
+    // A cold fan-out can allocate a whole artifact and parse it per reader.
+    // Only combine requests for this exact file reader before opening the
+    // path. Later calls, even during the read, must see replacements.
+    let group = this.pending.get(file);
+    if (!group) {
+      group = new Map();
+      this.pending.set(file, group);
+    }
+    const key = `${digest}/${size}`;
+    const queued = group.get(key);
+    if (queued) return queued;
+    const result = Promise.resolve().then(() => {
+      group.delete(key);
+      return load();
+    });
+    group.set(key, result);
+    return result;
+  }
+
+  private verify(
+    artifacts: ArtifactPort,
+    digest: string,
+    size: number,
+    input: Uint8Array,
+    fromFile: boolean,
+  ): T {
     const entry = this.entries.get(digest);
     const cached = entry?.readers.get(artifacts);
     if (entry && cached && cached.bytes.length === size && cached.bytes.equals(input)) {

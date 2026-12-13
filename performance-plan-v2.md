@@ -253,3 +253,101 @@ teams in `host-fds/` identified the extra descriptor as `/dev/null`.
 See `host-release/{log,resources.json,gc.json}` and `lab2/host.py`.
 These runs show a warm footprint and persistent on-disk history.
 They cannot exclude slower growth or retention within one open run.
+
+### Where synchronous work moved the delay
+
+The 64-worker Pi screens in `screen-turns/` start at `e586c2f`.
+Overlapping capture with enrollment took setup from 105 to 85 ms.
+Synchronous journal writes alone then took 80 ms, synchronous metadata
+checks took 89 ms and synchronous writes with both syncs took 76 ms.
+Running all these operations, ownership checks, discovery and artifact
+readback synchronously took command p95 from 666 to 253 ms. It also
+pushed setup to 146 ms and p99 loop delay to 111 ms. First settlement
+took 862 ms instead of 842. Reducing reservations under pressure and
+joining the writer gave 35 ms setup but 840 ms command p95. Reject
+synchronous storage. All screens retained the actual file and directory
+syncs, per-record hooks and before/after comparisons.
+
+`lab2/spool.sh` isolates only the process startup and line collection of
+each search in a small thread. It loads no SDK and starts one ripgrep per
+request. The first tests in `screen-exec-{node,pi}/` reached 987 and
+583 ms command p95. A conflicting experiment name stopped the next
+modes. Reruns in `screen-exec{node,pi}2/` opened the thread at the
+second overlapping session and joined it at last disposal. In Pi one
+thread reached 576 ms and two reached 583 ms, with setup still above
+65 ms. In Node one thread took command p95 from 1,235 to 1,022 ms and
+first settlement from 1,467 to 1,235 ms. CPU rose from 2,043 to 2,261 ms
+and peak RSS from 296 to 328 MiB. Two threads took 2,448 ms CPU. These
+are single screens. Keep that complexity out of the backend for now.
+
+### Settlement experiments
+
+`screen-endings/summary` compares adjacent records sharing a journal
+barrier on Node 26.14 and Btrfs. All six cells retained 26,001 revisions
+and 8,007 artifact file syncs. One cell per design, with timings in
+seconds, gives the following estimates. Early cells overlapped short
+test commands. The outer measurement includes startup and evidence.
+
+| Added to the preceding design                | Journal syncs | Queue | Outer | Stop p95 in ms |
+| -------------------------------------------- | ------------: | ----: | ----: | -------------: |
+| Release                                      |         5,937 | 29.85 | 41.13 |           31.5 |
+| Outcome, checkpoint and finalizing together  |         5,106 | 27.07 | 40.11 |           24.9 |
+| Include cleanup intent                       |         5,019 | 28.90 | 42.07 |           31.7 |
+| Record both cleanup observations together    |         4,463 | 26.66 | 38.20 |           36.2 |
+| Overlap enrollment with instruction capture  |         4,060 | 27.06 | 38.09 |           32.1 |
+| Queue usage, completion and context together |         3,279 | 24.69 | 38.58 |           31.0 |
+
+The last design still spends 5.1 s inside artifact directory sync
+intervals. These intervals may overlap other work. Before adopting a
+group, check cancellation during sync, incomplete evidence, shutdown
+and whether it delayed another worker's control.
+
+### Simultaneous first reads
+
+The file-backed reader in `lab2/fan-pages.mjs` asks for the first
+dependency page or the first tool continuation. Every call checks
+the grant or cursor and the reply. Every cell also replaces a file
+with changed bytes, restores its timestamps, checks rejection, repairs
+it and reads again. Use `lab2/fan-pages.sh` and `lab2/pages-table.py`.
+"Cold" here means a new reader and empty verification cache. The file
+has just been written and can be in the OS cache.
+
+In `page-costs/`, 64 simultaneous first reads of a 6,002,470-byte
+dependency requested 384 MB. The release charged both UTF-8 and decoded
+text to its 16 MiB budget, so the result never fit. The CPU profile
+under `page-serial/` spent 303 samples in the dependency decoder, 223
+in UTF-8 conversion and 167 in hashing. Even one caller walking all
+pages took 719 ms at 5.5 MB, 7,090 ms at 6 MB and 32,713 ms at 12 MB.
+
+Combine cold requests only for the same private file reader, digest and
+size, before the first open. Remove the pending entry before I/O starts.
+Calls arriving during the read must open again. Warm continuations still
+check every byte independently through EOF. Wrappers and custom ports
+still supply bytes per request. No timestamp substitutes for content.
+The result contains only private decoded data. Grants, page offsets,
+signatures and assignment identity checks remain per caller.
+
+`page-join/stats` has seven fresh-process pairs per row. `page-wide/stats`
+has five at 128 and 256. Node 26.14 and Btrfs, with the same release and
+candidate dependencies. Each caller reads one page in a synchronous
+burst. The outer command also covers loading, fixture creation, integrity
+checks and exit. Rows show medians in ms and the paired range.
+
+| Artifact          | Readers | Release | Shared read |               Paired | Peak RSS in MiB |       Outer |
+| ----------------- | ------: | ------: | ----------: | -------------------: | --------------: | ----------: |
+| Dependency 1.2 MB |       1 |    8.14 |        8.03 |    1.00× (0.92–1.22) |         92 → 91 |   194 → 192 |
+| Dependency 1.2 MB |       8 |    9.71 |        8.75 |    1.10× (0.90–1.24) |        100 → 92 |   199 → 192 |
+| Dependency 1.2 MB |      64 |   31.14 |       10.45 |    2.88× (2.68–3.05) |        164 → 92 |   219 → 193 |
+| Dependency 6 MB   |      64 |     713 |          24 | 30.42× (28.15–32.49) |       992 → 139 | 1,000 → 265 |
+| Dependency 6 MB   |     128 |   1,348 |          28 | 48.57× (45.55–58.18) |     1,723 → 141 | 1,663 → 276 |
+| Dependency 6 MB   |     256 |   2,932 |          32 | 89.94× (87.23–94.61) |     3,257 → 149 | 3,331 → 272 |
+| Tool 4.2 MB       |      64 |   60.87 |        9.90 |    6.16× (5.18–6.93) |       370 → 130 |   320 → 253 |
+
+At 256, CPU fell from 3,923 to 35 ms, maximum timer delay from 2,638
+to 25 ms and first page latency from 207 to 32 ms. The paired gain
+through exit was 12.34× (11.76–12.64). At 64, warm 1.2 MB dependency
+reads took 22.7 and 23.4 ms. Warm tool reads took 39.8 ms on each
+side. The smaller cold dependency burst saw maximum delay increase
+from 5.9 to 6.8 ms. These are calls against one artifact in one host.
+They say nothing about throughput for 256 independent jobs. Cases
+spread over time still need a better representation for large results.

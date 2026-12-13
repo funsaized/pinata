@@ -99,23 +99,17 @@ async function verifyReferences(
 
 // Only a reader created here can hand raw file bytes directly to a verifier.
 // Custom ports, including wrappers, must still perform their own read.
-const fileReaders = new WeakMap<ArtifactPort["read"], string>();
+export type FileVerifier = (ref: ArtifactRef, previous?: FileComparison) => Promise<Buffer>;
+const fileReaders = new WeakMap<ArtifactPort["read"], FileVerifier>();
 
 export function artifactReader(directory: string): ArtifactPort["read"] {
   const read = (ref: ArtifactRef) => verifyArtifactBytes(directory, ref);
-  fileReaders.set(read, directory);
+  fileReaders.set(read, (ref, previous) => readBytes(directory, ref, previous));
   return read;
 }
 
-export async function readForVerification(
-  port: ArtifactPort,
-  ref: ArtifactRef,
-  previous?: FileComparison,
-): Promise<{ bytes: Uint8Array; fromFile: boolean }> {
-  const read = port.read;
-  const directory = fileReaders.get(read);
-  if (directory === undefined) return { bytes: await read.call(port, ref), fromFile: false };
-  return { bytes: await readBytes(directory, ref, previous), fromFile: true };
+export function fileVerifier(read: ArtifactPort["read"]): FileVerifier | undefined {
+  return fileReaders.get(read);
 }
 
 // A cursor cannot pin the path or trust a timestamp. Reopen it for every
