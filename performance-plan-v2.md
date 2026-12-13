@@ -1277,3 +1277,80 @@ steps also matched the release with Unicode queries and nested rows
 (`ui-search-churn/diff`). The new reuse test failed before the
 change. `lab2/search-tests` passed 161 checks and `lab2/search-check`
 passed.
+
+### A separate artifact queue
+
+The launch trace showed 450 ms of artifact work during the first
+837 ms. Some of that time was waiting for other work on the main
+thread. I tested the upper bound from separating the queues in
+`screen-lanes/summary`. These are single native Pi trials with 64
+workers on tmpfs at `040eee3`. `lab2/lanes.py` is diagnostic. The
+independent queues don't enforce the release's full failure order.
+
+| Who waits for publication | Setup p50 | Command p95 | First result |
+| --- | ---: | ---: | ---: |
+| Release ordering on this branch | 102 | 655 | 843 |
+| Check duplicate versions outside the queue | 78 | 645 | 806 |
+| Journal and new artifacts run independently | 76 | 614 | 782 |
+| Journal waits for already submitted puts | 88 | 633 | 835 |
+| All independent puts run at once | 71 | 633 | 790 |
+| Independent queues and duplicate checks | 92 | 737 | 934 |
+
+Even a permissive split left much of the wait in place. Moving
+enrollment after session creation and recording the selected model
+with it took 44 ms in setup but 666 ms to command p95. The production
+code still enrolls before session effects.
+
+### Which process launches ripgrep?
+
+`launch-prof/` profiles both revisions with an additional subscriber
+on Btrfs. `lab2/launch-prof.py` estimates time per stack from 300 µs
+sampling and the stop timestamp. Starting the profiler introduces
+about 56 ms of uncertainty at interval boundaries. The profile is for
+attribution. Use uninstrumented trials for speedups.
+
+On Node 26.14.0, from the first to last first request, process creation
+accounted for about 1,011 ms in the release and 532 ms on the tool
+branch. About 507 ms remained inside spawn itself. Pi package resolution
+accounted for 89 ms, GC 41 ms, and idle samples 147 ms out of 1,454 ms.
+On Node 24.19.0 process creation went from 1,216 to 651 ms. Moving
+spawn to a thread earlier freed the event loop but still paid to
+start ripgrep from the same large process.
+
+`lab2/children.py` instead starts a small Node process with only
+readline and child process imports. It passes separate argument
+vectors, cancellation and replies for each search. It launches no
+shell, holds no model or session and shares no search result. It
+joins at the last disposal. This first design starts at the second
+overlapping session, even if nobody searches. It also assumes a Node
+executable in native Pi. It needs independent checks for startup
+failure, cancellation, lost ownership, process counts and idle cost.
+
+In single tmpfs trials at 64 workers in `screen-children-node/` the
+helper took command p95 from 1,267 to 721 ms, setup from 190 to 104,
+first result from 1,496 to 934, loop p99 from 33 to 15 and cell
+wall from 1,664 to 1,117. The wrapper through exit took 9.85 vs
+9.41 s, including 7.80 vs 7.72 s of family CPU. The cell CPU counter
+alone fell from 2,058 to 1,612 ms. The peak descriptor count went
+from 161 to 237. Two helpers took 747 ms to command p95.
+`screen-children-pi/` had a smaller difference (688 to 576 ms),
+and the first result took 909 vs 803 ms. The combination with delayed
+enrollment and duplicate checks reached 36 ms setup but 573 ms
+command p95. Don't infer a strict pass from that experiment.
+
+### Moving file operations off the main thread
+
+`lab2/disk.py` tests a separate thread with no Pi or model imports.
+It reads the owner and reconciliation fence, compares both journal
+file identities, discovers instructions, reads back new publications
+or writes records and performs syncs. The owner still handles each
+fault point. The diagnostic assumes a single open store. It starts
+a new thread on store open and joins on close.
+
+In `screen-disk-pi/` the control took 718 ms to command p95, 114 ms
+in setup and 940 ms to first result. Offloading the owner and journal
+metadata checks took 641, 103 and 838. Adding discovery, readback,
+writes and syncs took 752, 111 and 954. On Node the first two checks
+alone took command p95 from 1,228 to 1,319 ms and CPU from 1,959 to
+2,128 ms (`screen-disk-node/`). Don't add a second storage execution
+path for this.
