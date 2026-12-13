@@ -337,7 +337,8 @@ export function indexTransition(
   }
   if (transition?.kind === "message_sent" && transition.message.to !== "coordinator")
     addInputs(changes, previous.entries, [next.inbox[transition.message.id]]);
-  if (transition?.kind === "settled" && state.inbox !== next.inbox)
+  // The writer and replay can append a notice without replacing the table.
+  if (transition?.kind === "settled" && next.workers[transition.result.ref.worker].parentAssignment)
     addInputs(changes, previous.entries, [
       next.inbox[childCompletionId(transition.notificationId)],
     ]);

@@ -1034,6 +1034,58 @@ test("rebuilt evidence keeps record and attempt order through the next edit", ()
   }
 });
 
+test("a settlement group publishes one notice at a time and preserves older inboxes", () => {
+  const children = ["one", "two", "three", "four"];
+  const world = fixture(["lead", ...children].map((id) => ({ id })));
+  world.command("stop", { kind: "cancel", scope: "run" });
+  const base = structuredClone(world.state);
+  for (const id of children) {
+    base.workers[id].parentAssignment = ref("lead");
+    base.workers[id].depth = 1;
+  }
+  for (const id of children) world.settle(ref(id), "cancelled");
+  const frames = world.history.map((transition, index) => ({
+    record: { transition, revision: index + 1 },
+  }));
+  const tail = frames.slice(base.revision);
+  const key = assignmentKey(ref("lead"));
+  const snapshots = new StateSnapshots();
+  const committed = structuredClone(base);
+  const writer = new ProjectionWriter(committed, snapshots);
+  const cursor = new ProjectionCursor(structuredClone(base));
+  const publish = tail.map(({ record }) => writer.stage(record.transition));
+  assert.deepEqual(committed, base);
+  const check = (value: CoreState, expected: CoreState) => {
+    assert.deepEqual(value, expected);
+    assert.deepEqual(
+      assignmentInputs(value, key),
+      Object.values(expected.inbox).filter((message) => message.target.worker === "lead"),
+    );
+  };
+  let expected = base;
+  const history = [];
+  for (const [index, { record }] of tail.entries()) {
+    expected = reduce(expected, record.transition, record.revision);
+    cursor.advance(record.transition, record.revision);
+    const current = publish[index]();
+    check(current, expected);
+    check(cursor.current, expected);
+    history.push({ snapshot: snapshots.capture(current), cursor: cursor.retain(), expected });
+  }
+  for (const old of history) {
+    check(old.snapshot, old.expected);
+    check(old.cursor, old.expected);
+  }
+  assert.equal(
+    assignmentInputs(expected, key).filter((message) => message.kind === "notice").length,
+    children.length,
+  );
+  check(writer.current, expected);
+  check(replayTransitions(base.run, frames, { from: base }), expected);
+  check(replayTail(base, tail), expected);
+  assert.equal(Object.keys(base.results).length, 0);
+});
+
 test("a rejected child settlement restores private assignment and result edits", () => {
   const world = fixture([{ id: "first" }, { id: "child" }, { id: "parent" }]);
   const snapshot = structuredClone(world.state);

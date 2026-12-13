@@ -3271,3 +3271,150 @@ sampled children survived. These are queued targets. They
 don't measure backend stop or launch races. `npm run check`
 and 163 focused tests per Node version passed. See
 `lab2/family-{stop.py,cancel-ack.ts}` and `lab2/scope-stop-*`.
+
+### When many children finish
+
+A parent adds a team in one request. With capacity one, cancel
+the whole run while the parent holds the slot. Check the receipt,
+every cancellation and every notice recorded for the parent.
+With capacity 32, complete each child when its scripted backend
+starts. Wait for each notice to reach the parent's checkpoint,
+check child status and complete the parent. For both, subscribe
+to settlement events, wait for all results, close the host and
+verify the saved journal, including the target and result digest
+inside each notice. `lab2/family-many.ts` uses the scripted
+workspace and backend from the execution tests. It includes
+durable writes and no provider time.
+
+`many-prof/` caught a mistake in the first probe. Even on the
+release, the wait can return with one workspace release still
+pending. Record that count at wait, require confirmed cleanup
+in all results and check every release and zero resources after
+close. `many-prof2/` put 1,301 of 7,344 samples in the reducer on
+the branch, with similar costs for live staging and replay.
+Each settlement that sends a child notice copied every inbox
+entry. The number of copies grew with both the team size and
+the number of earlier completions.
+
+Use the existing update function, which copies in the public
+reducer and can edit a privately owned table in place. Recognize
+notice insertion by the actual parent link. Table identity no
+longer signals a new row. Stage four notifications together in
+a regression test and check each published revision, retained
+snapshot, cursor, replay and tail against the public reducer.
+The collision test still checks rollback of earlier edits.
+
+In two rotations at 3,000 queued children (`many-screen/summary`),
+elapsed time through reopen was 8,271 ms before, 2,059 with
+the single update, 2,146 also changing ID list concatenation
+and 2,030 with pages of 128 IDs. At 512 executing children
+the same figures were 2,301, 2,063, 2,126 and 2,131. Keep
+the point update. A 10,000-child profile in `many-ceiling/`
+did show fewer GC samples with pages (1,227 → 688) and
+9.91 → 9.01 s overall. Test paging separately on longer
+histories before adding a second representation.
+
+#### Seven mixed-size pairs
+
+`many-final-pairs/summary` compares the change on `0974786`
+against v0.2.2. Node 26.14 on tmpfs. Each fresh process runs
+the four sizes in order. Times start just after child admission
+for finish, at the verified read for reopen and at fixture
+creation for the total, including teardown. When the children
+execute, finish includes the parent's status check and
+completion. Times in ms.
+
+| Children | Revisions | Finish | Reopen | Total | Paired total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cancel 128 | 150 | 58 → 57 | 36 → 33 | 173 → 168 | 1.02× (0.98–1.05) |
+| Cancel 1,000 | 1,022 | 687 → 393 | 501 → 193 | 1,341 → 739 | 1.83× (1.74–1.86) |
+| Cancel 3,000 | 3,022 | 4,243 → 1,134 | 3,655 → 597 | 8,275 → 2,118 | 3.88× (3.75–4.07) |
+| Execute 1,024 | 20,500 | 4,210 → 3,586 | 1,030 → 610 | 5,406 → 4,400 | 1.22× (1.19–1.26) |
+
+For 3,000 children, admission took 284 → 274 ms and cancellation
+acknowledgment 103 → 106. The first child settled at 113 → 114 ms,
+the 95th percentile at 3,998 → 1,090. Finish CPU went from
+5,018 to 1,764 ms, p99 timer interval from 26.6 to 20.2 ms.
+Host close took 29 → 31 ms. For 1,024 executing children, first
+settlement took 82 → 80 ms and p95 3,311 → 2,805. All notices
+reached the checkpoint at 4,172 → 3,558 ms. Finish CPU was
+6,476 → 4,907 ms and p99 timer interval 8.47 → 7.75 ms.
+One workspace on each side was still releasing at wait. All
+1,025 releases were complete by close (15 → 16 ms).
+
+Across all four cases through process exit, elapsed was
+15,376 → 7,626 ms, paired 2.01× (1.95–2.06), standard deviation
+154 → 181 ms. CPU fell from 20,016 to 11,028 ms, descriptors
+peaked at 37 and no sampled children survived. Peak RSS rose
+in all seven pairs, 409 → 455 MiB. Check the cost of retained
+readers separately.
+
+#### Did faster settlement keep the last reader alive?
+
+`lab2/many-peaks.py` aligns process samples with phase times
+in `many-final-pairs/peaks`. The peak moved from reopening the
+3,000-child cancellation to reopening the last run. With that
+final fixture still held, collected heap grew from 90.8 to
+127.9 MiB.
+
+In `many-held/`, four successive runs of 1,024 executing
+children per host held about 91 MiB each on the release, on
+`0974786` and after changing insertion. After dropping the
+fixture and collecting, all twelve measurements were between
+16.03 and 16.22 MiB. No tracked runtimes, stores, scripted
+backends, workspaces or weakly held sources survived. Listeners
+stayed at three. Two seconds later RSS was 178, 182 and 167
+MiB respectively. These runs use forced collections at phase
+boundaries to test ownership, so keep them out of timings.
+
+Repeating the mixed sequence with weak references to each
+runtime, backend, fixture, snapshot and reader (`many-weak/`)
+identified the earlier 3,000-child snapshot. It survived once
+on the candidate and disappeared after the next turn. Its
+source had already gone. Neither the release nor the candidate
+retained any objects from the list at idle.
+
+`many-slots/` changes only how the saved-source cache handles
+other runs. Checking a weak reference makes its target reachable
+through the current job. Store the size alongside the reference
+and skip dereferencing unrelated views. That changed 131.4 MiB
+to 96.3 after an immediate collection. Reintroducing only the
+lookup brought back 127.1 MiB and the old snapshot. Testing a
+small liveness token instead gave 96.3. After a turn and three
+collections each case held 91–96 MiB and no older snapshot.
+Peak RSS remained 464–469 MiB. The extra live heap in the
+mixed case was real but temporary. Do not attribute the whole
+RSS difference to the lookup. See `lab2/many-lived.ts`,
+`lab2/many-weak.ts`, `lab2/many-slots.py` and `lab2/weak-report.py`.
+
+#### Seven pairs at 10,000 queued children
+
+`many-10k-pairs/summary` uses fresh Node 26.14 processes on
+tmpfs with the same scripted cancellation. Each trial reached
+10,022 revisions and retained all 10,001 results. Only the parent
+starts a backend. Durations in ms from the same boundaries as
+above. The settlement percentiles describe the 10,000 children,
+then take the median across processes.
+
+| Stage | Release | Branch | Paired median (range) |
+| --- | ---: | ---: | ---: |
+| Add children | 995 | 1,030 | 0.95× (0.94–1.02) |
+| Cancel acknowledgment | 416 | 408 | 1.02× (0.97–1.05) |
+| First settlement | 448 | 446 | 1.01× (0.97–1.05) |
+| p50 settlement | 18,643 | 3,096 | 6.12× (5.74–6.35) |
+| p95 settlement | 41,672 | 5,692 | 7.29× (6.89–7.57) |
+| Cancel through results | 44,582 | 6,037 | 7.34× (6.90–7.62) |
+| Host close | 80 | 80 | 0.96× (0.92–1.16) |
+| Verified reopen and snapshot | 39,732 | 2,418 | 16.43× (15.58–17.18) |
+| Entire process | 86,234 | 10,000 | 8.65× (8.11–8.81) |
+
+Elapsed standard deviation was 1,015 → 207 ms, CPU 93,394 →
+15,334 ms and peak tree RSS 1,458 → 1,081 MiB. Both peaked at 37
+descriptors. No sampled children survived. Collected heap with
+the fixture held grew from 235 to 236 MiB. The p99 interval on
+a 1 ms timer fell from 86 to 31 ms. The maximum stayed high
+(585 → 590 ms). The interval probe only measures while the event
+loop runs between samples. It can miss a final synchronous stall.
+Admission was slower in six pairs. Investigate admission, peak
+stall and checkpoint work separately. `npm run check` and all
+220 focused tests passed on each Node version. See `lab2/many-a-*`.

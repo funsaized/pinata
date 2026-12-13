@@ -401,7 +401,7 @@ function reduceTransition(
         };
         if (Object.hasOwn(state.inbox, message.id))
           throw new DomainError("conflict", "Child completion notice identity is already used");
-        next.inbox = { ...state.inbox, [message.id]: message };
+        next.inbox = update(state.inbox, message.id, message);
       }
       next.outbox = update(state.outbox, transition.notificationId, {
         ref: transition.result.ref,
