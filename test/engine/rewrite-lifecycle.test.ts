@@ -234,6 +234,33 @@ test("targeted child checks agree with enumeration in both worker orders", () =>
   assert.equal(isDescendant(state, "w0", "w0"), false);
 });
 
+test("acceptance and control verify ordered targets and exact model grants on replay", () => {
+  const world = fixture([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  const created = world.state;
+  world.command("stop", { kind: "cancel", scope: "run" });
+  for (const original of world.history) {
+    assert.ok(original.kind === "accepted" || original.kind === "control_accepted");
+    const state = original.kind === "accepted" ? initialState("run") : created;
+    const apply = (transition: Transition) => reduce(state, transition, state.revision + 1);
+    const omitted = structuredClone(original);
+    omitted.receipt.resolved[1].grants.delegation.models = undefined;
+    assert.equal(apply(omitted).revision, original.receipt.revision);
+
+    const reordered = structuredClone(original);
+    reordered.receipt.assignments.reverse();
+    assert.throws(() => apply(reordered), /targets disagree/);
+    const changed = structuredClone(original);
+    changed.receipt.resolved[2].grants.delegation.models = [
+      { provider: "local", id: "other", thinking: "off" },
+    ];
+    assert.throws(() => apply(changed), /settings disagree/);
+    const missing = structuredClone(original);
+    missing.receipt.resolved.pop();
+    assert.throws(() => apply(missing), /disagree/);
+  }
+  assert.deepEqual(world.state.receipts.create.receipt.assignments, [ref("a"), ref("b"), ref("c")]);
+});
+
 test("replacement readiness keeps FIFO, dependency and capacity waits distinct", () => {
   const world = fixture(
     [{ id: "base" }, { id: "independent" }, { id: "dependent", after: ["base"] }],

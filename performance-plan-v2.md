@@ -3932,3 +3932,144 @@ encodings, incorrect table and receipt evidence, untrusted
 frozen rows and a changed publication across a yield. Existing
 tests still force write and sync failures, ownership loss,
 reader and retry progress and shutdown behind a checkpoint.
+
+### Where the half-second pause comes from
+
+`many-stages/` traces the 10,000-child case at `a062fc4`.
+`lab2/many-max.py` takes the longest instance of each stage
+in a trial and then the median across three runs. Admission
+blocked timers for 580 ms. In that stretch, building the
+acceptance took 176 ms and schema validation with freezing
+163. Staging spent 61 checking work before graph validation,
+12 matching receipt targets, 94 matching resolved settings
+and 49 inserting rows and maintaining indexes. A separate
+stall preceded writing the frame. Hashing took 226 ms and
+encoding the journal line 60 ms. On cancellation the longest
+interval was 289 ms, with 59 preparing the control, 56
+validating it and 174 staging.
+
+Reopening the saved run spent 81 ms decoding the 15,290,850-byte
+admission line, 113 checking its schema and 220 hashing it.
+The longest interval during open was 423 ms. The 5,247,820-byte
+control took 19, 42 and 70 ms in these phases. Semantic replay
+after scanning took another 1,449 ms. In the separate
+`many-sample-fixture/` profile, canonical encoding accounted
+for 1,164 of 9,438 samples and hashing another 227. The copies
+of the 64, 1,024 and 10,000-child journals and last checkpoints
+there are for differential tests. Exclude the copying run from
+performance claims.
+
+See `lab2/many-steps.ts`, `lab2/many-steptrace.py`,
+`lab2/many-samples.ts` and the per-trial event timestamps.
+Test receipt equality without repeated sorting and hashing.
+Independently test computing the very same journal digest in
+small chunks. Target at least 100 ms off each large admission
+and cancellation, and halve the longest interval. Reject any
+change in grants, ordering, accepted records or digest bytes.
+
+### Receipt equality and large records
+
+These experiments use the same 10,000-child scripted case,
+two fresh rotations per arm on Node 26.14 and tmpfs. They
+rank designs. They do not establish a release speedup.
+
+One scratch yield predicate broke cleanup in `receipt-rivals/`.
+It tested for a receipt without checking its kind. A cleanup
+receipt has no resolved assignments. I stopped that stalled
+trial after 28 frames, kept the store in `failed-store/` and
+reproduced the exception under a diagnostic catch. The new
+predicate applies only to acceptance and control records.
+All 14 trials in `receipt-round2/` completed.
+
+| Receipt experiment | Admission | Cancel ack | Reopen | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| `a062fc4` | 1,026 | 402 | 2,412 | 9,453 |
+| Compare canonical strings | 990 | 412 | 2,406 | 9,422 |
+| Node structural equality | 929 | 290 | 2,188 | 9,004 |
+| Handwritten key walk | 897 | 280 | 2,164 | 9,056 |
+| Native JSON string equality | 934 | 281 | 2,141 | 8,970 |
+
+The cost is sorting and encoding more than SHA-256. Use
+`isDeepStrictEqual` for the two validated JSON receipt fields.
+Fall back to the original canonical digests on a mismatch,
+including omitted optional properties. This keeps key order
+immaterial and array order significant. The handwritten walk
+and ordinary JSON encoder do too little for the whole case to
+justify maintaining a second equality rule. The new test mutates
+model grants and target order on admission and control and
+checks an explicit undefined historical field.
+
+#### Can the writer and verifier agree independently?
+
+`wide-hash-screen/` compares against the canonical digest on
+every iteration. For admission and control, hashing a complete
+string took 208 and 70 ms. Caching encoded keys took 159 and
+56. Recursively sorting into ordinary objects for the native
+encoder took 83 and 31. Batches of 256 rows cut that to 67 and
+25, or 59 and 20 with key reuse. This isolated test uses the
+recorded shape. Any production path must also preserve lexical
+order for integer keys and treat prototype names as data.
+
+`stream-hash-screen/` exercises both journal paths including
+schema validation, release, scan and semantic replay. The
+experiments below include Node structural comparison and
+yield at the preparation and validation boundaries, except
+for the first row. The synchronous variant removes only the
+yields inside hashing. Times in ms.
+
+| Variant | Admission | Cancel ack | Reopen | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| `a062fc4` | 1,002 | 399 | 2,440 | 9,449 |
+| Ordered batches | 825 | 254 | 2,038 | 8,894 |
+| Also reuse checked keys | 812 | 252 | 2,002 | 8,776 |
+| Also reuse keys, sync | 796 | 240 | 1,948 | 8,679 |
+| New reader alone with key reuse | 945 | 297 | 2,012 | 8,945 |
+| New writer alone with key reuse | 791 | 239 | 2,189 | 8,928 |
+
+The writer spent 232 → 142 ms hashing admission with only
+incremental SHA and the existing encoder. Ordering before
+native serialization took 102 ms, checking the previous keys
+for the same arity 79. The reader took 211 → 144 → 105 → 76.
+Both one-sided changes passed verification with the old
+counterpart. This is a useful cross-check on two large records.
+Still require corruption and broader shape tests.
+
+**Correction to the maximum timer intervals above.** The
+1 ms probe stopped before a timer necessarily had a chance
+to fire after the last synchronous replay. The 423 ms above
+is the longest measured interval during the scan. It excludes
+some or all of the final 1,449 ms of replay. Keep that series
+for direct comparison, and add an explicit timer after the
+snapshot in `replay-width/` before checking results. Time the
+return separately so the extra turn does not enter reopen time.
+
+
+#### A private replay still copies every transition
+
+Nine variants in `replay-width/`, two rotations each, use
+the ordered batches without key reuse as their starting point.
+Reopen including snapshot took 2,022 ms. A second JSON parse
+instead of structured cloning took 1,816, a recursive copy 1,740
+and freezing the reader's own rows 1,839. Giving the saved
+projection and history the same private transition took 1,639.
+This cannot be extended to calls that expose the source frames.
+
+The last approach reduced the work on revisions 13 and 14 from
+330 and 124 to 142 and 56 ms. The final timer interval still took
+942 ms. Adding yields between revisions reduced the maximum over
+the whole run from 1,299 ms on the control arm to 358. Timer
+turns at the two large admission boundaries reduced that to 209.
+Reopen still took 1,640 ms. The snapshot itself took 79 ms.
+
+The first 2,000 settlements after revision 2,000 took 95 ms.
+The 2,000 after revision 8,000 took 205. The queue is shrinking
+but one parent's ordered inbox keeps growing. Repeat the earlier
+128-ID page experiment, compare with a persistent list of blocks
+and separate copying from freezing and queue removal. Require
+the order of `Object.values`, including late array-index names,
+on both current and retained projections.
+
+
+Only the receipt comparison enters this commit. `npm run check`
+and 250 focused tests per Node version passed
+(`lab2/receipt-matches-*`, 22.19.0, 24.19.0, 26.14.0).

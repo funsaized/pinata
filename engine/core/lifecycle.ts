@@ -7,6 +7,7 @@ import {
   type Transition,
 } from "../contracts/index.ts";
 import { assignmentAttempts } from "./indexes.ts";
+import { receiptMatches } from "./invariants.ts";
 
 type LifecycleTransition = Exclude<
   Transition,
@@ -59,7 +60,7 @@ export function reduceLifecycle(
       const targets = transition.action.kind === "cancel" ? transition.action.targets : [];
       if (
         new Set(targets.map(assignmentKey)).size !== targets.length ||
-        digestValue(transition.receipt.assignments) !== digestValue(targets)
+        !receiptMatches(transition.receipt.assignments, targets)
       )
         throw new DomainError("conflict", "Control receipt targets disagree");
       const resolved = targets.map((ref) => {
@@ -74,7 +75,7 @@ export function reduceLifecycle(
           grants: worker.grants,
         };
       });
-      if (digestValue(resolved) !== digestValue(transition.receipt.resolved))
+      if (!receiptMatches(resolved, transition.receipt.resolved))
         throw new DomainError("conflict", "Control receipt settings disagree");
       next.receipts = {
         ...state.receipts,
