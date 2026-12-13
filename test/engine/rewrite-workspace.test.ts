@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -8,17 +9,30 @@ import {
   realpath,
   rm,
   symlink,
+  stat,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { canonicalJson, type ArtifactPort } from "../../engine/contracts/index.ts";
+import {
+  canonicalJson,
+  workspacePlanSchema,
+  type ArtifactPort,
+} from "../../engine/contracts/index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { verifyArtifact } from "../../engine/storage/journal.ts";
+import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
 import { captureManifest, readManifest, writeTree } from "../../engine/workspace/capture.ts";
-import { discoverWorkspaceStore, workspaceStore } from "../../engine/workspace/location.ts";
+import { manifestAtTree } from "../../engine/workspace/tree.ts";
+import {
+  discoverWorkspaceStore,
+  repository,
+  workspaceStore,
+} from "../../engine/workspace/location.ts";
 import { validateManifestPath, workspacePath } from "../../engine/workspace/paths.ts";
 
 const posix = process.platform !== "win32";
@@ -67,6 +81,117 @@ async function fixture(t: TestContext, gitRepository = true) {
   }
   return { directory, root, artifacts, git, setup };
 }
+
+test("checkout observation combines repository facts and falls back for ambiguous records", async (t) => {
+  const { root, directory, git, setup } = await fixture(t);
+  const commands: string[] = [];
+  const run = git.run.bind(git);
+  git.run = async (cwd, args, options) => {
+    commands.push(args[0]);
+    return run(cwd, args, options);
+  };
+  const main = await repository(root, git);
+  assert(main);
+  assert.deepEqual(commands, ["rev-parse", "symbolic-ref"]);
+  assert.equal(main.root, root);
+  assert.equal(main.head, await setup("rev-parse", "HEAD"));
+  assert.equal(main.branch, await setup("symbolic-ref", "HEAD"));
+  assert.equal(main.indexDigest, digestBytes(await readFile(join(root, ".git", "index"))));
+  const other = join(directory, posix ? "linked\ncheckout" : "linked checkout");
+  await setup("worktree", "add", "--detach", other, "HEAD");
+  const linked = await repository(other, git);
+  assert(linked);
+  assert.equal(linked.root, other);
+  assert.equal(linked.head, main.head);
+  assert.equal(linked.branch, null);
+  assert.equal(linked.commonDirectory, main.commonDirectory);
+  assert.notEqual(linked.gitDirectory, main.gitDirectory);
+  const empty = join(directory, "empty");
+  await setup("init", "--quiet", empty);
+  const unborn = await repository(empty, git);
+  assert(unborn);
+  assert.equal(unborn.head, null);
+  assert.equal(unborn.indexDigest, null);
+  assert(unborn.branch);
+});
+
+test("the host captures one worktree base per team and sees an edit in the next command", async (t) => {
+  const { root, directory } = await fixture(t);
+  const { openHost } = await import("./fixtures/rewrite-cli-factory.ts");
+  const host = await openHost({
+    workspace: root,
+    directory: join(directory, "run"),
+    agentDir: join(directory, "agents"),
+    config: { run: { execution: { maxConcurrent: 1 } } },
+  });
+  const isolated = (id: string) => ({ id, agent: "scout", task: "Read.", workspace: "worktree" });
+  const start = {
+    requestId: "team",
+    command: {
+      kind: "create",
+      workers: [
+        { id: "busy", agent: "scout", task: "hold-fixture" },
+        isolated("one"),
+        isolated("two"),
+      ],
+    },
+  };
+  const { runtime, caller } = host;
+  try {
+    const team = await runtime.execute(start, caller);
+    assert.equal(team.status, "accepted", JSON.stringify(team));
+    const file = join(root, "file.txt");
+    const before = await stat(file);
+    await writeFile(file, "changed\n");
+    await utimes(file, before.atime, before.mtime);
+    assert.deepEqual(await runtime.execute(start, caller), team);
+    const later = await runtime.execute(
+      { requestId: "later", command: { kind: "add", workers: [isolated("three")] } },
+      caller,
+    );
+    assert.equal(later.status, "accepted", JSON.stringify(later));
+    const { workers } = host.source.snapshot().snapshot;
+    const load = async (worker: string) => {
+      const ref = workers[worker].workspacePlan;
+      assert(ref);
+      const bytes = await verifyArtifact(host.directory, ref);
+      const plan = workspacePlanSchema.parse(JSON.parse(bytes.toString("utf8")));
+      assert.equal(plan.worker, worker);
+      assert(plan.base && plan.baseTree);
+      return plan;
+    };
+    const first = await load("one");
+    const second = await load("two");
+    assert.deepEqual(first.base, second.base);
+    assert.equal(first.baseTree, second.baseTree);
+    assert.notEqual(first.destination, second.destination);
+    assert.notEqual(first.baseTree, (await load("three")).baseTree);
+  } finally {
+    await runtime.execute({ requestId: "stop", command: { kind: "cancel", scope: "run" } }, caller);
+    assert.equal((await host.close()).status, "closed");
+  }
+});
+
+test("concurrent shared plans keep distinct identities and recheck a replaced root", async (t) => {
+  const { root, directory, artifacts } = await fixture(t, false);
+  const layer = new WorkspaceLayer({ root, storeDirectory: directory });
+  const plans = () =>
+    ["first", "second"].map((worker) =>
+      layer.freeze({ run: "fixture", worker, mode: "shared" }, artifacts),
+    );
+  const refs = await Promise.all(plans());
+  assert.notDeepEqual(refs[0], refs[1]);
+  await rm(root, { recursive: true });
+  await writeFile(root, "replaced");
+  const failed = await Promise.allSettled(plans());
+  for (const plan of failed) {
+    assert(plan.status === "rejected");
+    assert.match(plan.reason.message, /must be a directory/);
+  }
+  await rm(root);
+  await mkdir(root);
+  assert.deepEqual(await Promise.all(plans()), refs);
+});
 
 test(
   "supervised Git scopes retain every fast stdout and stderr record under concurrent filesystem activity",
@@ -342,6 +467,54 @@ test(
 );
 
 test(
+  "capture checks a common ancestor again after every group and between scans",
+  { skip: !posix, timeout: 30_000 },
+  async (t) => {
+    const world = await fixture(t);
+    const parent = join(world.root, "dir");
+    const outside = join(world.directory, "outside");
+    await mkdir(outside);
+    for (const phase of ["group", "scan"]) {
+      await mkdir(parent);
+      for (let i = 0; i < 33; i++) {
+        await writeFile(join(parent, String(i)), "inside");
+        await writeFile(join(outside, String(i)), "outside");
+      }
+      await world.setup("add", "dir");
+      const replace = async () => {
+        await rm(parent, { recursive: true });
+        await symlink(outside, parent);
+      };
+      const retained: string[] = [];
+      await assert.rejects(
+        captureManifest(
+          world.root,
+          world.git,
+          {
+            ...world.artifacts,
+            async put(bytes) {
+              retained.push(Buffer.from(bytes).toString());
+              return world.artifacts.put(bytes);
+            },
+          },
+          {
+            beforeRead: async (path) => {
+              if (phase === "group" && path === "dir/0") await replace();
+            },
+            betweenScans: async () => {
+              if (phase === "scan") await replace();
+            },
+          },
+        ),
+        /Workspace path traverses a link: dir\//,
+      );
+      assert(!retained.includes("outside"));
+      await rm(parent);
+    }
+  },
+);
+
+test(
   "replacement capture refuses a tracked submodule root replaced by a symlink",
   { skip: !posix, timeout: 30_000 },
   async (t) => {
@@ -355,5 +528,301 @@ test(
       captureManifest(world.root, world.git, world.artifacts),
       /Submodule root is not a real directory/,
     );
+  },
+);
+
+test(
+  "supervised Git tree batches preserve binary contents, odd paths, modes, duplicates and gitlinks",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t);
+    const name = posix ? "line\nbreak\t☃" : "spaces ☃";
+    const body = Buffer.from([0, 10, 9, 255, 65, 10, 0, 10]);
+    await writeFile(join(world.root, name), body);
+    await writeFile(join(world.root, "executable"), body);
+    await writeFile(join(world.root, "empty"), "");
+    if (posix) await symlink("file.txt", join(world.root, "link"));
+    await world.setup("add", "-A");
+    await world.setup("update-index", "--chmod=+x", "executable");
+    const head = await world.setup("rev-parse", "HEAD");
+    await world.setup("update-index", "--add", "--cacheinfo", `160000,${head},sub`);
+    const tree = await world.setup("write-tree");
+    const original = world.git.run.bind(world.git);
+    const requests: string[][] = [];
+    world.git.run = (cwd, args, options) => {
+      if (args[0] === "cat-file") {
+        assert.equal(args[1], "--batch");
+        requests.push(options?.input?.trimEnd().split("\n") ?? []);
+      }
+      return original(cwd, args, options);
+    };
+    const manifest = await manifestAtTree(world.root, tree, world.git, world.artifacts);
+    assert.equal(manifest.observation.status, "stable");
+    assert.equal(manifest.entries.length, posix ? 6 : 5);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].length, posix ? 4 : 3);
+    assert.equal(new Set(requests[0]).size, requests[0].length);
+    const files = new Map(manifest.entries.map((entry) => [entry.path, entry]));
+    for (const path of [name, "executable"]) {
+      const entry = files.get(path);
+      assert(entry && entry.mode !== "160000");
+      assert.equal(entry.mode, path === name ? "100644" : "100755");
+      assert.deepEqual(await world.artifacts.read(entry.blob), body);
+    }
+    assert.deepEqual(files.get("sub"), { path: "sub", mode: "160000", objectId: head });
+    assert.equal(files.get("link")?.mode, posix ? "120000" : undefined);
+    assert.equal(await writeTree(world.root, manifest, world.git, world.artifacts), tree);
+  },
+);
+
+async function treeFixture(t: TestContext, count: number) {
+  const world = await fixture(t);
+  const blobs = new Map<string, Buffer>();
+  const listing: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const bytes = Buffer.from(`file ${index}\n`);
+    const id = createHash("sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    listing.push(`100644 blob ${id}  ${bytes.length}\tfile-${index}\0`);
+    blobs.set(
+      id,
+      Buffer.concat([Buffer.from(`${id} blob ${bytes.length}\n`), bytes, Buffer.from("\n")]),
+    );
+  }
+  const batches: number[] = [];
+  const hook = { reply: (bytes: Buffer) => bytes };
+  const original = world.git.run.bind(world.git);
+  world.git.run = async (cwd, args, options) => {
+    options?.signal?.throwIfAborted();
+    const reply = (stdout: Buffer) => ({ stdout, code: 0, stderr: "" });
+    if (args[1] === "--show-object-format") return reply(Buffer.from("sha256\n"));
+    if (args[0] === "ls-tree") return reply(Buffer.from(listing.join("")));
+    if (args[0] !== "cat-file") return original(cwd, args, options);
+    assert.equal(args[1], "--batch");
+    assert(options && options.input && options.input.endsWith("\n"));
+    const ids = options.input.trimEnd().split("\n");
+    batches.push(ids.length);
+    return reply(
+      hook.reply(
+        Buffer.concat(
+          ids.map((id) => {
+            const blob = blobs.get(id);
+            assert(blob);
+            return blob;
+          }),
+        ),
+      ),
+    );
+  };
+  return { ...world, batches, hook };
+}
+
+test(
+  "Git blob work scales with bounded object batches and drains cancellation",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await treeFixture(t, 4097);
+    const manifest = await manifestAtTree(world.root, "HEAD", world.git, world.artifacts);
+    assert.equal(manifest.entries.length, 4097);
+    assert.deepEqual(world.batches, [2048, 2048, 1]);
+    const controller = new AbortController();
+    let calls = 0;
+    await assert.rejects(
+      manifestAtTree(
+        world.root,
+        "HEAD",
+        world.git,
+        {
+          ...world.artifacts,
+          async put(bytes) {
+            calls++;
+            controller.abort(new Error("Stop publishing"));
+            return world.artifacts.put(bytes);
+          },
+        },
+        controller.signal,
+      ),
+      /Stop publishing/,
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(world.batches, [2048, 2048, 1, 2048]);
+  },
+);
+
+test(
+  "Git blob batches reject reordered, corrupt and truncated evidence before any publication",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await treeFixture(t, 2);
+    let publications = 0;
+    const mutations: Array<(bytes: Buffer) => Buffer> = [
+      (bytes) => bytes.subarray(1),
+      (bytes) => bytes.subarray(0, -1),
+      (bytes) => Buffer.concat([bytes, Buffer.from("\n")]),
+      (bytes) =>
+        Buffer.concat([bytes.subarray(bytes.length / 2), bytes.subarray(0, bytes.length / 2)]),
+      (bytes) => Buffer.from(bytes.toString().replace("blob", "tree")),
+      (bytes) => Buffer.from(bytes.toString().replace("blob 7", "blob 8")),
+      (bytes) => Buffer.from(bytes.toString().replace("file 1", "File 1")),
+      (bytes) => Buffer.from(bytes.toString().replace("file 0\n\n", "file 0\nX")),
+    ];
+    for (const mutate of mutations) {
+      world.hook.reply = mutate;
+      await assert.rejects(
+        manifestAtTree(world.root, "HEAD", world.git, {
+          ...world.artifacts,
+          async put(bytes) {
+            publications++;
+            return world.artifacts.put(bytes);
+          },
+        }),
+        /Git batch|Git object content/,
+      );
+    }
+    assert.equal(publications, 0);
+  },
+);
+
+test(
+  "writing an existing tree verifies every artifact and stages only missing blobs",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t);
+    for (let i = 0; i < 48; i++) await writeFile(join(world.root, `tracked-${i}`), `file ${i}\n`);
+    await world.setup("add", "-A");
+    const originalTree = await world.setup("write-tree");
+    const index = await readFile(join(world.root, ".git", "index"));
+    const base = await manifestAtTree(world.root, originalTree, world.git, world.artifacts);
+    const staged: number[] = [];
+    const run = world.git.run.bind(world.git);
+    world.git.run = (cwd, args, options) => {
+      if (args[0] === "hash-object") staged.push(options?.input?.trimEnd().split("\n").length ?? 0);
+      return run(cwd, args, options);
+    };
+    let reads = 0;
+    const retained = {
+      ...world.artifacts,
+      async read(ref: Parameters<ArtifactPort["read"]>[0]) {
+        reads++;
+        return world.artifacts.read(ref);
+      },
+    };
+    assert.equal(await writeTree(world.root, base, world.git, retained), originalTree);
+    assert.equal(reads, base.entries.length);
+    assert.deepEqual(staged, []);
+    const corrupt = base.entries.at(-1);
+    assert(corrupt && corrupt.mode !== "160000");
+    await assert.rejects(
+      writeTree(world.root, base, world.git, {
+        ...retained,
+        async read(ref) {
+          const bytes = Buffer.from(await retained.read(ref));
+          if (ref.digest === corrupt.blob.digest) bytes[0] ^= 1;
+          return bytes;
+        },
+      }),
+      /does not match/,
+    );
+    assert.deepEqual(staged, []);
+    await writeFile(join(world.root, "file.txt"), "uncommitted\n");
+    await writeFile(join(world.root, "also.txt"), "uncommitted\n");
+    const changed = await captureManifest(world.root, world.git, world.artifacts);
+    const updated = await writeTree(world.root, changed, world.git, retained);
+    assert.notEqual(updated, originalTree);
+    assert.deepEqual(staged, [1]);
+    assert.equal(await writeTree(world.root, changed, world.git, retained), updated);
+    assert.deepEqual(staged, [1]);
+    assert.deepEqual(await readFile(join(world.root, ".git", "index")), index);
+    assert.equal(await world.setup("show", updated + ":file.txt"), "uncommitted");
+  },
+);
+
+test(
+  "capture drains sibling publications on failure and stops before a later group",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t, false);
+    for (let index = 0; index < 40; index++) {
+      const file = index.toString().padStart(2, "0");
+      await writeFile(join(world.root, file), file);
+    }
+    let unblock = () => {};
+    const failure = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const puts = new Set<string>();
+    let finished = false;
+    await assert.rejects(
+      captureManifest(world.root, world.git, {
+        read: world.artifacts.read,
+        async put(bytes) {
+          const name = Buffer.from(bytes).toString();
+          puts.add(name);
+          if (name === "01") {
+            unblock();
+            throw new Error("failed write");
+          }
+          if (name === "00") {
+            await failure;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            finished = true;
+            throw new Error("earlier file");
+          }
+          return world.artifacts.put(bytes);
+        },
+      }),
+      /earlier file/,
+    );
+    assert(finished);
+    assert.deepEqual(
+      [...puts].sort(),
+      Array.from({ length: 32 }, (_, index) => index.toString().padStart(2, "0")),
+    );
+    const abort = new AbortController();
+    let inspected = 0;
+    await assert.rejects(
+      captureManifest(world.root, world.git, world.artifacts, {
+        signal: abort.signal,
+        beforeRead: async () => {
+          if (++inspected === 1) abort.abort();
+        },
+      }),
+      { name: "AbortError" },
+    );
+    assert.equal(inspected, 1);
+  },
+);
+
+test(
+  "capture fingerprints both reads but retains only the final files, even with restored timestamps",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t, false);
+    const path = join(world.root, "changed.txt");
+    await writeFile(path, "same size A");
+    const before = await stat(path);
+    const retained: string[] = [];
+    const current = await captureManifest(
+      world.root,
+      world.git,
+      {
+        read: world.artifacts.read,
+        async put(bytes) {
+          retained.push(Buffer.from(bytes).toString());
+          return world.artifacts.put(bytes);
+        },
+      },
+      {
+        async betweenScans() {
+          assert.deepEqual(retained, []);
+          await writeFile(path, "same size B");
+          await utimes(path, before.atime, before.mtime);
+        },
+      },
+    );
+    assert.equal(current.observation.status, "unstable");
+    assert.deepEqual(retained, ["same size B"]);
+    const entry = current.entries[0];
+    assert(entry.mode !== "160000");
+    assert.equal(Buffer.from(await world.artifacts.read(entry.blob)).toString(), "same size B");
   },
 );

@@ -8,9 +8,11 @@ import {
 } from "./dependencies.ts";
 import { deliveryFeedback, recoverySummary, type Delivery } from "./feedback.ts";
 import { randomUUID } from "node:crypto";
+import { resumeConversation } from "../contracts/conversation-cursor.ts";
 import {
   assignmentKey,
   commandEnvelopeSchema,
+  type Assignment,
   type AssignmentProgress,
   type AssignmentRef,
   type CommandEnvelope,
@@ -23,37 +25,43 @@ import {
   type DefinitionSummary,
   type RecoveryReceipt,
   type RuntimeEvent,
+  type Transition,
   type SurfaceReply,
 } from "../contracts/index.ts";
-import { dependentAssignments, readinessFor, indexSnapshot } from "../core/indexes.ts";
-import { reduce } from "../core/state.ts";
+import {
+  assignmentOrder,
+  dependentAssignments,
+  occupiedAssignments,
+  queuedAssignments,
+  readinessFor,
+} from "../core/indexes.ts";
+import { ProjectionCursor } from "../core/state.ts";
 import { type RuntimeSource, surfaceError } from "../sources/runtime.ts";
 import {
   assignments,
   fleetFilters,
   matchesFleetFilter,
   isFinished,
+  needsAttention,
   steerTarget,
   type FleetFilter,
 } from "./projection.ts";
 import { type PaletteName } from "./palette.ts";
-import { assignmentTree } from "./tree.ts";
+import { buildTree, type TreeNode } from "./tree.ts";
 import { CompletionRows } from "./completion.ts";
+import { ConversationViewport } from "./viewport.ts";
 
 export type ScreenName = "main" | "fleet" | "conversation";
 export type MessageAction = "send" | "steer" | "follow_up" | "continue";
 export type { DependencyGroup, DependencyRow };
-export type ConversationView = {
+export class ConversationView extends ConversationViewport {
   page?: ConversationQueryResult;
-  loading: boolean;
+  loading = false;
   error?: string;
-  scroll: number;
-  maxScroll?: number;
   refreshPending?: boolean;
-
   follow?: boolean;
   newOutput?: boolean;
-};
+}
 type PendingMessage = {
   text: string;
   action: MessageAction;
@@ -83,7 +91,7 @@ export type PreviewView = {
 // viewer. Sources own authority, execution, reconnect and full retained evidence.
 export class ScreenRouter {
   readonly source: RuntimeSource;
-  state: CoreState;
+  private cursor: ProjectionCursor;
   screen: ScreenName = "main";
   selected?: AssignmentRef;
   definition?: DefinitionSummary;
@@ -117,19 +125,26 @@ export class ScreenRouter {
   private readonly dependencyHistory: FleetLocation[] = [];
   private conversationFleetLocation?: FleetLocation;
   private restoredExpandedGroups?: ReadonlySet<DependencyGroup>;
+  private readonly positions = new WeakMap<TreeNode[], Map<Assignment, number>>();
+  private openRows?: Assignment[];
+  private finishedAlerts?: Set<Assignment>;
   private fleetCache?: {
-    state: CoreState;
-    search: string;
+    messages: CoreState["messages"];
+    cancelled: CoreState["cancelled"];
+    latest: CoreState["latest"];
+    matched: Assignment[];
     filter: FleetFilter;
     ascii: boolean;
     completing: number;
     revealed?: AssignmentRef;
-    nodes: ReturnType<typeof assignmentTree>;
+    nodes: TreeNode[];
   };
   private searchCache?: {
-    state: CoreState;
+    workers: CoreState["workers"];
+    assignments: CoreState["assignments"];
     search: string;
-    matched: ReturnType<typeof assignments>;
+    all: Assignment[];
+    matched: Assignment[];
   };
   actions = false;
   actionIndex = 0;
@@ -182,14 +197,24 @@ export class ScreenRouter {
     this.source = source;
     this.options = options;
     const initial = source.snapshot();
-    this.state = indexSnapshot(initial.snapshot);
+    this.cursor = new ProjectionCursor(initial.snapshot);
     this.restoreProgress(initial.progress);
     this.epoch = initial.ownerEpoch;
     this.palette = options.ui?.palette ?? "inherit";
     this.mode = options.mode ?? "lean";
     this.motion = options.ui?.motion ?? "full";
     this.keys = { ...options.ui?.keys };
-    this.selected = assignments(this.state)[0]?.ref;
+    this.selected = this.firstAssignment();
+  }
+
+  get state(): CoreState {
+    return this.cursor.retain();
+  }
+
+  // Only for synchronous display. Use state to keep a revision across
+  // another event, callback or await.
+  get viewState(): CoreState {
+    return this.cursor.current;
   }
 
   get notice(): string {
@@ -232,7 +257,11 @@ export class ScreenRouter {
     if (this.alive) this.unsubscribe = unsubscribe;
     else unsubscribe();
     await this.loadSettings();
-    if (this.alive && this.source.capabilities.control && !Object.keys(this.state.workers).length) {
+    if (
+      this.alive &&
+      this.source.capabilities.control &&
+      !Object.keys(this.viewState.workers).length
+    ) {
       try {
         const reply = await this.source.request({
           method: "query",
@@ -286,7 +315,7 @@ export class ScreenRouter {
     }
     if (event.kind === "progress") {
       const key = assignmentKey(event.ref);
-      const assignment = this.state.assignments[key];
+      const assignment = this.viewState.assignments[key];
       if (
         !this.connectionAvailable ||
         !assignment ||
@@ -303,7 +332,12 @@ export class ScreenRouter {
           previous.startedAt !== event.current?.startedAt);
       this.progress.set(key, event);
       if (changedTool && this.source.capabilities.live) this.completions.toolChanged(key);
-      if (this.screen !== "conversation" && !this.covered) this.changed();
+      if (this.screen === "conversation" || this.covered) return;
+      if (
+        this.completions.mayShow(key) ||
+        (this.screen === "fleet" && this.selected && assignmentKey(this.selected) === key)
+      )
+        this.changed();
       return;
     }
     if (event.kind === "activity") {
@@ -318,84 +352,97 @@ export class ScreenRouter {
         key,
         `${event.snapshot ? "" : (this.activity.get(key) ?? "")}${event.text}`.slice(-4096),
       );
-      if (this.activity.size > 64) this.activity.delete(this.activity.keys().next().value ?? "");
+      const evicted = this.activity.size > 64 ? this.activity.keys().next().value : undefined;
+      if (evicted !== undefined) this.activity.delete(evicted);
       // Only the Pi widget and transcript render transient excerpts. Fleet uses
       // structured progress and retained message previews instead.
-      if (!this.covered && this.screen !== "fleet") this.changed();
+      if (this.covered || this.screen === "fleet") return;
+      if (changedOwner || this.showsActivity(key) || (evicted && this.showsActivity(evicted)))
+        this.changed();
       return;
     }
-    const previous = this.state;
+    const previous = this.viewState;
+    let edited: Assignment | undefined;
+    let blocked: AssignmentRef[] = [];
     if (event.kind === "snapshot") {
-      if (!changedOwner && event.revision < this.state.revision) return;
-      if (event.revision !== this.state.revision) this.clearTiming();
-      this.state = indexSnapshot(event.snapshot);
+      if (!changedOwner && event.revision < this.viewState.revision) return;
+      if (event.revision !== this.viewState.revision) this.clearTiming();
+      this.cursor = new ProjectionCursor(event.snapshot);
       this.restoreProgress(event.progress);
-    } else if (!changedOwner && event.revision <= this.state.revision) return;
-    else if (!changedOwner && event.revision === this.state.revision + 1)
-      this.state = reduce(this.state, event.transition, event.revision);
-    else {
+    } else if (!changedOwner && event.revision <= this.viewState.revision) return;
+    else if (!changedOwner && event.revision === this.viewState.revision + 1) {
+      // The cursor may reuse its private tables. Save the row and the
+      // readiness facts we need from this revision before advancing.
+      const { transition } = event;
+      if (transition.kind === "assignment_state")
+        edited = previous.assignments[assignmentKey(transition.ref)];
+      if (transition.kind === "settled") {
+        const key = assignmentKey(transition.result.ref);
+        edited = previous.assignments[key];
+        blocked = dependentAssignments(previous, key)
+          .filter((row) => readinessFor(previous, assignmentKey(row.ref)) === "dependency")
+          .map((row) => row.ref);
+      }
+      this.cursor.advance(transition, event.revision);
+    } else {
       // A gap or a new owner requires an authoritative reset. Ordinary commits
       // use the shared reducer without copying the full retained run state.
       this.clearTiming();
       this.receive(this.source.snapshot());
       return;
     }
+    // Single additions can reuse the cursor's private assignment table.
+    // The sequence counter still advances on every admission.
+    const added = previous.nextSequence !== this.viewState.nextSequence;
+    const assignmentsChanged =
+      added || edited !== undefined || previous.assignments !== this.viewState.assignments;
+    if (assignmentsChanged || event.kind === "snapshot") this.refreshFleetRows(edited);
+    if (event.kind === "committed" && !this.affectsView(event.transition, previous)) return;
     if (event.kind === "committed" && this.source.capabilities.live && this.connectionAvailable)
-      this.completions.observe(event.transition, this.state);
-    if (event.kind === "committed" && previous.assignments !== this.state.assignments) {
-      for (const [key, assignment] of Object.entries(this.state.assignments)) {
-        const before = previous.assignments[key]?.execution.phase;
-        if (before === "queued" && !["queued", "ended"].includes(assignment.execution.phase))
-          this.observedTimes.set(key, { start: this.now() });
-        const timing = this.observedTimes.get(key);
-        if (timing && timing.end === undefined && assignment.execution.phase === "ended")
-          timing.end = this.now();
-      }
+      this.completions.observe(event.transition, this.viewState);
+    if (event.kind === "committed" && event.transition.kind === "assignment_state") {
+      const key = assignmentKey(event.transition.ref);
+      if (edited?.execution.phase === "queued") this.observedTimes.set(key, { start: this.now() });
     }
     if (event.kind === "committed" && event.transition.kind === "settled") {
       const from = event.transition.result.ref;
       const key = assignmentKey(from);
+      const timing = this.observedTimes.get(key);
+      if (timing && timing.end === undefined) timing.end = this.now();
       this.progress.delete(key);
-      const targets = dependentAssignments(this.state, assignmentKey(from))
-        .filter(
-          (a) =>
-            readinessFor(previous, assignmentKey(a.ref)) === "dependency" &&
-            readinessFor(this.state, assignmentKey(a.ref)) === "ready",
-        )
-        .map((a) => a.ref);
+      const targets = blocked.filter(
+        (ref) => readinessFor(this.viewState, assignmentKey(ref)) === "ready",
+      );
       if (targets.length && this.source.capabilities.live && this.connectionAvailable)
         this.completions.released(from, targets, this.motion);
     }
-    if (event.kind === "snapshot" || previous.assignments !== this.state.assignments)
-      this.updateTicker();
+    if (event.kind === "snapshot" || assignmentsChanged) this.updateTicker();
     // Never retarget an open stop menu when the selected assignment settles
     // or the affected workers change while the user is choosing a scope.
-    if (this.actions && previous.assignments !== this.state.assignments) {
-      const changed =
-        Object.keys(previous.assignments).length !== Object.keys(this.state.assignments).length ||
-        Object.entries(previous.assignments).some(
-          ([key, assignment]) =>
-            (assignment.execution.phase === "ended") !==
-            (this.state.assignments[key]?.execution.phase === "ended"),
-        );
+    if (this.actions && assignmentsChanged) {
+      const changed = edited
+        ? (edited.execution.phase === "ended") !==
+          (this.viewState.assignments[assignmentKey(edited.ref)].execution.phase === "ended")
+        : added ||
+          Object.keys(previous.assignments).length !==
+            Object.keys(this.viewState.assignments).length ||
+          Object.entries(previous.assignments).some(
+            ([key, assignment]) =>
+              (assignment.execution.phase === "ended") !==
+              (this.viewState.assignments[key]?.execution.phase === "ended"),
+          );
       if (changed) {
         this.actions = false;
         this.notice = "Fleet changed. Reopen actions to check the stop scope.";
       }
     }
-    if (previous.config?.digest !== this.state.config?.digest)
+    if (previous.config?.digest !== this.viewState.config?.digest)
       void this.loadSettings().catch((error: unknown) => this.fail(error));
     this.refreshFeedback();
-    if (!this.selected && !this.definition) this.selected = assignments(this.state)[0]?.ref;
+    if (!this.selected && !this.definition) this.selected = this.firstAssignment();
     const previousSelection = this.selected && assignmentKey(this.selected);
     if (this.screen === "fleet") {
-      const rows = this.fleetAssignments();
-      if (
-        !rows.some(
-          (row) => this.selected && assignmentKey(row.ref) === assignmentKey(this.selected),
-        )
-      )
-        this.selected = this.preferredSelection(rows);
+      this.selectVisible();
       if (previousSelection !== (this.selected && assignmentKey(this.selected))) {
         this.cancelWorkspaceFocus();
         this.cancelPatch();
@@ -407,35 +454,105 @@ export class ScreenRouter {
       }
     }
     this.changed();
-    if (
-      event.kind === "snapshot" ||
-      (event.kind === "committed" &&
-        (event.transition.kind === "settled" || event.transition.kind === "response_observed")) ||
-      previousSelection !== (this.selected && assignmentKey(this.selected))
-    )
-      this.schedulePreview();
-    if (
-      this.screen === "conversation" &&
-      this.selected &&
-      event.kind === "committed" &&
-      (event.transition.kind === "settled" || event.transition.kind === "response_observed")
-    )
+    const selected = this.selected && assignmentKey(this.selected);
+    const changed = event.kind === "snapshot" || this.transcriptChanged(event.transition, selected);
+    if (changed || previousSelection !== selected) this.schedulePreview();
+    if (this.screen === "conversation" && changed)
       void this.loadConversation().catch((error: unknown) => this.fail(error));
   }
+
+  private showsActivity(key: string): boolean {
+    if (this.screen === "conversation")
+      return this.selected !== undefined && assignmentKey(this.selected) === key;
+    // In the widget a running action takes precedence over its excerpt.
+    // Keep the text current for the first frame after that action ends.
+    return (
+      this.completions.mayShow(key) &&
+      !(
+        this.viewState.assignments[key]?.execution.phase === "running" &&
+        this.progress.get(key)?.current
+      )
+    );
+  }
+
+  // Always reduce the committed event. Skip selection, preview and paint work
+  // only when its fields cannot change this screen, its actions or feedback.
+  private affectsView(transition: Transition, previous: CoreState): boolean {
+    const details =
+      this.screen === "fleet"
+        ? this.details
+        : this.screen === "conversation" && this.transcriptDetails;
+    const selected = (ref: AssignmentRef) =>
+      this.selected !== undefined && assignmentKey(this.selected) === assignmentKey(ref);
+    switch (transition.kind) {
+      case "effect_intent":
+      case "effect_observed": {
+        // An unresolved effect can change the readiness of a queued row.
+        const effect =
+          transition.kind === "effect_intent"
+            ? transition.effect
+            : this.viewState.effects[transition.effectId].effect;
+        return this.viewState.assignments[assignmentKey(effect.ref)].execution.phase === "queued";
+      }
+      case "workspace_prepared":
+      case "workspace_recovered":
+      case "workspace_captured":
+      case "backend_enrolled":
+        return false;
+      case "cleanup_observed":
+        return previous.assignments !== this.viewState.assignments;
+      case "inbox_not_delivered":
+      case "inbox_state":
+        return this.delivery?.id === transition.messageId;
+      case "notification_acknowledged":
+      case "outbox_state":
+        return details;
+      case "attempt_started":
+        return details && selected(transition.attempt.ref);
+      case "model_observed":
+      case "usage_observed":
+      case "attempt_outcome":
+        return details && selected(this.viewState.attempts[transition.attemptId].attempt.ref);
+      case "context_observed":
+        return (
+          this.screen === "main" ||
+          ((details || this.screen === "conversation") &&
+            selected(this.viewState.attempts[transition.attemptId].attempt.ref))
+        );
+      case "response_observed":
+        return (
+          this.screen !== "main" &&
+          selected(this.viewState.attempts[transition.attemptId].attempt.ref)
+        );
+      case "session_checkpoint":
+        return this.selected?.worker === transition.worker;
+      default:
+        return true;
+    }
+  }
+
+  private transcriptChanged(transition: Transition, selected?: string): boolean {
+    if (!selected) return false;
+    if (transition.kind === "settled") return assignmentKey(transition.result.ref) === selected;
+    if (transition.kind !== "response_observed") return false;
+    const { attempt } = this.viewState.attempts[transition.attemptId];
+    return assignmentKey(attempt.ref) === selected;
+  }
+
   get hasDependencies(): boolean {
-    const selected = this.selected && this.state.assignments[assignmentKey(this.selected)];
+    const selected = this.selected && this.viewState.assignments[assignmentKey(this.selected)];
     return Boolean(
       selected &&
       (selected.after.length ||
-        dependentAssignments(this.state, assignmentKey(selected.ref)).length),
+        dependentAssignments(this.viewState, assignmentKey(selected.ref)).length),
     );
   }
   dependencyRows(): DependencyRow[] {
     const ref = this.selected;
     if (!ref || this.selectedBranchCollapsed) return [];
     return dependencyRows(
-      this.state,
-      dependencyLinks(this.state, ref),
+      this.viewState,
+      dependencyLinks(this.viewState, ref),
       (group) =>
         this.dependencyDisclosure.get(this.disclosureKey(ref, group)) ??
         (this.restoredExpandedGroups?.has(group) || undefined),
@@ -466,7 +583,7 @@ export class ScreenRouter {
   }
   get fleetEnterRef(): AssignmentRef | undefined {
     if (!this.focusedDependency) return this.selected;
-    return this.state.assignments[this.focusedDependency]?.ref;
+    return this.viewState.assignments[this.focusedDependency]?.ref;
   }
   canFocusWorkspace(ref: AssignmentRef | undefined): boolean {
     return Boolean(
@@ -474,8 +591,8 @@ export class ScreenRouter {
       this.connectionAvailable &&
       this.source.capabilities.live &&
       this.source.focusWorkspace &&
-      this.state.workers[ref.worker]?.backend === "herdr-pi" &&
-      this.state.assignments[assignmentKey(ref)]?.execution.phase === "running",
+      this.viewState.workers[ref.worker]?.backend === "herdr-pi" &&
+      this.viewState.assignments[assignmentKey(ref)]?.execution.phase === "running",
     );
   }
   async openFleetSelection(): Promise<void> {
@@ -520,32 +637,24 @@ export class ScreenRouter {
     }
   }
   get selectedHasChildren(): boolean {
-    const key = this.selected && assignmentKey(this.selected);
-    return this.fleetNodes().some(
-      (node) => assignmentKey(node.assignment.ref) === key && node.hasChildren,
-    );
+    const nodes = this.fleetNodes(this.fleetCache?.ascii);
+    return nodes[this.fleetIndex(this.selected, nodes)]?.hasChildren ?? false;
   }
   moveFleetBranch(direction: "left" | "right"): void {
     if (!this.selected) return;
-    const parent = this.state.workers[this.selected.worker]?.parentAssignment;
+    const parent = this.viewState.workers[this.selected.worker]?.parentAssignment;
     if (direction === "left") {
       if (this.focusedDependency) {
         const focused = this.dependencyRows().find((row) => row.key === this.focusedDependency);
         if (focused)
           this.dependencyDisclosure.set(this.disclosureKey(this.selected, focused.group), false);
         this.focusDependency();
-      } else if (
-        parent &&
-        this.fleetNodes().some(
-          (node) => assignmentKey(node.assignment.ref) === assignmentKey(parent),
-        )
-      ) {
+      } else if (parent && this.fleetIndex(parent) >= 0) {
         this.revealedAssignment = undefined;
         const key = assignmentKey(parent);
         this.collapsed.add(key);
         this.fleetCache = undefined;
-        if (!this.fleetNodes().some((node) => assignmentKey(node.assignment.ref) === key))
-          this.revealedAssignment = parent;
+        if (this.fleetIndex(parent) < 0) this.revealedAssignment = parent;
         this.navigate("fleet", parent);
       } else if (
         !this.selectedBranchCollapsed &&
@@ -559,7 +668,7 @@ export class ScreenRouter {
     if (!this.focusedDependency && this.selectedHasChildren) {
       const key = assignmentKey(this.selected);
       const child = this.fleetNodes().find(({ assignment }) => {
-        const childParent = this.state.workers[assignment.ref.worker]?.parentAssignment;
+        const childParent = this.viewState.workers[assignment.ref.worker]?.parentAssignment;
         return childParent && assignmentKey(childParent) === key;
       });
       if (child) {
@@ -605,7 +714,7 @@ export class ScreenRouter {
     };
   }
   followDependency(key = this.focusedDependency): void {
-    const target = dependencyLinks(this.state, this.selected).find((link) => link.key === key);
+    const target = dependencyLinks(this.viewState, this.selected).find((link) => link.key === key);
     if (!target) return;
     const origin = this.captureFleetLocation();
     if (!origin) return;
@@ -639,12 +748,13 @@ export class ScreenRouter {
   navigate(screen: ScreenName, ref?: AssignmentRef, location?: FleetLocation): boolean {
     if (screen === "fleet" && this.screen === "conversation" && !ref)
       location ??= this.conversationFleetLocation;
-    if (location && !Object.hasOwn(this.state.assignments, assignmentKey(location.ref)))
+    if (location && !Object.hasOwn(this.viewState.assignments, assignmentKey(location.ref)))
       location = undefined;
     if (location) ref = location.ref;
     if (
       ref &&
-      (ref.run !== this.state.run || !Object.hasOwn(this.state.assignments, assignmentKey(ref)))
+      (ref.run !== this.viewState.run ||
+        !Object.hasOwn(this.viewState.assignments, assignmentKey(ref)))
     ) {
       this.notice = "That assignment is unavailable in this run";
       this.changed();
@@ -667,40 +777,29 @@ export class ScreenRouter {
     }
     if (screen === "fleet") {
       if (!this.openedFleet) {
-        const rows = assignments(this.state);
-        if (!this.search && this.filter === "unfinished" && rows.length && rows.every(isFinished))
+        if (
+          !this.search &&
+          this.filter === "unfinished" &&
+          this.assignmentCount &&
+          !this.unfinishedAssignments().length
+        )
           this.filter = "finished";
         this.openedFleet = true;
       }
       if (location) {
-        const originKey = assignmentKey(location.ref);
         this.revealedAssignment = location.revealedAssignment;
-        if (!this.fleetNodes().some((node) => assignmentKey(node.assignment.ref) === originKey))
-          this.revealedAssignment = location.ref;
+        if (this.fleetIndex(location.ref) < 0) this.revealedAssignment = location.ref;
       } else if (
         ref &&
         this.revealedAssignment &&
         assignmentKey(ref) !== assignmentKey(this.revealedAssignment)
       ) {
-        const key = assignmentKey(ref);
-        const wasVisible = this.fleetNodes().some(
-          (row) => assignmentKey(row.assignment.ref) === key,
-        );
+        const wasVisible = this.fleetIndex(ref) >= 0;
         this.revealedAssignment = undefined;
-        if (
-          wasVisible &&
-          !this.fleetNodes().some((row) => assignmentKey(row.assignment.ref) === key)
-        )
-          this.revealedAssignment = ref;
+        if (wasVisible && this.fleetIndex(ref) < 0) this.revealedAssignment = ref;
       }
       this.definition = undefined;
-      const rows = this.fleetAssignments();
-      if (
-        !rows.some(
-          (row) => this.selected && assignmentKey(row.ref) === assignmentKey(this.selected),
-        )
-      )
-        this.selected = this.preferredSelection(rows);
+      this.selectVisible();
     }
     if (this.screen !== screen) this.completions.clear();
     this.screen = screen;
@@ -735,21 +834,21 @@ export class ScreenRouter {
     const visible = this.screen === "fleet" ? this.fleetAssignments() : undefined;
     const workers = visible
       ? [...new Set(visible.map((assignment) => assignment.ref.worker))]
-      : Object.keys(this.state.workers);
+      : Object.keys(this.viewState.workers);
     if (!workers.length) return;
     const selected = this.selected ? workers.indexOf(this.selected.worker) : 0;
     const worker = workers[(selected + direction + workers.length) % workers.length];
     this.navigate(this.screen, {
-      run: this.state.run,
+      run: this.viewState.run,
       worker,
       assignment:
         visible?.filter((assignment) => assignment.ref.worker === worker).at(-1)?.ref.assignment ??
-        this.state.latest[worker],
+        this.viewState.latest[worker],
     });
   }
   cycleAssignment(direction: number): void {
     if (!this.selected) return;
-    const history = assignments(this.state).filter(
+    const history = assignments(this.viewState).filter(
       (assignment) => assignment.ref.worker === this.selected?.worker,
     );
     const current = history.findIndex(
@@ -761,59 +860,147 @@ export class ScreenRouter {
       history[(current + direction + history.length) % history.length]?.ref,
     );
   }
-  fleetAssignments(): ReturnType<typeof assignments> {
-    return this.fleetNodes().map((node) => node.assignment);
+  // A reveal, collapse or filter creates new nodes. Within that projection
+  // the same lookup drives navigation, selection and the visible row window.
+  fleetIndex(
+    ref: AssignmentRef | undefined,
+    nodes = this.fleetNodes(this.fleetCache?.ascii),
+  ): number {
+    if (!ref) return -1;
+    const assignment = this.viewState.assignments[assignmentKey(ref)];
+    if (!assignment) return -1;
+    let positions = this.positions.get(nodes);
+    if (!positions) {
+      positions = new Map();
+      for (let i = 0; i < nodes.length; i++) positions.set(nodes[i].assignment, i);
+      this.positions.set(nodes, positions);
+    }
+    return positions.get(assignment) ?? -1;
   }
-  fleetNodes(ascii = false, showCompletions = false): ReturnType<typeof assignmentTree> {
+  private selectVisible(): void {
+    const nodes = this.fleetNodes(this.fleetCache?.ascii);
+    if (this.fleetIndex(this.selected, nodes) >= 0) return;
+    // Ancestors are included for context, prefer an actual match.
+    const matches = this.search ? new Set(this.matchingAssignments()) : undefined;
+    const first = nodes.find(
+      ({ assignment }) =>
+        (!matches || matches.has(assignment)) &&
+        matchesFleetFilter(this.viewState, assignment, this.filter),
+    );
+    this.selected = (first ?? nodes[0])?.assignment.ref;
+  }
+  fleetAssignments(): Assignment[] {
+    return this.fleetNodes(this.fleetCache?.ascii).map((node) => node.assignment);
+  }
+  private firstAssignment(): AssignmentRef | undefined {
+    const first = assignmentOrder(this.viewState)[0];
+    return first ? this.viewState.assignments[first].ref : undefined;
+  }
+  get assignmentCount(): number {
+    return assignmentOrder(this.viewState).length;
+  }
+  unfinishedAssignments(): Assignment[] {
+    // Occupancy includes ended rows still waiting on confirmed cleanup.
+    return (this.openRows ??= [
+      ...queuedAssignments(this.viewState),
+      ...occupiedAssignments(this.viewState),
+    ].sort((a, b) => a.sequence - b.sequence));
+  }
+  get finishedAttentionCount(): number {
+    if (!this.finishedAlerts) {
+      this.finishedAlerts = new Set();
+      const state = this.viewState;
+      for (const key of assignmentOrder(state)) {
+        const row = state.assignments[key];
+        if (isFinished(row) && needsAttention(state, row)) this.finishedAlerts.add(row);
+      }
+    }
+    return this.finishedAlerts.size;
+  }
+  private refreshFleetRows(edited?: Assignment): void {
+    this.searchCache = undefined;
+    this.fleetCache = undefined;
+    this.openRows = undefined;
+    if (!edited) {
+      this.finishedAlerts = undefined;
+      return;
+    }
+    if (!this.finishedAlerts) return;
+    const state = this.viewState;
+    const alerts = this.finishedAlerts;
+    function update(ref: AssignmentRef) {
+      const row = state.assignments[assignmentKey(ref)];
+      if (!row || !isFinished(row)) return;
+      if (needsAttention(state, row)) alerts.add(row);
+      else alerts.delete(row);
+    }
+    alerts.delete(edited);
+    update(edited.ref);
+    // A historical failure stops needing attention when its last queued
+    // dependent starts or settles. Admission and snapshots reset the set.
+    if (edited.execution.phase === "queued") for (const ref of edited.after) update(ref);
+  }
+  fleetNodes(ascii = false, showCompletions = false): TreeNode[] {
     const completing = showCompletions ? this.completions.size : 0;
+    const needsHistory =
+      this.search || completing || this.filter === "finished" || this.filter === "attention";
+    const matched = needsHistory ? this.matchingAssignments() : this.unfinishedAssignments();
     const cached = this.fleetCache;
+    const { messages, cancelled, latest } = this.viewState;
     if (
-      cached?.state === this.state &&
+      cached?.matched === matched &&
+      (this.filter !== "attention" ||
+        (cached.messages === messages &&
+          cached.cancelled === cancelled &&
+          cached.latest === latest)) &&
       cached.completing === completing &&
       cached.filter === this.filter &&
-      cached.search === this.search &&
       cached.revealed === this.revealedAssignment &&
       cached.ascii === ascii
     )
       return cached.nodes;
-    const include = new Set(
-      this.matchingAssignments()
-        .filter(
-          (assignment) =>
-            matchesFleetFilter(this.state, assignment, this.filter) ||
-            (completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
-        )
-        .map((assignment) => assignmentKey(assignment.ref)),
+    const include = matched.filter(
+      (assignment) =>
+        matchesFleetFilter(this.viewState, assignment, this.filter) ||
+        (completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
     );
     const revealedPath = new Set<string>();
     let revealed = this.revealedAssignment;
-    if (revealed) include.add(assignmentKey(revealed));
+    if (revealed) {
+      const extra = this.viewState.assignments[assignmentKey(revealed)];
+      if (extra && !include.includes(extra)) {
+        include.push(extra);
+        include.sort((a, b) => a.sequence - b.sequence);
+      }
+    }
     while (revealed) {
       const key = assignmentKey(revealed);
       if (revealedPath.has(key)) break;
       revealedPath.add(key);
-      revealed = this.state.workers[revealed.worker]?.parentAssignment;
+      revealed = this.viewState.workers[revealed.worker]?.parentAssignment;
     }
-    const nodes = assignmentTree(this.state, {
-      ascii,
-      include,
-    });
+    const nodes = buildTree(this.viewState, include, { ascii });
     const hidden = new Set<string>();
-    const visible = nodes.filter((node) => {
-      const assignment = node.assignment;
-      const key = assignmentKey(assignment.ref);
-      const worker = this.state.workers[assignment.ref.worker];
-      const parent = worker.parentAssignment ? assignmentKey(worker.parentAssignment) : undefined;
-      if (parent && !revealedPath.has(key) && (hidden.has(parent) || this.collapsed.has(parent))) {
-        hidden.add(key);
-        return false;
-      }
-      return true;
-    });
+    const visible = this.collapsed.size
+      ? nodes.filter((node) => {
+          const assignment = node.assignment;
+          const parent = this.viewState.workers[assignment.ref.worker].parentAssignment;
+          if (!parent) return true;
+          const key = assignmentKey(assignment.ref);
+          const parentKey = assignmentKey(parent);
+          if (!revealedPath.has(key) && (hidden.has(parentKey) || this.collapsed.has(parentKey))) {
+            hidden.add(key);
+            return false;
+          }
+          return true;
+        })
+      : nodes;
     this.fleetCache = {
       completing,
-      state: this.state,
-      search: this.search,
+      messages,
+      cancelled,
+      latest,
+      matched,
       filter: this.filter,
       ascii,
       revealed: this.revealedAssignment,
@@ -829,22 +1016,39 @@ export class ScreenRouter {
       if (next) return this.focusDependency(next.key);
       if (index >= 0 && amount < 0) return this.focusDependency();
     }
-    const rows = this.fleetNodes();
-    const selected = this.selected && assignmentKey(this.selected);
-    const index = rows.findIndex((row) => assignmentKey(row.assignment.ref) === selected);
+    const rows = this.fleetNodes(this.fleetCache?.ascii);
+    const index = this.fleetIndex(this.selected, rows);
     const next = rows[index < 0 ? 0 : index + amount];
     if (next) this.navigate("fleet", next.assignment.ref);
   }
-  matchingAssignments(): ReturnType<typeof assignments> {
-    if (this.searchCache?.state === this.state && this.searchCache.search === this.search)
-      return this.searchCache.matched;
-    const matched = assignments(this.state).filter((assignment) => {
-      const worker = this.state.workers[assignment.ref.worker];
-      return `${worker.id} ${worker.agent} ${assignment.task}`
-        .toLowerCase()
-        .includes(this.search.toLowerCase());
-    });
-    this.searchCache = { state: this.state, search: this.search, matched };
+  matchingAssignments(): Assignment[] {
+    const previous = this.searchCache;
+    const cached =
+      previous?.assignments === this.viewState.assignments &&
+      previous.workers === this.viewState.workers
+        ? previous
+        : undefined;
+    const search = this.search.toLowerCase();
+    if (cached?.search === search) return cached.matched;
+    const all =
+      cached?.all ?? assignmentOrder(this.viewState).map((key) => this.viewState.assignments[key]);
+    // Only a prefix extension after case folding can narrow the last result.
+    // Reuse its identity when all rows match so typing keeps the same tree.
+    const source = cached && search.startsWith(cached.search) ? cached.matched : all;
+    const filtered = search
+      ? source.filter((assignment) => {
+          const worker = this.viewState.workers[assignment.ref.worker];
+          return `${worker.id} ${worker.agent} ${assignment.task}`.toLowerCase().includes(search);
+        })
+      : all;
+    const matched = filtered.length === source.length ? source : filtered;
+    this.searchCache = {
+      assignments: this.viewState.assignments,
+      workers: this.viewState.workers,
+      search,
+      matched,
+      all,
+    };
     return matched;
   }
   setFilter(filter: FleetFilter): void {
@@ -856,14 +1060,6 @@ export class ScreenRouter {
     this.inspectorScroll = 0;
     this.refreshView();
   }
-  private preferredSelection(rows: ReturnType<typeof assignments>): AssignmentRef | undefined {
-    const matches = new Set(
-      this.matchingAssignments()
-        .filter((assignment) => matchesFleetFilter(this.state, assignment, this.filter))
-        .map((assignment) => assignmentKey(assignment.ref)),
-    );
-    return (rows.find((assignment) => matches.has(assignmentKey(assignment.ref))) ?? rows[0])?.ref;
-  }
   cycleFilter(): void {
     this.filterReturn = undefined;
     this.setFilter(fleetFilters[(fleetFilters.indexOf(this.filter) + 1) % fleetFilters.length]);
@@ -874,13 +1070,7 @@ export class ScreenRouter {
       this.filterReturn = undefined;
       this.setFilter(previous?.filter ?? "unfinished");
       const selected = previous?.selected;
-      if (
-        selected &&
-        this.fleetAssignments().some(
-          (assignment) => assignmentKey(assignment.ref) === assignmentKey(selected),
-        )
-      )
-        this.navigate("fleet", selected);
+      if (selected && this.fleetIndex(selected) >= 0) this.navigate("fleet", selected);
       return;
     }
     this.filterReturn = { filter: this.filter, selected: this.selected };
@@ -889,11 +1079,7 @@ export class ScreenRouter {
   refreshView(): void {
     this.focusedDependency = undefined;
     const previous = this.selected && assignmentKey(this.selected);
-    const rows = this.fleetAssignments();
-    if (
-      !rows.some((row) => this.selected && assignmentKey(row.ref) === assignmentKey(this.selected))
-    )
-      this.selected = this.preferredSelection(rows);
+    this.selectVisible();
     if (previous !== (this.selected && assignmentKey(this.selected))) {
       this.inspectorScroll = 0;
       this.restoredExpandedGroups = undefined;
@@ -944,7 +1130,7 @@ export class ScreenRouter {
       return;
     if (this.screen !== "conversation") return this.completions.delay;
     if (!this.selected || !this.conversation().follow) return;
-    const assignment = this.state.assignments[assignmentKey(this.selected)];
+    const assignment = this.viewState.assignments[assignmentKey(this.selected)];
     if (assignment && !["queued", "ended"].includes(assignment.execution.phase)) return 1000;
     return;
   }
@@ -978,7 +1164,7 @@ export class ScreenRouter {
       this.actions
     )
       return;
-    const assignment = this.state.assignments[assignmentKey(this.selected)];
+    const assignment = this.viewState.assignments[assignmentKey(this.selected)];
     const view = this.conversation();
     // Retained messages can change without a response event (for example tool
     // output). Refresh only the visible follower, at most once per second.
@@ -1059,11 +1245,12 @@ export class ScreenRouter {
     this.changed();
   }
   conversation(ref = this.selected): ConversationView {
-    if (!ref) return { loading: false, scroll: 0 };
+    if (!ref) return new ConversationView();
     const key = assignmentKey(ref);
     let view = this.conversations.get(key);
     if (!view) {
-      view = { loading: false, scroll: 0, follow: true };
+      view = new ConversationView();
+      view.follow = true;
       this.conversations.set(key, view);
     }
     return view;
@@ -1106,12 +1293,12 @@ export class ScreenRouter {
       this.previewRequest
     )
       return;
-    const assignment = this.state.assignments[assignmentKey(this.selected)];
+    const assignment = this.viewState.assignments[assignmentKey(this.selected)];
     if (!assignment || assignment.execution.phase === "queued") return;
     const view = this.preview();
     if (
       (view.result || view.error) &&
-      view.revision === this.state.revision &&
+      view.revision === this.viewState.revision &&
       (!this.source.capabilities.live || assignment.execution.phase === "ended")
     )
       return;
@@ -1138,7 +1325,7 @@ export class ScreenRouter {
       return;
     const view = this.preview(ref);
     const generation = this.previewGeneration;
-    const revision = this.state.revision;
+    const revision = this.viewState.revision;
     const request = new AbortController();
     this.previewRequest = request;
     view.loading = true;
@@ -1199,13 +1386,11 @@ export class ScreenRouter {
       return;
     }
     const view = this.conversation();
-    const next = Math.min(view.maxScroll ?? Infinity, Math.max(0, view.scroll + lines));
-    const atBottom = view.maxScroll !== undefined && next >= view.maxScroll;
+    const { moved, atBottom } = view.move(lines);
     const resume = !view.follow && lines > 0 && atBottom;
-    if (next === view.scroll && !resume) return;
+    if (!moved && !resume) return;
     view.follow = atBottom;
     this.updateTicker();
-    view.scroll = next;
     if (resume) {
       view.newOutput = false;
       void this.loadConversation().catch((error: unknown) => this.fail(error));
@@ -1230,7 +1415,7 @@ export class ScreenRouter {
     try {
       // Keep the displayed transcript stable while collecting immutable pages.
       let cursor = more ? view.page?.cursor : undefined;
-      const entries = more ? [...(view.page?.entries ?? [])] : [];
+      let entries = more ? [...(view.page?.entries ?? [])] : [];
       let page: ConversationQueryResult;
       do {
         const reply = await this.source.request({
@@ -1261,6 +1446,28 @@ export class ScreenRouter {
           view.error = undefined;
           if (page.artifact?.digest !== view.page.artifact?.digest) view.newOutput = true;
           return;
+        }
+        // Every fresh first page verifies the complete artifact. If it is
+        // still the displayed snapshot, keep the entries and their layout.
+        if (
+          !cursor &&
+          page.artifact &&
+          view.page?.complete &&
+          view.page.source === page.source &&
+          view.page.artifact?.digest === page.artifact.digest &&
+          view.page.artifact.size === page.artifact.size
+        ) {
+          view.newOutput = false;
+          view.error = undefined;
+          return;
+        }
+        if (!cursor && view.follow && view.page) {
+          const resume = resumeConversation(view.page, page);
+          if (resume) {
+            entries = view.page.entries.slice(0, resume.offset);
+            cursor = resume.cursor;
+            continue;
+          }
         }
         for (const entry of page.entries) entries.push(entry);
         cursor = page.cursor;
@@ -1317,20 +1524,20 @@ export class ScreenRouter {
 
   private refreshFeedback(): void {
     if (this.recovery && ["active", "reattached", "finalizing"].includes(this.recovery.status)) {
-      const current = this.state.assignments[assignmentKey(this.recovery.ref)];
+      const current = this.viewState.assignments[assignmentKey(this.recovery.ref)];
       if (current?.execution.phase === "ended") {
         if (this.notice === recoverySummary(this.recovery)) this.notice = "";
         this.recovery = undefined;
       }
     }
     if (this.delivery) {
-      const feedback = deliveryFeedback(this.state, this.delivery);
+      const feedback = deliveryFeedback(this.viewState, this.delivery);
       this.noticeText = feedback.text;
       this.noticeTone = feedback.tone;
     }
     if (
       this.stopping?.every(
-        (ref) => this.state.assignments[assignmentKey(ref)]?.execution.phase === "ended",
+        (ref) => this.viewState.assignments[assignmentKey(ref)]?.execution.phase === "ended",
       )
     )
       this.notice = "";
@@ -1361,10 +1568,10 @@ export class ScreenRouter {
         "A previous message has an uncertain receipt. Restore its draft and retry before sending a different message",
       );
     if (!pending) {
-      const latest = { ...ref, assignment: this.state.latest[ref.worker] };
+      const latest = { ...ref, assignment: this.viewState.latest[ref.worker] };
       const target =
         action === "steer" || action === "send"
-          ? (steerTarget(this.state, ref.worker) ?? (action === "send" ? latest : undefined))
+          ? (steerTarget(this.viewState, ref.worker) ?? (action === "send" ? latest : undefined))
           : latest;
       if (!target || assignmentKey(target) !== assignmentKey(ref))
         return this.unavailable(
@@ -1377,7 +1584,7 @@ export class ScreenRouter {
         ref,
         envelope: commandEnvelopeSchema.parse({
           requestId: `ui/${id}`,
-          expectedRevision: this.state.revision,
+          expectedRevision: this.viewState.revision,
           command: {
             kind: action,
             worker: ref.worker,
@@ -1408,7 +1615,7 @@ export class ScreenRouter {
       if (
         target &&
         target.assignment !== ref.assignment &&
-        !this.state.assignments[assignmentKey(target)]
+        !this.viewState.assignments[assignmentKey(target)]
       )
         this.receive(this.source.snapshot());
       if (
@@ -1456,7 +1663,7 @@ export class ScreenRouter {
   async inspectPatch(): Promise<void> {
     const ref = this.selected;
     if (!ref) return;
-    const result = this.state.results[assignmentKey(ref)]?.result;
+    const result = this.viewState.results[assignmentKey(ref)]?.result;
     if (!result) return;
     this.inspection = undefined;
     if (result.snapshot) {
@@ -1563,7 +1770,7 @@ Run git diff ${worktree.base} and git status --short to inspect current files.`,
           run: "the entire fleet",
         }[scope];
         this.notice = `Stop requested for ${target}; cleanup may take time`;
-        this.stopping = Object.values(this.state.assignments)
+        this.stopping = Object.values(this.viewState.assignments)
           .filter(
             (a) =>
               scope === "run" ||
@@ -1594,7 +1801,7 @@ Run git diff ${worktree.base} and git status --short to inspect current files.`,
     return reply;
   }
   async replace(worker: string, task: string): Promise<SurfaceReply> {
-    const selected = this.selected ? this.state.workers[this.selected.worker] : undefined;
+    const selected = this.selected ? this.viewState.workers[this.selected.worker] : undefined;
     if (!selected || !this.source.capabilities.control)
       return this.unavailable(
         "Select a worker in a controllable runtime before creating a replacement",
@@ -1603,7 +1810,7 @@ Run git diff ${worktree.base} and git status --short to inspect current files.`,
       method: "execute",
       input: {
         requestId: randomUUID(),
-        expectedRevision: this.state.revision,
+        expectedRevision: this.viewState.revision,
         command: {
           kind: "add",
           workers: [

@@ -91,11 +91,42 @@ export async function discoverWorkspaceStore(path: string): Promise<WorkspaceSto
   }
 }
 
-export async function repository(
+async function checkoutFields(
   cwd: string,
   git: GitCommands,
   signal?: AbortSignal,
-): Promise<RepositoryObservation | undefined> {
+): Promise<
+  | { root: string; common: string; directory: string; format: string; head: string | null }
+  | undefined
+> {
+  const combined = await git.run(
+    cwd,
+    [
+      "rev-parse",
+      "--show-object-format",
+      "--show-toplevel",
+      "--git-common-dir",
+      "--git-dir",
+      "--verify",
+      "HEAD",
+    ],
+    { signal, allowFailure: true },
+  );
+  if (combined.code === 0) {
+    const fields = gitLine(combined.stdout).split(/\r?\n/);
+    const [format, root, common, directory, head] = fields;
+    if (
+      fields.length === 5 &&
+      root &&
+      common &&
+      directory &&
+      /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)
+    )
+      return { format, root, common, directory, head };
+  } else if (/not a git repository/i.test(combined.stderr)) return undefined;
+
+  // Unborn HEADs, Git versions that don't combine these switches and paths
+  // containing line breaks need independent replies.
   const found = await git.run(cwd, ["rev-parse", "--show-toplevel"], {
     signal,
     allowFailure: true,
@@ -107,25 +138,37 @@ export async function repository(
       `Cannot inspect the Git checkout (exit ${found.code}${found.signal ? `, signal ${found.signal}` : ""}): ${found.stderr.trim()}`,
     );
   }
-  const root = await canonicalWorkspace(gitLine(found.stdout));
-  const commonDirectory = await realpath(
-    resolve(
-      cwd,
-      gitLine((await git.run(cwd, ["rev-parse", "--git-common-dir"], { signal })).stdout),
-    ),
-  );
-  const gitDirectory = await realpath(
-    resolve(cwd, gitLine((await git.run(cwd, ["rev-parse", "--git-dir"], { signal })).stdout)),
-  );
-  const objectFormat = gitLine(
-    (await git.run(cwd, ["rev-parse", "--show-object-format"], { signal })).stdout,
-  );
-  if (objectFormat !== "sha1" && objectFormat !== "sha256")
-    throw new DomainError("unsupported", `Unsupported Git object format ${objectFormat}`);
+  const field = async (name: string) =>
+    gitLine((await git.run(cwd, ["rev-parse", name], { signal })).stdout);
+  const common = await field("--git-common-dir");
+  const directory = await field("--git-dir");
+  const format = await field("--show-object-format");
   const headReply = await git.run(cwd, ["rev-parse", "--verify", "HEAD"], {
     signal,
     allowFailure: true,
   });
+  return {
+    root: gitLine(found.stdout),
+    common,
+    directory,
+    format,
+    head: headReply.code === 0 ? gitLine(headReply.stdout) : null,
+  };
+}
+
+export async function repository(
+  cwd: string,
+  git: GitCommands,
+  signal?: AbortSignal,
+): Promise<RepositoryObservation | undefined> {
+  const fields = await checkoutFields(cwd, git, signal);
+  if (!fields) return undefined;
+  const root = await canonicalWorkspace(fields.root);
+  const commonDirectory = await realpath(resolve(cwd, fields.common));
+  const gitDirectory = await realpath(resolve(cwd, fields.directory));
+  const objectFormat = fields.format;
+  if (objectFormat !== "sha1" && objectFormat !== "sha256")
+    throw new DomainError("unsupported", `Unsupported Git object format ${objectFormat}`);
   const branchReply = await git.run(cwd, ["symbolic-ref", "--quiet", "HEAD"], {
     signal,
     allowFailure: true,
@@ -142,7 +185,7 @@ export async function repository(
     commonDirectory,
     gitDirectory,
     objectFormat,
-    head: headReply.code === 0 ? gitLine(headReply.stdout) : null,
+    head: fields.head,
     branch: branchReply.code === 0 ? gitLine(branchReply.stdout) : null,
     indexDigest,
   };

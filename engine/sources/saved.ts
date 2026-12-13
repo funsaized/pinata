@@ -7,52 +7,113 @@ import {
   runtimeQuerySchema,
   queryResultSchema,
   surfaceCallSchema,
+  type CoreState,
+  type Owner,
+  type Transition,
   type RuntimeEvent,
   type SurfaceReply,
 } from "../contracts/index.ts";
-import { initialState, reduce } from "../core/state.ts";
+import { replayTransitions, replayTail } from "../core/state.ts";
+import { snapshotProjection } from "../core/indexes.ts";
 import { queryMessages } from "../core/messages.ts";
-import { inspectStore } from "../storage/journal.ts";
+import {
+  inspectSavedStore,
+  recheckSavedStore,
+  verifyArtifactBytes,
+  type SavedCheck,
+} from "../storage/journal.ts";
 import { StorageError } from "../storage/io.ts";
-import { verifyArtifactBytes } from "../storage/journal.ts";
+import { freezeOwned } from "../runtime/immutable.ts";
 import { ConversationQueries, savedConversation } from "../runtime/queries.ts";
 import { readChanges } from "../runtime/changes.ts";
 import { surfaceError, type RuntimeSource, type SnapshotEvent } from "./runtime.ts";
 
-export async function openSavedSource(directory: string): Promise<RuntimeSource> {
-  const inspected = await inspectStore(directory);
+type SavedView = {
+  workspace: string;
+  state: CoreState;
+  snapshot?: CoreState;
+  history: Array<{ digest: string; transition: Transition }>;
+};
+
+// A second reader can reuse the most recent verified projection while its
+// source is still alive. Never share a reader, its cursors or its authority.
+let recent: WeakRef<SavedView> | undefined;
+const checks = new WeakMap<SavedView, SavedCheck>();
+
+async function readView(directory: string): Promise<{ view: SavedView; owner?: Owner }> {
+  const prior = recent?.deref();
+  const previous = prior && checks.get(prior);
+  const suffix = previous?.directory === directory ? await recheckSavedStore(previous) : undefined;
+  const inspected = suffix ?? (await inspectSavedStore(directory));
   if (inspected.tail.length)
     throw new StorageError(
       "conflict",
       "Saved run has an unresolved journal tail; retain and reconcile it before viewing a complete snapshot",
     );
-  let state = initialState(inspected.manifest.run);
-  for (const frame of inspected.frames)
-    state = reduce(state, frame.record.transition, frame.record.revision);
-  const ownerEpoch =
-    inspected.owner?.epoch ?? `saved/${inspected.frames.at(-1)?.digest ?? "empty"}`;
-  const current: SnapshotEvent = {
-    schemaVersion: 1,
-    kind: "snapshot",
-    id: `${state.run}/saved/${state.revision}`,
-    revision: state.revision,
-    ownerEpoch,
-    snapshot: state,
-  };
-  const events: RuntimeEvent[] = inspected.frames.map((frame) => ({
-    schemaVersion: 1,
-    kind: "committed",
-    id: `${state.run}/transaction/${frame.record.revision}/${frame.digest}`,
-    revision: frame.record.revision,
-    ownerEpoch,
-    transition: frame.record.transition,
+  if (prior && suffix && !suffix.frames.length) return { view: prior, owner: suffix.owner };
+  const state =
+    prior && suffix
+      ? replayTail(prior.state, suffix.frames)
+      : replayTransitions(inspected.manifest.run, inspected.frames);
+  const history = inspected.frames.map(({ digest, record }) => ({
+    digest,
+    transition: record.transition,
   }));
+  const view = {
+    workspace: inspected.manifest.workspace,
+    state,
+    history: prior && suffix ? prior.history.concat(history) : history,
+  };
+  // Retain one set of request IDs for duplicate detection. Readers of an
+  // older snapshot need only their own projection and event history.
+  const replaced = recent?.deref();
+  if (replaced) checks.delete(replaced);
+  checks.set(view, inspected.check);
+  recent = new WeakRef(view);
+  return { view, owner: inspected.owner };
+}
+
+export async function openSavedSource(directory: string): Promise<RuntimeSource> {
+  const { view, owner } = await readView(directory);
+  const { state } = view;
+  const ownerEpoch = owner?.epoch ?? `saved/${view.history.at(-1)?.digest ?? "empty"}`;
+  // A saved projection never changes. Keep its private indexes out of the
+  // public object and freeze it only when a full snapshot is requested.
+  let snapshot: SnapshotEvent | undefined;
+  function current(): SnapshotEvent {
+    return (snapshot ??= Object.freeze<SnapshotEvent>({
+      schemaVersion: 1,
+      kind: "snapshot",
+      id: `${state.run}/saved/${state.revision}`,
+      revision: state.revision,
+      ownerEpoch,
+      snapshot: (view.snapshot ??= snapshotProjection(state, "saved")),
+    }));
+  }
+
+  // The journal has already proved contiguous revisions. Keep only what
+  // a future events query needs and construct IDs for its requested suffix.
+  function eventsSince(since: number): RuntimeEvent[] {
+    return freezeOwned(
+      view.history.slice(since).map<RuntimeEvent>(({ digest, transition }, offset) => {
+        const revision = since + 1 + offset;
+        return {
+          schemaVersion: 1,
+          kind: "committed",
+          id: `${state.run}/transaction/${revision}/${digest}`,
+          revision,
+          ownerEpoch,
+          transition,
+        };
+      }),
+    );
+  }
   const conversations = new ConversationQueries({
     read: (ref) => verifyArtifactBytes(directory, ref),
   });
   const source: RuntimeSource = {
     run: state.run,
-    location: { workspace: inspected.manifest.workspace, directory },
+    location: { workspace: view.workspace, directory },
     capabilities: {
       live: false,
       control: false,
@@ -61,9 +122,9 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
       notifications: false,
       snapshots: true,
     },
-    snapshot: () => structuredClone(current),
+    snapshot: current,
     async subscribe(consume) {
-      await consume(structuredClone(current));
+      await consume(current());
       return () => {};
     },
     async request(input): Promise<SurfaceReply> {
@@ -176,7 +237,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
               status: "ok",
               response: {
                 method: "query",
-                result: { kind: "status", state: structuredClone(state) },
+                result: { kind: "status", state: current().snapshot },
               },
             };
           case "receipt":
@@ -196,11 +257,11 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
               status: "ok",
               response: {
                 method: "query",
-                result: {
-                  kind: "result",
-                  result: structuredClone(found?.result ?? null),
+                result: freezeOwned({
+                  kind: "result" as const,
+                  result: found?.result ?? null,
                   ...(found ? { artifact: found.artifact } : {}),
-                },
+                }),
               },
             };
           }
@@ -219,7 +280,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
                 method: "query",
                 result: {
                   kind: "events",
-                  events: structuredClone(events.slice(query.since)),
+                  events: eventsSince(query.since),
                   cursor: state.revision,
                 },
               },

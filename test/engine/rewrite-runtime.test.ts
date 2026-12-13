@@ -15,9 +15,11 @@ import {
 } from "../../engine/contracts/lifecycle.ts";
 import type { BackendOutcome } from "../../engine/contracts/backend.ts";
 import type { Manifest } from "../../engine/contracts/storage.ts";
+import { assignmentOrder, indexSnapshot, readiness } from "../../engine/core/indexes.ts";
 import { dependencyResults, initialState, reduce } from "../../engine/core/state.ts";
 import { assignmentUsage } from "../../engine/core/usage.ts";
 import { Runtime, type RuntimeOptions, type WorkerResolver } from "../../engine/runtime/index.ts";
+import { openSavedSource } from "../../engine/sources/saved.ts";
 import { DurableStore, readOwner, reconcileStore } from "../../engine/storage/index.ts";
 
 const executeFile = promisify(execFile);
@@ -181,6 +183,40 @@ test("replacement acceptance rejects missing exact dependencies without reservin
       .after,
     [{ run: caller.run, worker: "base", assignment: 1 }],
   );
+});
+
+test("an exact retry shares only the authorized immutable receipt of its run", async (t) => {
+  const world = await fixture(t);
+  const lookup = { kind: "receipt", requestId: create.requestId };
+  const receipt = await world.runtime.execute(create, caller);
+  accepted(receipt);
+  assert(Object.isFrozen(receipt.resolved[0].grants.tools));
+  assert.throws(() => receipt.resolved[0].grants.tools.pop(), TypeError);
+  const other = { ...caller, run: "different" };
+  const denied = await world.runtime.execute(create, other);
+  assert(denied.status === "rejected");
+  assert.equal(denied.error.code, "capability_denied");
+  await assert.rejects(world.runtime.query(lookup, other), { code: "capability_denied" });
+  const conflict = await world.runtime.execute({ ...create, expectedRevision: 0 }, caller);
+  assert(conflict.status === "rejected");
+  assert.equal(conflict.error.code, "conflict");
+  accepted(
+    await world.runtime.execute({ requestId: "detach", command: { kind: "background" } }, caller),
+  );
+  const { runtime } = world;
+  assert.equal(await runtime.execute(create, caller), receipt);
+  const query = await runtime.query(lookup, caller);
+  assert(query.kind === "receipt" && Object.isFrozen(query));
+  assert.equal(query.receipt, receipt);
+  const status = await runtime.query({ kind: "status" }, caller);
+  assert(status.kind === "status");
+  assert.equal(status.state.receipts.create.receipt, receipt);
+  await world.reopen();
+  const replay = await world.runtime.query(lookup, caller);
+  assert(replay.kind === "receipt");
+  assert.deepEqual(replay.receipt, receipt);
+  assert.notEqual(replay.receipt, receipt);
+  assert.equal(await world.runtime.execute(create, caller), replay.receipt);
 });
 
 test("lost acceptance replies and concurrent exact retries preserve one receipt and inbox message", async (t) => {
@@ -599,6 +635,18 @@ test("full assignment result references retain both predecessor payloads through
   assert.notEqual(results[0].artifact?.digest, results[1].artifact?.digest);
   const status = await world.runtime.query({ kind: "status" }, caller);
   if (status.kind !== "status") throw new Error("Expected status");
+  const saved = await openSavedSource(world.directory);
+  const exact = await saved.request({ method: "query", input: { kind: "result", ref: refs[0] } });
+  assert(
+    exact.status === "ok" &&
+      exact.response.method === "query" &&
+      exact.response.result.kind === "result",
+  );
+  const result = exact.response.result;
+  assert.deepEqual(result, results[0]);
+  assert(result.artifact && Object.isFrozen(result.artifact));
+  assert(Object.isFrozen(result.result));
+  assert.deepEqual(saved.snapshot().snapshot, status.state);
   const downstream =
     status.state.assignments[assignmentKey({ run: caller.run, worker: "audit", assignment: 1 })];
   assert.deepEqual(
@@ -768,4 +816,249 @@ test("reduced state checkpoints preserve replayed tails, exact receipts and sema
   await store.close();
   await world.reopen();
   assert.deepEqual(await world.runtime.query({ kind: "status" }, caller), expected);
+});
+
+for (const fail of [false, true]) {
+  test(
+    "reads and exact retries can pass a pending checkpoint but writes and close drain it, failure=" +
+      fail,
+    { timeout: 30_000 },
+    async (t) => {
+      let enter = () => {};
+      let resume = () => {};
+      let preparing = () => {};
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const release = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const adding = new Promise<void>((resolve) => {
+        preparing = resolve;
+      });
+      t.signal.addEventListener("abort", resume, { once: true });
+      const steps: string[] = [];
+      const diagnostics: string[] = [];
+      const world = await fixture(t, {
+        async resolveWorkers(...args) {
+          if (args[0][0].id === "next") preparing();
+          return resolveWorkers(...args);
+        },
+        async fault(point) {
+          if (point === "checkpoint.sync.before" && !steps.length) {
+            steps.push("blocked");
+            enter();
+            await release;
+            steps.push("resumed");
+            if (fail) throw new Error("Injected projection failure");
+          }
+          if (point === "checkpoint.directory-sync.after") steps.push("published");
+          if (point === "journal.write.before" && steps.length) steps.push("append");
+        },
+        onDiagnostic(diagnostic) {
+          diagnostics.push(diagnostic.message);
+        },
+      });
+      const { runtime } = world;
+      const first = await runtime.execute(create, caller);
+      accepted(first);
+      for (let index = 2; index < 256; index++) {
+        accepted(
+          await runtime.execute(
+            {
+              requestId: `cap-${index}`,
+              command: { kind: "capacity", maxConcurrent: 1 + (index % 3) },
+            },
+            caller,
+          ),
+        );
+      }
+      const boundary = runtime.execute(
+        { requestId: "checkpoint", command: { kind: "background" } },
+        caller,
+      );
+      try {
+        await entered;
+        const receipt = await boundary;
+        accepted(receipt);
+        assert.equal(receipt.revision, 256);
+        assert.equal(await runtime.execute(create, caller), first);
+        const status = await runtime.query({ kind: "status" }, caller);
+        assert(status.kind === "status" && status.state.revision === 256);
+        const next = runtime.execute(
+          {
+            requestId: "next",
+            command: { kind: "add", workers: [worker("next")] },
+          },
+          caller,
+        );
+        await adding;
+        const close = runtime.close();
+        assert(await readOwner(world.directory));
+        assert.deepEqual(steps, ["blocked"]);
+        resume();
+        accepted(await next);
+        assert.deepEqual(await close, { status: "closed", revision: 257 });
+        assert.deepEqual(steps, [
+          "blocked",
+          "resumed",
+          ...(fail ? [] : ["published"]),
+          "append",
+          "published",
+        ]);
+        assert.equal(diagnostics.length, fail ? 1 : 0);
+        if (fail) assert.match(diagnostics[0], /Injected projection failure/);
+        assert.equal(await readOwner(world.directory), undefined);
+        const saved = JSON.parse(
+          await readFile(join(world.directory, "checkpoints", "latest.json"), "utf8"),
+        );
+        assert.equal(saved.snapshot.revision, 257);
+        assert(saved.snapshot.workers.next);
+      } finally {
+        resume();
+        t.signal.removeEventListener("abort", resume);
+      }
+    },
+  );
+}
+
+test("readers share immutable snapshots until the next published revision", async (t) => {
+  const world = await fixture(t);
+  const { runtime } = world;
+  accepted(await runtime.execute(create, caller));
+  const first = await runtime.query({ kind: "status" }, caller);
+  assert(first.kind === "status");
+  const same = await runtime.query({ kind: "status" }, caller);
+  assert(same.kind === "status");
+  assert.equal(first.state, same.state);
+  let shared = false;
+  const stop = runtime.subscribe({}, caller, (event) => {
+    if (event.kind === "snapshot") shared = event.snapshot === first.state;
+  });
+  stop();
+  assert(shared);
+  assert.throws(() => first.state.workers.base.tools.push("new-tool"), TypeError);
+  accepted(
+    await runtime.execute(
+      { requestId: "limit", command: { kind: "capacity", maxConcurrent: 2 } },
+      caller,
+    ),
+  );
+  const next = await runtime.query({ kind: "status" }, caller);
+  assert(next.kind === "status");
+  assert.notEqual(next.state, first.state);
+  assert.equal(next.state.workers, first.state.workers);
+  assert.equal(next.state.assignments, first.state.assignments);
+  assert.equal(next.state.latest, first.state.latest);
+  assert.equal(next.state.inbox, first.state.inbox);
+  assert.equal(next.state.workers.base, first.state.workers.base);
+  assert.equal(next.state.receipts.create, first.state.receipts.create);
+  assert.notEqual(next.state.receipts, first.state.receipts);
+  assert(Object.isFrozen(next.state.receipts.limit));
+  assert(!Object.hasOwn(first.state.receipts, "limit"));
+  assert.equal(first.state.revision, 1);
+  assert.equal(next.state.revision, 2);
+  accepted(
+    await runtime.execute(
+      {
+        requestId: "follow",
+        command: { kind: "follow_up", worker: "base", messageId: "message", text: "Continue" },
+      },
+      caller,
+    ),
+  );
+  const changed = await runtime.query({ kind: "status" }, caller);
+  assert(changed.kind === "status");
+  assert.equal(changed.state.workers, next.state.workers);
+  assert.notEqual(changed.state.assignments, next.state.assignments);
+  assert.notEqual(changed.state.latest, next.state.latest);
+  assert.notEqual(changed.state.inbox, next.state.inbox);
+  assert.equal(changed.state.latest.base, 2);
+  assert.equal(next.state.latest.base, 1);
+  assert(!Object.hasOwn(next.state.inbox, "message"));
+  assert(Object.isFrozen(changed.state.inbox.message.target));
+});
+
+test("only the exact published snapshot shares private scheduling indexes", async (t) => {
+  const world = await fixture(t);
+  accepted(await world.runtime.execute(create, caller));
+  const first = await world.runtime.query({ kind: "status" }, caller);
+  assert(first.kind === "status");
+  const saved = await openSavedSource(world.directory);
+  const earlier = saved.snapshot().snapshot;
+  accepted(
+    await world.runtime.execute(
+      {
+        requestId: "follow-up",
+        command: { kind: "follow_up", worker: "base", messageId: "message-2", text: "Continue" },
+      },
+      caller,
+    ),
+  );
+  const next = await world.runtime.query({ kind: "status" }, caller);
+  assert(next.kind === "status");
+  const later = (await openSavedSource(world.directory)).snapshot().snapshot;
+  for (const snapshot of [first.state, earlier, next.state, later]) {
+    assert.deepEqual(Object.getOwnPropertySymbols(snapshot), []);
+    const keys = assignmentOrder(indexSnapshot(snapshot));
+    assert(Object.isFrozen(keys));
+    assert.equal(assignmentOrder(indexSnapshot(snapshot)), keys);
+    assert.equal(keys.length, snapshot.revision);
+    const copy = structuredClone(snapshot);
+    assert.notEqual(assignmentOrder(indexSnapshot(copy)), keys);
+    assert.deepEqual(readiness(indexSnapshot(copy)), readiness(indexSnapshot(snapshot)));
+    Object.freeze(copy);
+    const original = indexSnapshot(copy);
+    delete copy.assignments[keys[0]];
+    assert.deepEqual(assignmentOrder(indexSnapshot(copy)), keys.slice(1));
+    assert.deepEqual(assignmentOrder(indexSnapshot(original)), keys.slice(1));
+    assert.deepEqual(assignmentOrder(snapshot), keys);
+  }
+});
+
+test("saved snapshots and tail queries share only frozen data and preserve live event identities", async (t) => {
+  const world = await fixture(t);
+  accepted(await world.runtime.execute(create, caller));
+  for (let i = 0; i < 8; i++)
+    accepted(
+      await world.runtime.execute(
+        { requestId: "capacity-" + i, command: { kind: "capacity", maxConcurrent: i + 1 } },
+        caller,
+      ),
+    );
+  const saved = await openSavedSource(world.directory);
+  const query = (input: unknown) => saved.request({ method: "query", input });
+  const first = saved.snapshot();
+  assert.equal(first, saved.snapshot());
+  assert(Object.isFrozen(first));
+  assert.throws(() => first.snapshot.workers.base.tools.push("grant"), TypeError);
+  const current = await query({ kind: "status" });
+  assert(
+    current.status === "ok" &&
+      current.response.method === "query" &&
+      current.response.result.kind === "status",
+  );
+  assert.equal(first.snapshot, current.response.result.state);
+  let observed = false;
+  const stop = await saved.subscribe((event) => {
+    observed = event === first;
+  });
+  stop();
+  assert(observed);
+  for (const since of [0, 1, 7, 8, 9, 10]) {
+    const live = await world.runtime.query({ kind: "events", since }, caller);
+    const reply = await query({ kind: "events", since });
+    assert(
+      reply.status === "ok" &&
+        reply.response.method === "query" &&
+        reply.response.result.kind === "events",
+    );
+    const tail = reply.response.result;
+    assert.deepEqual(tail, live);
+    assert(Object.isFrozen(tail.events));
+    for (const event of tail.events) {
+      assert(event.kind === "committed");
+      assert(Object.isFrozen(event.transition));
+    }
+  }
 });

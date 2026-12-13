@@ -3,9 +3,11 @@ import {
   type Assignment,
   type AttemptState,
   type CoreState,
+  type InboxMessage,
   type EffectState,
   type Transition,
 } from "../contracts/index.ts";
+import { freezeOwned, type StateSnapshots } from "./snapshot.ts";
 
 export type ReadinessReason =
   | "ready"
@@ -17,14 +19,10 @@ export type ReadinessReason =
   | "effect_unconfirmed"
   | "ended";
 
-type Entry = {
-  readonly dependencies: readonly string[];
-  readonly dependents: readonly string[];
-  readonly attempts: readonly string[];
-  readonly effects: readonly string[];
-  readonly blocked: number;
-  readonly unresolved: number;
-};
+type List = "dependencies" | "dependents" | "attempts" | "effects" | "inbox";
+type Counts = { blocked: number; unresolved: number };
+type Entry = Readonly<Counts & Record<List, readonly string[]>>;
+type Draft = Counts & Partial<Record<List, string[]>>;
 type Buckets = readonly Readonly<Record<string, Entry>>[];
 type Indexes = {
   readonly entries: Buckets;
@@ -35,11 +33,13 @@ type Indexes = {
   readonly cancelled: readonly string[];
 };
 const derived = Symbol("assignment indexes");
+const published = new WeakMap<CoreState, Indexes>();
 type IndexedState = CoreState & {
   [derived]?: {
     assignments: CoreState["assignments"];
     attempts: CoreState["attempts"];
     effects: CoreState["effects"];
+    inbox: CoreState["inbox"];
     cancelled: CoreState["cancelled"];
     indexes: Indexes;
   };
@@ -49,45 +49,57 @@ const empty: Entry = Object.freeze({
   dependents: Object.freeze([]),
   attempts: Object.freeze([]),
   effects: Object.freeze([]),
+  inbox: Object.freeze([]),
   blocked: 0,
   unresolved: 0,
 });
 const emptyBucket = Object.freeze({});
-const emptyBuckets: Buckets = Object.freeze(Array.from({ length: 64 }, () => emptyBucket));
+// Every edit copies the directory but only the affected buckets. Widen
+// once for long runs. Both sizes are powers of two for bucketFor.
+const small: Buckets = Object.freeze(Array.from({ length: 64 }, () => emptyBucket));
+const large: Buckets = Object.freeze(Array.from({ length: 256 }, () => emptyBucket));
+function emptyBuckets(assignments: number): Buckets {
+  return assignments < 512 ? small : large;
+}
 
-function bucketFor(key: string): number {
+function bucketFor(key: string, buckets: Buckets): number {
   let hash = 5381;
   for (let index = 0; index < key.length; index++) hash = (hash * 33) ^ key.charCodeAt(index);
-  return hash & 63;
+  return hash & (buckets.length - 1);
 }
 
 function entryAt(buckets: Buckets, key: string): Entry {
-  const bucket = buckets[bucketFor(key)];
+  const bucket = buckets[bucketFor(key, buckets)];
   return Object.hasOwn(bucket, key) ? bucket[key] : empty;
 }
 
-function updateBuckets(buckets: Buckets, changes: Map<string, Entry>): Buckets {
+function updateBuckets(buckets: Buckets, changes: ReadonlyMap<string, Entry | Draft>): Buckets {
   if (!changes.size) return buckets;
   const next = [...buckets];
   const copied = new Map<number, Record<string, Entry>>();
   for (const [key, entry] of changes) {
-    const index = bucketFor(key);
+    const index = bucketFor(key, buckets);
+    const fresh = buckets[index] === emptyBucket;
     let bucket = copied.get(index);
     if (!bucket) {
-      bucket = { ...buckets[index] };
-      copied.set(index, bucket);
-      next[index] = bucket;
+      const copy: Record<string, Entry> = fresh ? Object.create(null) : { ...buckets[index] };
+      copied.set(index, copy);
+      next[index] = copy;
+      bucket = copy;
     }
-    Object.defineProperty(bucket, key, {
-      enumerable: true,
-      value: Object.freeze({
-        ...entry,
-        dependencies: Object.freeze(entry.dependencies),
-        dependents: Object.freeze(entry.dependents),
-        attempts: Object.freeze(entry.attempts),
-        effects: Object.freeze(entry.effects),
-      }),
+    const value = Object.freeze({
+      dependencies: Object.freeze(entry.dependencies ?? empty.dependencies),
+      dependents: Object.freeze(entry.dependents ?? empty.dependents),
+      attempts: Object.freeze(entry.attempts ?? empty.attempts),
+      effects: Object.freeze(entry.effects ?? empty.effects),
+      inbox: Object.freeze(entry.inbox ?? empty.inbox),
+      blocked: entry.blocked,
+      unresolved: entry.unresolved,
     });
+    // Bulk builds write into empty dictionaries. A spread copy has a
+    // prototype, so define the key as data even for "__proto__".
+    if (fresh) bucket[key] = value;
+    else Object.defineProperty(bucket, key, { enumerable: true, value });
   }
   for (const bucket of copied.values()) Object.freeze(bucket);
   return Object.freeze(next);
@@ -101,7 +113,7 @@ function occupied(assignment: Assignment): boolean {
   return assignment.execution.phase !== "queued" && !completed(assignment);
 }
 
-function condition(state: CoreState, key: string, entry: Entry): ReadinessReason {
+function condition(state: CoreState, key: string, entry: Counts): ReadinessReason {
   const assignment = state.assignments[key];
   if (assignment.execution.phase === "ended")
     return completed(assignment) ? "ended" : "cleanup_unconfirmed";
@@ -112,79 +124,133 @@ function condition(state: CoreState, key: string, entry: Entry): ReadinessReason
   return "ready";
 }
 
+// Accumulate an entire batch before copying any existing adjacency list.
+// A single predecessor can release thousands of assignments at once.
+function linkDependents(entries: Map<string, Entry>, previous: Buckets): void {
+  const additions = new Map<string, string[]>();
+  for (const [key, entry] of entries) {
+    for (const dependency of entry.dependencies) {
+      const children = additions.get(dependency);
+      if (children) children.push(key);
+      else additions.set(dependency, [key]);
+    }
+  }
+  for (const [key, children] of additions) {
+    const parent = entries.get(key) ?? entryAt(previous, key);
+    entries.set(key, {
+      ...parent,
+      dependents: parent.dependents.length ? [...parent.dependents, ...children] : children,
+    });
+  }
+}
+
+function isArrayIndex(id: string): boolean {
+  const value = Number(id);
+  return Number.isInteger(value) && value >= 0 && value < 2 ** 32 - 1 && String(value) === id;
+}
+
+function addInputs(entries: Map<string, Entry>, previous: Buckets, messages: InboxMessage[]): void {
+  const additions = new Map<string, string[]>();
+  for (const message of messages) {
+    const key = assignmentKey(message.target);
+    const ids = additions.get(key);
+    if (ids) ids.push(message.id);
+    else additions.set(key, [message.id]);
+  }
+  for (const [key, ids] of additions) {
+    const entry = entries.get(key) ?? entryAt(previous, key);
+    // Only a new array index can precede existing keys in Object.values(inbox).
+    let inbox = entry.inbox.length ? [...entry.inbox, ...ids] : ids;
+    if (inbox.length > 1 && ids.some(isArrayIndex))
+      inbox = Object.keys(Object.fromEntries(inbox.map((id) => [id, true])));
+    entries.set(key, { ...entry, inbox });
+  }
+}
+
 function rebuild(state: CoreState): Indexes {
-  const entries = new Map<string, Entry>();
+  // This pass has no readers. Build each list once in record order, even
+  // when one assignment has most of the attempts or effects. Rows without
+  // links or evidence already have the correct default in entryAt.
+  const entries = new Map<string, Draft>();
+  function append(key: string, list: List, id: string): Draft {
+    let row = entries.get(key);
+    if (!row) {
+      row = { blocked: 0, unresolved: 0 };
+      entries.set(key, row);
+    }
+    const ids = row[list];
+    if (ids) ids.push(id);
+    else row[list] = [id];
+    return row;
+  }
   const ordered = Object.keys(state.assignments).sort(
     (left, right) => state.assignments[left].sequence - state.assignments[right].sequence,
   );
   for (const key of ordered) {
-    const dependencies = state.assignments[key].after.map(assignmentKey);
-    entries.set(key, {
-      ...empty,
-      dependencies,
-      blocked: dependencies.filter((id) => !completed(state.assignments[id])).length,
-    });
-  }
-  for (const [key, entry] of entries)
-    for (const dependency of entry.dependencies) {
-      const parent = entries.get(dependency) ?? empty;
-      entries.set(dependency, { ...parent, dependents: [...parent.dependents, key] });
+    for (const ref of state.assignments[key].after) {
+      const parent = assignmentKey(ref);
+      const row = append(key, "dependencies", parent);
+      if (!completed(state.assignments[parent])) row.blocked++;
+      append(parent, "dependents", key);
     }
-  for (const [id, attempt] of Object.entries(state.attempts)) {
-    const key = assignmentKey(attempt.attempt.ref);
-    const entry = entries.get(key) ?? empty;
-    entries.set(key, { ...entry, attempts: [...entry.attempts, id] });
   }
-  for (const [key, entry] of entries)
-    if (entry.attempts.length > 1)
-      entries.set(key, {
-        ...entry,
-        attempts: [...entry.attempts].sort(
-          (left, right) =>
-            state.attempts[left].attempt.ordinal - state.attempts[right].attempt.ordinal,
-        ),
-      });
-  for (const [id, effect] of Object.entries(state.effects)) {
-    const key = assignmentKey(effect.effect.ref);
-    const entry = entries.get(key) ?? empty;
-    const unresolved = effect.status === "intent" || effect.status === "uncertain";
-    entries.set(key, {
-      ...entry,
-      effects: [...entry.effects, id],
-      unresolved: entry.unresolved + Number(unresolved),
-    });
+  for (const message of Object.values(state.inbox))
+    append(assignmentKey(message.target), "inbox", message.id);
+  for (const id of Object.keys(state.attempts))
+    append(assignmentKey(state.attempts[id].attempt.ref), "attempts", id);
+  for (const { attempts } of entries.values()) {
+    if (attempts && attempts.length > 1)
+      attempts.sort(
+        (left, right) =>
+          state.attempts[left].attempt.ordinal - state.attempts[right].attempt.ordinal,
+      );
+  }
+  for (const id of Object.keys(state.effects)) {
+    const { effect, status } = state.effects[id];
+    const row = append(assignmentKey(effect.ref), "effects", id);
+    if (status === "intent" || status === "uncertain") row.unresolved++;
+  }
+  const ready: string[] = [];
+  const queued: string[] = [];
+  const active: string[] = [];
+  const cancelled: string[] = [];
+  for (const key of ordered) {
+    const assignment = state.assignments[key];
+    if (assignment.execution.phase !== "queued") {
+      if (occupied(assignment)) active.push(key);
+      continue;
+    }
+    queued.push(key);
+    const status = condition(state, key, entries.get(key) ?? empty);
+    if (status === "ready") ready.push(key);
+    if (status === "cancelled") cancelled.push(key);
   }
   return Object.freeze({
-    entries: updateBuckets(emptyBuckets, entries),
+    entries: updateBuckets(emptyBuckets(ordered.length), entries),
     ordered: Object.freeze(ordered),
-    ready: Object.freeze(
-      ordered.filter((key) => condition(state, key, entries.get(key) ?? empty) === "ready"),
-    ),
-    queued: Object.freeze(
-      ordered.filter((key) => state.assignments[key].execution.phase === "queued"),
-    ),
-    occupied: Object.freeze(ordered.filter((key) => occupied(state.assignments[key]))),
-    cancelled: Object.freeze(
-      ordered.filter(
-        (key) =>
-          state.assignments[key].execution.phase === "queued" &&
-          Object.hasOwn(state.cancelled, key),
-      ),
-    ),
+    ready: Object.freeze(ready),
+    queued: Object.freeze(queued),
+    occupied: Object.freeze(active),
+    cancelled: Object.freeze(cancelled),
   });
 }
 
-function indexes(state: IndexedState): Indexes {
+function attached(state: IndexedState): Indexes | undefined {
   const saved = state[derived];
   if (
     saved &&
     saved.assignments === state.assignments &&
     saved.attempts === state.attempts &&
     saved.effects === state.effects &&
+    saved.inbox === state.inbox &&
     saved.cancelled === state.cancelled
   )
     return saved.indexes;
-  return rebuild(state);
+  return undefined;
+}
+
+function indexes(state: CoreState): Indexes {
+  return attached(state) ?? published.get(state) ?? rebuild(state);
 }
 
 function position(keys: readonly string[], state: CoreState, key: string): number {
@@ -202,30 +268,51 @@ function position(keys: readonly string[], state: CoreState, key: string): numbe
 function membership(
   keys: readonly string[],
   state: CoreState,
-  key: string,
-  present: boolean,
+  affected: Set<string>,
+  present: (key: string) => boolean,
 ): readonly string[] {
-  const index = position(keys, state, key);
-  const exists = keys[index] === key;
-  if (exists === present) return keys;
-  const next = [...keys];
-  if (present) next.splice(index, 0, key);
-  else next.splice(index, 1);
-  return Object.freeze(next);
+  // Copy a projection at most once, even for a wide release or run-wide cancel.
+  let next: string[] | undefined;
+  for (const key of affected) {
+    const members = next ?? keys;
+    const index = position(members, state, key);
+    const include = present(key);
+    if ((members[index] === key) === include) continue;
+    next ??= [...keys];
+    if (include) next.splice(index, 0, key);
+    else next.splice(index, 1);
+  }
+  return next ? Object.freeze(next) : keys;
 }
 
 // Derived data is local to each immutable projection. It is deliberately omitted
-// by JSON and structuredClone; snapshots and checkpoints rebuild it from state.
-export function indexTransition(state: CoreState, next: CoreState, input: Transition): CoreState {
+// by JSON and structuredClone. Deserialized projections rebuild it from state.
+export function indexTransition(
+  state: CoreState,
+  input: Transition,
+  apply: () => CoreState,
+): CoreState {
   const previous = indexes(state);
-  let value = previous;
+  let ordered = previous.ordered;
   const transition = input.kind === "schedule_occurrence" ? input.acceptance : input;
+  // Capture dependency state before the reducer edits a private replay table.
+  const changed =
+    transition?.kind === "assignment_state"
+      ? assignmentKey(transition.ref)
+      : transition?.kind === "settled"
+        ? assignmentKey(transition.result.ref)
+        : transition?.kind === "cleanup_observed" &&
+            Object.hasOwn(state.attempts, transition.attemptId)
+          ? assignmentKey(state.attempts[transition.attemptId].attempt.ref)
+          : undefined;
+  const wasComplete = changed !== undefined && completed(state.assignments[changed]);
+  const next = apply();
   const changes = new Map<string, Entry>();
   const affected = new Set<string>();
   const read = (key: string) => changes.get(key) ?? entryAt(previous.entries, key);
   if (transition?.kind === "accepted") {
     const added = transition.assignments.map((assignment) => assignmentKey(assignment.ref));
-    value = { ...value, ordered: Object.freeze([...value.ordered, ...added]) };
+    if (added.length) ordered = Object.freeze([...ordered, ...added]);
     for (const key of added) {
       const dependencies = next.assignments[key].after.map(assignmentKey);
       changes.set(key, {
@@ -234,12 +321,16 @@ export function indexTransition(state: CoreState, next: CoreState, input: Transi
         blocked: dependencies.filter((id) => !completed(next.assignments[id])).length,
       });
       affected.add(key);
-      for (const dependency of dependencies) {
-        const parent = read(dependency);
-        changes.set(dependency, { ...parent, dependents: [...parent.dependents, key] });
-      }
     }
+    linkDependents(changes, previous.entries);
+    addInputs(changes, previous.entries, transition.messages);
   }
+  if (transition?.kind === "message_sent" && transition.message.to !== "coordinator")
+    addInputs(changes, previous.entries, [next.inbox[transition.message.id]]);
+  if (transition?.kind === "settled" && state.inbox !== next.inbox)
+    addInputs(changes, previous.entries, [
+      next.inbox[childCompletionId(transition.notificationId)],
+    ]);
   if (transition?.kind === "attempt_started") {
     const key = assignmentKey(transition.attempt.ref);
     const entry = read(key);
@@ -266,47 +357,73 @@ export function indexTransition(state: CoreState, next: CoreState, input: Transi
   }
   if (transition?.kind === "control_accepted" && transition.action.kind === "cancel")
     for (const ref of transition.action.targets) affected.add(assignmentKey(ref));
-  const changed =
-    transition?.kind === "assignment_state"
-      ? assignmentKey(transition.ref)
-      : transition?.kind === "settled"
-        ? assignmentKey(transition.result.ref)
-        : transition?.kind === "cleanup_observed"
-          ? assignmentKey(next.attempts[transition.attemptId].attempt.ref)
-          : undefined;
   if (changed) {
     affected.add(changed);
-    const difference =
-      Number(completed(state.assignments[changed])) - Number(completed(next.assignments[changed]));
+    const difference = Number(wasComplete) - Number(completed(next.assignments[changed]));
     if (difference)
       for (const key of read(changed).dependents) {
         const entry = read(key);
         changes.set(key, { ...entry, blocked: entry.blocked + difference });
-        affected.add(key);
+        if (entry.blocked === 0 || entry.blocked + difference === 0) affected.add(key);
       }
   }
-  for (const key of affected) {
-    const assignment = next.assignments[key];
-    const queued = assignment.execution.phase === "queued";
-    value = {
-      ...value,
-      ready: membership(value.ready, next, key, condition(next, key, read(key)) === "ready"),
-      queued: membership(value.queued, next, key, queued),
-      occupied: membership(value.occupied, next, key, occupied(assignment)),
-      cancelled: membership(
-        value.cancelled,
-        next,
-        key,
-        queued && Object.hasOwn(next.cancelled, key),
-      ),
-    };
+  if (!affected.size && !changes.size) return indexedProjection(next, previous);
+  let buckets = previous.entries;
+  const directory = emptyBuckets(ordered.length);
+  if (buckets.length !== directory.length) {
+    // Migrate the old lists without rereading history or overwriting
+    // new links to assignments that were already present.
+    for (const bucket of buckets)
+      for (const key of Object.keys(bucket)) if (!changes.has(key)) changes.set(key, bucket[key]);
+    buckets = directory;
   }
-  value = Object.freeze({ ...value, entries: updateBuckets(previous.entries, changes) });
+  const value = Object.freeze({
+    ordered,
+    entries: updateBuckets(buckets, changes),
+    ready: membership(
+      previous.ready,
+      next,
+      affected,
+      (key) => condition(next, key, read(key)) === "ready",
+    ),
+    queued: membership(
+      previous.queued,
+      next,
+      affected,
+      (key) => next.assignments[key].execution.phase === "queued",
+    ),
+    occupied: membership(previous.occupied, next, affected, (key) =>
+      occupied(next.assignments[key]),
+    ),
+    cancelled: membership(
+      previous.cancelled,
+      next,
+      affected,
+      (key) =>
+        next.assignments[key].execution.phase === "queued" && Object.hasOwn(next.cancelled, key),
+    ),
+  });
   return indexedProjection(next, value);
 }
 
+// A publication applies the same entry replacements to separate tables.
+// The immutable scheduling index already describes that exact revision.
+export function indexPublished(state: CoreState, staged: CoreState): CoreState {
+  return indexedProjection(state, indexes(staged));
+}
+
+// Only publish a private reducer projection. Its immutable indexes hold
+// keys and counts, never live rows. Keep them off the public object and
+// reuse them only for this exact frozen revision in the same process.
+export function snapshotProjection(state: CoreState, owner: StateSnapshots | "saved"): CoreState {
+  const snapshot = owner === "saved" ? freezeOwned({ ...state }) : owner.capture(state);
+  const value = attached(state);
+  if (value) published.set(snapshot, value);
+  return snapshot;
+}
+
 export function indexSnapshot(state: CoreState): CoreState {
-  return indexedProjection(state, rebuild(state));
+  return indexedProjection(state, published.get(state) ?? rebuild(state));
 }
 
 function indexedProjection(next: CoreState, value: Indexes): CoreState {
@@ -316,6 +433,7 @@ function indexedProjection(next: CoreState, value: Indexes): CoreState {
       assignments: next.assignments,
       attempts: next.attempts,
       effects: next.effects,
+      inbox: next.inbox,
       cancelled: next.cancelled,
       indexes: value,
     }),
@@ -327,6 +445,14 @@ export function dependentAssignments(state: CoreState, key: string): Assignment[
   return entryAt(indexes(state).entries, key).dependents.map((id) => state.assignments[id]);
 }
 
+export function childCompletionId(notificationId: string): string {
+  return `child-completion:${notificationId}`;
+}
+
+export function assignmentInputs(state: CoreState, key: string): InboxMessage[] {
+  return entryAt(indexes(state).entries, key).inbox.map((id) => state.inbox[id]);
+}
+
 export function assignmentAttempts(state: CoreState, key: string): AttemptState[] {
   return entryAt(indexes(state).entries, key).attempts.map((id) => state.attempts[id]);
 }
@@ -335,9 +461,17 @@ export function assignmentEffects(state: CoreState, key: string): EffectState[] 
   return entryAt(indexes(state).entries, key).effects.map((id) => state.effects[id]);
 }
 
+export function assignmentOrder(state: CoreState): readonly string[] {
+  return indexes(state).ordered;
+}
+
 export function queuedAssignments(state: CoreState, cancelled = false): Assignment[] {
   const value = indexes(state);
   return (cancelled ? value.cancelled : value.queued).map((key) => state.assignments[key]);
+}
+
+export function cancelledQueue(state: CoreState): readonly string[] {
+  return indexes(state).cancelled;
 }
 
 export function hasQueuedAssignments(state: CoreState): boolean {
@@ -350,6 +484,19 @@ export function occupiedCount(state: CoreState): number {
 
 export function occupiedAssignments(state: CoreState): Assignment[] {
   return indexes(state).occupied.map((key) => state.assignments[key]);
+}
+
+// Preserve acceptance order across the two queues. An ended assignment still
+// occupies its slot and can receive controls until cleanup is confirmed.
+export function outstandingAssignments(state: CoreState): Assignment[] {
+  const known = attached(state) ?? published.get(state);
+  if (!known)
+    return Object.values(state.assignments).filter((assignment) => !completed(assignment));
+  const assignments = known.queued.map((key) => state.assignments[key]);
+  for (const key of known.occupied) assignments.push(state.assignments[key]);
+  if (known.queued.length && known.occupied.length)
+    assignments.sort((left, right) => left.sequence - right.sequence);
+  return assignments;
 }
 
 export function readiness(state: CoreState): Record<string, ReadinessReason> {

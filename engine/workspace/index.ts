@@ -32,6 +32,7 @@ import {
   syncDirectory,
   type FaultHook,
 } from "../storage/io.ts";
+import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { captureManifest, readManifest, writeTree } from "./capture.ts";
 import { GitCommands, gitLine } from "./git.ts";
 import { WorkspaceOperations } from "./operations.ts";
@@ -93,6 +94,7 @@ function emptyManifest(current: WorkspaceManifest): WorkspaceManifest {
 
 export class WorkspaceLayer implements WorkspacePort {
   private readonly options: WorkspaceOptions;
+  private sharedRoot?: { path: string; lookup: Promise<string> };
   constructor(options: WorkspaceOptions) {
     this.options = options;
   }
@@ -127,13 +129,25 @@ export class WorkspaceLayer implements WorkspacePort {
     });
   }
 
+  private sharedWorkspace(): Promise<string> {
+    const path = this.options.root;
+    if (this.sharedRoot?.path === path) return this.sharedRoot.lookup;
+    // Only overlap the in-flight lookup. Even the next group must see a
+    // changed root, and a failed lookup must never poison a retry.
+    const lookup = canonicalWorkspace(path).finally(() => {
+      if (this.sharedRoot?.lookup === lookup) this.sharedRoot = undefined;
+    });
+    this.sharedRoot = { path, lookup };
+    return lookup;
+  }
+
   async freeze(
     request: { run: string; worker: string; mode: "shared" | "worktree" },
     artifacts: ArtifactPort,
     signal?: AbortSignal,
   ): Promise<ArtifactRef> {
-    const root = await canonicalWorkspace(this.options.root);
-    if (request.mode === "shared")
+    if (request.mode === "shared") {
+      const root = await this.sharedWorkspace();
       return artifacts.put(
         Buffer.from(
           canonicalJson(
@@ -148,6 +162,17 @@ export class WorkspaceLayer implements WorkspacePort {
           ),
         ),
       );
+    }
+    const planFor = await this.freezeWorktrees(request.run, artifacts, signal);
+    return planFor(request.worker);
+  }
+
+  async freezeWorktrees(
+    run: string,
+    artifacts: ArtifactPort,
+    signal?: AbortSignal,
+  ): Promise<(worker: string) => Promise<ArtifactRef>> {
+    const root = await canonicalWorkspace(this.options.root);
     const git = this.scope(artifacts, `freeze-${randomUUID()}`);
     try {
       const repo = await repository(root, git, signal);
@@ -170,23 +195,22 @@ export class WorkspaceLayer implements WorkspacePort {
       const parent = await plannedPath(
         resolve(this.options.worktreeRoot ?? join(repo.commonDirectory, "pinata", "worktrees")),
       );
-      const plan: WorkspacePlan = {
-        schemaVersion: 1,
-        mode: "worktree",
-        source: root,
-        destination: join(
-          parent,
-          digestValue({ run: request.run, worker: request.worker }).slice(0, 32),
-        ),
-        run: request.run,
-        worker: request.worker,
-        base,
-        baseTree,
-        repository: repo,
-      };
       const includedFiles = await freezeIncluded(root, git, artifacts, signal);
-      if (includedFiles) plan.includedFiles = includedFiles;
-      return await artifacts.put(Buffer.from(canonicalJson(plan)));
+      return (worker) => {
+        const plan: WorkspacePlan = {
+          schemaVersion: 1,
+          mode: "worktree",
+          source: root,
+          destination: join(parent, digestValue({ run, worker }).slice(0, 32)),
+          run,
+          worker,
+          base,
+          baseTree,
+          repository: repo,
+          ...(includedFiles ? { includedFiles } : {}),
+        };
+        return artifacts.put(Buffer.from(canonicalJson(plan)));
+      };
     } finally {
       const cleanup = await git.close();
       if (cleanup.status !== "stopped")
@@ -824,35 +848,45 @@ export class WorkspaceLayer implements WorkspacePort {
     artifacts: ArtifactPort,
     signal: AbortSignal,
   ): Promise<void> {
-    for (const entry of manifest.entries) {
-      signal.throwIfAborted();
-      const path = await workspacePath(root, entry.path);
-      await mkdir(dirname(path), { recursive: true });
-      await workspacePath(root, entry.path);
-      if (entry.mode === "160000") {
-        await mkdir(path);
-        continue;
-      }
-      const bytes = await artifacts.read(entry.blob);
-      if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
-        throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
-      await this.options.fault?.(`workspace.file.${entry.path}.before`);
-      if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
-      else {
-        const file = await open(
-          path,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-          entry.mode === "100755" ? 0o755 : 0o644,
-        );
-        try {
-          await file.writeFile(bytes);
-          await file.sync();
-        } finally {
-          await file.close();
+    // Never race link creation against another path's parent checks, even
+    // on a filesystem with case or normalization aliases. Drain all writes
+    // and syncs before advancing or recovering this phase.
+    for (const batch of fileBatches(manifest.entries, {
+      maxFiles: 32,
+      isolate: (entry) => entry.mode === "120000",
+      sizeOf: (entry) => (entry.mode === "160000" ? 0 : entry.blob.size),
+    })) {
+      await mapFileBatch(batch, async (entry) => {
+        signal.throwIfAborted();
+        const path = await workspacePath(root, entry.path);
+        await mkdir(dirname(path), { recursive: true });
+        await workspacePath(root, entry.path);
+        if (entry.mode === "160000") {
+          await mkdir(path);
+          return;
         }
-      }
-      await syncDirectory(dirname(path));
-      await this.options.fault?.(`workspace.file.${entry.path}.after`);
+        const bytes = await artifacts.read(entry.blob);
+        if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
+          throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
+        await this.options.fault?.(`workspace.file.${entry.path}.before`);
+        signal.throwIfAborted();
+        if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
+        else {
+          const file = await open(
+            path,
+            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+            entry.mode === "100755" ? 0o755 : 0o644,
+          );
+          try {
+            await file.writeFile(bytes);
+            await file.sync();
+          } finally {
+            await file.close();
+          }
+        }
+        await syncDirectory(dirname(path));
+        await this.options.fault?.(`workspace.file.${entry.path}.after`);
+      });
     }
   }
 

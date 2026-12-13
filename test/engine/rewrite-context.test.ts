@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { readFileSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -9,8 +10,10 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { freezeInstructions } from "../../engine/context/instructions.ts";
 import {
+  childContextForCommand,
   freezeConversationSeed,
   importConversationSeed,
+  initializeConversationSeed,
   readConversationSeed,
 } from "../../engine/context/conversation.ts";
 import {
@@ -121,6 +124,215 @@ test("assignment instructions retain Pi nested-worktree shadowing and fresh work
       (candidate) => candidate.path === join(f.workspace, "AGENTS.md"),
     ),
   );
+});
+
+test("instruction discovery distinguishes a missing candidate from an invalid parent", async (t) => {
+  const f = await fixture(t);
+  const file = join(f.agentDir, "file");
+  await writeFile(file, "not a directory");
+  const capture = () =>
+    freezeInstructions({ cwd: f.workspace, agentDir: file, artifacts: f.artifacts });
+  // Some filesystems report ENOENT when a parent is a regular file.
+  const path = join(file, "AGENTS.md");
+  const error: unknown = await stat(path).catch((cause: unknown) => cause);
+  assert(error instanceof Error && "code" in error);
+  if (error.code === "ENOENT") {
+    const { snapshot } = await capture();
+    assert.equal(
+      snapshot.candidates.find((candidate) => candidate.path === path)?.state,
+      "missing",
+    );
+  } else await assert.rejects(capture(), { code: error.code });
+});
+
+test("instruction discovery checks edits during publication and retries with fresh bytes", async (t) => {
+  const f = await fixture(t);
+  const file = join(f.workspace, "AGENTS.md");
+  await writeFile(file, "before");
+  let changed = false;
+  await assert.rejects(
+    freezeInstructions({
+      cwd: f.workspace,
+      agentDir: f.agentDir,
+      artifacts: {
+        async put(bytes) {
+          const ref = await f.artifacts.put(bytes);
+          if (!changed) {
+            changed = true;
+            await writeFile(file, "edited");
+          }
+          return ref;
+        },
+      },
+    }),
+    { code: "conflict" },
+  );
+  assert(changed);
+  assert.equal((await f.snapshot()).files.at(-1)?.content, "edited");
+});
+
+test("siblings project one parent checkpoint per command and verify the seed on every import", async (t) => {
+  const f = await fixture(t);
+  const manager = SessionManager.inMemory(f.workspace);
+  manager.appendMessage({ role: "user", content: "First inspection", timestamp: 1 });
+  const parent = await f.checkpoint(manager);
+  let puts = 0;
+  let reads = 0;
+  let corrupt = false;
+  const artifacts: ArtifactPort = {
+    put(bytes) {
+      puts++;
+      return f.artifacts.put(bytes);
+    },
+    async read(ref) {
+      reads++;
+      if (corrupt) return Buffer.alloc(ref.size);
+      return f.artifacts.read(ref);
+    },
+  };
+  const capture = childContextForCommand(parent, artifacts);
+  assert.equal(reads, 0);
+  const [first, second] = await Promise.all([capture(), capture()]);
+  assert.equal(reads, 1);
+  assert.equal(puts, 1);
+  assert.deepEqual(first, second);
+  assert.notEqual(first, second);
+  assert.deepEqual(await capture(), first);
+  assert.equal(reads, 1);
+  assert.equal((await readConversationSeed(first, artifacts)).messages.length, 1);
+  corrupt = true;
+  await assert.rejects(readConversationSeed(second, artifacts), { code: "context_unavailable" });
+  await assert.rejects(childContextForCommand(parent, artifacts)(), {
+    code: "context_unavailable",
+  });
+  await assert.rejects(childContextForCommand(undefined, artifacts)(), /no captured conversation/);
+  assert.equal(puts, 1);
+  corrupt = false;
+  manager.appendMessage({ role: "user", content: "Follow-up", timestamp: 2 });
+  const later = await childContextForCommand(await f.checkpoint(manager), artifacts)();
+  assert.notEqual(later.digest, first.digest);
+  assert.equal((await readConversationSeed(later, artifacts)).messages.length, 2);
+  assert.equal(puts, 2);
+});
+
+test("parent context matches unique tool IDs and names within one contiguous result group", async (t) => {
+  const f = await fixture(t);
+  const manager = SessionManager.inMemory(f.workspace);
+  const calls = (...ids: string[]) =>
+    manager.appendMessage(
+      fauxAssistantMessage(
+        ids.map((id) => ({ type: "toolCall", id, name: "read", arguments: {} })),
+        { stopReason: "toolUse" },
+      ),
+    );
+  const result = (id: string, name = "read") =>
+    manager.appendMessage({
+      role: "toolResult",
+      toolCallId: id,
+      toolName: name,
+      content: [{ type: "text", text: id }],
+      isError: false,
+      details: {},
+      timestamp: 1,
+    });
+  calls("a", "b", "b", "c", "d", "e", "late");
+  result("e");
+  result("a", "other");
+  result("c");
+  result("b");
+  result("a");
+  result("c");
+  result("d", "wrong");
+  manager.appendMessage({ role: "user", content: "New question", timestamp: 2 });
+  result("late");
+  calls("a", "d");
+  result("a");
+  result("d");
+  const { seed } = await freezeConversationSeed({
+    checkpoint: await f.checkpoint(manager),
+    artifacts: f.artifacts,
+  });
+  const turns = seed.messages.map((message) => {
+    if (message.role === "toolResult") return message.toolCallId;
+    if (message.role === "user") return "user";
+    return message.content.map((part) => (part.type === "toolCall" ? part.id : part.type));
+  });
+  assert.deepEqual(turns, [["a", "e"], "e", "a", "user", ["d"], "d"]);
+  assert.equal(seed.omissions.length, 13);
+  for (const malformed of [
+    { ...seed, messages: seed.messages.slice(0, -1) },
+    {
+      ...seed,
+      messages: [...seed.messages, { role: "assistant" as const, source: "empty", content: [] }],
+    },
+  ]) {
+    const ref = await f.artifacts.put(Buffer.from(canonicalJson(malformed)));
+    await assert.rejects(readConversationSeed(ref, f.artifacts), /incomplete tool pairs/);
+    const target = SessionManager.inMemory(f.workspace);
+    assert.throws(
+      () =>
+        importConversationSeed(target, malformed, {
+          api: "openai-responses",
+          provider: "local",
+          id: "child",
+        }),
+      /incomplete tool pairs/,
+    );
+    assert.equal(target.getEntryCount(), 0);
+  }
+});
+
+test("staged inheritance preserves the fresh Pi identity, every entry and the next parent link", async (t) => {
+  const f = await fixture(t);
+  const source = SessionManager.inMemory(f.workspace);
+  for (let i = 0; i < 300; i++)
+    source.appendMessage({ role: "user", content: "Review 🍬 " + i, timestamp: i + 1 });
+  source.appendMessage(fauxAssistantMessage("Observed"));
+  const { artifact: ref } = await freezeConversationSeed({
+    checkpoint: await f.checkpoint(source),
+    artifacts: f.artifacts,
+  });
+  const options = {
+    ref,
+    artifacts: f.artifacts,
+    model: { api: "openai-responses", provider: "local", id: "child" } as const,
+  };
+  const create = () => SessionManager.create(f.workspace, join(f.directory, "sessions"));
+  const fresh = create();
+  const imported = await initializeConversationSeed(fresh, options);
+  assert.notEqual(imported, fresh);
+  assert.notEqual(imported.getSessionId(), source.getSessionId());
+  assert.equal(imported.getSessionFile(), fresh.getSessionFile());
+  assert.equal(imported.getSessionId(), fresh.getSessionId());
+  assert.equal(imported.getEntryCount(), 301);
+  const messages = imported.buildSessionProjection().messages;
+  assert.equal(messages.length, 301);
+  const last = messages.at(-1);
+  assert(last?.role === "assistant");
+  assert.equal(last.model, "child");
+  assert.equal(last.usage.totalTokens, 0);
+  const parentId = imported.getLeafId();
+  const childId = imported.appendMessage({ role: "user", content: "Continue", timestamp: 302 });
+  const path = imported.getSessionFile();
+  assert(path);
+  const reopened = SessionManager.open(path);
+  assert.equal(reopened.getEntryCount(), 302);
+  assert.equal(reopened.getEntry(childId)?.parentId, parentId);
+  assert.deepEqual(reopened.getEntries(), imported.getEntries());
+
+  const occupied = create();
+  const occupiedPath = occupied.getSessionFile();
+  assert(occupiedPath);
+  await writeFile(occupiedPath, "keep me");
+  await assert.rejects(initializeConversationSeed(occupied, options), { code: "EEXIST" });
+  assert.equal(await readFile(occupiedPath, "utf8"), "keep me");
+
+  const open = SessionManager.open.bind(SessionManager);
+  t.mock.method(SessionManager, "open", (path: string, dir: string, cwd: string) => {
+    writeFileSync(path, readFileSync(path, "utf8").replace("Review 🍬 27", "Edited 🍬 27"));
+    return open(path, dir, cwd);
+  });
+  await assert.rejects(initializeConversationSeed(create(), options), /changed on disk/);
 });
 
 test("parent seeds keep selected completed pairs and omit control, credential and unfinished data", async (t) => {

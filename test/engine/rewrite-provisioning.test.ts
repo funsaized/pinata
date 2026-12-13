@@ -966,3 +966,44 @@ test(
     assert.equal(await readFile(join(prepared.cwd, "file.txt"), "utf8"), "base\n");
   },
 );
+
+test(
+  "a failed file write drains the group before handing partial work back for recovery",
+  { timeout: 30000 },
+  async (t) => {
+    let unblock = () => {};
+    const failure = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const finished: string[] = [];
+    const world = await fixture(t, {
+      async fault(point) {
+        if (point === "workspace.file.file.txt.before") {
+          unblock();
+          throw new Error("interrupted before writing");
+        }
+        if (point === "workspace.file.another.txt.before") await failure;
+        if (point.startsWith("workspace.file.") && point.endsWith(".after")) finished.push(point);
+      },
+    });
+    await writeFile(join(world.root, "another.txt"), "second\n");
+    const request = await world.request("partial-batch", "worktree");
+    const signal = new AbortController().signal;
+    const error = await world.layer.prepare(request, signal).catch((error: unknown) => error);
+    assert(error instanceof PreparationFailure && error.prepared);
+    assert.equal(error.cleanup.status, "stopped");
+    assert.deepEqual(finished, ["workspace.file.another.txt.after"]);
+    assert.equal(await readFile(join(error.prepared.cwd, "another.txt"), "utf8"), "second\n");
+    await assert.rejects(readFile(join(error.prepared.cwd, "file.txt")), { code: "ENOENT" });
+    await world.layer.release({
+      ref: request.ref,
+      prepared: error.prepared,
+      cleanup: error.cleanup,
+      artifacts: world.artifacts,
+    });
+    await assert.rejects(
+      world.layer.prepare({ ...request, ref: { ...request.ref, assignment: 2 } }, signal),
+      /incomplete/,
+    );
+  },
+);

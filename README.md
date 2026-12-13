@@ -268,7 +268,7 @@ the selection and `Escape` closes the list without losing your draft.
 | Conversation          | Tab                                                                               | Switch between the message box and transcript.                                                          |
 | Conversation          | Ctrl+O / Ctrl+T                                                                   | Toggle tool output / thinking.                                                                          |
 | Transcript            | `d` / `m`                                                                         | Expand details / load older messages.                                                                   |
-| Fleet or conversation | Ctrl+X                                                                            | Stop this worker's active and queued work, including children.                                          |
+| Fleet or conversation | Ctrl+X                                                                            | Request a stop immediately for this worker and its children, including queued work.                     |
 | Fleet or transcript   | Ctrl+B / Ctrl+R                                                                   | Release a foreground wait / recover the original assignment. In the message box these are editing keys. |
 | Fleet or conversation | Ctrl+L                                                                            | Refresh the selected source.                                                                            |
 | Help                  | `?`                                                                               | Show help for the current view. In the message box, use it with an empty draft.                         |
@@ -366,8 +366,13 @@ or to supply dependencies with `after`. Follow-ups run in order and preserve ear
 
 Capacity defaults to unbounded. Set `execution.maxConcurrent` to a positive integer
 to queue ready work; `null` removes the limit. Lowering it leaves active work running.
-Aborting a wait releases the caller without cancelling workers. Cancellation retains
-partial output and checks cleanup separately.
+Aborting a wait releases the caller without cancelling workers.
+
+An accepted cancellation receipt confirms the request. To wait for the results,
+call `pinata_wait` with the exact `targets`. Check `execution.cleanup` on each
+result. Cancellation retains partial output. A queued assignment can settle
+before or after a running worker records a checkpoint. Replay follows journal
+order.
 
 Durable acceptance, backend transport and worker consumption are separate
 observations. After a lost reply, inspect the original receipt before retrying
@@ -438,9 +443,12 @@ Workers should reread files before editing and preserve changes they did not mak
 The coordinator resolves overlapping changes and chooses when to run checks or commit.
 Piñata does not register writers or lock project files.
 
-New worktrees include dirty starting content by default; `includeUncommitted: false`
-selects committed content. Follow-ups keep the worktree; changing modes needs a new
-worker. Results expose `worktree.path` and `worktree.base` for inspection with Git.
+New worktrees include dirty starting content by default. Set
+`includeUncommitted: false` to start from committed content. In one coordinator
+command, consecutive worktree workers without inherited context start from one
+frozen base. Each gets its own directory. A new command captures the source
+again. Follow-ups keep the worktree. To change modes, start a new worker.
+Results expose `worktree.path` and `worktree.base` for inspection with Git.
 The worktree remains available after failure or cancellation. Its files are mutable:
 an old assignment reference does not preserve an old version. Use Git commits or
 patches when a workflow needs named versions or transfers between worktrees.
@@ -1345,6 +1353,11 @@ backends and workspace, application port, notifications and diagnostics.
 authority. `RuntimeSource` also reports run/capabilities.
 `openSavedSource(directory)` reads retained data without connecting to a live owner.
 
+Treat snapshots and events as read-only. The runtime can share frozen data
+between subscribers and across revisions. Use the journal revision to order
+changes. A subscriber joining during delivery gets a consistent prefix and
+then the remaining events in order.
+
 `new ToolPages({artifacts, scope})` binds a trusted `ArtifactPort` and run/worker
 scope. `format(value)` preserves small JSON and stores larger immutable replies;
 `read(cursor)` returns exact UTF-8 fragments. Cursors authorize only already-exposed
@@ -1602,10 +1615,12 @@ flowchart TD
 ```
 
 The journal records acceptance and effect intent before dispatch. Immutable artifacts
-sync before committed references. Checkpoints and projections speed reads while committed
-history stays authoritative. Long workspace and application operations stay outside
-command serialization. Recovery uses saved launch, session and cleanup evidence to
-reattach the original attempt or report uncertainty.
+sync before committed references. Several records can share a sync. Each keeps its
+own revision, and the runtime publishes them in order after the sync completes.
+Recovery checks the journal even when a checkpoint exists. Long workspace and
+application operations stay outside command serialization. Recovery uses saved
+launch, session and cleanup evidence to reattach the original attempt or report
+uncertainty.
 
 The source tree groups implementation by responsibility. Regression suites live in
 `test/engine/` alongside scripted fixtures.
@@ -1766,6 +1781,36 @@ Scale probes are `scale-queue-1000`, `scale-fanin-256`, `scale-batches-8`; selec
 Independent axes: `--mode lean|observe`, `--viewer attached|detached`,
 `--workspace shared|worktree`, `--backend in-process|process|herdr-pi`,
 `--lifetime attached|surviving`.
+
+<details>
+<summary>Reproduce the longer workflows from a source checkout</summary>
+
+The probes below use fresh directories for their fixtures and evidence.
+Keep the output from each run, including failures. The worktree probes
+create disposable Git repositories. Large teams and histories can take
+minutes and use substantial disk space.
+
+```sh
+mkdir -p bench/results
+out=$(mktemp -d bench/results/workflows.XXXXXXXX)
+node --expose-gc --import ./engine/typescript.mjs bench/steering.ts "$out/steer" 8 8 on launch
+node --expose-gc --import ./engine/typescript.mjs bench/nested.ts "$out/nested" 16 on 8 512 inherit
+node --expose-gc --import ./engine/typescript.mjs bench/worktree-team.ts "$out/team" 128 cancel committed
+node --expose-gc --import ./engine/typescript.mjs bench/workspace.ts "$out/patch" 1000 dirty setup durable
+node --expose-gc --import ./engine/typescript.mjs bench/history.ts create "$out/history" 10000 mixed
+node --expose-gc --import ./engine/typescript.mjs bench/history.ts saved "$out/history" 10000 mixed
+```
+
+Steering measures the reply, transport, the first request containing the input
+and checkpointed consumption separately. Use `together` in place of `launch`
+to hold peer streams until all workers reach the provider. The nested probe
+uses `codemode` and inherited context. The team probe holds the only slot
+while it admits and cancels queued workers. Use `finish` in place of
+`cancel` to run them. The patch probe includes setup, inspection, apply and
+rollback. In a source checkout, see `performance-plan.md` for the comparison
+method, results and remaining limits.
+
+</details>
 
 <details>
 <summary>Measurement gates and interpretation</summary>

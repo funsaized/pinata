@@ -1,17 +1,109 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalJson, digestValue } from "../../engine/contracts/digest.ts";
 import { writeRecord } from "../../engine/backends/process-transport.ts";
+import { usage } from "../../engine/headless/arguments.ts";
 
 const execute = promisify(execFile);
 const loader = new URL("../../engine/typescript.mjs", import.meta.url).href;
 const cli = fileURLToPath(new URL("../../bin/pinata.mjs", import.meta.url));
+
+test("plain help needs no TypeScript and preserves option validation and safe errors", async () => {
+  const noTypes = `
+    import { registerHooks } from "node:module";
+    registerHooks({
+      resolve(name, context, next) {
+        if (name.endsWith(".ts")) throw new Error(name);
+        return next(name, context);
+      },
+    });
+  `;
+  const preload = (code: string) => `data:text/javascript,${encodeURIComponent(code)}`;
+  for (const args of [[], ["--help"], ["help"]]) {
+    const { stdout } = await execute(process.execPath, [
+      "--import",
+      preload(noTypes),
+      cli,
+      ...args,
+    ]);
+    assert.equal(stdout, usage + "\n");
+  }
+  await assert.rejects(execute(process.execPath, [cli, "--help", "--unknown"]), {
+    code: 2,
+    stderr: /Unknown option --unknown/,
+  });
+  const failedOutput = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const write = fs.writeSync;
+    fs.writeSync = (fd, ...args) => {
+      if (fd === 1) throw new Error("private output error");
+      return write(fd, ...args);
+    };
+    syncBuiltinESMExports();
+  `;
+  await assert.rejects(
+    execute(process.execPath, ["--import", preload(failedOutput), cli, "--help"]),
+    { code: 2, stderr: /pinata: The runtime request failed/ },
+  );
+});
+
+test("public entries defer the optional Pi peers until a host opens", async () => {
+  const probe = `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    const peers = new Set();
+    const hooks = registerHooks({
+      resolve(name, context, next) {
+        if (name.startsWith("@earendil-works/pi-")) peers.add(name);
+        return next(name, context);
+      },
+    });
+    const api = await import("pi-pinata");
+    const host = await import("pi-pinata/host");
+    const runtime = await import("pi-pinata/runtime");
+    assert.equal(api.Runtime, runtime.Runtime);
+    assert.equal(api.openHost, host.openHost);
+    assert.equal(api.defineAgent, host.defineAgent);
+    assert.deepEqual([...peers], []);
+    hooks.deregister();
+  `;
+  await execute(process.execPath, ["--input-type=module", "-e", probe], {
+    cwd: new URL("../../", import.meta.url),
+  });
+});
+
+test("Node uses native TypeScript when available and scopes fallback hooks to the engine", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata startup-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const installed of [false, true]) {
+    const parent = installed ? join(directory, "node_modules", "pinata") : directory;
+    const engine = join(parent, "engine");
+    await mkdir(engine, { recursive: true });
+    await copyFile(fileURLToPath(loader), join(engine, "typescript.mjs"));
+    await writeFile(join(parent, "package.json"), JSON.stringify({ type: "module" }));
+    await writeFile(join(engine, "entry.ts"), "export const value: number = 42;");
+    await writeFile(join(parent, "other.ts"), "export const separate: boolean = true;");
+    const probe = `
+      import assert from "node:assert/strict";
+      const { hooks } = await import(${JSON.stringify(pathToFileURL(join(engine, "typescript.mjs")).href)});
+      assert.equal(Boolean(hooks), ${installed} || !process.features.typescript);
+      const { value } = await import(${JSON.stringify(pathToFileURL(join(engine, "entry.ts")).href)});
+      assert.equal(value, 42);
+      if(hooks) await assert.rejects(import(${JSON.stringify(pathToFileURL(join(parent, "other.ts")).href)}));
+      hooks?.deregister();
+    `;
+    for (const flags of [[], ["--no-experimental-strip-types"]]) {
+      await execute(process.execPath, [...flags, "--input-type=module", "-e", probe]);
+    }
+  }
+});
 
 test(
   "compile caching preserves CLI output when cold, warm, disabled or unavailable",

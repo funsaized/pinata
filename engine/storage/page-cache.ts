@@ -1,0 +1,71 @@
+import type { ArtifactPort } from "../contracts/backend.ts";
+import { DomainError, type ArtifactRef } from "../contracts/common.ts";
+import { FileComparison, readForVerification } from "./journal.ts";
+import { digestBytes, StorageError } from "./io.ts";
+
+type Snapshot<T> = { bytes: Buffer; value: T; file?: FileComparison };
+type Entry<T> = { size: number; readers: WeakMap<ArtifactPort, Snapshot<T>> };
+const byteLimit = 16 * 1024 * 1024;
+
+// A port can return the same mutable array on every read. Compare every byte
+// against a private verified copy before reusing its decoded representation.
+// Reader lifetime owns the content. The shared limits include abandoned cursors.
+export class VerifiedPages<T> {
+  private readonly entries = new Map<string, Entry<T>>();
+  private readonly decode: (bytes: Buffer) => { value: T; decodedBytes: number };
+  private retained = 0;
+
+  constructor(decode: (bytes: Buffer) => { value: T; decodedBytes: number }) {
+    this.decode = decode;
+  }
+
+  async read(artifacts: ArtifactPort, reference: ArtifactRef): Promise<T> {
+    const { digest, size } = reference;
+    const previous = this.entries.get(digest)?.readers.get(artifacts);
+    const { bytes: input, fromFile } = await readForVerification(
+      artifacts,
+      { digest, size },
+      previous?.file,
+    );
+    const entry = this.entries.get(digest);
+    const cached = entry?.readers.get(artifacts);
+    if (entry && cached && cached.bytes.length === size && cached.bytes.equals(input)) {
+      this.entries.delete(digest);
+      this.entries.set(digest, entry);
+      return cached.value;
+    }
+
+    const bytes = fromFile && Buffer.isBuffer(input) ? input : Buffer.from(input);
+    if (bytes.length !== size || digestBytes(bytes) !== digest) {
+      if (fromFile) throw new StorageError("conflict", `Referenced artifact is corrupt: ${digest}`);
+      throw new DomainError("context_unavailable", "Retained artifact integrity failure");
+    }
+    const { value, decodedBytes } = this.decode(bytes);
+    // Use readFile for files that fit in one block. Reserve scratch space only
+    // when a block can replace repeated allocations of a larger buffer.
+    const content = bytes.length + decodedBytes;
+    if (content <= byteLimit && size >= 12_000) {
+      const block = FileComparison.blockSize;
+      const file =
+        fromFile && size > block && content + block <= byteLimit
+          ? new FileComparison(bytes)
+          : undefined;
+      const cost = content + (file ? block : 0);
+      if (entry) this.evict(digest);
+      while (this.entries.size >= 32 || this.retained + cost > byteLimit) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined) break;
+        this.evict(oldest);
+      }
+      const readers = new WeakMap([[artifacts, { bytes, value, file }]]);
+      this.entries.set(digest, { size: cost, readers });
+      this.retained += cost;
+    }
+    return value;
+  }
+
+  private evict(digest: string): void {
+    this.retained -= this.entries.get(digest)?.size ?? 0;
+    this.entries.delete(digest);
+  }
+}

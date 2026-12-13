@@ -9,23 +9,24 @@ if (!process.versions.bun) {
     process.env.NODE_COMPILE_CACHE ??= cache.directory;
 }
 
-// Native stripping excludes node_modules. Every public engine entry and
-// owned Node helper installs this package-scoped loader before importing .ts;
-// dependencies and caller-provided programs keep their own loader behavior.
-// Bun already loads TypeScript and does not implement Node's synchronous hooks.
+// Native loading lets Node reuse its cached TypeScript compilation. It
+// excludes node_modules and can be disabled, so installed packages still
+// need a hook scoped to our engine. Bun loads TypeScript directly.
 const engine = new URL("./", import.meta.url).href;
-export const hooks = process.versions.bun
-  ? undefined
-  : nodeModule.registerHooks({
-      load(url, context, nextLoad) {
-        if (!url.startsWith(engine) || !new URL(url).pathname.endsWith(".ts"))
-          return nextLoad(url, context);
-        return {
-          format: "module",
-          source: nodeModule.stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), {
-            sourceUrl: url,
-          }),
-          shortCircuit: true,
-        };
-      },
-    });
+const native = process.features?.typescript && !/\/node_modules\//i.test(engine);
+export const hooks =
+  process.versions.bun || native
+    ? undefined
+    : nodeModule.registerHooks({
+        load(url, context, nextLoad) {
+          if (!url.startsWith(engine) || !new URL(url).pathname.endsWith(".ts"))
+            return nextLoad(url, context);
+          return {
+            format: "module",
+            source: nodeModule.stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), {
+              sourceUrl: url,
+            }),
+            shortCircuit: true,
+          };
+        },
+      });

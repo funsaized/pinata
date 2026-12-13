@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assignmentKey, type RuntimeEvent, type Transition } from "../../engine/contracts/index.ts";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import {
+  assignmentKey,
+  surfaceCallSchema,
+  runtimeQuerySchema,
+  type RuntimeEvent,
+  type Transition,
+} from "../../engine/contracts/index.ts";
 import { reduce } from "../../engine/core/state.ts";
+import { prepareCommand } from "../../engine/core/accept.ts";
+import { createPaint } from "../../engine/ui/palette.ts";
+import { renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
-import { UiSource } from "./rewrite-ui-fixture.ts";
+import { tick, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 class CountedSource extends UiSource {
   reads = 0;
@@ -150,4 +160,453 @@ test("UI replaces coalesced activity snapshots and ignores their replay", async 
   assert.equal(router.activity.get(assignmentKey(ref)), "current tail");
   await source.activity(1, 11, " plus delta");
   assert.equal(router.activity.get(assignmentKey(ref)), "current tail plus delta");
+});
+
+function runningSource(workers = 2) {
+  const source = new CountedSource(uiState(workers));
+  for (const { ref } of Object.values(source.state.assignments)) {
+    const id = ref.worker;
+    const ownerEpoch = source.epoch;
+    source.state.assignments[assignmentKey(ref)] = {
+      ...source.state.assignments[assignmentKey(ref)],
+      execution: { phase: "running" },
+    };
+    source.state.attempts[id] = {
+      attempt: { id, ref, ordinal: 1, backend: "in-process", ownerEpoch },
+      identity: { id, kind: "in-process", ownerEpoch },
+      enrollmentEvidence: [],
+      responses: {},
+      usageObservations: [],
+    };
+  }
+  return source;
+}
+
+test("private response batches fork tables only across retained viewer revisions", async (t) => {
+  const source = runningSource();
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const initial = router.state;
+  for (const size of [8, 16]) {
+    const tables = new Set<unknown>();
+    const previous = router.state;
+    const original = structuredClone(previous);
+    for (let i = 0; i < size; i++) {
+      const responseId = size + "/" + i;
+      for (const status of ["started", "completed"] as const) {
+        await source.emit(
+          source.commit({ kind: "response_observed", attemptId: "worker-2", responseId, status }),
+        );
+        tables.add(router.viewState.attempts);
+        tables.add(router.viewState.attempts["worker-2"].responses);
+        assert.deepEqual(router.viewState, source.state);
+      }
+    }
+    assert.equal(tables.size, 2);
+    assert.deepEqual(previous, original);
+    assert.notEqual(router.state.attempts, previous.attempts);
+    assert.equal(router.state.workers, previous.workers);
+  }
+  assert.deepEqual(initial.attempts["worker-2"].responses, {});
+  const retained = router.state;
+  source.epoch = "new-owner";
+  await source.emit(source.snapshot());
+  await source.emit(
+    source.commit({
+      kind: "response_observed",
+      attemptId: "worker-2",
+      responseId: "later",
+      status: "started",
+    }),
+  );
+  assert.deepEqual(router.state, source.state);
+  assert(!Object.hasOwn(retained.attempts["worker-2"].responses, "later"));
+});
+
+test("Fleet includes consecutive follow-ups and closes a stop menu with an outdated scope", async (t) => {
+  const source = new CountedSource(uiState(1));
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const worker = "worker-1";
+  const grants = source.state.workers[worker].grants;
+  for (const text of ["second", "third", "fourth"]) {
+    const follow = prepareCommand(
+      source.state,
+      { requestId: text, command: { kind: "follow_up", worker, text, messageId: text, after: [] } },
+      { kind: "coordinator", id: "coordinator", run: source.run, grants },
+    );
+    router.actions = true;
+    await source.emit(source.commit(follow));
+    assert.deepEqual(router.fleetAssignments(), Object.values(source.state.assignments));
+    assert.deepEqual(router.matchingAssignments(), router.fleetAssignments());
+    assert.equal(router.actions, false);
+    assert.match(router.notice, /Reopen actions/);
+  }
+});
+
+test("a visible lifecycle change leaves unrelated finished rows untouched", async (t) => {
+  for (const size of [128, 256]) {
+    const state = uiState(size + 1);
+    const rows = Object.values(state.assignments);
+    for (const row of rows.slice(0, size))
+      row.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+    const source = new CountedSource(state);
+    const router = new ScreenRouter(source, { ui: { motion: "off" } });
+    t.after(() => router.dispose());
+    await router.start();
+    let reads = 0;
+    for (const row of Object.values(router.state.assignments).slice(0, size)) {
+      const execution = row.execution;
+      Object.defineProperty(row, "execution", {
+        get() {
+          reads++;
+          return execution;
+        },
+      });
+    }
+    const frame = () =>
+      stripTerminalSequences(
+        renderScreen(router, {
+          width: 140,
+          height: 30,
+          paint: createPaint("terminal-default"),
+        }).join("\n"),
+      );
+    router.navigate("fleet");
+    assert(frame().includes("Finished " + size));
+    assert(reads > 0);
+    reads = 0;
+    await source.emit(
+      source.commit({
+        kind: "assignment_state",
+        ref: rows[size].ref,
+        execution: { phase: "preparing" },
+      }),
+    );
+    assert(frame().includes("Working 1"));
+    assert.equal(reads, 0);
+  }
+});
+
+test("a past failure leaves Attention when its final queued dependent starts", async (t) => {
+  const state = uiState(3);
+  const [failed, first, second] = Object.values(state.assignments);
+  failed.execution = { phase: "ended", reason: "failed", cleanup: "confirmed" };
+  const replacement = { ...failed.ref, assignment: 2 };
+  state.latest[replacement.worker] = 2;
+  state.assignments[assignmentKey(replacement)] = {
+    ...failed,
+    ref: replacement,
+    sequence: state.nextSequence++,
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+  };
+  first.after = [failed.ref];
+  second.after = [failed.ref];
+  const source = new CountedSource(state);
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const frame = () =>
+    stripTerminalSequences(
+      renderScreen(router, { width: 140, height: 30, paint: createPaint("terminal-default") }).join(
+        "\n",
+      ),
+    );
+  assert.match(frame(), /Attention 1/);
+  for (const row of [first, second]) {
+    await source.emit(
+      source.commit({ kind: "assignment_state", ref: row.ref, execution: { phase: "preparing" } }),
+    );
+    assert(frame().includes(row === first ? "Attention 1" : "Attention 0"));
+  }
+  router.setFilter("attention");
+  assert.deepEqual(router.fleetAssignments(), []);
+  await source.emit(source.snapshot());
+  assert.match(frame(), /Attention 0/);
+});
+
+test("only responses for the visible assignment reload its transcript", async (t) => {
+  const source = runningSource();
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const nodes = router.fleetNodes();
+  const response = (attemptId: string, status: "started" | "completed") =>
+    source.commit({ kind: "response_observed", attemptId, responseId: "response", status });
+  await source.emit(response("worker-2", "started"));
+  assert.equal(router.fleetNodes(), nodes);
+  router.navigate("conversation", router.selected);
+  await tick();
+  const page = router.conversation().page;
+  assert(page);
+  router.setDraft("Keep this");
+  const calls = source.calls.length;
+  const other = response("worker-2", "completed");
+  await source.emit(other);
+  await source.emit(other);
+  await tick();
+  assert.equal(source.calls.length, calls);
+  assert.equal(router.conversation().page, page);
+  await source.emit(response("worker-1", "started"));
+  await tick();
+  await source.emit(response("worker-1", "completed"));
+  await tick();
+  assert.equal(source.calls.length, calls + 2);
+  assert.equal(router.draft, "Keep this");
+  assert.deepEqual(router.state, source.state);
+});
+
+test("background activity repaints the selected transcript only when its excerpt is evicted", async (t) => {
+  const source = runningSource(65);
+  const router = new ScreenRouter(source, { mode: "observe" });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("conversation");
+  await tick();
+  const selected = router.selected;
+  assert(selected);
+  const key = assignmentKey(selected);
+  await source.activity(1, 1, "Visible");
+  let paints = 0;
+  router.onChange(() => paints++);
+  for (let worker = 2; worker <= 64; worker++) await source.activity(worker, 1, "Other");
+  assert.equal(paints, 0);
+  assert.equal(router.activity.get(key), "Visible");
+  await source.activity(65, 1, "Another");
+  assert.equal(paints, 1);
+  assert(!router.activity.has(key));
+  await source.activity(1, 2, "Fresh");
+  assert.equal(paints, 2);
+  assert.equal(router.activity.get(key), "Fresh");
+  router.navigate("main");
+  const before = paints;
+  await source.activity(2, 2, "Widget");
+  assert(paints > before);
+});
+
+test("the widget reveals the latest excerpt when a visible tool finishes", async (t) => {
+  const source = runningSource(8);
+  const router = new ScreenRouter(source, { mode: "observe", now: () => 1000 });
+  t.after(() => router.dispose());
+  await router.start();
+  const frame = () =>
+    renderScreen(router, {
+      width: 120,
+      height: 20,
+      paint: createPaint("terminal-default"),
+    }).join("\n");
+  const ref = router.selected;
+  assert(ref);
+  const event = {
+    schemaVersion: 1,
+    kind: "progress",
+    ownerEpoch: source.epoch,
+    revision: source.state.revision,
+    ref,
+  } as const;
+  await source.emit({
+    ...event,
+    ordinal: 1,
+    current: { action: { kind: "tool", name: "inspect" }, startedAt: 1000, count: 1 },
+  });
+  assert.match(frame(), /inspect/);
+  let paints = 0;
+  router.onChange(() => paints++);
+  await source.activity(1, 1, "Behind");
+  await source.activity(1, 2, " the tool");
+  await source.activity(8, 1, "Off screen");
+  assert.equal(paints, 0);
+  assert.doesNotMatch(frame(), /Behind|Off screen/);
+  await source.emit({ ...event, ordinal: 2 });
+  assert.equal(paints, 1);
+  assert.match(frame(), /Behind the tool/);
+});
+
+test("Fleet retains off-screen progress and repaints the selected inspector and visible rows", async (t) => {
+  const source = runningSource(64);
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const frame = () =>
+    renderScreen(router, {
+      width: 120,
+      height: 14,
+      paint: createPaint("terminal-default"),
+    }).join("\n");
+  frame();
+  let paints = 0;
+  router.onChange(() => paints++);
+  const progress = (worker: number, ordinal: number) =>
+    source.emit({
+      schemaVersion: 1,
+      kind: "progress",
+      ownerEpoch: source.epoch,
+      revision: source.state.revision,
+      ref: { run: source.run, worker: "worker-" + worker, assignment: 1 },
+      ordinal,
+      current: { action: { kind: "tool", name: "inspect-" + worker }, startedAt: 1000, count: 1 },
+    });
+  await progress(64, 1);
+  assert.equal(paints, 0);
+  await progress(2, 1);
+  assert.equal(paints, 1);
+  assert.match(frame(), /inspect-2/);
+  router.scroll(60);
+  assert.match(frame(), /inspect-64/);
+  const before = paints;
+  await progress(1, 1);
+  assert.equal(paints, before + 1);
+  assert.match(frame(), /inspect-1/);
+  await progress(64, 0);
+  assert.equal(paints, before + 1);
+});
+
+test("committed events advance every revision without repainting hidden attempt details", async (t) => {
+  const source = runningSource();
+  const router = new ScreenRouter(source, { now: () => 1000 });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const frame = () =>
+    renderScreen(router, {
+      width: 160,
+      height: 55,
+      paint: createPaint("terminal-default"),
+    });
+  const first = frame();
+  const selected = router.selected;
+  assert(selected);
+  let paints = 0;
+  router.onChange(() => paints++);
+  const context = { tokens: 12, percent: 12, window: 100, source: "reported", timestamp: 100 };
+  const usage = { input: 12, output: 3, cacheRead: 0, cacheWrite: 0, cost: 0 };
+  const emit = (transition: Transition) => source.emit(source.commit(transition));
+  await emit({ kind: "effect_intent", effect: { id: "steer", ref: selected, kind: "steer" } });
+  await emit({ kind: "effect_observed", effectId: "steer", status: "completed" });
+  await emit({
+    kind: "response_observed",
+    attemptId: "worker-2",
+    responseId: "r",
+    status: "started",
+  });
+  await emit({
+    kind: "usage_observed",
+    attemptId: "worker-1",
+    observation: { attempt: "worker-1", source: "provider", usage },
+  });
+  await emit({ kind: "context_observed", attemptId: "worker-1", context });
+  assert.equal(paints, 0);
+  assert.deepEqual(frame(), first);
+  assert.deepEqual(router.state, source.state);
+  router.details = true;
+  assert.match(frame().join("\n"), /12 input/);
+  await emit({
+    kind: "response_observed",
+    attemptId: "worker-2",
+    responseId: "r",
+    status: "completed",
+  });
+  await emit({ kind: "context_observed", attemptId: "worker-2", context });
+  assert.equal(paints, 0);
+  await emit({
+    kind: "context_observed",
+    attemptId: "worker-1",
+    context: { ...context, tokens: 22 },
+  });
+  assert.equal(paints, 1);
+  assert.match(frame().join("\n"), /22 \/ 100/);
+  assert.deepEqual(router.state, source.state);
+});
+
+test("a queued effect changes the displayed readiness immediately", async (t) => {
+  const source = new CountedSource();
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  const ref = router.selected;
+  assert(ref);
+  const frames: string[] = [];
+  router.onChange(() =>
+    frames.push(
+      renderScreen(router, {
+        width: 160,
+        height: 40,
+        paint: createPaint("terminal-default"),
+      }).join("\n"),
+    ),
+  );
+  await source.emit(
+    source.commit({ kind: "effect_intent", effect: { id: "prepare", ref, kind: "prepare" } }),
+  );
+  await source.emit(
+    source.commit({ kind: "effect_observed", effectId: "prepare", status: "completed" }),
+  );
+  assert.match(frames[0], /Waiting for execution recovery/);
+  assert.match(frames[1], /Ready to start/);
+});
+
+test("following checks the first page after gaps and only reuses a complete matching artifact", async (t) => {
+  const source = new CountedSource();
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  const ref = router.selected;
+  assert(ref);
+  let digest = "a".repeat(64);
+  let requests = 0;
+  let damaged = false;
+  source.respond = async (call) => {
+    requests++;
+    if (damaged)
+      return { status: "error", error: { code: "context_unavailable", message: "Corrupt chunk" } };
+    const request = surfaceCallSchema.parse(call);
+    assert(request.method === "query");
+    const query = runtimeQuerySchema.parse(request.input);
+    assert(query.kind === "conversation");
+    const first = !query.cursor;
+    return {
+      status: "ok",
+      response: {
+        method: "query",
+        result: {
+          kind: "conversation",
+          ref,
+          source: "checkpoint",
+          artifact: { digest, size: 100 },
+          entries: [{ id: first ? "one" : "two", digest }],
+          complete: !first,
+          ...(first ? { cursor: "after-one" } : {}),
+        },
+      },
+    };
+  };
+  router.navigate("conversation", ref);
+  await tick();
+  const previous = router.conversation().page;
+  assert.equal(previous?.entries.length, 2);
+  source.commit({ kind: "capacity_changed", maxConcurrent: 2 });
+  await source.emit(source.commit({ kind: "capacity_changed", maxConcurrent: 3 }));
+  await tick();
+  assert.equal(requests, 3);
+  assert.equal(router.conversation().page, previous);
+  damaged = true;
+  await router.loadConversation();
+  assert.equal(router.conversation().error, "Corrupt chunk");
+  damaged = false;
+  digest = "b".repeat(64);
+  await router.loadConversation();
+  assert.equal(router.conversation().error, undefined);
+  assert.equal(requests, 6);
+  assert.deepEqual(router.conversation().page?.entries, [
+    { id: "one", digest },
+    { id: "two", digest },
+  ]);
 });

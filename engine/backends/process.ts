@@ -35,6 +35,7 @@ import {
 } from "./supervision/index.ts";
 import { readEvidence } from "./supervision/evidence.ts";
 import {
+  ControlReader,
   numberedPath,
   processEnrollmentSchema,
   processManifestSchema,
@@ -136,6 +137,7 @@ export class ProcessHandle implements BackendHandle {
   private readonly messagePort?: MessagePort;
   private readonly signals: ProcessSignals;
   private readonly removeSupervisorEvents: () => void;
+  private readonly responses = new ControlReader();
   private commandIndex?: Map<string, ProcessCommand>;
   private commandOrdinal = 0;
 
@@ -159,7 +161,11 @@ export class ProcessHandle implements BackendHandle {
     this.commandTimeoutMs = options.commandTimeoutMs;
     this.childPort = options.children;
     this.messagePort = options.messages;
-    this.signals = new ProcessSignals(this.supervisor.identity, "coordinator");
+    this.signals = new ProcessSignals(
+      this.supervisor.identity,
+      "coordinator",
+      join(this.directory, "responses"),
+    );
     this.removeSupervisorEvents = this.supervisor.events(() => this.signals.wake());
     this.done = new Promise((resolve, reject) => {
       this.resolveDone = resolve;
@@ -289,6 +295,7 @@ export class ProcessHandle implements BackendHandle {
       let record = this.commandIndex.get(id);
       if (record && canonicalJson(record.command) !== canonicalJson(command))
         throw new Error("Worker command identity was reused with different input");
+      const retry = record !== undefined;
       if (!record) {
         record = {
           schemaVersion: 1,
@@ -300,16 +307,14 @@ export class ProcessHandle implements BackendHandle {
         await writeRecord(numberedPath(this.directory, "commands", record.ordinal), record);
         this.commandIndex.set(id, record);
         this.commandOrdinal = record.ordinal;
+        this.signals.notify();
       }
-      this.signals.notify();
       const deadline = performance.now() + this.commandTimeoutMs;
       let inspectAt = 0;
+      const path = numberedPath(this.directory, "responses", record.ordinal);
       while (true) {
         const version = this.signals.version;
-        const response = await readRecord(
-          numberedPath(this.directory, "responses", record.ordinal),
-          processResponseSchema,
-        );
+        const response = await this.responses.read(path, processResponseSchema);
         if (response) {
           if (response.id !== id || response.ordinal !== record.ordinal)
             throw new Error("Worker response does not acknowledge the requested command");
@@ -317,16 +322,16 @@ export class ProcessHandle implements BackendHandle {
           return response;
         }
         if (performance.now() >= inspectAt) {
-          const status = await this.supervisor.inspect();
+          if (retry && inspectAt === 0) this.signals.notify();
+          // Check for exit immediately. Monitoring and slow commands still
+          // refresh enrollment. Only a matching durable response can succeed.
+          const status =
+            inspectAt === 0
+              ? await this.supervisor.observedStatus()
+              : await this.supervisor.inspect();
           inspectAt = performance.now() + 1000;
           if (status.exit || status.phase === "failed") {
-            if (
-              await readRecord(
-                numberedPath(this.directory, "responses", record.ordinal),
-                processResponseSchema,
-              )
-            )
-              continue;
+            if (await readRecord(path, processResponseSchema)) continue;
             throw new Error("Worker ended before its command acknowledgment");
           }
         }
@@ -535,6 +540,8 @@ export class ProcessBackend implements BackendPort {
       messaging: Boolean(this.messages),
       launch: { ...wire, initialMessages, brief },
     });
+    for (const stream of ["commands", "responses"])
+      await mkdir(join(directory, stream), { recursive: true, mode: 0o700 });
     await writeRecord(join(directory, "manifest.json"), manifest);
     await mkdir(this.options.agentDir, { recursive: true, mode: 0o700 });
     let supervisor: SupervisedProcess | undefined;

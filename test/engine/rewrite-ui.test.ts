@@ -10,6 +10,7 @@ import {
   colorToHex,
   indexedColor,
   stripTerminalSequences,
+  truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import {
@@ -26,7 +27,7 @@ import {
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { PinataScreen, resolveKeys } from "../../engine/ui/screen.ts";
 import { createPaint, modelAccent } from "../../engine/ui/palette.ts";
-import { displayText, lines } from "../../engine/ui/text.ts";
+import { displayText, fit, lines, padded } from "../../engine/ui/text.ts";
 import { invokeCoordinatorTool } from "../../engine/pi/tools.ts";
 import { activityIndicator, paintActivity } from "../../engine/ui/tree.ts";
 import { fleetWidget, renderScreen } from "../../engine/ui/render.ts";
@@ -47,6 +48,36 @@ const ref = (worker = 1, assignment = 1): AssignmentRef => ({
   run: "ui-run",
   worker: `worker-${worker}`,
   assignment,
+});
+
+test("repeated styled rows match Pi clipping through resize, palette changes and eviction", () => {
+  const view = {};
+  const content = [
+    "👩🏽‍💻 界 e\u0301 🍭",
+    "👩\u200d💻",
+    "🇨🇦 い ไทย क",
+    "\u0301a\tb",
+    "👩\u200d\x1b[31m💻",
+    "X".repeat(1024),
+    "\x1b[35m👩\u200d\x1b[0m💻\tend",
+    "\x1b]8;;file:///a\x07link\x1b]8;;\x07",
+    "long ".repeat(300),
+  ];
+  for (const palette of ["pinata", "terminal-default", "pinata"] as const) {
+    const paint = createPaint(palette);
+    for (const width of [1, 5, 30, 5, 1]) {
+      for (const row of content) {
+        const text = paint("accent.cyan", row);
+        const clipped = truncateToWidth(text, width, "");
+        assert.equal(fit(text, width, view), clipped);
+        assert.equal(
+          padded(text, width, view),
+          clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped))),
+        );
+      }
+    }
+    for (let i = 0; i < 256; i++) fit("other row " + i, 7, view);
+  }
 });
 
 test("the inspector follows the selected model while fleet rows stay compact", async () => {

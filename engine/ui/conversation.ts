@@ -1,10 +1,11 @@
-import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { Markdown, visibleWidth, type MarkdownTheme } from "@earendil-works/pi-tui";
 import { dependencyPageSchema } from "../contracts/dependencies.ts";
 import { executionSchema } from "../contracts/lifecycle.ts";
 import type { Paint } from "./palette.ts";
 import { assignmentBrief, safePreview, safePreviewBlock } from "../sources/preview.ts";
-import { displayText, fit, lines, uiText } from "./text.ts";
+import { asciiMode, displayText, fit, lines, uiText } from "./text.ts";
 import { resultStatus } from "./projection.ts";
+import { TranscriptRows } from "./viewport.ts";
 
 export type ConversationSurface = "pending" | "success" | "error" | "custom";
 
@@ -13,7 +14,10 @@ export type ConversationPresentation = {
   cacheKey: string;
   outputPad?: number;
   surface?(kind: ConversationSurface, rows: string[], width: number): string[];
-  user(text: string, width: number): string[];
+  user: ((text: string, width: number) => string[]) & {
+    // Optional height of one unwrapped line in this specific card renderer.
+    lineHeight?(width: number): number;
+  };
   thinking?(text: string, width: number): string[];
   code(text: string, language: string, width: number): string[];
   file(text: string, path: string, width: number): string[];
@@ -21,6 +25,7 @@ export type ConversationPresentation = {
 type ConversationOptions = {
   width: number;
   paint: Paint;
+  layoutOwner?: object;
   expanded: boolean;
   showThinking?: boolean;
   details?: boolean;
@@ -63,18 +68,31 @@ function theme(paint: Paint): MarkdownTheme {
   };
 }
 
+// Literal single paragraphs have no markup, indentation, escapes or
+// control syntax. Anything outside this subset goes to Pi's parser.
+function plainParagraph(value: string): boolean {
+  return (
+    !value.endsWith(" ") &&
+    /^[\p{Letter}\p{Number}][\p{Letter}\p{Mark}\p{Number}\p{Extended_Pictographic}· ]*$/u.test(
+      value,
+    )
+  );
+}
+
 export function conversationMarkdown(
   value: string,
   width: number,
   paint: Paint,
   presentation?: ConversationPresentation,
 ): string[] {
-  return new Markdown(
-    displayText(value),
-    width > 2 ? (presentation?.outputPad ?? 1) : 0,
-    0,
-    presentation?.markdown ?? theme(paint),
-  ).render(width);
+  const clean = displayText(value);
+  const padding = width > 2 ? (presentation?.outputPad ?? 1) : 0;
+  if (plainParagraph(clean)) {
+    const cells = visibleWidth(clean);
+    if (cells > 0 && cells <= width - 2 * padding)
+      return [" ".repeat(padding) + clean + " ".repeat(width - padding - cells)];
+  }
+  return new Markdown(clean, padding, 0, presentation?.markdown ?? theme(paint)).render(width);
 }
 
 function parseJson(value: string): unknown {
@@ -127,23 +145,62 @@ function workerError(message: string): string {
   return "Worker error - " + safePreview(reason);
 }
 
-// Render retained data using Pi's public Markdown component. Tool bursts are
-// shown with bounded output previews without hiding the agent's progress.
-function renderEntries(entries: unknown[], options: ConversationOptions): string[] {
-  const { width, paint, expanded } = options;
-  const output: string[] = [];
+type TextBlock = { value: string; kind: "markdown" | "user"; rows: string[] };
+const lastLayout = new WeakMap<object, { key: string; groups: Map<number, TextBlock[]> }>();
+
+// A refreshed page has new entries. Only reuse individual text layouts from
+// the last render in this viewer. Recompute tool pairing, input suppression
+// and ordering even when a later result changes an earlier row.
+function textLayout(options: ConversationOptions, key: string) {
+  const { width, paint, presentation, layoutOwner } = options;
+  const last = layoutOwner && lastLayout.get(layoutOwner);
+  const previous = last?.key === key ? last.groups : undefined;
+  const groups = new Map<number, TextBlock[]>();
+  if (layoutOwner) lastLayout.set(layoutOwner, { key, groups });
+  return (from: number) => {
+    const earlier = previous?.get(from);
+    const blocks: TextBlock[] = [];
+    if (layoutOwner) groups.set(from, blocks);
+    return (value: string, kind: TextBlock["kind"] = "markdown"): string[] => {
+      const block = earlier?.[blocks.length];
+      if (block && block.kind === kind && block.value === value) {
+        blocks.push(block);
+        return block.rows;
+      }
+      const rows =
+        kind === "user" && presentation
+          ? presentation.user(displayText(value), width)
+          : conversationMarkdown(value, width, paint, presentation);
+      if (layoutOwner) blocks.push({ kind, value, rows });
+      return rows;
+    };
+  };
+}
+
+// A result or an assignment brief can refer to data outside the visible
+// block. Scan once on demand. Plain conversations need no such index.
+function relatedEntries(entries: unknown[], details?: boolean) {
   const calls = new Map<string, { label: string; args?: unknown; path?: string }>();
-  const toolWidth =
-    options.presentation?.surface && width > 2
-      ? width - 2 * (options.presentation.outputPad ?? 1)
-      : width;
-  const toolHint = options.toolShortcut ?? "ctrl+o";
-  const thinkingHint = options.thinkingShortcut ?? "ctrl+t";
-  const code = (value: string, language: string) =>
-    options.presentation?.code(value, language, toolWidth) ?? lines(value, toolWidth);
   const results = new Set<string>();
-  for (const entry of entries) {
-    const message = object(object(entry)?.message);
+  const briefs = new Map<number, string>();
+  const inputs = new Set<string>();
+  for (const [index, value] of entries.entries()) {
+    const entry = object(value);
+    const message = object(entry?.message);
+    if (!details) {
+      const input = entry?.type === "custom_message" && entry.customType === "pinata.input";
+      const role = input ? "user" : String(message?.role ?? "");
+      if (role === "assistant") inputs.clear();
+      if (role === "user") {
+        const body = text(input ? entry.content : message?.content);
+        if (input) inputs.add(body);
+        const brief = assignmentBrief(body, inputs);
+        if (brief !== undefined) {
+          briefs.set(index, brief);
+          inputs.clear();
+        }
+      }
+    }
     if (message?.role === "toolResult") results.add(String(message.toolCallId));
     if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
     for (const part of message.content) {
@@ -161,17 +218,88 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
       });
     }
   }
+  return { calls, results, briefs };
+}
+
+// An unwrapped paragraph with no Markdown or control syntax takes one
+// content line. ASCII takes one cell. Allow up to two per other UTF-16
+// unit and use Pi's exact width when that upper bound doesn't fit.
+function singleLine(value: string, width: number): boolean {
+  if (!plainParagraph(value)) return false;
+  let bound = value.length;
+  if (bound * 2 <= width) return true;
+  for (let index = 0; index < value.length && bound <= width; index++)
+    if (value.charCodeAt(index) > 127) bound++;
+  return bound <= width || visibleWidth(value) <= width;
+}
+
+const noInputs = new Set<string>();
+
+function prepareLayout(
+  entries: unknown[],
+  options: ConversationOptions,
+  key: string,
+): TranscriptRows {
+  const textGroup = textLayout(options, key);
+  let related: ReturnType<typeof relatedEntries> | undefined;
+  const links = () => (related ??= relatedEntries(entries, options.details));
+  let height: number | undefined;
+  const userHeight = () => (height ??= options.presentation?.user.lineHeight?.(options.width));
+  return new TranscriptRows(entries.length, (from, end, measuring) =>
+    renderEntries(entries, options, {
+      from,
+      end,
+      measuring,
+      links,
+      userHeight,
+      markdown: textGroup(from),
+    }),
+  );
+}
+
+// Render retained data using Pi's public Markdown component. Tool bursts are
+// shown with bounded output previews without hiding the agent's progress.
+function renderEntries(
+  entries: unknown[],
+  options: ConversationOptions,
+  block: {
+    from: number;
+    end: number;
+    measuring: boolean;
+    links(): ReturnType<typeof relatedEntries>;
+    userHeight(): number | undefined;
+    markdown(value: string, kind?: TextBlock["kind"]): string[];
+  },
+) {
+  const { width, paint, expanded } = options;
+  const { markdown, links } = block;
+  const output: string[] = [];
+  let skipped = 0;
+  const contentWidth = width > 2 ? width - 2 * (options.presentation?.outputPad ?? 1) : width;
+  const toolWidth = options.presentation?.surface ? contentWidth : width;
+  const toolHint = options.toolShortcut ?? "ctrl+o";
+  const thinkingHint = options.thinkingShortcut ?? "ctrl+t";
+  const code = (value: string, language: string) =>
+    options.presentation?.code(value, language, toolWidth) ?? lines(value, toolWidth);
+  function paragraph(value: string, kind: TextBlock["kind"] = "markdown") {
+    if (block.measuring && singleLine(value, contentWidth)) {
+      const height = kind === "user" ? block.userHeight() : 1;
+      if (height !== undefined) {
+        skipped += height + 1;
+        return;
+      }
+    }
+    output.push(...markdown(value, kind), "");
+  }
   const surface = (start: number, kind: ConversationSurface) => {
     if (!options.presentation?.surface) return;
     const rows = output.splice(start);
     while (rows.at(-1) === "") rows.pop();
     output.push(...options.presentation.surface(kind, rows, width), "");
   };
-  const markdown = (value: string) =>
-    conversationMarkdown(value, width, paint, options.presentation);
   const expansionHint = toolHint ? `${uiText(" · ")}${toolHint} to expand` : "";
-  const inputTexts = new Set<string>();
-  for (const value of entries) {
+  for (let index = block.from; index < block.end; index++) {
+    const value = entries[index];
     const entry = object(value);
     const isInput =
       !options.details && entry?.type === "custom_message" && entry.customType === "pinata.input";
@@ -185,8 +313,6 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
       continue;
     }
     const role = String(message.role ?? "message");
-    if (isInput) inputTexts.add(text(message.content));
-    else if (role === "assistant") inputTexts.clear();
     const start = output.length;
     if (role === "assistant" && typeof message.errorMessage === "string" && message.errorMessage) {
       const reason = workerError(message.errorMessage);
@@ -224,7 +350,7 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
         surface(start, "custom");
         continue;
       }
-      const call = calls.get(String(message.toolCallId));
+      const call = links().calls.get(String(message.toolCallId));
       const label = call?.label ?? displayText(String(message.toolName ?? "tool"));
       output.push(
         paint(
@@ -275,16 +401,11 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
       continue;
     }
     let body = role === "assistant" && Array.isArray(message.content) ? "" : text(message.content);
-    if (!options.details && role === "user") {
-      const brief = assignmentBrief(body, inputTexts);
-      if (brief !== undefined) {
-        body = brief;
-        inputTexts.clear();
-      }
-    }
+    if (!options.details && role === "user" && assignmentBrief(body, noInputs) !== undefined)
+      body = links().briefs.get(index) ?? body;
     if (body) {
       if (role === "user" && options.presentation) {
-        output.push(...options.presentation.user(displayText(body), width), "");
+        paragraph(body, "user");
       } else {
         if (!options.presentation || role !== "assistant")
           output.push(
@@ -293,7 +414,8 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
               role === "assistant" ? "Assistant" : role === "user" ? "You" : displayText(role),
             ),
           );
-        output.push(...markdown(body), "");
+        if (role === "user" || role === "assistant") paragraph(body);
+        else output.push(...markdown(body), "");
       }
     }
     if (role === "custom" && body) surface(start, "custom");
@@ -302,11 +424,11 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
         const item = object(part);
         if (item?.type === "text" && role === "assistant") {
           const reply = String(item.text ?? "").trim();
-          if (reply) output.push(...markdown(reply), "");
+          if (reply) paragraph(reply);
         } else if (item?.type === "toolCall") {
-          if (results.has(String(item.id))) continue;
+          if (links().results.has(String(item.id))) continue;
           const callStart = output.length;
-          const label = calls.get(String(item.id))?.label ?? displayText(String(item.name));
+          const label = links().calls.get(String(item.id))?.label ?? displayText(String(item.name));
           if (expanded) {
             output.push(paint("strong", fit(label, toolWidth)));
             if (item.arguments !== undefined)
@@ -339,20 +461,25 @@ function renderEntries(entries: unknown[], options: ConversationOptions): string
         }
       }
   }
-  return output;
+  return { rows: output, skipped };
 }
 
-const rendered = new WeakMap<unknown[], Map<string, string[]>>();
-export function renderConversation(entries: unknown[], options: ConversationOptions): string[] {
+const rendered = new WeakMap<unknown[], Map<string, TranscriptRows>>();
+export function conversationLayout(
+  entries: unknown[],
+  options: ConversationOptions,
+): TranscriptRows {
   const colors = ["text", "muted", "strong", "accent", "accent.cyan", "border", "error"] as const;
   const key = JSON.stringify([
     options.width,
+    asciiMode(),
     options.expanded,
     options.showThinking,
     options.details,
     options.toolShortcut,
     options.thinkingShortcut,
     options.presentation?.cacheKey,
+    options.presentation?.outputPad,
     colors.map((token) => options.paint(token, "probe")),
   ]);
   let cache = rendered.get(entries);
@@ -362,8 +489,14 @@ export function renderConversation(entries: unknown[], options: ConversationOpti
   }
   const existing = cache.get(key);
   if (existing) return existing;
-  const output = renderEntries(entries, options);
+  const output = prepareLayout(entries, options, key);
   if (cache.size >= 4) cache.clear();
   cache.set(key, output);
   return output;
+}
+
+export function renderConversation(entries: unknown[], options: ConversationOptions): string[] {
+  const rows = conversationLayout(entries, options);
+  rows.ensure(Infinity);
+  return rows.slice(0, rows.length);
 }

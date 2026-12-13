@@ -3,7 +3,11 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   appendFile,
+  mkdir,
   mkdtemp,
+  open,
+  type FileHandle,
+  truncate,
   readFile,
   readdir,
   realpath,
@@ -17,9 +21,17 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { digestValue } from "../../engine/contracts/digest.ts";
+import { coreStateSchema } from "../../engine/contracts/lifecycle.ts";
+import {
+  isValidatedTransition,
+  StateSnapshots,
+  validatedTransition,
+} from "../../engine/core/snapshot.ts";
+import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import { initialState } from "../../engine/core/state.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { assertNoReconciliation } from "../../engine/storage/owner.ts";
 import { DurableStore, inspectStore, reconcileStore } from "../../engine/storage/index.ts";
 
 test("rewrite store: projection replacement retries Windows sharing errors and retains permanent failures", async (t) => {
@@ -381,6 +393,26 @@ test("rewrite store: artifact publication faults keep unaccepted bytes inspectab
     assert.equal((await inspectStore(directory)).frames.length, 0);
     if (boundary !== "artifact.write.before")
       assert((await readdir(join(directory, "artifacts"))).length > 0, boundary);
+  }
+});
+
+test("owner probes distinguish an empty reconciliation fence from a missing one", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const fence = join(directory, "reconciling");
+  await store.assertOwner();
+  await mkdir(fence);
+  try {
+    await assert.rejects(store.assertOwner(), { code: "owner_unconfirmed" });
+    await assert.rejects(store.append(entry()), { code: "owner_unconfirmed" });
+    assert.equal(store.frames.length, 0);
+    if (process.platform !== "win32")
+      await assert.rejects(assertNoReconciliation(join(directory, "run.json")), {
+        code: "ENOTDIR",
+      });
+  } finally {
+    await rename(fence, join(directory, "previous"));
+    await store.close();
   }
 });
 
@@ -1066,4 +1098,550 @@ test("journal replay verifies chunks referenced by conversation manifests", asyn
   await store.close();
   await rm(join(directory, "artifacts", saved.chunks[1].artifact.digest));
   await assert.rejects(inspectStore(directory), /Corrupt committed journal frame/);
+});
+
+for (const fail of [false, true]) {
+  test(
+    "distinct artifact publications drain every sync before acknowledging or closing (failure=" +
+      fail +
+      ")",
+    { timeout: 8000 },
+    async (t) => {
+      const directory = await temporaryStore(t);
+      let release = () => {};
+      const barrier = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reached = () => {};
+      const concurrent = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      let calls = 0;
+      let directories = 0;
+      const store = await DurableStore.open({
+        directory,
+        manifest: manifest(directory),
+        async fault(point) {
+          if (point === "artifact.sync.before") {
+            if (++calls === 1) await barrier;
+            else {
+              reached();
+              if (fail) throw new Error("Interrupted second publication");
+            }
+          }
+          if (point === "artifact.directory-sync.after") directories++;
+        },
+      });
+      let completed = false;
+      const first = Buffer.from("first");
+      const second = Buffer.from("second");
+      const writes = Promise.allSettled([
+        store.putArtifact(first),
+        store.putArtifact(second),
+        store.close(),
+      ]).then((results) => {
+        completed = true;
+        return results;
+      });
+      first.fill(0);
+      second.fill(1);
+      await concurrent;
+      try {
+        assert.equal(completed, false);
+        assert.equal(calls, 2);
+      } finally {
+        release();
+      }
+      const results = await writes;
+      assert.equal(directories, fail ? 1 : 2);
+      const inspection = await inspectStore(directory);
+      if (fail) {
+        for (const result of results) {
+          assert(result.status === "rejected");
+          assert.equal(result.reason.code, "commit_unknown");
+        }
+        assert(inspection.owner);
+      } else {
+        assert(results.every((result) => result.status === "fulfilled"));
+        assert.equal(inspection.owner, undefined);
+        for (const value of ["first", "second"]) {
+          const expected = Buffer.from(value);
+          assert.deepEqual(
+            await readFile(join(directory, "artifacts", digestBytes(expected))),
+            expected,
+          );
+        }
+      }
+    },
+  );
+}
+
+test("a late sync failure fences the entire publication group and later puts", async (t) => {
+  const directory = await temporaryStore(t);
+  let started = 0;
+  let synced = 0;
+  const store = await DurableStore.open({
+    directory,
+    manifest: manifest(directory),
+    fault(point) {
+      if (point === "artifact.sync.before" && ++started === 32)
+        throw new Error("Interrupted final publication");
+      if (point === "artifact.directory-sync.after") synced++;
+    },
+  });
+  const writes = Array.from({ length: 33 }, (_, i) => store.putArtifact(Buffer.from("entry-" + i)));
+  for (const result of await Promise.allSettled([...writes, store.close()])) {
+    assert(result.status === "rejected");
+    assert.equal(result.reason.code, "commit_unknown");
+  }
+  assert.equal(started, 32);
+  assert.equal(synced, 31);
+  assert((await inspectStore(directory)).owner);
+});
+
+test("a large standalone artifact does not pull a later publication into its failure", async (t) => {
+  const directory = await temporaryStore(t);
+  let started = 0;
+  const store = await DurableStore.open({
+    directory,
+    manifest: manifest(directory),
+    fault(point) {
+      if (point === "artifact.sync.before" && ++started === 2)
+        throw new Error("Interrupted second publication");
+    },
+  });
+  const bytes = Buffer.alloc(8 * 1024 * 1024, 42);
+  const first = store.putArtifact(bytes);
+  const second = store.putArtifact(Buffer.from("second"));
+  const failed = assert.rejects(second, { code: "commit_unknown" });
+  const ref = await first;
+  await failed;
+  assert.equal(ref.digest, digestBytes(bytes));
+  assert.deepEqual(await store.readArtifact(ref), bytes);
+  await assert.rejects(store.close(), { code: "commit_unknown" });
+});
+
+test("request identity and replay use the durable records across a checkpoint and a tail", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const capacity = (requestId: string, maxConcurrent: number) => {
+    const transition = { kind: "capacity_changed" as const, maxConcurrent };
+    return { requestId, payloadDigest: digestValue(requestId), transition };
+  };
+  const first = capacity("__proto__", 2);
+  const second = capacity("tail", 3);
+  try {
+    assert.equal(store.requestIdentity(first.requestId), undefined);
+    await store.append(first);
+    await store.checkpoint(store.restore().state);
+    const returned = await store.append(second);
+    returned.record.transition = first.transition;
+    assert.deepEqual(store.requestIdentity(second.requestId), {
+      payloadDigest: second.payloadDigest,
+      transitionDigest: digestValue(second.transition),
+    });
+  } finally {
+    await store.close();
+  }
+  const reopened = await DurableStore.open({ directory });
+  try {
+    const restored = reopened.restore();
+    assert.equal(restored.checkpointRevision, 1);
+    assert.equal(restored.state.revision, 2);
+    assert.equal(restored.state.maxConcurrent, 3);
+    restored.state.maxConcurrent = 100;
+    assert.equal(reopened.replayState?.maxConcurrent, 2);
+    assert.equal(reopened.restore().state.maxConcurrent, 3);
+    for (const input of [first, second]) {
+      const identity = reopened.requestIdentity(input.requestId);
+      assert(identity);
+      identity.transitionDigest = "edited";
+      assert.equal(
+        reopened.requestIdentity(input.requestId)?.transitionDigest,
+        digestValue(input.transition),
+      );
+      await assert.rejects(
+        reopened.append({ ...input, transition: { kind: "capacity_changed", maxConcurrent: 4 } }),
+        /different content/,
+      );
+      assert.deepEqual((await reopened.append(input)).record.transition, input.transition);
+    }
+    assert.equal(reopened.frames.length, 2);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("journal inspection preserves split Unicode frames, byte offsets and oversized tails", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const block = 1024 * 1024;
+  const first = await store.append(entry("🪅" + "a".repeat(2 * block)));
+  const second = await store.append(entry("second"));
+  await store.close();
+  const path = join(directory, "journal.jsonl");
+  const original = await readFile(path);
+  // Place two bytes of the four-byte character on each side of the first split.
+  const padding = Buffer.alloc(block - original.indexOf("🪅") - 2, 32);
+  const committed = Buffer.concat([padding, original]);
+  const tail = Buffer.from('{"partial":"' + "あ".repeat(block));
+  await writeFile(path, Buffer.concat([committed, tail]));
+  const saved = await inspectStore(directory);
+  assert.deepEqual(saved.frames, [first, second]);
+  assert.deepEqual(saved.tail, tail);
+  await appendFile(path, "\n");
+  await assert.rejects(inspectStore(directory), new RegExp(`frame at byte ${committed.length};`));
+  const split = block - (committed.length % block) + block - 8;
+  await writeFile(
+    path,
+    Buffer.concat([committed, Buffer.alloc(split, 32), Buffer.from('"pinata.commit.v1"')]),
+  );
+  await assert.rejects(inspectStore(directory), /commit marker/);
+});
+
+test("earlier missing conversation chunks take precedence over later broken references and frames", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const path = join(directory, "journal.jsonl");
+  await store.append(entry("é"));
+  const offset = (await readFile(path)).length;
+  const manifestRef = await storeConversation(
+    Buffer.from(
+      Array.from({ length: 260 }, (_, index) => JSON.stringify({ index }) + "\n").join(""),
+    ),
+    {
+      kind: "assignment",
+      ref: { run: "storage-run", worker: "base", assignment: 1 },
+      session: "session",
+      fromEntry: null,
+      throughEntry: "last",
+    },
+    { put: (bytes) => store.putArtifact(bytes), read: (ref) => store.readArtifact(ref) },
+  );
+  const conversation = parseConversationManifest(await store.readArtifact(manifestRef));
+  assert(conversation);
+  const last = await store.putArtifact(Buffer.from("unrelated"));
+  await store.append({ ...entry("earlier"), artifacts: [manifestRef] });
+  await store.append({ ...entry("later"), artifacts: [last] });
+  await store.close();
+  const chunk = conversation.chunks[1].artifact;
+  await rm(join(directory, "artifacts", chunk.digest));
+  await rm(join(directory, "artifacts", last.digest));
+  await appendFile(path, "invalid\n");
+  await assert.rejects(inspectStore(directory), (error: unknown) => {
+    assert(error instanceof Error && error.cause instanceof Error);
+    assert.match(error.message, new RegExp(`frame at byte ${offset};`));
+    assert.match(error.cause.message, new RegExp(chunk.digest));
+    return true;
+  });
+});
+
+test("snapshot copies preserve aliases and detach nested response edits between publications", () => {
+  const snapshots = new StateSnapshots();
+  const state = initialState("storage-run");
+  const effect = entry().transition.effect;
+  state.effects[effect.id] = { effect, status: "completed" };
+  const config = { digest: "a".repeat(64), size: 0 };
+  state.config = config;
+  state.attempts.first = {
+    attempt: { id: "first", ref: effect.ref, ordinal: 1, backend: "in-process", ownerEpoch: "one" },
+    enrollmentEvidence: [config],
+    usageObservations: [],
+    responses: { ["__proto__"]: "started" },
+  };
+  const first = snapshots.capture(state);
+  assert.deepEqual(first, state);
+  const attempt = first.attempts.first;
+  assert.equal(attempt.attempt.ref, first.effects[effect.id].effect.ref);
+  assert.notEqual(attempt.attempt.ref, effect.ref);
+  assert.equal(attempt.enrollmentEvidence[0], first.config);
+  assert.notEqual(first.config, config);
+  assert.throws(() => attempt.enrollmentEvidence.push(config), TypeError);
+  assert.throws(() => (attempt.responses["__proto__"] = "completed"), TypeError);
+  assert.throws(() => (attempt.attempt.ref.worker = "changed"), TypeError);
+
+  state.attempts.first.responses["__proto__"] = "completed";
+  state.attempts.first = { ...state.attempts.first };
+  state.latest.base = 2;
+  const next = snapshots.capture(state);
+  assert.deepEqual(next, state);
+  assert.equal(next.effects[effect.id], first.effects[effect.id]);
+  assert.equal(next.attempts.first.responses["__proto__"], "completed");
+  assert.equal(attempt.responses["__proto__"], "started");
+  assert.deepEqual(first.latest, {});
+});
+
+test("incremental checkpoints preserve validated v1 bytes across changed, shared and reordered rows", () => {
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const state = initialState("run");
+  const effect = { effect: entry().transition.effect, status: "intent" as const };
+  state.effects = {
+    ['end"🪅']: effect,
+    "10": effect,
+    ["__proto__"]: effect,
+    "2": effect,
+    constructor: effect,
+  };
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  for (let index = 0; index < 8; index++) {
+    state.effects.change = { ...effect, detail: "é " + index };
+    if (index === 4) delete state.effects["2"];
+    const snapshot = snapshots.capture(state);
+    assert(Object.hasOwn(snapshot.effects, "__proto__"));
+    const expected = Buffer.from(
+      JSON.stringify({ ...header, snapshot: coreStateSchema.parse(state) }),
+    );
+    const saved = encoder.capture(snapshot);
+    const bytes = saved.encode(header);
+    assert.deepEqual(bytes, expected);
+    bytes.fill(0);
+    assert.deepEqual(saved.encode(header), expected);
+  }
+  const changed = { ...effect, detail: "bad" };
+  Object.assign(changed, { status: "invalid" });
+  state.effects.change = changed;
+  assert.throws(() => encoder.capture(snapshots.capture(state)));
+});
+
+test("sliced checkpoints yield between batches and keep exact v1 bytes after edits", async (t) => {
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const state = initialState("storage-run");
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  for (let index = 0; index < 257; index++) {
+    state.effects[`key-"${index}🪅`] = {
+      effect: entry().transition.effect,
+      status: "intent",
+      detail: "é" + index,
+    };
+  }
+  const shared = state.effects['key-"63🪅'];
+  state.effects["3"] = shared;
+  state.effects["constructor"] = shared;
+  Object.defineProperty(state.effects, "__proto__", { value: shared, enumerable: true });
+  const first = snapshots.capture(state);
+  const expected = Buffer.from(
+    JSON.stringify({ ...header, snapshot: coreStateSchema.parse(first) }),
+  );
+  // Force every slice to reach its time limit without a timing assertion.
+  let clock = 0;
+  const now = t.mock.method(performance, "now", () => (clock += 10));
+  let yielded = false;
+  const turn = setImmediate(() => {
+    yielded = true;
+  });
+  try {
+    const pending = encoder.captureForWrite(first);
+    state.effects["3"] = { ...shared, status: "completed" };
+    delete state.effects['key-"128🪅'];
+    const saved = await pending;
+    assert(yielded);
+    assert.deepEqual(saved.encode(header), expected);
+    const changed = snapshots.capture(state);
+    const next = await encoder.captureForWrite(changed);
+    assert.deepEqual(
+      next.encode(header),
+      Buffer.from(JSON.stringify({ ...header, snapshot: coreStateSchema.parse(state) })),
+    );
+    assert.deepEqual(saved.encode(header), expected);
+    const bad = { ...shared };
+    Object.assign(bad, { status: "invalid" });
+    state.effects.last = bad;
+    await assert.rejects(encoder.captureForWrite(snapshots.capture(state)), /status/);
+  } finally {
+    clearImmediate(turn);
+    now.mock.restore();
+  }
+});
+
+test("the writer checks its claim after cooperative encoding before replacing the projection", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const path = join(directory, "owner", "claim.json");
+  const original = await readFile(path);
+  const claim = await retainedOwner(directory);
+  const capture = CheckpointEncoder.prototype.captureForWrite;
+  const swap = t.mock.method(
+    CheckpointEncoder.prototype,
+    "captureForWrite",
+    async function (this: CheckpointEncoder, state: ReturnType<typeof initialState>) {
+      const encoded = await capture.call(this, state);
+      await writeFile(path, JSON.stringify({ ...claim, token: randomUUID() }));
+      return encoded;
+    },
+  );
+  try {
+    const state = new StateSnapshots().capture(initialState("storage-run"));
+    await assert.rejects(store.checkpoint(state), { code: "owner_unconfirmed" });
+    await assert.rejects(readFile(join(directory, "checkpoints", "latest.json")), {
+      code: "ENOENT",
+    });
+  } finally {
+    swap.mock.restore();
+    await writeFile(path, original);
+    await store.close();
+  }
+});
+
+test("checkpoint caching never trusts mutable input or a shallow freeze", () => {
+  const encoder = new CheckpointEncoder();
+  const state = initialState("run");
+  state.effects.original = { effect: entry().transition.effect, status: "intent" };
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  const source = Object.freeze(state);
+  const snapshot = encoder.capture(source);
+  const expected = Buffer.from(
+    JSON.stringify({ ...header, snapshot: coreStateSchema.parse(source) }),
+  );
+  state.effects.original.status = "failed";
+  assert.deepEqual(snapshot.encode(header), expected);
+  assert.notDeepEqual(encoder.capture(source).encode(header), expected);
+  Object.assign(state.effects.original, { status: "invalid" });
+  assert.throws(() => encoder.capture(source));
+});
+
+test("every byte cut of a grouped journal preserves its complete prefix and exact tail", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const entries = [entry("first-🪅"), entry("second-あ")];
+  const frames = await store.appendBatch(entries);
+  await store.close();
+  const path = join(directory, "journal.jsonl");
+  const bytes = await readFile(path);
+  const lines = frames.map((frame) => Buffer.from(JSON.stringify(frame) + "\n"));
+  assert.deepEqual(bytes, Buffer.concat(lines));
+  for (let cut = bytes.length; cut >= 0; cut--) {
+    await truncate(path, cut);
+    const complete = cut === bytes.length ? 2 : cut >= lines[0].length ? 1 : 0;
+    const start = complete === 2 ? bytes.length : complete * lines[0].length;
+    const tail = bytes.subarray(start, cut);
+    if (tail.includes('"pinata.commit.v1"')) {
+      await assert.rejects(inspectStore(directory), /commit marker/);
+      continue;
+    }
+    const saved = await inspectStore(directory);
+    assert.deepEqual(saved.frames, frames.slice(0, complete));
+    assert.deepEqual(saved.tail, tail);
+  }
+});
+
+test("a failed combined journal write fences the writer before any acknowledgment", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const path = join(directory, "journal.jsonl");
+  const file = await open(path, "r");
+  const prototype = Object.getPrototypeOf(file);
+  await file.close();
+  const write = t.mock.method(
+    prototype,
+    "writeFile",
+    async function (this: FileHandle, bytes: Buffer) {
+      const first = bytes.indexOf(10) + 1;
+      await this.write(bytes.subarray(0, first + 8));
+      throw Object.assign(new Error("short journal write"), { code: "EIO" });
+    },
+  );
+  try {
+    await assert.rejects(store.appendBatch([entry("first"), entry("second")]), {
+      code: "commit_unknown",
+    });
+  } finally {
+    write.mock.restore();
+  }
+  assert.equal(store.frames.length, 0);
+  await assert.rejects(store.append(entry("third")), { code: "commit_unknown" });
+  await assert.rejects(store.close(), { code: "commit_unknown" });
+  const saved = await inspectStore(directory);
+  assert(saved.owner);
+  assert.deepEqual(
+    saved.frames.map((frame) => frame.record.requestId),
+    ["first"],
+  );
+  assert.deepEqual(saved.tail, Buffer.from('{"record'));
+});
+
+test("shared journal inputs retain only a validated and deeply frozen transition", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const shared = { shareTransitions: true };
+  try {
+    const input = entry();
+    const artifact = await store.putArtifact(Buffer.from("evidence"));
+    const raw = { ...input.transition, effect: { ...input.transition.effect, input: artifact } };
+    const transition = validatedTransition(raw);
+    assert(transition.kind === "effect_intent");
+    assert(isValidatedTransition(transition));
+    assert(!isValidatedTransition(Object.freeze(structuredClone(transition))));
+    assert(Object.isFrozen(transition.effect.ref));
+    assert(Object.isFrozen(transition.effect.input));
+    raw.effect.ref.assignment = 3;
+    assert.equal(transition.effect.ref.assignment, 1);
+    const request = { ...input, transition };
+    await assert.rejects(store.appendBatch([request], shared), /Missing referenced artifact/);
+    await assert.rejects(
+      store.appendBatch([{ ...request, artifacts: [artifact, { ...artifact, size: 0 }] }], shared),
+      /Conflicting sizes/,
+    );
+    const receipt = {
+      status: "accepted",
+      requestId: input.requestId,
+      revision: 2,
+      assignments: [],
+      resolved: [],
+    };
+    const mismatched = validatedTransition({
+      kind: "control_accepted",
+      requestId: input.requestId,
+      payloadDigest: input.payloadDigest,
+      receipt,
+      action: { kind: "background" },
+    });
+    await assert.rejects(
+      store.appendBatch([{ ...request, transition: mismatched }], shared),
+      /receipt and journal identity disagree/,
+    );
+    const invalid = entry();
+    Object.freeze(invalid.transition);
+    invalid.transition.effect.ref.assignment = 0;
+    await assert.rejects(store.appendBatch([invalid], shared), /assignment/);
+    assert.equal(store.frames.length, 0);
+    const submitted = { ...request, artifacts: [artifact] };
+    const pending = store.appendBatch([submitted], shared);
+    submitted.artifacts.length = 0;
+    const [frame] = await pending;
+    assert.equal(frame.record.transition, transition);
+    frame.record.artifacts[0].size = 1;
+    assert.deepEqual(store.frames[0].record.artifacts, [artifact]);
+    const [retry] = await store.appendBatch([{ ...request, artifacts: [artifact] }]);
+    assert.deepEqual(retry, store.frames[0]);
+    assert(retry.record.transition.kind === "effect_intent");
+    retry.record.transition.effect.ref.assignment = 9;
+    assert.deepEqual(store.frames[0].record.transition, transition);
+    await assert.rejects(
+      store.appendBatch([{ ...request, transition: validatedTransition(raw) }], shared),
+      /different content/,
+    );
+  } finally {
+    await store.close();
+  }
+  const inspection = await inspectStore(directory);
+  assert.equal(inspection.frames.length, 1);
+  assert.equal(inspection.tail.length, 0);
+  assert(!inspection.owner);
 });

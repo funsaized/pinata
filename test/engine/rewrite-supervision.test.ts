@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
+import fs from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { cleanupReceiptSchema } from "../../engine/contracts/backend.ts";
@@ -18,12 +21,23 @@ import {
   stopSupervisor,
   SupervisorLaunchError,
   type LaunchOptions,
+  type SupervisedProcess,
   type SupervisorEvent,
   type SupervisorIdentity,
 } from "../../engine/backends/supervision/index.ts";
 import { supervisorIdentitySchema } from "../../engine/backends/supervision/contracts.ts";
+import {
+  observeProcesses,
+  observeScope,
+  remainingActivity,
+} from "../../engine/backends/supervision/processes.ts";
 import { ControlClient } from "../../engine/backends/supervision/client.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
+import {
+  ControlReader,
+  processCommandSchema,
+  writeRecord,
+} from "../../engine/backends/process-transport.ts";
 
 const fixtureFile = fileURLToPath(
   new URL("./fixtures/rewrite-supervision-child.ts", import.meta.url),
@@ -32,9 +46,15 @@ const posix = process.platform === "linux" || process.platform === "darwin";
 const supported = posix || process.platform === "win32";
 const executeFile = promisify(execFile);
 
-async function temporaryDirectory(t: TestContext): Promise<string> {
+async function temporaryDirectory(
+  t: TestContext,
+  beforeRemove?: () => Promise<void>,
+): Promise<string> {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-rewrite-supervision-")));
-  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  t.after(async () => {
+    await beforeRemove?.();
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
   return directory;
 }
 
@@ -77,10 +97,14 @@ async function retainFixtureCleanup(t: TestContext, pid: number): Promise<void> 
 }
 
 async function launch(t: TestContext, mode: string, options: Partial<LaunchOptions> = {}) {
-  const directory = await temporaryDirectory(t);
+  let handle: SupervisedProcess | undefined;
+  // Windows keeps the worker's current directory locked until the worker exits.
+  const directory = await temporaryDirectory(t, async () => {
+    await handle?.stop({ reason: "Fixture cleanup", graceMs: 10, confirmationMs: 1000 });
+  });
   const events: SupervisorEvent[] = [];
   let enrolled = false;
-  const handle = await launchSupervised({
+  handle = await launchSupervised({
     directory,
     command: process.execPath,
     args: [fixtureFile, mode],
@@ -96,9 +120,6 @@ async function launch(t: TestContext, mode: string, options: Partial<LaunchOptio
     },
     ...options,
   });
-  t.after(async () => {
-    await handle.stop({ reason: "Fixture cleanup", graceMs: 10, confirmationMs: 1000 });
-  });
   return { directory, handle, events };
 }
 
@@ -111,6 +132,194 @@ function output(events: SupervisorEvent[], stream: "stdout" | "stderr" = "stdout
     )
     .join("");
 }
+
+test(
+  "control file changes wake a reader without relay traffic and missing directories still allow relay",
+  { skip: !supported, timeout: 15_000 },
+  async (t) => {
+    const { handle } = await launch(t, "hold");
+    const incoming = await temporaryDirectory(t);
+    const reader = new ProcessSignals(handle.identity, "worker", incoming);
+    const publisher = new ProcessSignals(handle.identity, "coordinator", join(incoming, "missing"));
+    try {
+      assert(publisher.diagnostic);
+      const file = join(incoming, "0000000000000001.json");
+      const before = reader.version;
+      await writeFile(file, "{}");
+      await until(() => reader.version !== before, "incoming file");
+      await assert.rejects(new ControlReader().read(file, processCommandSchema));
+      await Promise.all([reader.connect(), publisher.connect()]);
+      const connected = publisher.version;
+      reader.notify();
+      await reader.flush();
+      await until(() => publisher.version !== connected, "relay without a directory");
+      const waiting = reader.wait(reader.version);
+      reader.close();
+      await waiting;
+      const closed = reader.version;
+      reader.close();
+      await writeFile(file, "{}");
+      await setImmediate();
+      assert.equal(reader.version, closed);
+    } finally {
+      publisher.close();
+      reader.close();
+    }
+    assert.equal((await handle.stop({ graceMs: 10 })).status, "stopped");
+  },
+);
+
+test(
+  "a visible control record must survive the reader's directory barrier",
+  { skip: !posix },
+  async (t) => {
+    const dir = await temporaryDirectory(t);
+    const path = join(dir, "0000000000000001.json");
+    const command = {
+      schemaVersion: 1,
+      id: "stop",
+      runtimeOwnerEpoch: "owner",
+      ordinal: 1,
+      command: { action: "stop", reason: "Cancel fixture" },
+    };
+    const reader = new ControlReader();
+    assert.equal(await reader.read(path, processCommandSchema), undefined);
+    await writeRecord(path, command);
+    const failure = new Error("Injected sync failure");
+    let closed = false;
+    const mock = t.mock.method(fs.promises, "open", async (target: string) => {
+      assert.equal(target, dir);
+      return {
+        async sync() {
+          throw failure;
+        },
+        async close() {
+          closed = true;
+        },
+      };
+    });
+    try {
+      syncBuiltinESMExports();
+      await assert.rejects(reader.read(path, processCommandSchema), (error) => error === failure);
+      assert(closed);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await reader.read(path, processCommandSchema), command);
+  },
+);
+
+test(
+  "only an exact control retry can reuse a completed directory sync",
+  { skip: !posix },
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const path = join(directory, "0000000000000001.json");
+    const other = join(directory, "other.json");
+    const command = {
+      schemaVersion: 1,
+      id: "inspect",
+      runtimeOwnerEpoch: "owner",
+      ordinal: 1,
+      command: { action: "checkpoint" },
+    };
+    await writeRecord(path, command);
+    await writeRecord(other, command);
+    const replacement = { ...command, id: "changed" };
+    const changed = join(directory, "changed.json");
+    await writeRecord(changed, replacement);
+    const original = await readFile(path, "utf8");
+    const reader = new ControlReader();
+    const read = () => reader.read(path, processCommandSchema);
+    let barriers = 0;
+    const open = fs.promises.open;
+    const mock = t.mock.method(fs.promises, "open", async (target: string, flags: string) => {
+      if (target === directory) barriers++;
+      return open(target, flags);
+    });
+    try {
+      syncBuiltinESMExports();
+      assert.deepEqual(await read(), command);
+      assert.deepEqual(await read(), command);
+      assert.equal(barriers, 1);
+      await reader.read(other, processCommandSchema);
+      await read();
+      assert.equal(barriers, 3);
+      await writeFile(path, original.replace("inspect", "changed"));
+      await assert.rejects(read(), /digest/);
+      await writeFile(path, original);
+      await read();
+      assert.equal(barriers, 4);
+      await rm(path);
+      assert.equal(await read(), undefined);
+      await writeFile(path, original);
+      await read();
+      assert.equal(barriers, 5);
+      await writeFile(path, await readFile(changed));
+      assert.deepEqual(await read(), replacement);
+      assert.equal(barriers, 6);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+test(
+  "a durable wake bypasses the display timer and a final flush drains in-flight work",
+  { skip: !supported, timeout: 15_000 },
+  async (t) => {
+    const { handle } = await launch(t, "hold");
+    const publisher = new ProcessSignals(handle.identity, "worker");
+    const observer = new ProcessSignals(handle.identity, "coordinator");
+    await Promise.all([publisher.connect(), observer.connect()]);
+    const relayed: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const request = ControlClient.prototype.request;
+    const mocked = t.mock.method(
+      ControlClient.prototype,
+      "request",
+      async function (this: ControlClient, command: Parameters<ControlClient["request"]>[0]) {
+        if (command.action === "relay") {
+          relayed.push(command.topic);
+          if (relayed.length === 1) await held;
+        }
+        return request.call(this, command);
+      },
+    );
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      publisher.publishActivity({ kind: "activity", source: "test", ordinal: 1, text: "one" });
+      publisher.notify();
+      publisher.notify();
+      await setImmediate();
+      assert.deepEqual(relayed, ["worker"]);
+      t.mock.timers.tick(15);
+      publisher.publishActivity({ kind: "activity", source: "test", ordinal: 2, text: " two" });
+      publisher.notify();
+      const flushed = publisher.flush();
+      await setImmediate();
+      assert.deepEqual(relayed, ["worker"]);
+      release();
+      await flushed;
+      assert.deepEqual(relayed, ["worker", "activity", "worker"]);
+      t.mock.timers.reset();
+      await until(() => observer.activity?.ordinal === 2, "final snapshot");
+      assert.equal(observer.activity?.text, "one two");
+    } finally {
+      release();
+      t.mock.timers.reset();
+      mocked.mock.restore();
+      publisher.close();
+      observer.close();
+    }
+    assert.equal((await handle.stop({ graceMs: 10 })).status, "stopped");
+  },
+);
 
 test(
   "supervisor relay coalesces activity and supplies a bounded snapshot after reconnect",
@@ -209,6 +418,187 @@ for (const disconnectedStops of [1, 2])
   );
 
 test(
+  "Linux identifies one process without enumerating the host and keeps full scans for membership",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const children: ChildProcess[] = [];
+    const collect = (event: unknown) => {
+      if (
+        event &&
+        typeof event === "object" &&
+        "process" in event &&
+        event.process instanceof ChildProcess
+      )
+        children.push(event.process);
+    };
+    const launches = channel("child_process");
+    launches.subscribe(collect);
+    const scans = t.mock.method(fs.promises, "readdir");
+    syncBuiltinESMExports();
+    try {
+      const current = await observeProcess(process.pid);
+      assert(current);
+      assert.match(current.startIdentity, /^linux:[^:]+:\d+$/);
+      assert.equal(scans.mock.callCount(), 0);
+      assert.equal(children.length, 0);
+      const all = await observeProcesses();
+      assert.equal(scans.mock.callCount(), 1);
+      assert.equal(scans.mock.calls[0].arguments[0], "/proc");
+      const self = all.find((identity) => identity.pid === process.pid);
+      assert(self);
+      assert.equal(current.parent, self.parent);
+      assert.equal(current.group, self.group);
+      if (children.length) assert.equal(children[0].spawnargs[1], "-axo");
+      else assert.equal(current.startIdentity, self.startIdentity);
+      const previous = { ...current, group: 42, startIdentity: "linux:historical start" };
+      assert.deepEqual(remainingActivity([current], 42, [previous]), [current]);
+      const prior = children.length;
+      assert.equal(await observeProcess(2_147_483_647), undefined);
+      assert.equal(scans.mock.callCount(), 1);
+      assert.equal(children.length, prior);
+    } finally {
+      scans.mock.restore();
+      syncBuiltinESMExports();
+      launches.unsubscribe(collect);
+    }
+  },
+);
+
+test(
+  "Linux membership reads every stat, tolerates exits and discards incomplete scans",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const leader = process.pid;
+    const pids = Array.from({ length: 48 }, (_, index) => leader + index);
+    const exited = leader + 40;
+    const escaped = leader + 10;
+    const zombie = leader + 12;
+    let fault = "ESRCH";
+    const names = t.mock.method(fs.promises, "readdir", async () => [
+      ...pids
+        .filter((pid) => fault !== "hidden" || pid !== leader)
+        .map(String)
+        .reverse(),
+      "self",
+      "cpuinfo",
+    ]);
+    const seen: number[] = [];
+    const stats = t.mock.method(fs, "readFileSync", (path: string) => {
+      const pid = Number(path.split("/")[2]);
+      seen.push(pid);
+      if (pid === exited && fault !== "hidden") {
+        if (fault === "short") return pid + " (torn) R 39 1";
+        throw Object.assign(new Error("Process disappeared or became inaccessible"), {
+          code: fault,
+        });
+      }
+      const state = pid === zombie ? "Z" : "S";
+      const group = pid === escaped || pid === zombie ? pid : leader;
+      const parent = pid === escaped + 1 ? escaped : Math.min(pid - 1, leader);
+      return [
+        pid,
+        "(odd ) name\n) )",
+        state,
+        parent,
+        group,
+        ...Array(16).fill("0"),
+        "99999999999999999",
+        "0",
+      ].join(" ");
+    });
+    syncBuiltinESMExports();
+    try {
+      const observed = await observeProcesses();
+      assert.deepEqual(seen, pids);
+      assert.equal(observed.length, 47);
+      assert(!observed.some((row) => row.pid === exited));
+      assert(observed.every((row) => row.startIdentity.endsWith(":99999999999999999")));
+      const membership = observeScope(observed, leader, []);
+      assert.deepEqual(
+        membership.escaped.map((row) => row.pid),
+        [escaped],
+      );
+      assert(membership.enrolled.some((row) => row.pid === escaped + 1 && row.parent === escaped));
+      fault = "hidden";
+      await assert.rejects(observeProcesses(), /omits its observer/);
+      fault = "short";
+      await assert.rejects(observeProcesses(), /incomplete/);
+      fault = "EIO";
+      await assert.rejects(observeProcesses(), { code: "EIO" });
+      fault = "EACCES";
+      const fresh = await observeProcesses();
+      assert(fresh.some((row) => row.pid === process.pid));
+      assert(!fresh.some((row) => row.startIdentity.endsWith(":99999999999999999")));
+    } finally {
+      names.mock.restore();
+      stats.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+test(
+  "Linux rechecks a missing process group before deciding membership or identity",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const leader = process.pid;
+    const child = leader + 1;
+    const row = (pid: number, group: number) =>
+      [pid, "(exiting)", "R", leader, group, ...Array(16).fill("0"), "123"].join(" ");
+    const exiting = [child, "(exiting)", "X", 0, -1, -1, ...Array(15).fill("0"), "123"].join(" ");
+    let retry = "gone";
+    let reads = 0;
+    const read = (path: string) => {
+      if (path === "/proc/sys/kernel/random/boot_id") return "boot";
+      if (path === "/proc/" + leader + "/stat") return row(leader, leader);
+      assert.equal(path, "/proc/" + child + "/stat");
+      reads++;
+      if (reads % 2 === 1 || retry === "missing") return exiting;
+      if (retry === "member") return row(child, leader);
+      if (retry === "escaped") return row(child, child);
+      const code = retry === "gone" ? "ENOENT" : retry;
+      throw Object.assign(new Error("Cannot read stat"), { code });
+    };
+    const names = t.mock.method(fs.promises, "readdir", async () => [
+      String(leader),
+      String(child),
+    ]);
+    const stats = t.mock.method(fs, "readFileSync", read);
+    const single = t.mock.method(fs.promises, "readFile", async (path: string) => read(path));
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(
+        (await observeProcesses()).map((row) => row.pid),
+        [leader],
+      );
+      retry = "ESRCH";
+      assert.equal(await observeProcess(child), undefined);
+      retry = "member";
+      assert.equal((await observeProcesses()).find((row) => row.pid === child)?.group, leader);
+      assert.equal((await observeProcess(child))?.group, leader);
+      retry = "escaped";
+      const scope = observeScope(await observeProcesses(), leader, []);
+      assert.deepEqual(
+        scope.escaped.map((row) => row.pid),
+        [child],
+      );
+      retry = "missing";
+      await assert.rejects(observeProcesses(), /group/);
+      await assert.rejects(observeProcess(child), /group/);
+      retry = "EIO";
+      await assert.rejects(observeProcesses(), { code: "EIO" });
+      await assert.rejects(observeProcess(child), { code: "EIO" });
+      assert.equal(reads, 18);
+    } finally {
+      single.mock.restore();
+      stats.mock.restore();
+      names.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+test(
   "rewrite supervisor: Linux PID stat disappearance is absent while other observation errors propagate",
   { skip: process.platform !== "linux", timeout: 15_000 },
   async () => {
@@ -247,7 +637,7 @@ try {
       return original(...args);
     };
     syncBuiltinESMExports();
-    // The real ps lookup must find this live child before either injected read.
+    // A disappearing PID cannot mask a failed boot identity read.
     if (scenario.fails) {
       await assert.rejects(observeProcess(process.pid), (error) => error === errors[scenario.fails]);
     } else {
@@ -271,9 +661,11 @@ test(
   { skip: !supported, timeout: 15_000 },
   async (t) => {
     const { handle, events } = await launch(t, "stdin-eof");
+    assert.equal((await handle.observedStatus()).phase, "running");
     await handle.writeInput("one\0two\n");
     await handle.closeInput();
     assert.deepEqual(await handle.exit, { code: 0, signal: null });
+    assert.deepEqual((await handle.observedStatus()).exit, { code: 0, signal: null });
     await handle.outputDrained;
     assert.equal(output(events), "one\0two\n");
     assert.equal((await handle.stop({ graceMs: 10 })).status, "stopped");

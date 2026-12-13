@@ -95,14 +95,36 @@ export function displayText(value: string): string {
   }
   return text;
 }
-export function fit(text: string, width: number): string {
-  return truncateToWidth(text, Math.max(1, width), "");
+
+// Clipping a styled row can segment every grapheme. Keep Pi's exact result,
+// including terminal resets, for a few frames of short rows in this view.
+const clips = new WeakMap<object, Map<string, { width: number; clipped: string }>>();
+export function fit(text: string, width: number, view?: object): string {
+  const columns = Math.max(1, width);
+  if (!view || text.length > 1024) return truncateToWidth(text, columns, "");
+  let rows = clips.get(view);
+  if (!rows) {
+    rows = new Map();
+    clips.set(view, rows);
+  }
+  const previous = rows.get(text);
+  if (previous?.width === columns) return previous.clipped;
+  const clipped = truncateToWidth(text, columns, "");
+  if (!previous && rows.size >= 192) rows.delete(rows.keys().next().value ?? "");
+  rows.set(text, { width: columns, clipped });
+  return clipped;
 }
 export function lines(text: string, width: number): string[] {
   return wrapTextWithAnsi(displayText(text), Math.max(1, width)).map((line) => fit(line, width));
 }
-export function padded(text: string, width: number): string {
-  const clipped = fit(text, width);
+export function padded(text: string, width: number, view?: object): string {
+  // Pi clips runs between terminal sequences separately. Measuring the
+  // whole row first is safe only when styling can't split a grapheme.
+  if (text.length <= 1024 && !text.includes("\x1b") && !text.includes("\t")) {
+    const cells = visibleWidth(text);
+    if (cells <= width) return text + " ".repeat(width - cells);
+  }
+  const clipped = fit(text, width, view);
   return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
 }
 

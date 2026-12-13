@@ -2,6 +2,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { resolveModel } from "./models.ts";
 import { configuredProviders, resolveRunConfig } from "./config.ts";
+import { mapFileBatch } from "../storage/file-batches.ts";
 import { digestBytes } from "../storage/io.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import {
@@ -65,6 +66,13 @@ export type WorkerResolverOptions = {
   ): Promise<FrozenWorker>;
 };
 
+function workerError(request: WorkerRequest, error: unknown): unknown {
+  if (!(error instanceof DomainError)) return error;
+  const detail = new DomainError(error.code, `Worker ${request.id}: ${error.message}`, error.field);
+  detail.cause = error;
+  return detail;
+}
+
 export function createWorkerResolver(options: WorkerResolverOptions): WorkerResolver {
   return async (requests, caller, storage, context) => {
     const { config, modelLayers } = context?.config
@@ -85,9 +93,32 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
     const providerFiles = new Map<string, { path: string; artifact: ArtifactRef }>();
     const configRef = await put(Buffer.from(canonicalJson(config)));
     const workers: FrozenWorker[] = [];
+    const pending: { worker: FrozenWorker; request: WorkerRequest }[] = [];
+    const freezePending = async () => {
+      const freeze = options.freezeWorker;
+      if (!freeze || !pending.length) return;
+      const frozen = await mapFileBatch(pending.splice(0), async ({ worker, request }) => {
+        try {
+          return await freeze.call(options, worker, request, caller, { put });
+        } catch (error) {
+          throw workerError(request, error);
+        }
+      });
+      workers.push(...frozen);
+    };
     // Capture each definition once per command; later commands still see user edits.
     const definitions = new Map<string, DefinitionSource>();
     for (const request of requests) {
+      // Only independent shared plans from the same definition overlap. Finish
+      // them before discovery, parent capture or worktree inspection can start.
+      const previous = pending[0]?.request;
+      if (
+        previous &&
+        (previous.agent !== request.agent ||
+          previous.workspace !== request.workspace ||
+          previous.inheritContext !== request.inheritContext)
+      )
+        await freezePending();
       try {
         let source = definitions.get(request.agent);
         if (!source) {
@@ -294,7 +325,7 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
           inheritance === "parent"
             ? await options.parentContext?.(request, caller, context?.parentCheckpoint)
             : undefined;
-        let worker = frozenWorkerSchema.parse({
+        const worker = frozenWorkerSchema.parse({
           id: request.id,
           agent: request.agent,
           ...(request.origin ? { origin: request.origin } : {}),
@@ -336,22 +367,24 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
           },
           ...(inheritedContext ? { context: inheritedContext } : {}),
         });
-        if (options.freezeWorker)
-          worker = await options.freezeWorker(worker, request, caller, { put });
-        workers.push(worker);
+        if (options.freezeWorker) pending.push({ worker, request });
+        else workers.push(worker);
       } catch (error) {
-        if (error instanceof DomainError) {
-          const detail = new DomainError(
-            error.code,
-            `Worker ${request.id}: ${error.message}`,
-            error.field,
-          );
-          detail.cause = error;
-          throw detail;
-        }
-        throw error;
+        // A failed earlier plan takes precedence over this request's error.
+        await freezePending();
+        throw workerError(request, error);
       }
+      const first = pending[0]?.worker;
+      if (
+        first &&
+        (pending.length >= 16 ||
+          caller.kind !== "coordinator" ||
+          first.workspace === "worktree" ||
+          first.grants.inheritContext)
+      )
+        await freezePending();
     }
+    await freezePending();
     return structuredClone(workers);
   };
 }

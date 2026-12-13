@@ -44,18 +44,18 @@ export const journalRecordSchema = z
         message: "Acceptance receipt and journal identity disagree",
         path: ["transition"],
       });
-    for (const artifact of transitionArtifacts(transition)) {
-      if (
-        !record.artifacts.some(
-          (entry) => entry.digest === artifact.digest && entry.size === artifact.size,
-        )
-      )
-        context.addIssue({
-          code: "custom",
-          message: `Missing referenced artifact ${artifact.digest}`,
-          path: ["artifacts"],
-        });
+    const required = transitionArtifacts(transition);
+    if (required.length) {
+      const present = new Set(record.artifacts.map((entry) => `${entry.digest}/${entry.size}`));
+      for (const artifact of required)
+        if (!present.has(`${artifact.digest}/${artifact.size}`))
+          context.addIssue({
+            code: "custom",
+            message: `Missing referenced artifact ${artifact.digest}`,
+            path: ["artifacts"],
+          });
     }
+    if (record.artifacts.length < 2) return;
     const sizes = new Map<string, number>();
     for (const artifact of record.artifacts) {
       const previous = sizes.get(artifact.digest);

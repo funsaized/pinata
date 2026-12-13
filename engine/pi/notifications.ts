@@ -15,22 +15,26 @@ import { resultStatus } from "../ui/projection.ts";
 
 export const completionMessageType = "pinata.completion.v1";
 export const workerMessageType = "pinata.message.v1";
+const markerPrefix = "[pinata-notice:";
 export function noticeMarker(id: string): string {
-  return `[pinata-notice:${id}]`;
+  return `${markerPrefix}${id}]`;
 }
 
-export function noticeInPayload(payload: unknown, id: string, content: unknown): boolean {
-  const marker = noticeMarker(id);
-  if (typeof content !== "string" || !content.includes(marker)) return false;
+function* payloadStrings(payload: unknown): Generator<string> {
   const pending = [payload];
   const visited = new Set<object>();
   while (pending.length) {
     const value = pending.pop();
-    if (typeof value === "string" && value.includes(content)) return true;
+    if (typeof value === "string") yield value;
     if (!value || typeof value !== "object" || visited.has(value)) continue;
     visited.add(value);
-    pending.push(...Object.values(value));
+    for (const child of Object.values(value)) pending.push(child);
   }
+}
+
+export function noticeInPayload(payload: unknown, id: string, content: unknown): boolean {
+  if (typeof content !== "string" || !content.includes(noticeMarker(id))) return false;
+  for (const value of payloadStrings(payload)) if (value.includes(content)) return true;
   return false;
 }
 
@@ -51,17 +55,62 @@ export function consumedNoticeIds(
   outbox: CoreState["outbox"],
   payload: unknown,
 ): string[] {
-  return branch.flatMap((entry) => {
+  type Candidate = { id: string; content: string; offset: number; found: boolean };
+  const byMarker = new Map<string, Candidate[]>();
+  const ordered: Candidate[] = [];
+  let longestKey = 0;
+  for (const entry of branch) {
     const id = noticeId(entry);
-    return id &&
-      outbox[id] &&
-      outbox[id].state !== "consumed" &&
-      outbox[id].attempts.length &&
-      entry.type === "custom_message" &&
-      noticeInPayload(payload, id, entry.content)
-      ? [id]
-      : [];
-  });
+    if (
+      !id ||
+      !Object.hasOwn(outbox, id) ||
+      outbox[id].state === "consumed" ||
+      !outbox[id].attempts.length ||
+      entry.type !== "custom_message" ||
+      typeof entry.content !== "string"
+    )
+      continue;
+    const marker = noticeMarker(id);
+    const offset = entry.content.indexOf(marker);
+    if (offset === -1) continue;
+    const candidate = { id, content: entry.content, offset, found: false };
+    ordered.push(candidate);
+    // IDs can contain closing brackets. Use the first bracket only for
+    // lookup, then compare the complete message at the exact marker offset.
+    const key = marker.slice(0, marker.indexOf("]") + 1);
+    longestKey = Math.max(longestKey, key.length);
+    const group = byMarker.get(key);
+    if (group) group.push(candidate);
+    else byMarker.set(key, [candidate]);
+  }
+  if (!ordered.length) return [];
+  let remaining = ordered.length;
+  for (const value of payloadStrings(payload)) {
+    let end = -1;
+    for (
+      let start = value.indexOf(markerPrefix);
+      start !== -1;
+      start = value.indexOf(markerPrefix, start + markerPrefix.length)
+    ) {
+      if (end < start) end = value.indexOf("]", start + markerPrefix.length);
+      if (end === -1) break;
+      if (end - start + 1 > longestKey) continue;
+      const group = byMarker.get(value.slice(start, end + 1));
+      if (!group) continue;
+      for (const candidate of group) {
+        if (
+          !candidate.found &&
+          start >= candidate.offset &&
+          value.startsWith(candidate.content, start - candidate.offset)
+        ) {
+          candidate.found = true;
+          remaining--;
+        }
+      }
+    }
+    if (!remaining) break;
+  }
+  return ordered.filter((entry) => entry.found).map((entry) => entry.id);
 }
 
 async function savedNotice(context: ExtensionContext, id: string): Promise<boolean> {

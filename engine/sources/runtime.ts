@@ -13,6 +13,7 @@ import {
 } from "../contracts/index.ts";
 import { StorageError } from "../storage/io.ts";
 import type { Runtime } from "../runtime/index.ts";
+import { copyPublishedConversation } from "../runtime/queries.ts";
 export { ToolPages, toolContentBytes } from "./pages.ts";
 
 export type SnapshotEvent = Extract<RuntimeEvent, { kind: "snapshot" }>;
@@ -152,7 +153,12 @@ export function bindRuntime(service: RuntimeService, caller: CallerAuthority): R
     snapshot,
     subscribe: async (consume) => service.subscribe({}, authority, consume),
     async request(input, signal) {
-      return surfaceReplySchema.parse(await callRuntime(service, authority, input, signal));
+      const reply = await callRuntime(service, authority, input, signal);
+      if (reply.status === "ok" && reply.response.method === "query") {
+        const page = copyPublishedConversation(reply.response.result);
+        if (page) return { status: "ok", response: { method: "query", result: page } };
+      }
+      return surfaceReplySchema.parse(reply);
     },
   };
 }

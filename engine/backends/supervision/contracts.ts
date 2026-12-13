@@ -5,7 +5,6 @@ import {
   revisionSchema,
   textSchema,
 } from "../../contracts/common.ts";
-import { cleanupReceiptSchema } from "../../contracts/backend.ts";
 
 export const processIdentitySchema = z.strictObject({
   pid: revisionSchema.positive(),
@@ -198,12 +197,6 @@ export const controlPacketSchema = z.union([
   relayMessageSchema.extend({ kind: z.literal("relay") }),
 ]);
 export const stopResponseSchema = z.strictObject({ stopId: z.uuid(), evidence: artifactRefSchema });
-export const savedCleanupSchema = z.strictObject({
-  schemaVersion: z.literal(1),
-  supervisor: z.uuid(),
-  receipt: cleanupReceiptSchema,
-  receiptArtifact: artifactRefSchema,
-});
 
 export function processKey(identity: ProcessIdentity): string {
   return `${identity.pid}/${identity.startIdentity}`;

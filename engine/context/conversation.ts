@@ -2,7 +2,7 @@ import type { Api, JsonObject, JsonValue, Model, Message } from "@earendil-works
 import {
   buildSessionProjection,
   parseSessionEntries,
-  type SessionManager,
+  SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { validateConversation } from "../agent/conversation.ts";
 import { type ArtifactPort, type SessionCheckpoint } from "../contracts/backend.ts";
@@ -15,7 +15,7 @@ import {
 } from "../contracts/context.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { materializeConversation } from "../storage/conversation.ts";
-import { digestBytes } from "../storage/io.ts";
+import { digestBytes, syncDirectory, writeSynced } from "../storage/io.ts";
 
 const privateKey =
   /^(?:api[-_]?key|access[-_]?token|refresh[-_]?token|authorization|cookie|password|secret|credentials?|delegation[-_]?token|host[-_]?token)$/i;
@@ -38,6 +38,9 @@ function redact(value: JsonValue, secrets: readonly string[]): JsonValue {
   return value;
 }
 
+type ToolResult = Extract<SeedMessage, { role: "toolResult" }>;
+type ToolPair = { name: string; result?: ToolResult | null };
+
 function filterPairs(seed: ConversationSeed): ConversationSeed {
   const messages: SeedMessage[] = [];
   const retainedResults = new Set<SeedMessage>();
@@ -57,22 +60,24 @@ function filterPairs(seed: ConversationSeed): ConversationSeed {
       messages.push(message);
       continue;
     }
-    const following: Extract<SeedMessage, { role: "toolResult" }>[] = [];
+    // A repeated ID invalidates every call with that ID in this turn.
+    // A repeated matching result also stays ambiguous, even on a third hit.
+    const calls = new Map<string, ToolPair | null>();
+    for (const part of message.content) {
+      if (part.type === "toolCall")
+        calls.set(part.id, calls.has(part.id) ? null : { name: part.name });
+    }
     for (let next = index + 1; next < seed.messages.length; next++) {
-      const candidate = seed.messages[next];
-      if (candidate.role !== "toolResult") break;
-      following.push(candidate);
+      const result = seed.messages[next];
+      if (result.role !== "toolResult") break;
+      const call = calls.get(result.toolCallId);
+      if (call && call.name === result.toolName)
+        call.result = call.result === undefined ? result : null;
     }
     const content = message.content.filter((part) => {
       if (part.type !== "toolCall") return true;
-      const matching = following.filter(
-        (result) => result.toolCallId === part.id && result.toolName === part.name,
-      );
-      const duplicate =
-        message.content.filter(
-          (candidate) => candidate.type === "toolCall" && candidate.id === part.id,
-        ).length !== 1;
-      if (matching.length !== 1 || usedIds.has(part.id) || duplicate) {
+      const result = calls.get(part.id)?.result;
+      if (!result || usedIds.has(part.id)) {
         omissions.push({
           source: message.source,
           reason: "Tool call lacks a completed unique result",
@@ -80,12 +85,28 @@ function filterPairs(seed: ConversationSeed): ConversationSeed {
         return false;
       }
       usedIds.add(part.id);
-      retainedResults.add(matching[0]);
+      retainedResults.add(result);
       return true;
     });
     if (content.length) messages.push({ ...message, content });
   }
   return { ...seed, messages, omissions };
+}
+
+function validateSeed(input: unknown): ConversationSeed {
+  const seed = conversationSeedSchema.parse(input);
+  const filtered = filterPairs(seed);
+  // Filtering only drops messages or parts. Dropping a part records an
+  // omission. An already empty assistant message disappears without one.
+  if (
+    filtered.messages.length !== seed.messages.length ||
+    filtered.omissions.length !== seed.omissions.length
+  )
+    throw new DomainError(
+      "context_unavailable",
+      "Parent conversation seed contains incomplete tool pairs",
+    );
+  return seed;
 }
 
 // This is a data projection of one immutable parent branch. No session is forked,
@@ -193,6 +214,24 @@ export async function freezeConversationSeed(options: {
   }
 }
 
+// One delegated command has a single frozen parent checkpoint. Keep only
+// the reference, and let each child verify and import its own copy.
+export function childContextForCommand(
+  checkpoint: SessionCheckpoint | undefined,
+  artifacts: ArtifactPort,
+): () => Promise<ArtifactRef> {
+  let pending: Promise<ArtifactRef> | undefined;
+  return async () => {
+    if (!checkpoint)
+      throw new DomainError(
+        "context_unavailable",
+        "Delegating parent has no captured conversation",
+      );
+    pending ??= freezeConversationSeed({ checkpoint, artifacts }).then((result) => result.artifact);
+    return { ...(await pending) };
+  };
+}
+
 export async function readConversationSeed(
   ref: ArtifactRef,
   artifacts: ArtifactPort,
@@ -201,31 +240,61 @@ export async function readConversationSeed(
     const bytes = Buffer.from(await artifacts.read(ref));
     if (bytes.length !== ref.size || digestBytes(bytes) !== ref.digest)
       throw new DomainError("context_unavailable", "Parent conversation seed content changed");
-    const seed = conversationSeedSchema.parse(JSON.parse(bytes.toString("utf8")));
-    if (canonicalJson(filterPairs(seed)) !== canonicalJson(seed))
-      throw new DomainError(
-        "context_unavailable",
-        "Parent conversation seed contains incomplete tool pairs",
-      );
-    return seed;
+    return validateSeed(JSON.parse(bytes.toString("utf8")));
   } catch (cause) {
     if (cause instanceof DomainError) throw cause;
     throw new DomainError("context_unavailable", "Parent conversation seed is unavailable");
   }
 }
 
+type SeedModel = Pick<Model<Api>, "api" | "provider" | "id">;
+
+export async function initializeConversationSeed(
+  manager: SessionManager,
+  options: { ref: ArtifactRef; artifacts: ArtifactPort; model: SeedModel },
+): Promise<SessionManager> {
+  const seed = await readConversationSeed(options.ref, options.artifacts);
+  const path = manager.getSessionFile();
+  const header = manager.getHeader();
+  // Pi persists each appended message synchronously. Stage long imports in
+  // a fresh Pi manager, limiting the extra serialized copy for large inputs.
+  if (
+    !path ||
+    !header ||
+    manager.getEntryCount() ||
+    seed.messages.length < 256 ||
+    options.ref.size > 8 * 1024 * 1024
+  ) {
+    appendSeed(manager, seed, options.model);
+    return manager;
+  }
+  const staged = SessionManager.inMemory(manager.getCwd());
+  appendSeed(staged, seed, options.model);
+  const records = [header, ...staged.getEntries()].map((entry) => JSON.stringify(entry));
+  const directory = manager.getSessionDir();
+  await writeSynced(path, Buffer.from(records.join("\n") + "\n"), "session-seed");
+  await syncDirectory(directory);
+  const restored = SessionManager.open(path, directory, manager.getCwd());
+  const entries = [restored.getHeader(), ...restored.getEntries()];
+  if (
+    restored.getLeafId() !== staged.getLeafId() ||
+    entries.length !== records.length ||
+    entries.some((entry, index) => JSON.stringify(entry) !== records[index])
+  )
+    throw new DomainError("context_unavailable", "Imported parent session changed on disk");
+  return restored;
+}
+
 export function importConversationSeed(
   manager: SessionManager,
   seed: ConversationSeed,
-  model: Pick<Model<Api>, "api" | "provider" | "id">,
+  model: SeedModel,
 ): void {
-  const parsed = conversationSeedSchema.parse(seed);
-  if (canonicalJson(filterPairs(parsed)) !== canonicalJson(parsed))
-    throw new DomainError(
-      "context_unavailable",
-      "Parent conversation seed contains incomplete tool pairs",
-    );
-  for (const item of parsed.messages) {
+  appendSeed(manager, validateSeed(seed), model);
+}
+
+function appendSeed(manager: SessionManager, seed: ConversationSeed, model: SeedModel): void {
+  for (const item of seed.messages) {
     let message: Message;
     const timestamp = Date.now();
     switch (item.role) {

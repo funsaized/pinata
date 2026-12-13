@@ -55,7 +55,7 @@ import { ToolPages } from "../sources/pages.ts";
 import type { ChildPort } from "../contracts/delegation.ts";
 import { materializeSkills, readLoadout, verifyProviders } from "../definitions/resources.ts";
 import { freezeInstructions } from "../context/instructions.ts";
-import { importConversationSeed, readConversationSeed } from "../context/conversation.ts";
+import { initializeConversationSeed } from "../context/conversation.ts";
 import { trustedOutputSchema, type TrustedBootstrap } from "../definitions/typed.ts";
 
 export type SessionProcesses = {
@@ -144,13 +144,15 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
     let ui: InteractiveMode | undefined;
     try {
       processes = this.options.createProcesses?.(launch);
-      const manager = await openConversation(launch);
-      if (launch.worker.context && !launch.continuation)
-        importConversationSeed(
-          manager,
-          await readConversationSeed(launch.worker.context, launch.artifacts),
-          model,
-        );
+      const opened = await openConversation(launch);
+      const manager =
+        launch.worker.context && !launch.continuation
+          ? await initializeConversationSeed(opened, {
+              ref: launch.worker.context,
+              artifacts: launch.artifacts,
+              model,
+            })
+          : opened;
       const initialEntryCount = manager.getEntryCount();
       const initialBranch = manager.getLeafId();
       let isFinished = false;
@@ -289,16 +291,27 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           ([id, item]) => item.entryId && !consumed.has(id),
         );
         if (!ready.length) return;
-        const saved = await checkpoint();
-        for (const [messageId, item] of ready) {
-          await observe({
-            kind: "input_consumed",
-            messageId,
-            checkpoint: saved.artifact,
-            entryId: item.entryId,
-          });
-          consumed.add(messageId);
-          pendingInputs.delete(messageId);
+        // Consumption names the full Pi session. Only previews and results
+        // need a separate assignment excerpt.
+        const saved = await checkpointConversation(manager, launch.worker.id, launch.artifacts);
+        // These inputs already appear in the same checkpoint. Submit one
+        // writer group in order and drain it before retrying any lost receipt.
+        const groupSize = 32;
+        for (let offset = 0; offset < ready.length; offset += groupSize) {
+          const group = ready.slice(offset, offset + groupSize);
+          const results = await Promise.allSettled(
+            group.map(async ([messageId, item]) => {
+              await observe({
+                kind: "input_consumed",
+                messageId,
+                checkpoint: saved.artifact,
+                entryId: item.entryId,
+              });
+              consumed.add(messageId);
+              pendingInputs.delete(messageId);
+            }),
+          );
+          for (const result of results) if (result.status === "rejected") throw result.reason;
         }
       };
       const extension = workerExtension({

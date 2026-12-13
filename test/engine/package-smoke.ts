@@ -132,8 +132,13 @@ async function main() {
         "-e",
         `
       import assert from "node:assert/strict";
+      const api = await import("pi-pinata");
+      const host = await import("pi-pinata/host");
       const contracts = await import("pi-pinata/contracts");
       const runtime = await import("pi-pinata/runtime");
+      assert.equal(api.Runtime, runtime.Runtime);
+      assert.equal(api.openHost, host.openHost);
+      assert.equal(api.defineAgent, host.defineAgent);
       assert.equal(typeof contracts.schemaRegistry["pinata.command.v1"].safeParse, "function");
       assert.equal(typeof runtime.Runtime.open, "function");
       console.log(JSON.stringify({ node: process.version, pureImports: true }));

@@ -7,8 +7,34 @@ import {
   type CommandEnvelope,
   type ControlTransition,
   type CoreState,
+  type RuntimeCommand,
 } from "../contracts/index.ts";
 import { checkChildCommand } from "./delegation.ts";
+import { outstandingAssignments } from "./indexes.ts";
+
+function inScope(
+  state: CoreState,
+  command: Extract<RuntimeCommand, { kind: "cancel" }>,
+  target: AssignmentRef,
+): boolean {
+  if (command.scope === "run") return true;
+  // Follow exact parent assignments even through ancestors that have finished.
+  let ref = target;
+  while (ref.worker !== command.worker) {
+    if (!command.descendants) return false;
+    const worker = state.workers[ref.worker];
+    const parent = worker.parentAssignment;
+    if (
+      !parent ||
+      parent.run !== state.run ||
+      !Object.hasOwn(state.workers, parent.worker) ||
+      state.workers[parent.worker].depth >= worker.depth
+    )
+      return false;
+    ref = parent;
+  }
+  return command.scope === "worker" || ref.assignment === command.assignment;
+}
 
 export function prepareControl(
   state: CoreState,
@@ -23,7 +49,7 @@ export function prepareControl(
   if (Object.hasOwn(state.receipts, envelope.requestId))
     throw new DomainError("conflict", "Control request is already accepted", "requestId");
   const command = envelope.command;
-  let targets: AssignmentRef[] = [];
+  const targets: AssignmentRef[] = [];
   if (command.kind === "cancel") {
     if (
       command.scope !== "run" &&
@@ -52,35 +78,8 @@ export function prepareControl(
       );
     if (command.scope === "run" && command.worker !== undefined)
       throw new DomainError("invalid_input", "worker is not valid with run scope", "worker");
-    const selected = Object.values(state.assignments).filter(
-      (assignment) =>
-        command.scope === "run" ||
-        (assignment.ref.worker === command.worker &&
-          (command.scope === "worker" || assignment.ref.assignment === command.assignment)),
-    );
-    const selectedKeys = new Set(selected.map((assignment) => assignmentKey(assignment.ref)));
-    if (command.descendants || command.scope === "run") {
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const assignment of Object.values(state.assignments)) {
-          const parent = state.workers[assignment.ref.worker].parentAssignment;
-          const key = assignmentKey(assignment.ref);
-          if (parent && selectedKeys.has(assignmentKey(parent)) && !selectedKeys.has(key)) {
-            selectedKeys.add(key);
-            changed = true;
-          }
-        }
-      }
-    }
-    targets = Object.values(state.assignments)
-      .filter(
-        (assignment) =>
-          selectedKeys.has(assignmentKey(assignment.ref)) &&
-          (assignment.execution.phase !== "ended" ||
-            assignment.execution.cleanup === "unconfirmed"),
-      )
-      .map((assignment) => assignment.ref);
+    for (const { ref } of outstandingAssignments(state))
+      if (inScope(state, command, ref)) targets.push(ref);
   } else if (command.kind !== "background" && command.kind !== "capacity")
     throw new DomainError("unsupported", `${command.kind} is not a lifecycle control`);
   return {

@@ -284,12 +284,16 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         return await surfaceCommand(args, io);
     }
   } catch (error) {
-    const detail =
-      error instanceof SyntaxError
-        ? { code: "invalid_input", message: "Input is not valid JSON" }
-        : surfaceError(error);
-    if (args?.flags.has("json")) output(args, io, { status: "error", error: detail });
-    else io.error(`pinata: ${detail.message.split("\n").map(safeLabel).join("\n  ")}\n`);
-    return 2;
+    return reportError(error, io, args);
   }
+}
+
+export function reportError(error: unknown, io: CliIO, args?: CliArguments): number {
+  const detail =
+    error instanceof SyntaxError
+      ? { code: "invalid_input", message: "Input is not valid JSON" }
+      : surfaceError(error);
+  if (args?.flags.has("json")) output(args, io, { status: "error", error: detail });
+  else io.error(`pinata: ${detail.message.split("\n").map(safeLabel).join("\n  ")}\n`);
+  return 2;
 }

@@ -4,11 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { z } from "zod";
 import {
   canonicalJson,
   definitionSchema,
   DomainError,
   queryResultSchema,
+  runtimeQuerySchema,
+  surfaceCallSchema,
   type ArtifactPort,
   type AssignmentRef,
   type ArtifactRef,
@@ -21,7 +24,9 @@ import { openSavedSource } from "../../engine/sources/saved.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 import { DurableStore } from "../../engine/storage/index.ts";
+import { ScreenRouter } from "../../engine/ui/router.ts";
 import { piFixture } from "./rewrite-pi-fixture.ts";
+import { UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 function deferred() {
   let resolve: () => void = () => {};
@@ -70,6 +75,11 @@ test("conversation pagination binds an immutable snapshot to its assignment and 
   assert.equal(first.entries.length, 100);
   assert.equal(first.complete, false);
   assert(first.cursor);
+  assert(first.artifact);
+  first.ref.worker = "caller-edit";
+  first.artifact.size = 0;
+  assert.equal(ref.worker, "worker");
+  assert(artifact.size > 0);
   const replacement = await artifacts.put(
     Buffer.from(canonicalJson({ schemaVersion: 1, ref, entries: [] })),
   );
@@ -323,6 +333,80 @@ test("conversation cache bounds retained source bytes and still pages oversized 
   assert.equal(reads.length, 2, "Oversized snapshots remain readable but are not retained in RAM");
 });
 
+test("freshly parsed conversation chunks preserve JSON schema normalization and errors", async () => {
+  const { artifacts } = conversationArtifacts();
+  const ref = { run: "read", worker: "worker", assignment: 1 };
+  const metadata = {
+    kind: "assignment" as const,
+    ref,
+    session: "one",
+    fromEntry: null,
+    throughEntry: "last",
+  };
+  const special = [
+    '["\\u0000",null,true,-0,1e100,{"constructor":{"nested":false}}]',
+    '{"__proto__":1,"value":[{"\\u005f_proto__":{"removed":true},"safe":0}]}',
+    "[".repeat(135) + "1" + "]".repeat(135),
+    '{"nested":{"own":1,"own":2},"__proto__":1e999}',
+  ];
+  const query = async (last: string) => {
+    const bytes = Buffer.from(special.join("\n") + "\n" + "null\n".repeat(150) + last + "\n");
+    const artifact = await storeConversation(bytes, metadata, artifacts);
+    return new ConversationQueries(artifacts).query(
+      { kind: "conversation", ref },
+      { source: "assignment", artifact },
+    );
+  };
+  const page = await query("false");
+  assert.deepEqual(
+    page.entries.slice(0, special.length),
+    special.map((line) => z.json().parse(JSON.parse(line))),
+  );
+  await assert.rejects(query('{"usage":[{"cost":1e999}]}'), /cannot be read/);
+});
+
+test("only the exact published conversation can reuse JSON validation in a bound source", async (t) => {
+  const world = await piFixture(t, async () => fauxAssistantMessage("unused"));
+  const source = bindRuntime(world.runtime, world.caller);
+  const ref = { run: source.run, worker: "worker", assignment: 1 };
+  const input = { kind: "conversation" as const, ref };
+  const request = { method: "query", input };
+  const { artifacts } = conversationArtifacts();
+  const bytes = Buffer.from(
+    `{"schemaVersion":1,"ref":${JSON.stringify(ref)},"entries":[{"__proto__":1,"child":[-0,{"constructor":"own"}]}]}`,
+  );
+  const artifact = await artifacts.put(bytes);
+  const page = await new ConversationQueries(artifacts).query(
+    input,
+    { source: "assignment", artifact },
+    "frozen",
+  );
+  assert(Object.isFrozen(page));
+  assert(Object.isFrozen(page.entries[0]));
+  assert(!Object.isFrozen(ref));
+  assert(!Object.isFrozen(artifact));
+  let reply = page;
+  t.mock.method(world.runtime, "query", async () => reply);
+  const first = await source.request(request);
+  assert(first.status === "ok" && first.response.method === "query");
+  const copy = first.response.result;
+  assert(copy.kind === "conversation");
+  assert.deepEqual(copy, queryResultSchema.parse(page));
+  const row = copy.entries[0];
+  assert(row && typeof row === "object" && !Array.isArray(row) && Array.isArray(row.child));
+  row.child.splice(0);
+  assert.deepEqual(page.entries, [{ child: [-0, { constructor: "own" }] }]);
+  assert.deepEqual(await source.request(request), {
+    status: "ok",
+    response: { method: "query", result: page },
+  });
+
+  reply = Object.freeze({ ...page, entries: [{ invalid: Number.POSITIVE_INFINITY }] });
+  await assert.rejects(source.request(request), z.ZodError);
+  reply = Object.freeze({ ...page, artifact: { ...artifact, size: -1 } });
+  await assert.rejects(source.request(request), z.ZodError);
+});
+
 test("checkpoint pagination validates the full entry chain before serving cached pages", async () => {
   const { artifacts, reads } = conversationArtifacts();
   const queries = new ConversationQueries(artifacts);
@@ -529,7 +613,19 @@ test(
     const saved = await openSavedSource(world.storeDirectory);
     const direct = bindRuntime(world.runtime, { ...world.caller, kind: "viewer" });
     const request = { method: "query", input: { kind: "conversation", ref } };
-    assert.deepEqual(await saved.request(request), await direct.request(request));
+    const retained = await saved.request(request);
+    const attached = await direct.request(request);
+    assert.deepEqual(retained, attached);
+    for (const reply of [retained, attached]) {
+      assert(reply.status === "ok" && reply.response.method === "query");
+      const page = reply.response.result;
+      assert(page.kind === "conversation" && page.artifact);
+      page.artifact.size = 0;
+      page.entries.length = 0;
+    }
+    const expected = { status: "ok", response: { method: "query", result: first } };
+    assert.deepEqual(await saved.request(request), expected);
+    assert.deepEqual(await direct.request(request), expected);
     for (const [assignment, text] of [
       [1, "Scripted reply 1"],
       [2, "Scripted reply 2"],
@@ -608,6 +704,91 @@ test("large chunked conversations page only overlapping chunks after cache evict
     }),
     /invalid for this runtime/,
   );
+});
+
+test("following a verified transcript skips only shared chunks with an independently signed cursor", async (t) => {
+  const { artifacts, values, reads } = conversationArtifacts();
+  const queries = new ConversationQueries(artifacts);
+  const source = new UiSource(uiState(1));
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  const ref = router.selected;
+  assert(ref);
+  const rows = Array.from({ length: 650 }, (_, i) => ({
+    message: { role: "user", content: "🍭" + i },
+  }));
+  const store = () =>
+    storeConversation(
+      Buffer.from(rows.map((row) => JSON.stringify(row) + "\n").join("")),
+      { kind: "assignment", ref, session: "one", fromEntry: null, throughEntry: "last" },
+      artifacts,
+    );
+  const snapshot = { source: "assignment" as const, artifact: await store() };
+  let first: string | undefined;
+  let resumed: string | undefined;
+  source.respond = async (input) => {
+    const call = surfaceCallSchema.parse(input);
+    assert(call.method === "query");
+    const request = runtimeQuerySchema.parse(call.input);
+    assert(request.kind === "conversation");
+    const result = await queries.query(request, snapshot);
+    if (!request.cursor) first = result.cursor;
+    else resumed = request.cursor;
+    return { status: "ok", response: { method: "query", result: structuredClone(result) } };
+  };
+  async function refresh(calls: number) {
+    source.calls.length = 0;
+    await router.loadConversation();
+    const view = router.conversation();
+    assert(!view.error, view.error);
+    assert(view.page?.complete);
+    assert.deepEqual(view.page.entries, rows);
+    assert.equal(source.calls.length, calls);
+  }
+  await refresh(7);
+  rows[649].message.content += "x";
+  snapshot.artifact = await store();
+  const manifest = parseConversationManifest(await artifacts.read(snapshot.artifact));
+  assert(manifest);
+  reads.length = 0;
+  await refresh(2);
+  for (const chunk of manifest.chunks) assert(reads.includes(chunk.artifact.digest));
+  assert(first && resumed && first !== resumed);
+  const page = (cursor: string) => ({ kind: "conversation" as const, ref, cursor });
+  assert.deepEqual((await queries.query(page(first))).entries, rows.slice(100, 200));
+  assert.deepEqual((await queries.query(page(resumed))).entries, rows.slice(640));
+  await assert.rejects(queries.query(page(resumed + "!")), /invalid for this runtime/);
+  await assert.rejects(
+    queries.query(page(resumed.slice(0, -8) + "modified")),
+    /invalid for this runtime/,
+  );
+  await assert.rejects(
+    queries.query({ ...page(resumed), ref: { ...ref, assignment: 2 } }),
+    /invalid for this runtime/,
+  );
+  await assert.rejects(
+    new ConversationQueries(artifacts).query(page(resumed)),
+    /invalid for this runtime/,
+  );
+  const end = manifest.chunks.at(-1);
+  assert(end);
+  const damaged = end.artifact.digest;
+  const retained = values.get(damaged);
+  assert(retained);
+  values.set(damaged, Buffer.alloc(retained.length));
+  await assert.rejects(queries.query(page(resumed)), /cannot be read/);
+  values.set(damaged, retained);
+  await refresh(1);
+  rows[0].message.content = "other";
+  snapshot.artifact = await store();
+  await refresh(7);
+  rows[649].message.content += "y";
+  snapshot.artifact = await store();
+  queries.clear();
+  await refresh(7);
+  rows[257].message.content = "middle";
+  snapshot.artifact = await store();
+  await refresh(5);
 });
 
 test("chunked first pages validate Pi parent links beyond the requested page", async () => {

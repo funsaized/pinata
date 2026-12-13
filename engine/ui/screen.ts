@@ -190,7 +190,12 @@ export class PinataScreen implements Component, Focusable {
     for (let index = 0; index < rows.length; index++) rows[index] = " " + rows[index];
     rows.push("");
     this.editorTop = rows.length;
-    return [...rows, ...editor].map((line) => this.paint()("background", padded(line, width)));
+    return [...rows, ...editor].map((line, index) =>
+      this.paint()(
+        "background",
+        padded(line, width, index < rows.length ? this.router : undefined),
+      ),
+    );
   }
   invalidate(): void {
     this.editor.invalidate();
@@ -304,13 +309,7 @@ export class PinataScreen implements Component, Focusable {
         this.router.search += data;
       this.router.refreshView();
       const previous = this.router.searchSelected;
-      if (
-        matchesKey(data, "escape") &&
-        previous &&
-        this.router
-          .fleetAssignments()
-          .some((row) => assignmentKey(row.ref) === assignmentKey(previous))
-      )
+      if (matchesKey(data, "escape") && previous && this.router.fleetIndex(previous) >= 0)
         this.router.navigate("fleet", previous);
       return;
     }

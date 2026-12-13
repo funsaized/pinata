@@ -14,6 +14,7 @@ import { loadBootstrap } from "../definitions/typed.ts";
 import { readLoadout } from "../definitions/resources.ts";
 import { fileChildClient } from "./delegation-transport.ts";
 import {
+  ControlReader,
   numberedPath,
   processArtifacts,
   processBriefSchema,
@@ -37,8 +38,8 @@ async function runWorker(directory: string, interactive: boolean): Promise<void>
   if (!manifest) throw new Error("Worker launch manifest is missing");
   const enrollment = await readRecord(join(directory, "enrollment.json"), processEnrollmentSchema);
   if (!enrollment) throw new Error("Worker supervisor enrollment is missing");
-  const signals = new ProcessSignals(enrollment.supervisor, "worker");
   const release = interactive ? await attachPaneLifetime(directory) : undefined;
+  const signals = new ProcessSignals(enrollment.supervisor, "worker", join(directory, "commands"));
   try {
     await signals.connect();
     await runSession(directory, manifest, signals, interactive);
@@ -175,11 +176,12 @@ async function runSession(
     signals.wake();
   });
   let runtimeOwnerEpoch = manifest.launch.ownerEpoch;
+  const commands = new ControlReader();
   let commandOrdinal = 1;
   while (true) {
     const version = signals.version;
     if (outcomeFailure) throw outcomeFailure;
-    const command = await readRecord(
+    const command = await commands.read(
       numberedPath(directory, "commands", commandOrdinal),
       processCommandSchema,
     );

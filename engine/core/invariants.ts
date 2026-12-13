@@ -4,6 +4,7 @@ import {
   DomainError,
   type AcceptedTransition,
   type CoreState,
+  type InboxMessage,
 } from "../contracts/index.ts";
 import { validateAssignmentGraph } from "./graph.ts";
 import { prepareDecisionAnswers } from "./messages.ts";
@@ -49,6 +50,15 @@ export function validateAcceptance(
     )
       throw new DomainError("conflict", "New worker lacks its first accepted assignment");
   }
+  const initial = new Map<string, InboxMessage>();
+  if (transition.assignments.length) {
+    for (const message of transition.messages) {
+      const key = assignmentKey(message.target);
+      if (initial.has(key))
+        throw new DomainError("conflict", "Assignment and initial inbox message disagree");
+      initial.set(key, message);
+    }
+  }
   const assignmentWorkers = new Set<string>();
   for (const assignment of transition.assignments) {
     const ref = assignment.ref;
@@ -85,15 +95,9 @@ export function validateAcceptance(
           "inputs",
         );
     }
-    const messages = transition.messages.filter(
-      (message) => assignmentKey(message.target) === assignmentKey(ref),
-    );
+    const message = initial.get(assignmentKey(ref));
     const expectedKind = latest === 0 ? "initial" : "follow_up";
-    if (
-      messages.length !== 1 ||
-      messages[0].kind !== expectedKind ||
-      messages[0].text !== assignment.task
-    )
+    if (message?.kind !== expectedKind || message.text !== assignment.task)
       throw new DomainError("conflict", "Assignment and initial inbox message disagree");
   }
   if (

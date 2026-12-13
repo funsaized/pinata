@@ -6,7 +6,7 @@ import { CURRENT_SESSION_VERSION, SessionManager, VERSION } from "@earendil-work
 import { z } from "zod";
 import { DomainError, type ArtifactPort, type SessionCheckpoint } from "../contracts/index.ts";
 import { materializeConversation, storeConversation } from "../storage/conversation.ts";
-import { syncDirectory, writeSynced } from "../storage/io.ts";
+import { digestBytes, syncDirectory, writeSynced } from "../storage/io.ts";
 
 const entryTypes = new Set([
   "message",
@@ -35,20 +35,41 @@ const entrySchema = z.looseObject({
   timestamp: z.string(),
 });
 
+type Prefix = { id: string; ids: Set<string>; size: number; digest: string };
+const prefixes = new WeakMap<object, Prefix>();
+
 // Pi owns the payload grammar. Validate framing/version/identity before asking its
 // supported loader to restore bytes; never silently drop malformed JSONL lines.
 export function validateConversation(bytes: Uint8Array): { id: string; entries: number } {
-  const text = Buffer.from(bytes).toString("utf8");
-  if (!text.endsWith("\n"))
+  return validateRecords(Buffer.from(bytes));
+}
+
+function validateRecords(bytes: Buffer, manager?: object): { id: string; entries: number } {
+  if (bytes.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Saved Pi conversation has an incomplete record");
+  // Take exclusive ownership of the prior IDs. Failed validation must never
+  // leave a partially updated set available for a later checkpoint.
+  const prior = manager && prefixes.get(manager);
+  if (manager) prefixes.delete(manager);
+  const prefix =
+    prior &&
+    prior.size < bytes.length &&
+    digestBytes(bytes.subarray(0, prior.size)) === prior.digest
+      ? prior
+      : undefined;
   try {
-    const lines = text.slice(0, -1).split("\n");
-    const header = headerSchema.parse(JSON.parse(lines[0]));
-    if (header.version !== CURRENT_SESSION_VERSION)
-      throw new Error(`Unsupported Pi session version ${header.version}`);
-    const ids = new Set<string>();
-    for (const line of lines.slice(1)) {
-      const entry = entrySchema.parse(JSON.parse(line));
+    const lines = bytes.toString("utf8", prefix?.size ?? 0, bytes.length - 1).split("\n");
+    let id = prefix?.id;
+    if (!id) {
+      const header = headerSchema.parse(JSON.parse(lines[0]));
+      if (header.version !== CURRENT_SESSION_VERSION)
+        throw new Error(`Unsupported Pi session version ${header.version}`);
+      id = header.id;
+    }
+    const ids = prefix?.ids ?? new Set<string>();
+    let last: string | undefined;
+    for (let i = prefix ? 0 : 1; i < lines.length; i++) {
+      const entry = entrySchema.parse(JSON.parse(lines[i]));
       if (
         !entryTypes.has(entry.type) ||
         ids.has(entry.id) ||
@@ -56,8 +77,17 @@ export function validateConversation(bytes: Uint8Array): { id: string; entries: 
       )
         throw new Error("Unknown entry, duplicate ID or broken session branch");
       ids.add(entry.id);
+      last = entry.id;
     }
-    return { id: header.id, entries: ids.size };
+    const entries = ids.size;
+    // Reparse the final record even when only its last byte changes. Bound
+    // the optional index and still accept arbitrarily large conversations.
+    if (manager && last && entries > 128 && bytes.length <= 16 * 1024 * 1024) {
+      const size = bytes.lastIndexOf(10, bytes.length - 2) + 1;
+      ids.delete(last);
+      prefixes.set(manager, { id, ids, size, digest: digestBytes(bytes.subarray(0, size)) });
+    }
+    return { id, entries };
   } catch (cause) {
     throw new DomainError(
       "context_unavailable",
@@ -123,7 +153,7 @@ export async function checkpointConversation(
   }
   await syncDirectory(dirname(path));
   const bytes = await readFile(path);
-  const saved = validateConversation(bytes);
+  const saved = validateRecords(bytes, manager);
   if (saved.id !== manager.getSessionId())
     throw new DomainError("context_unavailable", "Saved conversation identity changed");
   const artifact = await storeConversation(bytes, { kind: "pi", session: saved.id }, artifacts);

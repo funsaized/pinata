@@ -30,10 +30,13 @@ import {
   type CommandReceipt,
   type Transition,
 } from "../../engine/contracts/lifecycle.ts";
+import { initialState, reduce, type CoreState } from "../../engine/core/state.ts";
+import { indexSnapshot } from "../../engine/core/indexes.ts";
+import { ChildBindings } from "../../engine/runtime/delegation.ts";
 import { digestValue } from "../../engine/contracts/digest.ts";
 import { Runtime, type NotificationPort, type WorkerResolver } from "../../engine/runtime/index.ts";
 import type { FaultHook } from "../../engine/storage/io.ts";
-import { DurableStore } from "../../engine/storage/index.ts";
+import { DurableStore, inspectStore } from "../../engine/storage/index.ts";
 
 const grants: Grants = {
   access: "write",
@@ -98,6 +101,7 @@ class ScriptedBackend implements BackendPort {
   unconfirmedCleanup = false;
   missingUsage = false;
   startHook?: () => Promise<void>;
+  inputHook?: (id: string) => Promise<void>;
   checkpointError?: Error;
   reattach?: BackendPort["reattach"];
 
@@ -153,6 +157,7 @@ class ScriptedBackend implements BackendPort {
       done: run.done.promise,
       input: async (message) => {
         run.messages.push(message.id);
+        if (this.inputHook) await this.inputHook(message.id);
         if (this.consumeInputs) {
           const checkpoint = await this.checkpoint(run);
           await observe({
@@ -334,6 +339,7 @@ async function world(
     notifications?: NotificationPort;
     grants?: Grants;
     fault?: FaultHook;
+    expectFence?: boolean;
   } = {},
 ) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-rewrite-execution-")));
@@ -387,7 +393,9 @@ async function world(
     },
   });
   t.after(async () => {
-    await runtime.close();
+    if (configuration.expectFence)
+      await assert.rejects(runtime.close(), { code: "commit_unknown" });
+    else await runtime.close();
     await rm(directory, { recursive: true, force: true });
   });
   return {
@@ -414,6 +422,353 @@ function accepted(
 ): asserts receipt is Extract<CommandReceipt, { status: "accepted" }> {
   assert.equal(receipt.status, "accepted", JSON.stringify(receipt));
 }
+
+const sendInput = (requestId: string) => ({
+  requestId,
+  command: { kind: "send", worker: "base", messageId: requestId, text: "Check " + requestId },
+});
+const createBase = { requestId: "create", command: { kind: "create", workers: [worker("base")] } };
+
+for (const duringStart of [false, true]) {
+  test(
+    duringStart
+      ? "starting a backend drains a message accepted after launch intent exactly once"
+      : "starting a backend with no new messages needs no empty journal turn",
+    { timeout: 10_000 },
+    async (t) => {
+      const f = await world(t);
+      const entering = deferred<void>();
+      const resume = deferred<void>();
+      f.backend.startHook = async () => {
+        entering.resolve();
+        await resume.promise;
+      };
+      const writes = t.mock.method(Object.getPrototypeOf(f.runtime), "commitBatch");
+      accepted(await f.runtime.execute(createBase, caller));
+      try {
+        await entering.promise;
+        if (duringStart) accepted(await f.runtime.execute(sendInput("during"), caller));
+      } finally {
+        resume.resolve();
+      }
+      const run = await f.backend.waitStarted(ref("base"));
+      if (duringStart) await f.backend.waitInput("during");
+      await f.backend.complete(ref("base"));
+      await f.runtime.wait({}, caller);
+      await f.runtime.close();
+      assert.deepEqual(
+        run.messages,
+        duringStart ? ["create/base/initial", "during"] : ["create/base/initial"],
+      );
+      assert(writes.mock.callCount() > 0);
+      for (const call of writes.mock.calls) assert(call.arguments[0].length > 0);
+    },
+  );
+}
+
+for (const cancel of [false, true]) {
+  test(
+    cancel
+      ? "cancellation stops a blocked input queue without dispatching the remaining intents"
+      : "an overlapping send cannot overtake a pending input",
+    { timeout: 10_000 },
+    async (t) => {
+      const f = await world(t);
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      f.backend.inputHook = async (id) => {
+        if (id !== "first") return;
+        entered.resolve();
+        await release.promise;
+      };
+      accepted(await f.runtime.execute(createBase, caller));
+      const run = await f.backend.waitStarted(ref("base"));
+      f.backend.consumeInputs = !cancel;
+      try {
+        await Promise.all(
+          ["first", "second"].map((id) => f.runtime.execute(sendInput(id), caller).then(accepted)),
+        );
+        await entered.promise;
+        accepted(await f.runtime.execute(sendInput("third"), caller));
+        if (cancel) {
+          accepted(
+            await f.runtime.execute(
+              { requestId: "stop", command: { kind: "cancel", scope: "run" } },
+              caller,
+            ),
+          );
+          await run.done.promise;
+          assert.equal(run.stopCount, 1);
+        }
+        assert.equal((await f.status()).inbox.third.state, "recorded");
+      } finally {
+        release.resolve();
+      }
+      if (!cancel) {
+        await Promise.all(["second", "third"].map((id) => f.backend.waitInput(id)));
+        await f.backend.complete(ref("base"));
+      }
+      await f.runtime.wait({}, caller);
+      await f.reopen();
+      assert.deepEqual(run.messages.slice(1), cancel ? ["first"] : ["first", "second", "third"]);
+      const { inbox } = await f.status();
+      if (cancel) {
+        assert.equal(inbox.first.state, "transport_handled");
+        assert.equal(inbox.second.state, "recorded");
+        assert.deepEqual(
+          inbox.second.attempts.map((a) => a.state),
+          ["dispatch_intent"],
+        );
+        assert.equal(inbox.third.state, "recorded");
+        assert.deepEqual(inbox.third.attempts, []);
+      } else
+        for (const id of ["first", "second", "third"]) assert.equal(inbox[id].state, "consumed");
+    },
+  );
+}
+
+test(
+  "adjacent inputs share sync and publish each revision in order up to a query",
+  { timeout: 10_000 },
+  async (t) => {
+    const syncing = deferred<void>();
+    const release = deferred<void>();
+    let armed = false;
+    let barriers = 0;
+    const f = await world(t, {
+      execution: false,
+      async fault(point) {
+        if (!armed || point !== "journal.sync.before") return;
+        barriers++;
+        if (barriers !== 2) return;
+        syncing.resolve();
+        await release.promise;
+      },
+    });
+    accepted(await f.runtime.execute(createBase, caller));
+    const published: number[] = [];
+    function inspect() {
+      f.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "snapshot") published.push(event.snapshot.revision);
+      })();
+    }
+    const stop = f.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "committed") inspect();
+    });
+    const replies: number[] = [];
+    const submit = async (index: number) => {
+      const receipt = await f.runtime.execute(
+        { ...sendInput("input-" + index), expectedRevision: index + 1 },
+        caller,
+      );
+      accepted(receipt);
+      replies.push(receipt.revision);
+    };
+    armed = true;
+    const first = Array.from({ length: 18 }, (_, i) => submit(i));
+    const status = f.status();
+    const rest = [submit(18), submit(19), submit(20)];
+    try {
+      await syncing.promise;
+      assert.deepEqual(replies, [2]);
+      assert.deepEqual(published, [2]);
+      inspect();
+      assert.deepEqual(published, [2, 2]);
+    } finally {
+      release.resolve();
+    }
+    await Promise.all([...first, ...rest]);
+    stop();
+    const revisions = Array.from({ length: 21 }, (_, i) => i + 2);
+    assert.deepEqual(replies, revisions);
+    assert.deepEqual(published, [2, ...revisions]);
+    assert.equal((await status).revision, 19);
+    assert.equal(barriers, 5);
+  },
+);
+
+test("large input text keeps its own turn without truncation", async (t) => {
+  const batches: number[] = [];
+  let writes = 0;
+  const f = await world(t, {
+    execution: false,
+    fault(point) {
+      if (point === "journal.write.after") writes++;
+      if (point === "journal.directory-sync.after") {
+        batches.push(writes);
+        writes = 0;
+      }
+    },
+  });
+  accepted(await f.runtime.execute(createBase, caller));
+  const requests = ["first", "10", "2", "large", "__proto__", "last"].map(sendInput);
+  const text = "🍬".repeat(128 * 1024);
+  requests[3].command.text = text;
+  for (const receipt of await Promise.all(
+    requests.map((input) => f.runtime.execute(input, caller)),
+  ))
+    accepted(receipt);
+  assert.deepEqual(batches, [1, 1, 2, 1, 2]);
+  const state = await f.status();
+  assert.equal(state.inbox.large.text, text);
+  for (const { requestId } of requests) assert(Object.hasOwn(state.receipts, requestId));
+});
+
+test("a failed steering plan preserves exact retries, individual errors and cancellation order", async (t) => {
+  const f = await world(t, { execution: false });
+  accepted(await f.runtime.execute(createBase, caller));
+  const first = sendInput("first");
+  const inputs = [
+    sendInput("lead"),
+    first,
+    { ...sendInput("stale"), expectedRevision: 2 },
+    first,
+    { ...sendInput("changed"), requestId: "first" },
+    { ...first, requestId: "duplicate" },
+    { ...sendInput("next"), expectedRevision: 3 },
+    { requestId: "cancel", command: { kind: "cancel", scope: "run" } },
+    sendInput("late"),
+    sendInput("later"),
+  ];
+  const replies = await Promise.all(inputs.map((input) => f.runtime.execute(input, caller)));
+  assert.deepEqual(
+    replies.map((r) => [r.revision, r.status === "accepted" ? r.status : r.error.code]),
+    [
+      [2, "accepted"],
+      [3, "accepted"],
+      [3, "conflict"],
+      [3, "accepted"],
+      [3, "conflict"],
+      [3, "conflict"],
+      [4, "accepted"],
+      [5, "accepted"],
+      [5, "conflict"],
+      [5, "conflict"],
+    ],
+  );
+  assert.deepEqual(replies[3], replies[1]);
+  assert.deepEqual(Object.keys((await f.status()).inbox), [
+    "create/base/initial",
+    "lead",
+    "first",
+    "next",
+  ]);
+});
+
+test(
+  "only authorized sends steer the new assignment after a follow-up",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = await world(t);
+    accepted(await f.runtime.execute(createBase, caller));
+    await f.backend.complete(ref("base"));
+    await f.runtime.wait({}, caller);
+    const unknown = sendInput("unknown");
+    unknown.command.worker = "unknown";
+    const [ignored, follow, next] = await Promise.all([
+      f.runtime.execute(unknown, caller),
+      f.runtime.execute(sendInput("follow"), caller),
+      f.runtime.execute(sendInput("next"), caller),
+    ]);
+    assert.equal(ignored.status, "rejected");
+    accepted(follow);
+    accepted(next);
+    assert.equal(follow.messageAction, "follow_up");
+    assert.equal(next.messageAction, "steer");
+    const second = ref("base", 2);
+    assert.deepEqual(next.assignments, [second]);
+    const run = await f.backend.waitStarted(second);
+    assert(run.launch.initialMessages.some((message) => message.id === "next"));
+    const [lead, denied, ok] = await Promise.all([
+      f.runtime.execute(sendInput("lead"), caller),
+      f.runtime.execute(sendInput("wrong-run"), { ...caller, run: "other" }),
+      f.runtime.execute(sendInput("__proto__"), caller),
+    ]);
+    accepted(lead);
+    assert.equal(denied.status, "rejected");
+    assert.equal(denied.error.code, "capability_denied");
+    accepted(ok);
+    await f.backend.waitInput("__proto__");
+    assert(!Object.hasOwn((await f.status()).inbox, "wrong-run"));
+    await f.backend.complete(second);
+    await f.runtime.wait({}, caller);
+  },
+);
+
+for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
+  test("uncertain steering at " + point + " fences the whole group without retry", async (t) => {
+    let armed = false;
+    let written = 0;
+    const f = await world(t, {
+      execution: false,
+      expectFence: true,
+      fault(at) {
+        if (!armed) return;
+        if (at === "journal.write.after") written++;
+        if (at === point && written >= 2) throw new Error("Injected steering failure");
+      },
+    });
+    accepted(await f.runtime.execute(createBase, caller));
+    let published = 0;
+    f.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "committed") {
+        published++;
+        armed = true;
+      }
+    });
+    const inputs = ["a", "b", "c"].map(sendInput);
+    const [first, ...replies] = await Promise.all(
+      [sendInput("first"), ...inputs].map((input) => f.runtime.execute(input, caller)),
+    );
+    accepted(first);
+    for (const receipt of replies) {
+      assert.equal(receipt.status, "rejected");
+      assert.equal(receipt.error.code, "commit_unknown");
+      assert.equal(receipt.revision, 2);
+    }
+    assert.equal(published, 1);
+    await assert.rejects(f.runtime.close(), { code: "commit_unknown" });
+    const inspection = await inspectStore(f.directory);
+    assert(inspection.owner);
+    assert.equal(written, point === "journal.write.after" ? 2 : 3);
+    assert.deepEqual(
+      inspection.frames.slice(2).map((frame) => frame.record.requestId),
+      inputs.slice(0, written).map((input) => input.requestId),
+    );
+  });
+}
+
+test(
+  "a burst of live inputs reaches the backend in order with independent consumption evidence",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = await world(t);
+    accepted(await f.runtime.execute(createBase, caller));
+    const active = await f.backend.waitStarted(ref("base"));
+    const ids = Array.from({ length: 19 }, (_, i) => "burst-" + i);
+    const receipts = await Promise.all(
+      ids.map((id, i) => {
+        const request = sendInput(id);
+        if (i % 2) request.command.kind = "steer";
+        return f.runtime.execute(request, caller);
+      }),
+    );
+    for (const receipt of receipts) accepted(receipt);
+    await Promise.all(ids.map((id) => f.backend.waitInput(id)));
+    assert.deepEqual(active.messages.slice(-ids.length), ids);
+    const state = await f.status();
+    for (const id of ids) {
+      assert.equal(state.inbox[id].state, "consumed");
+      assert.equal(
+        state.inbox[id].attempts.filter((entry) => entry.state === "dispatch_intent").length,
+        1,
+      );
+      assert(state.inbox[id].attempts.at(-1)?.checkpoint);
+    }
+    await f.backend.complete(ref("base"));
+    await f.runtime.wait({}, caller);
+  },
+);
 
 test(
   "scripted execution retains outcome and checkpoint before cleanup and releases dependencies after settlement",
@@ -599,6 +954,26 @@ test(
         caller,
       ),
     );
+    await assert.rejects(
+      fixture.runtime.wait({ workers: ["missing"], next: true }, caller),
+      /Unknown worker/,
+    );
+    await assert.rejects(
+      fixture.runtime.wait({ targets: [ref("base", 3)], next: true }, caller),
+      /Unknown wait target/,
+    );
+    assert.equal(
+      (await fixture.runtime.wait({ workers: [], next: true }, caller)).status,
+      "nothing_pending",
+    );
+    const captured = await fixture.runtime.wait({ next: true }, caller, AbortSignal.abort());
+    assert.deepEqual(captured.targets, [ref("base"), ref("base", 2)]);
+    const repeated = await fixture.runtime.wait(
+      { next: true, workers: ["base", "base"] },
+      caller,
+      AbortSignal.abort(),
+    );
+    assert.deepEqual(repeated.targets, captured.targets);
     const waiting = fixture.runtime.wait({ workers: ["base"], next: true }, caller);
     await fixture.runtime.query({ kind: "status" }, caller);
     await fixture.backend.complete(ref("base"));
@@ -1101,6 +1476,59 @@ test(
     await fixture.runtime.wait({}, caller);
     await fixture.runtime.deliverNotifications(caller);
     assert.deepEqual(observed, [id, `${caller.run}/base/2/completed`]);
+  },
+);
+
+test(
+  "closing during a notification claim drains the intent before releasing the owner",
+  { timeout: 10_000 },
+  async (t) => {
+    const fixture = await world(t);
+    accepted(
+      await fixture.runtime.execute(
+        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
+        caller,
+      ),
+    );
+    await fixture.backend.complete(ref("base"));
+    await fixture.runtime.wait({}, caller);
+    await fixture.runtime.close();
+    const syncing = deferred<void>();
+    const release = deferred<void>();
+    const sent: string[] = [];
+    const notifications: NotificationPort = {
+      deduplicates: true,
+      async deliver(notice) {
+        sent.push(notice.id);
+        return { status: "delivered" };
+      },
+    };
+    // A host can open an existing run just to drain its outbox, without a backend.
+    const runtime = await Runtime.open({
+      directory: fixture.directory,
+      notifications,
+      fault: async (point) => {
+        if (point !== "journal.sync.before") return;
+        syncing.resolve();
+        await release.promise;
+      },
+    });
+    const delivery = runtime.deliverNotifications(caller);
+    await syncing.promise;
+    const closing = runtime.close();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release.resolve();
+    const [attempt, shutdown] = await Promise.allSettled([delivery, closing]);
+    const id = `${caller.run}/base/1/completed`;
+    assert.equal(shutdown.status, "fulfilled");
+    assert.deepEqual(sent, []);
+    assert.deepEqual(attempt, { status: "fulfilled", value: [{ id, state: "uncertain" }] });
+    await fixture.reopen({ notifications });
+    assert.equal((await fixture.status()).outbox[id].state, "uncertain");
+    assert.deepEqual(await fixture.runtime.deliverNotifications(caller), [
+      { id, state: "delivered" },
+    ]);
+    assert.deepEqual(sent, [id]);
   },
 );
 
@@ -2096,6 +2524,111 @@ test(
   },
 );
 
+for (const kind of ["prepare", "launch"] as const) {
+  test(
+    `a slow ${kind} ownership check cannot reorder ready workers`,
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await world(t);
+      const { runtime, backend, workspace } = fixture;
+      accepted(
+        await runtime.execute(
+          {
+            requestId: "create",
+            command: {
+              kind: "create",
+              workers: [worker("a"), worker("b"), worker("c")],
+              config: { execution: { maxConcurrent: 1 } },
+            },
+          },
+          caller,
+        ),
+      );
+      await backend.waitStarted(ref("a"));
+      const paused = deferred<void>();
+      const resume = deferred<void>();
+      const bothReady = deferred<void>();
+      let pauseNext = false;
+      const unsubscribe = runtime.subscribe({}, caller, (event) => {
+        if (event.kind !== "committed" || event.transition.kind !== "effect_intent") return;
+        const { effect } = event.transition;
+        if (effect.kind !== kind) return;
+        if (effect.ref.worker === "b") pauseNext = true;
+        if (effect.ref.worker === "c") bothReady.resolve();
+      });
+      // Only delay dispatch. The store and commands have their own ownership checks.
+      const host = runtime["execution"]?.["host"];
+      assert(host);
+      const assertOwner = host.assertOwner.bind(host);
+      t.mock.method(host, "assertOwner", async () => {
+        if (pauseNext) {
+          pauseNext = false;
+          paused.resolve();
+          await resume.promise;
+        }
+        await assertOwner();
+      });
+      try {
+        accepted(
+          await runtime.execute(
+            { requestId: "raise", command: { kind: "capacity", maxConcurrent: null } },
+            caller,
+          ),
+        );
+        await Promise.all([paused.promise, bothReady.promise]);
+        // An unrelated command can sync while both effects wait to dispatch.
+        accepted(
+          await runtime.execute({ requestId: "detach", command: { kind: "background" } }, caller),
+        );
+        if (kind === "prepare") assert.deepEqual(workspace.prepared, [assignmentKey(ref("a"))]);
+        assert.deepEqual(
+          backend.launches.map((launch) => launch.ref.worker),
+          ["a"],
+        );
+      } finally {
+        unsubscribe();
+        resume.resolve();
+      }
+      await backend.waitStarted(ref("c"));
+      assert.deepEqual(
+        backend.launches.map((launch) => launch.ref.worker),
+        ["a", "b", "c"],
+      );
+      for (const id of ["a", "b", "c"]) await backend.complete(ref(id));
+      await runtime.wait({}, caller);
+    },
+  );
+}
+
+test(
+  "one slow workspace does not hold later workers at dispatch",
+  { timeout: 10_000 },
+  async (t) => {
+    const { runtime, backend, workspace } = await world(t);
+    const resume = deferred<void>();
+    workspace.prepareHook = async (request) => {
+      if (request.ref.worker === "b") await resume.promise;
+    };
+    try {
+      accepted(
+        await runtime.execute(
+          {
+            requestId: "create",
+            command: { kind: "create", workers: [worker("a"), worker("b"), worker("c")] },
+          },
+          caller,
+        ),
+      );
+      await backend.waitStarted(ref("c"));
+      assert(!backend.launches.some((launch) => launch.ref.worker === "b"));
+    } finally {
+      resume.resolve();
+    }
+    for (const id of ["a", "b", "c"]) await backend.complete(ref(id));
+    await runtime.wait({}, caller);
+  },
+);
+
 const nestedGrants: Grants = {
   ...grants,
   delegation: {
@@ -2318,6 +2851,11 @@ test(
       ),
     );
     await entered.promise;
+    const duringSync: CoreState[] = [];
+    const leave = fixture.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "snapshot") duringSync.push(event.snapshot);
+    });
+    leave();
     assert.equal(writes, 4);
     assert.equal(syncs, 2);
     assert.deepEqual(revisions, [1]);
@@ -2325,8 +2863,858 @@ test(
     release.resolve();
     await fixture.backend.waitStarted(ref("grouped"));
     assert.deepEqual(revisions.slice(0, 4), [1, 2, 3, 4]);
+    assert.equal(duringSync.length, 1);
+    assert.equal(duringSync[0].revision, 1);
+    assert.deepEqual(duringSync[0].attempts, {});
+    assert.deepEqual(duringSync[0].effects, {});
+    assert.equal(
+      duringSync[0].assignments[assignmentKey(ref("grouped"))].execution.phase,
+      "queued",
+    );
     await fixture.backend.complete(ref("grouped"));
     assert.equal((await fixture.runtime.wait({}, caller)).status, "settled");
     unsubscribe();
   },
 );
+
+test("subscribing inside a committed group observes only the published prefix, exactly once", async (t) => {
+  const fixture = await world(t);
+  const { runtime, backend } = fixture;
+  const nested: number[] = [];
+  const atJoin: number[] = [];
+  const snapshots: number[] = [];
+  const unsubscribe = runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind !== "committed" || event.revision !== 2) return;
+    const leave = runtime.subscribe({ since: 1 }, caller, (entry) => {
+      if (entry.kind === "committed") {
+        assert(Object.isFrozen(entry.transition));
+        nested.push(entry.revision);
+      }
+    });
+    t.after(leave);
+    atJoin.push(...nested);
+    const stop = runtime.subscribe({}, caller, (snapshot) => {
+      if (snapshot.kind === "snapshot") {
+        snapshots.push(snapshot.snapshot.revision);
+        assert(Object.isFrozen(snapshot.snapshot.assignments));
+      }
+    });
+    stop();
+  });
+  t.after(unsubscribe);
+  accepted(
+    await runtime.execute(
+      { requestId: "create", command: { kind: "create", workers: [worker("join")] } },
+      caller,
+    ),
+  );
+  await backend.waitStarted(ref("join"));
+  await backend.complete(ref("join"));
+  assert.equal((await runtime.wait({}, caller)).status, "settled");
+  assert.deepEqual(atJoin, [2]);
+  assert.deepEqual(snapshots, [2]);
+  assert(nested.length >= 3);
+  assert.deepEqual(
+    nested,
+    Array.from({ length: nested.length }, (_, i) => i + 2),
+  );
+  assert.deepEqual(runtime.diagnostics(), []);
+});
+
+test(
+  "waiting observations share a sync without crossing a query, exposing prefixes or coupling validation errors",
+  { timeout: 10000 },
+  async (t) => {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    let watching = false;
+    let syncs = 0;
+    const fixture = await world(t, {
+      fault: async (point) => {
+        if (watching && point === "journal.sync.before") {
+          syncs++;
+          if (syncs === 1) {
+            entered.resolve();
+            await release.promise;
+          }
+        }
+      },
+    });
+    const { runtime, backend } = fixture;
+    const ready = deferred<void>();
+    let running = 0;
+    const responses: string[] = [];
+    const leave = runtime.subscribe({}, caller, (event) => {
+      if (event.kind !== "committed") return;
+      const transition = event.transition;
+      if (
+        transition.kind === "assignment_state" &&
+        transition.execution.phase === "running" &&
+        ++running === 2
+      )
+        ready.resolve();
+      if (transition.kind === "response_observed")
+        responses.push(transition.responseId + "/" + transition.status);
+    });
+    t.after(leave);
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "create",
+          command: { kind: "create", workers: [worker("one"), worker("two")] },
+        },
+        caller,
+      ),
+    );
+    const one = await backend.waitStarted(ref("one"));
+    const two = await backend.waitStarted(ref("two"));
+    await ready.promise;
+    const before = await fixture.status();
+    const send = (
+      run: ScriptRun,
+      id: string,
+      status: "started" | "completed",
+      source?: ObservationSource,
+    ) =>
+      run.observe(
+        {
+          kind: "response",
+          attemptId: run.launch.attemptId,
+          responseId: id,
+          status,
+        },
+        source,
+      );
+    const source = { sourceId: "stream", ordinal: 1 };
+    watching = true;
+    let acknowledged = 0;
+    const first = Promise.all(
+      [
+        send(one, "one", "started", source),
+        send(one, "one", "started", source),
+        send(two, "two", "started"),
+      ].map(async (write) => {
+        await write;
+        acknowledged++;
+      }),
+    );
+    const between = fixture.status();
+    const second = Promise.all([send(one, "one", "completed"), send(two, "two", "completed")]);
+    await entered.promise;
+    try {
+      assert.equal(acknowledged, 0);
+      assert.deepEqual(responses, []);
+    } finally {
+      release.resolve();
+    }
+    await first;
+    assert.equal((await between).revision, before.revision + 2);
+    await second;
+    assert.equal(syncs, 2);
+    assert.deepEqual(responses, ["one/started", "two/started", "one/completed", "two/completed"]);
+    const partial = await Promise.allSettled([
+      send(one, "three", "started"),
+      send(two, "missing", "completed"),
+      send(one, "three", "completed"),
+      send(one, "changed", "started", source),
+    ]);
+    assert.deepEqual(
+      partial.map((result) => result.status),
+      ["fulfilled", "rejected", "fulfilled", "rejected"],
+    );
+    assert.deepEqual(responses.slice(4), ["three/started", "three/completed"]);
+    watching = false;
+    await Promise.all([backend.complete(ref("one")), backend.complete(ref("two"))]);
+    assert.equal((await runtime.wait({}, caller)).status, "settled");
+    const final = await fixture.status();
+    await fixture.reopen();
+    assert.deepEqual(await fixture.status(), final);
+  },
+);
+
+for (const [point, prefix] of [
+  ["journal.write.before", 0],
+  ["journal.write.after", 1],
+  ["journal.write.after", 2],
+  ["journal.write.after", 3],
+  ["journal.sync.before", 3],
+  ["journal.sync.after", 3],
+  ["journal.directory-sync.before", 3],
+  ["journal.directory-sync.after", 3],
+] as const) {
+  test(
+    "group error at " +
+      point +
+      " after " +
+      prefix +
+      " frames retains the exact prefix and fences every observation",
+    { timeout: 10000 },
+    async (t) => {
+      let interrupt = false;
+      let written = 0;
+      const fixture = await world(t, {
+        expectFence: true,
+        fault(at) {
+          if (!interrupt) return;
+          if (at === "journal.write.after") written++;
+          if (at === point && written === prefix) throw new Error("Injected group failure");
+        },
+      });
+      const { runtime, backend } = fixture;
+      const ready = deferred<void>();
+      let seen = 0;
+      runtime.subscribe({}, caller, (event) => {
+        if (event.kind !== "committed") return;
+        const transition = event.transition;
+        if (transition.kind === "assignment_state" && transition.execution.phase === "running")
+          ready.resolve();
+        if (transition.kind === "response_observed") seen++;
+      });
+      accepted(
+        await runtime.execute(
+          { requestId: "create", command: { kind: "create", workers: [worker("group")] } },
+          caller,
+        ),
+      );
+      const run = await backend.waitStarted(ref("group"));
+      await ready.promise;
+      const before = await fixture.status();
+      const observe = (ordinal: number) =>
+        run.observe(
+          {
+            kind: "response",
+            attemptId: run.launch.attemptId,
+            responseId: "response-" + ordinal,
+            status: "started",
+          },
+          { sourceId: "source", ordinal },
+        );
+      interrupt = true;
+      const outcomes = await Promise.allSettled([observe(1), observe(2), observe(3)]);
+      for (const outcome of outcomes) {
+        assert(outcome.status === "rejected");
+        assert.equal(outcome.reason.code, "commit_unknown");
+      }
+      interrupt = false;
+      assert.equal(written, prefix);
+      assert.equal(seen, 0);
+      assert.deepEqual(await fixture.status(), before);
+      await assert.rejects(observe(1), { code: "commit_unknown" });
+      await assert.rejects(runtime.close(), { code: "commit_unknown" });
+      const inspection = await inspectStore(fixture.directory);
+      assert(inspection.owner);
+      assert.equal(inspection.tail.length, 0);
+      const retained = inspection.frames.slice(before.revision);
+      assert.equal(retained.length, prefix);
+      for (const [index, frame] of retained.entries()) {
+        assert.equal(
+          frame.record.requestId,
+          "backend/" + JSON.stringify([run.launch.attemptId, "source", index + 1]),
+        );
+      }
+    },
+  );
+}
+
+test(
+  "a reservation wave waits for sync, respects capacity and yields to cancellation",
+  { timeout: 10000 },
+  async (t) => {
+    const syncing = deferred<void>();
+    const release = deferred<void>();
+    let syncs = 0;
+    let writes = 0;
+    const fixture = await world(t, {
+      async fault(point) {
+        if (point === "journal.write.after") writes++;
+        if (point === "journal.sync.before" && ++syncs === 3) {
+          syncing.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const preparation: string[] = [];
+    const observed: string[] = [];
+    fixture.workspace.prepareHook = async (request, signal) => {
+      preparation.push(request.ref.worker);
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      throw new PreparationFailure("Cancelled during wave", {
+        cleanup: {
+          status: "stopped",
+          ownerEpoch: request.ownerEpoch,
+          identities: [],
+          evidence: [],
+        },
+        artifacts: [],
+      });
+    };
+    const unsubscribe = fixture.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "committed" && event.transition.kind === "attempt_started")
+        observed.push(event.transition.attempt.ref.worker);
+    });
+    t.after(unsubscribe);
+    const workers = Array.from({ length: 10 }, (_, i) => worker("w" + i));
+    accepted(
+      await fixture.runtime.execute(
+        {
+          requestId: "create",
+          command: { kind: "create", config: { execution: { maxConcurrent: 4 } }, workers },
+        },
+        caller,
+      ),
+    );
+    await syncing.promise;
+    const cancel = fixture.runtime.execute(
+      { requestId: "stop", command: { kind: "cancel", scope: "run" } },
+      caller,
+    );
+    try {
+      assert.equal(writes, 1 + 4 * 3);
+      assert.deepEqual(observed, ["w0"]);
+      assert(preparation.every((id) => id === "w0"));
+    } finally {
+      release.resolve();
+    }
+    accepted(await cancel);
+    const results = await fixture.runtime.wait({}, caller);
+    assert.equal(results.results.length, workers.length);
+    assert(
+      results.results.every(
+        (result) => result.execution.phase === "ended" && result.execution.reason === "cancelled",
+      ),
+    );
+    assert.deepEqual(observed, ["w0", "w1", "w2", "w3"]);
+    assert(preparation.every((id) => observed.includes(id)));
+    assert.equal(fixture.backend.launches.length, 0);
+    assert.equal(fixture.workspace.resources.size, 0);
+  },
+);
+
+for (const control of ["steer", "cancel"] as const) {
+  test(
+    `${control} during launch input publication takes effect before the intent`,
+    { timeout: 10000 },
+    async (t) => {
+      const writing = deferred<void>();
+      const release = deferred<void>();
+      let prepared = false;
+      const fixture = await world(t, {
+        fault: async (point) => {
+          if (prepared && point === "artifact.write.before") {
+            prepared = false;
+            writing.resolve();
+            await release.promise;
+          }
+        },
+      });
+      const { backend, runtime } = fixture;
+      backend.capabilities.steer = false;
+      t.after(
+        runtime.subscribe({}, caller, (event) => {
+          if (event.kind === "committed" && event.transition.kind === "workspace_prepared")
+            prepared = true;
+        }),
+      );
+      accepted(
+        await runtime.execute(
+          { requestId: "start", command: { kind: "create", workers: [worker("base")] } },
+          caller,
+        ),
+      );
+      await writing.promise;
+      const response = runtime.execute(
+        {
+          requestId: control,
+          command:
+            control === "steer"
+              ? { kind: control, worker: "base", messageId: "late", text: "Before the intent" }
+              : { kind: control, scope: "run" },
+        },
+        caller,
+      );
+      release.resolve();
+      accepted(await response);
+      if (control === "steer") {
+        const run = await backend.waitStarted(ref("base"));
+        assert.equal(
+          run.launch.initialMessages.filter((message) => message.id === "late").length,
+          1,
+        );
+        const input = (await fixture.status()).effects[`${run.launch.attemptId}/launch`].effect
+          .input;
+        assert(input);
+        const frozen = JSON.parse(
+          Buffer.from(await run.launch.artifacts.read(input)).toString("utf8"),
+        );
+        assert.deepEqual(frozen.initialMessages, run.launch.initialMessages);
+        await backend.complete(ref("base"));
+        await runtime.wait({}, caller);
+        assert.equal(run.messages.filter((id) => id === "late").length, 1);
+      } else {
+        const [result] = (await runtime.wait({}, caller)).results;
+        assert.equal(result.execution.phase === "ended" && result.execution.reason, "cancelled");
+        assert.equal(backend.launches.length, 0);
+        assert(
+          !Object.values((await fixture.status()).effects).some(
+            (entry) => entry.effect.kind === "launch",
+          ),
+        );
+      }
+      await runtime.close();
+      assert.equal(fixture.workspace.resources.size, 0);
+    },
+  );
+}
+
+test(
+  "cancellation at the start of finalization preserves cleanup and settles exactly once",
+  { timeout: 10_000 },
+  async (t) => {
+    const fixture = await world(t);
+    const { runtime, backend } = fixture;
+    const phases: string[] = [];
+    const cancel = { requestId: "cancel", command: { kind: "cancel", scope: "run" } };
+    const cancellation = new Promise<CommandReceipt>((resolve) => {
+      const unsubscribe = runtime.subscribe({}, caller, (event) => {
+        if (event.kind !== "committed") return;
+        const change = event.transition;
+        if (change.kind === "settled") phases.push("ended");
+        if (change.kind !== "assignment_state") return;
+        phases.push(change.execution.phase);
+        if (change.execution.phase === "finalizing") resolve(runtime.execute(cancel, caller));
+      });
+      t.after(unsubscribe);
+    });
+    accepted(await runtime.execute(createBase, caller));
+    const run = await backend.waitStarted(ref("base"));
+    await backend.complete(ref("base"));
+    const receipt = await cancellation;
+    accepted(receipt);
+    assert.deepEqual(receipt.assignments, [ref("base")]);
+    const [result] = (await runtime.wait({}, caller)).results;
+    assert.deepEqual(result.execution, {
+      phase: "ended",
+      reason: "cancelled",
+      cleanup: "confirmed",
+    });
+    assert.deepEqual(phases, ["preparing", "running", "finalizing", "ended"]);
+    assert.deepEqual(runtime.diagnostics(), []);
+    await fixture.reopen();
+    assert.deepEqual(await fixture.runtime.execute(cancel, caller), receipt);
+    const state = await fixture.status();
+    assert.equal(state.attempts[run.launch.attemptId].outcome?.reason, "completed");
+    assert.equal(state.attempts[run.launch.attemptId].cleanup?.status, "stopped");
+    assert.deepEqual(state.results[assignmentKey(ref("base"))].result, result);
+    assert.equal(Object.keys(state.outbox).length, 1);
+    assert.equal(run.stopCount, 1);
+    assert.equal(fixture.workspace.resources.size, 0);
+  },
+);
+
+test(
+  "cancellation during result publication retains one cancelled result and matching notification",
+  { timeout: 10000 },
+  async (t) => {
+    const writing = deferred<void>();
+    const release = deferred<void>();
+    let cleaned = false;
+    const fixture = await world(t, {
+      fault: async (point) => {
+        if (cleaned && point === "artifact.write.before") {
+          cleaned = false;
+          writing.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const { backend, runtime } = fixture;
+    t.after(
+      runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "committed" && event.transition.kind === "cleanup_observed")
+          cleaned = true;
+      }),
+    );
+    accepted(
+      await runtime.execute(
+        { requestId: "start", command: { kind: "create", workers: [worker("base")] } },
+        caller,
+      ),
+    );
+    const run = await backend.waitStarted(ref("base"));
+    await backend.complete(ref("base"));
+    await writing.promise;
+    const cancellation = runtime.execute(
+      { requestId: "cancel", command: { kind: "cancel", scope: "run" } },
+      caller,
+    );
+    release.resolve();
+    accepted(await cancellation);
+    const [result] = (await runtime.wait({}, caller)).results;
+    assert.equal(result.execution.phase === "ended" && result.execution.reason, "cancelled");
+    await fixture.reopen();
+    const state = await fixture.status();
+    const key = assignmentKey(ref("base"));
+    assert.equal(state.attempts[run.launch.attemptId].outcome?.reason, "completed");
+    assert.equal(run.stopCount, 1);
+    assert.equal(state.results[key].artifact.digest, digestValue(result));
+    assert.deepEqual(
+      Object.values(state.outbox).map((record) => "result" in record && record.result),
+      [state.results[key].artifact],
+    );
+    assert.deepEqual(state.results[key].result, result);
+    assert.equal(fixture.workspace.resources.size, 0);
+  },
+);
+
+test(
+  "pending notices rebuild in journal order and share sync without early or duplicate delivery",
+  { timeout: 10000 },
+  async (t) => {
+    const syncing = deferred<void>();
+    const release = deferred<void>();
+    const seen: string[] = [];
+    let checking = false;
+    let writes = 0;
+    let syncs = 0;
+    let checkpoint: ArtifactRef | undefined;
+    const fixture = await world(t, {
+      fault: async (point) => {
+        if (!checking) return;
+        if (point === "journal.write.after") writes++;
+        if (point === "journal.sync.before" && ++syncs === 1) {
+          syncing.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const workers = ["a", "b", "c"];
+    accepted(
+      await fixture.runtime.execute(
+        {
+          requestId: "start",
+          command: { kind: "create", workers: workers.map((id) => worker(id)) },
+        },
+        caller,
+      ),
+    );
+    for (const id of workers) await fixture.backend.complete(ref(id));
+    await fixture.runtime.wait({}, caller);
+    const ids = Object.keys((await fixture.status()).outbox);
+    await fixture.reopen({
+      notifications: {
+        deduplicates: true,
+        async deliver(notice, context) {
+          seen.push(notice.id);
+          checkpoint = await context.artifacts.put(Buffer.from("saved parent"));
+          return { status: "delivered" };
+        },
+      },
+    });
+    checking = true;
+    const first = fixture.runtime.deliverNotifications(caller);
+    await syncing.promise;
+    const duplicate = fixture.runtime.deliverNotifications(caller);
+    try {
+      assert.deepEqual(seen, []);
+      assert.equal(writes, ids.length);
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(
+      (await first).map((item) => item.id),
+      ids,
+    );
+    assert.deepEqual(await duplicate, []);
+    assert.deepEqual(seen.sort(), ids.slice().sort());
+    assert.deepEqual(await fixture.runtime.deliverNotifications(caller), []);
+    const parent = checkpoint;
+    assert(parent);
+    const before = syncs;
+    await Promise.all(
+      ids.map((id) => fixture.runtime.recordNotificationConsumption(id, parent, caller)),
+    );
+    assert.equal(syncs, before + 1);
+    assert.equal(writes, ids.length * 3);
+    assert(
+      Object.values((await fixture.status()).outbox).every((entry) => entry.state === "consumed"),
+    );
+  },
+);
+
+test("reentrant subscription snapshots keep every published revision across later writes", async (t) => {
+  const { runtime, backend } = await world(t);
+  const snapshots: CoreState[] = [];
+  const transitions: Transition[] = [];
+  const unsubscribe = runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind !== "committed") return;
+    transitions.push(event.transition);
+    const leave = runtime.subscribe({}, caller, (view) => {
+      if (view.kind === "snapshot") snapshots.push(view.snapshot);
+    });
+    leave();
+  });
+  t.after(unsubscribe);
+  accepted(
+    await runtime.execute(
+      {
+        requestId: "create",
+        command: { kind: "create", workers: [worker("one"), worker("two")] },
+      },
+      caller,
+    ),
+  );
+  const one = await backend.waitStarted(ref("one"));
+  await backend.waitStarted(ref("two"));
+  await Promise.all(
+    (["started", "completed"] as const).map((status) =>
+      one.observe({
+        kind: "response",
+        attemptId: one.launch.attemptId,
+        responseId: "__proto__",
+        status,
+      }),
+    ),
+  );
+  await Promise.all([backend.complete(ref("two")), backend.complete(ref("one"))]);
+  assert.equal((await runtime.wait({}, caller)).status, "settled");
+  assert.equal(snapshots.length, transitions.length);
+  assert.deepEqual(runtime.diagnostics(), []);
+  let expected = initialState(caller.run);
+  for (const [index, transition] of transitions.entries()) {
+    expected = reduce(expected, transition, index + 1);
+    assert.deepEqual(snapshots[index], expected);
+    assert(Object.isFrozen(snapshots[index].attempts));
+  }
+});
+
+test(
+  "a child wait checks a shared chain once, keeps target order and separates both blocking reasons",
+  { timeout: 10_000 },
+  async (t) => {
+    const fixture = await world(t, { grants: nestedGrants });
+    const { runtime } = fixture;
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "start",
+          command: {
+            kind: "create",
+            workers: [worker("lead"), worker("outside")],
+            config: { execution: { maxConcurrent: 1 } },
+          },
+        },
+        nestedCaller,
+      ),
+    );
+    await fixture.backend.waitStarted(ref("lead"));
+    const port = runtime.bindChild(ref("lead"));
+    const chain = Array.from({ length: 48 }, (_, i) =>
+      worker("child-" + i, i ? ["child-" + (i - 1)] : []),
+    );
+    const leaves = Array.from({ length: 48 }, (_, i) => worker("leaf-" + i, ["child-47"]));
+    const children = [...chain, ...leaves];
+    accepted(
+      await port.execute({
+        requestId: "more",
+        command: { kind: "add", workers: [...children, worker("blocked", ["lead", "child-47"])] },
+      }),
+    );
+    const requested = children.map((child) => child.id);
+    const response = await port.wait({ workers: requested.toReversed(), next: true });
+    assert.equal(response.status, "capacity_blocked");
+    assert.deepEqual(
+      response.targets,
+      requested.map((id) => ref(id)),
+    );
+    assert(response.targets.every(Object.isFrozen));
+    const blocked = await port.wait({});
+    assert.equal(blocked.status, "dependency_blocked");
+    assert.deepEqual(blocked.targets, [...response.targets, ref("blocked")]);
+    await assert.rejects(port.wait({ workers: ["outside"] }), { code: "capability_denied" });
+    const state = indexSnapshot(structuredClone(await fixture.status()));
+    let visits = 0;
+    for (const assignment of Object.values(state.assignments)) {
+      const after = assignment.after;
+      Object.defineProperty(assignment, "after", {
+        enumerable: true,
+        get() {
+          visits++;
+          return after;
+        },
+      });
+    }
+    const probe = new ChildBindings(runtime, async (select) => select(state)).bind(ref("lead"));
+    assert.deepEqual(await probe.wait({ workers: requested }), response);
+    assert(visits <= 2 * children.length);
+    assert.equal((await runtime.close()).status, "closed");
+    assert.equal(fixture.backend.launches.length, 1);
+    assert.equal(fixture.workspace.resources.size, 0);
+  },
+);
+
+test(
+  "queued stops release the command queue during publication, sync together and resume after close",
+  { timeout: 10_000 },
+  async (t) => {
+    const writing = deferred<void>();
+    const allowWrites = deferred<void>();
+    const syncing = deferred<void>();
+    const allowSync = deferred<void>();
+    const settled: string[] = [];
+    let paused = false;
+    let waitForSync = false;
+    let writes = 0;
+    let artifacts = 0;
+    const fixture = await world(t, {
+      execution: false,
+      async fault(point) {
+        if (paused && point === "artifact.write.before") {
+          paused = false;
+          writing.resolve();
+          await allowWrites.promise;
+        }
+        if (point === "artifact.sync.after") artifacts++;
+        if (waitForSync && point === "journal.write.after") writes++;
+        if (waitForSync && point === "journal.sync.before") {
+          waitForSync = false;
+          syncing.resolve();
+          await allowSync.promise;
+        }
+      },
+    });
+    const names = Array.from({ length: 37 }, (_, i) => "w" + i);
+    const stop = { requestId: "stop", command: { kind: "cancel", scope: "run" } };
+    accepted(
+      await fixture.runtime.execute(
+        { requestId: "start", command: { kind: "create", workers: names.map((id) => worker(id)) } },
+        caller,
+      ),
+    );
+    const receipt = await fixture.runtime.execute(stop, caller);
+    accepted(receipt);
+    paused = true;
+    artifacts = 0;
+    await fixture.reopen();
+    t.after(
+      fixture.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "committed" && event.transition.kind === "settled")
+          settled.push(event.transition.result.ref.worker);
+      }),
+    );
+    try {
+      await writing.promise;
+      assert.deepEqual(await fixture.runtime.execute(stop, caller), receipt);
+      assert.deepEqual((await fixture.status()).results, {});
+      waitForSync = true;
+      allowWrites.resolve();
+      await syncing.promise;
+      assert(writes > 1 && writes < names.length);
+      assert.equal(artifacts, writes);
+      assert.deepEqual(settled, []);
+      const closing = fixture.runtime.close();
+      allowSync.resolve();
+      assert.equal((await closing).status, "closed");
+      assert.deepEqual(settled, names.slice(0, writes));
+    } finally {
+      allowWrites.resolve();
+      allowSync.resolve();
+    }
+
+    await fixture.reopen();
+    const { results } = await fixture.runtime.wait({}, caller);
+    assert.equal(results.length, names.length);
+    assert.deepEqual(
+      Object.keys((await fixture.status()).results),
+      names.map((id) => assignmentKey(ref(id))),
+    );
+    for (const result of results) {
+      assert.deepEqual(result.execution, {
+        phase: "ended",
+        reason: "cancelled",
+        cleanup: "confirmed",
+      });
+      assert.equal(result.usage.total?.input, 0);
+    }
+    assert.equal(fixture.backend.launches.length, 0);
+    assert.equal(fixture.workspace.resources.size, 0);
+    assert.deepEqual(await fixture.runtime.execute(stop, caller), receipt);
+  },
+);
+
+for (const point of [
+  "artifact.sync.before",
+  "journal.write.after",
+  "journal.directory-sync.after",
+]) {
+  test(
+    "a queued cancellation failure at " +
+      point +
+      " fences publication and retains the written prefix",
+    { timeout: 10_000 },
+    async (t) => {
+      const injected = deferred<void>();
+      let writing = false;
+      let written = 0;
+      let calls = 0;
+      const fixture = await world(t, {
+        execution: false,
+        expectFence: true,
+        fault(at) {
+          if (!writing) return;
+          if (at === "journal.write.after") written++;
+          if (at === point && ++calls === (point === "journal.directory-sync.after" ? 1 : 2)) {
+            injected.resolve();
+            throw new Error("Injected cancellation failure");
+          }
+        },
+      });
+      const workers = Array.from({ length: 4 }, (_, i) => worker("queued-" + i));
+      accepted(
+        await fixture.runtime.execute(
+          {
+            requestId: "create",
+            command: { kind: "create", workers },
+          },
+          caller,
+        ),
+      );
+      accepted(
+        await fixture.runtime.execute(
+          {
+            requestId: "stop",
+            command: { kind: "cancel", scope: "run" },
+          },
+          caller,
+        ),
+      );
+      const before = await fixture.status();
+      writing = true;
+      await fixture.reopen();
+      let seen = 0;
+      fixture.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "committed") seen++;
+      });
+      await injected.promise;
+      await assert.rejects(fixture.runtime.close(), { code: "commit_unknown" });
+      assert.equal(seen, 0);
+      assert.equal(fixture.backend.launches.length, 0);
+      const inspection = await inspectStore(fixture.directory);
+      assert(inspection.owner);
+      assert.equal(inspection.tail.length, 0);
+      const retained = inspection.frames.slice(before.revision);
+      assert.equal(retained.length, written);
+      assert.equal(
+        written,
+        point === "artifact.sync.before" ? 0 : point === "journal.write.after" ? 2 : workers.length,
+      );
+      for (const [i, frame] of retained.entries()) {
+        const transition = frame.record.transition;
+        assert(transition.kind === "settled");
+        assert.deepEqual(transition.result.ref, ref(workers[i].id));
+      }
+    },
+  );
+}

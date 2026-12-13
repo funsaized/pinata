@@ -6,6 +6,7 @@ import type { TSchema } from "typebox";
 import { validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import {
   assignmentKey,
+  canonicalJson,
   commandEnvelopeSchema,
   configSchema,
   definitionSchema,
@@ -22,6 +23,7 @@ import {
   type Transition,
 } from "../../engine/contracts/index.ts";
 import { prepareCommand } from "../../engine/core/accept.ts";
+import { validateAcceptance } from "../../engine/core/invariants.ts";
 import {
   dependencyResults,
   initialState,
@@ -528,6 +530,47 @@ test("rewrite reducer records effect uncertainty and refuses fabricated consumpt
   assert.throws(() => settle(state, 1, "again"), { code: "conflict" });
 });
 
+test("batch admission reads worker and inbox identities a bounded number of times per entry", () => {
+  for (const count of [32, 64, 128]) {
+    const state = initialState("run");
+    const ids = Array.from({ length: count }, (_, index) => "build-" + index);
+    const envelope = request("group", {
+      kind: "create",
+      workers: ids.map((id) => ({ id, agent: "builder", task: "inspect " + id })),
+    });
+    let lookups = 0;
+    const workers = ids.toReversed().map((id) => ({
+      ...worker(id),
+      get id() {
+        lookups++;
+        return id;
+      },
+    }));
+    const accepted = prepareCommand(state, envelope, caller, { workers });
+    assert.deepEqual(
+      accepted.workers.map((w) => w.id),
+      ids,
+    );
+    assert(lookups <= count * 8);
+    let targets = 0;
+    accepted.messages = accepted.messages.toReversed().map((message) => ({
+      ...message,
+      get target() {
+        targets++;
+        return message.target;
+      },
+    }));
+    validateAcceptance(state, accepted, 1);
+    assert(targets <= count * 4);
+    assert.equal(Object.keys(reduce(state, accepted, 1).inbox).length, count);
+    const duplicate = { ...accepted.messages[0], id: "second" };
+    accepted.messages.push(duplicate);
+    assert.throws(() => reduce(state, accepted, 1), /initial inbox/);
+    accepted.messages.splice(0, 2);
+    assert.throws(() => reduce(state, accepted, 1), /initial inbox/);
+  }
+});
+
 test("rewrite replay rejects semantically corrupt committed acceptances even with recomputed frame digests", () => {
   const original = prepareCommand(
     initialState("run"),
@@ -692,4 +735,57 @@ test("the compact coordinator schema preserves every run command and distinct ad
     ]),
   });
   assert.deepEqual(piParameters(changed, run.name), piParameters(changed));
+});
+
+test("v1 canonical bytes retain lexical keys, omitted fields, array order and escaped Unicode", () => {
+  const value = {
+    "2": '\u0000"\\\ud800',
+    "10": { b: undefined, alpha: "🪅e\u0301", list: [-0, 1e-7, false, null] },
+    ["__proto__"]: { z: 1, a: 2 },
+  };
+  assert.equal(
+    canonicalJson(value),
+    '{"10":{"alpha":"🪅e\u0301","list":[0,1e-7,false,null]},"2":"\\u0000\\"\\\\\\ud800","__proto__":{"a":2,"z":1}}',
+  );
+  assert.equal(
+    digestValue(value),
+    "fd8ab4f1653c236111e30fb096de0dbded847f91f1cbb3d3bcd8b6969541aea1",
+  );
+  assert.equal(digestValue(value), digestValue(JSON.parse(canonicalJson(value))));
+  assert.throws(() => canonicalJson([undefined]), /not JSON data/);
+  assert.throws(() => canonicalJson({ field: () => undefined }), /not JSON data/);
+});
+
+test("wide journal audits distinguish repeated references, missing bytes and conflicting sizes", () => {
+  const evidence = Array.from({ length: 512 }, (_, size) => ({ size, digest: digestValue(size) }));
+  const record = {
+    schemaVersion: 1,
+    revision: 1,
+    requestId: "enroll",
+    payloadDigest: digestValue("enroll"),
+    previousDigest: "",
+    transition: {
+      kind: "backend_enrolled",
+      attemptId: "attempt",
+      identity: { kind: "in-process", id: "local", ownerEpoch: "epoch" },
+      evidence: [...evidence, evidence[0]],
+    },
+    artifacts: [evidence[0], ...evidence.toReversed()],
+  };
+  assert.equal(journalRecordSchema.parse(record).artifacts.length, 513);
+  const absent = journalRecordSchema.safeParse({ ...record, artifacts: record.artifacts.slice(2) });
+  assert(!absent.success);
+  assert.deepEqual(
+    absent.error.issues.map((issue) => issue.message),
+    ["Missing referenced artifact " + evidence[511].digest],
+  );
+  const conflict = journalRecordSchema.safeParse({
+    ...record,
+    artifacts: [...record.artifacts, { ...evidence[0], size: 1 }],
+  });
+  assert(!conflict.success);
+  assert.deepEqual(
+    conflict.error.issues.map((issue) => issue.message),
+    ["Conflicting sizes for artifact " + evidence[0].digest],
+  );
 });

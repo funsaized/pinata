@@ -11,6 +11,7 @@ import {
   BackendStartFailure,
   type ArtifactPort,
   type BackendHandle,
+  type BackendLaunch,
   type BackendObservation,
   type ObservationSource,
   type BackendOutcome,
@@ -42,17 +43,21 @@ import { readyAssignments } from "../core/readiness.ts";
 import {
   assignmentAttempts,
   assignmentEffects,
+  assignmentInputs,
+  cancelledQueue,
   hasQueuedAssignments,
   occupiedAssignments,
   occupiedCount,
-  queuedAssignments,
 } from "../core/indexes.ts";
 import { dependencyResults } from "../core/state.ts";
 import { assignmentUsage } from "../core/usage.ts";
 import { verifyConversationArtifact } from "../storage/conversation.ts";
+import { mapFileBatch } from "../storage/file-batches.ts";
 import { immutable } from "./immutable.ts";
 
 export type ExecutionTransaction = {
+  // The private tables are valid until the next commit. Take any needed
+  // values before committing, and never return a table to an async reader.
   state(): CoreState;
   commitAll(transitions: readonly Transition[]): Promise<void>;
   commit(
@@ -65,6 +70,16 @@ export type ExecutionHost = {
   directory: string;
   ownerEpoch: string;
   artifacts: ArtifactPort;
+  // A planner reads private staged state and must be pure. It may run again if
+  // another worker's plan is rejected before the durability barrier.
+  record(
+    plan: (state: CoreState) => Transition | undefined,
+    identity?: { requestId: string; payloadDigest: string },
+  ): Promise<void>;
+  recordAll(plan: (state: CoreState) => readonly Transition[]): Promise<void>;
+  // Read only committed values. A selector must not retain the state or
+  // its tables while awaiting a backend or file operation.
+  read<T>(select: (state: CoreState) => T): T;
   transaction<T>(operation: (transaction: ExecutionTransaction) => Promise<T>): Promise<T>;
   assertOwner(): Promise<void>;
   activity(
@@ -94,6 +109,7 @@ type ActiveAssignment = {
   stopped: Promise<StopReceipt>;
   resolveStopped: (receipt: StopReceipt) => void;
   sending: Set<string>;
+  delivery?: { pending: boolean };
   launchInvoked: boolean;
 };
 
@@ -104,6 +120,7 @@ export class ExecutionCoordinator {
   private readonly options: ExecutionOptions;
   private readonly active = new Map<string, ActiveAssignment>();
   private readonly tasks = new Set<Promise<void>>();
+  private dispatchCheck = Promise.resolve();
   private pumpScheduled = false;
   private pumping = false;
   private closing = false;
@@ -219,13 +236,14 @@ export class ExecutionCoordinator {
         }
       }
     }
+    if (command.kind !== "steer" || backend.capabilities.steer) return;
     const inputsFrozen = Object.values(state.effects).some(
       (entry) =>
         entry.effect.kind === "launch" &&
         entry.effect.ref.worker === worker.id &&
         state.assignments[assignmentKey(entry.effect.ref)].execution.phase !== "ended",
     );
-    if (command.kind === "steer" && inputsFrozen && !backend.capabilities.steer)
+    if (inputsFrozen)
       throw new DomainError(
         "unsupported",
         `Backend ${worker.backend} does not support steering active work`,
@@ -244,26 +262,28 @@ export class ExecutionCoordinator {
     }
     if (transition.kind === "accepted") {
       const affected = new Set(transition.messages.map((message) => assignmentKey(message.target)));
-      for (const key of affected) {
-        const active = this.active.get(key);
-        if (active?.handle && !active.controller.signal.aborted)
-          this.track(this.deliverInputs(active));
-      }
+      for (const key of affected) this.deliverInputs(this.active.get(key));
     }
     if (transition.kind === "message_sent" && transition.message.to !== "coordinator") {
-      const active = this.active.get(assignmentKey(transition.message.to));
-      if (active?.handle && !active.controller.signal.aborted)
-        this.track(this.deliverInputs(active));
+      this.deliverInputs(this.active.get(assignmentKey(transition.message.to)));
     }
     if (transition.kind === "settled") {
       const parent = state.workers[transition.result.ref.worker].parentAssignment;
-      const active = parent ? this.active.get(assignmentKey(parent)) : undefined;
-      if (active?.handle && !active.controller.signal.aborted)
-        this.track(this.deliverInputs(active));
+      if (parent) this.deliverInputs(this.active.get(assignmentKey(parent)));
     }
     // A replayed in-flight assignment has no live handle here. Its persisted phase
     // continues to occupy capacity until explicit backend reconciliation.
-    if (hasQueuedAssignments(state)) this.wake();
+    if (
+      (transition.kind === "accepted" ||
+        transition.kind === "schedule_occurrence" ||
+        transition.kind === "control_accepted" ||
+        transition.kind === "capacity_changed" ||
+        transition.kind === "effect_observed" ||
+        transition.kind === "cleanup_observed" ||
+        transition.kind === "settled") &&
+      hasQueuedAssignments(state)
+    )
+      this.wake();
   }
 
   wake(): void {
@@ -288,77 +308,115 @@ export class ExecutionCoordinator {
     void tracked.then(() => this.tasks.delete(tracked));
   }
 
+  private reserve(state: CoreState, assignment: Assignment): ActiveAssignment {
+    const key = assignmentKey(assignment.ref);
+    let resolveStopped = (_receipt: StopReceipt): void => {};
+    const stopped = new Promise<StopReceipt>((resolve) => {
+      resolveStopped = resolve;
+    });
+    const active: ActiveAssignment = {
+      assignment: immutable(assignment),
+      worker: immutable(state.workers[assignment.ref.worker]),
+      attemptId: `${key}/attempt/1`,
+      ownerEpoch: this.host.ownerEpoch,
+      recovered: false,
+      controller: new AbortController(),
+      stopped,
+      resolveStopped,
+      sending: new Set(),
+      launchInvoked: false,
+    };
+    // Register before yielding so close can abort a reservation during sync.
+    this.active.set(key, active);
+    return active;
+  }
+
+  private queuedCancellations(state: CoreState): AssignmentResult[] {
+    // Give live stops and observations frequent turns at the writer. With
+    // only the queue left, more independent results can share one sync.
+    const limit = this.active.size ? 2 : 16;
+    const results: AssignmentResult[] = [];
+    for (const key of cancelledQueue(state)) {
+      if (this.active.has(key)) continue;
+      const { ref } = state.assignments[key];
+      results.push({
+        ref,
+        summary: "Cancelled before execution",
+        execution: { phase: "ended", reason: "cancelled", cleanup: "confirmed" },
+        artifacts: [],
+        usage: assignmentUsage(state, ref),
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
+  }
+
   private async pump(): Promise<void> {
     if (this.pumping || this.closing || this.halted) return;
     this.pumping = true;
     try {
-      while (!this.closing && !this.halted) {
+      while (!this.closing && !this.halted && this.host.read(hasQueuedAssignments)) {
         const selected = await this.host.transaction(async (transaction) => {
-          if (this.closing || this.halted) return undefined;
+          if (this.closing || this.halted) return [];
           const state = transaction.state();
-          const cancelled = queuedAssignments(state, true).find(
-            (assignment) => !this.active.has(assignmentKey(assignment.ref)),
-          );
-          const assignment = cancelled ?? readyAssignments(state, 1)[0];
-          if (!assignment) return undefined;
-          const key = assignmentKey(assignment.ref);
-          if (this.active.has(key)) return undefined;
-          const worker = state.workers[assignment.ref.worker];
-          let resolveStopped = (_receipt: StopReceipt): void => {};
-          const stopped = new Promise<StopReceipt>((resolve) => {
-            resolveStopped = resolve;
-          });
-          const active: ActiveAssignment = {
-            assignment: immutable(assignment),
-            worker: immutable(worker),
-            attemptId: `${key}/attempt/1`,
-            ownerEpoch: this.host.ownerEpoch,
-            recovered: false,
-            controller: new AbortController(),
-            stopped,
-            resolveStopped,
-            sending: new Set(),
-            launchInvoked: false,
-          };
-          this.active.set(key, active);
-          if (!cancelled) {
-            await transaction.commitAll([
-              {
-                kind: "assignment_state",
-                ref: assignment.ref,
-                execution: { phase: "preparing" },
-              },
+          const cancelled = this.queuedCancellations(state);
+          if (cancelled.length) return { cancelled };
+          // Start the first worker without waiting on its peers. Subsequent
+          // groups amortize the barrier and recheck capacity and cancellation
+          // at each turn. This bounds reservation work, not running workers.
+          const ready = readyAssignments(state, this.active.size ? 4 : 1);
+          const reservations = [];
+          const transitions: Transition[] = [];
+          for (const assignment of ready) {
+            const { ref } = assignment;
+            if (this.active.has(assignmentKey(ref))) break;
+            const active = this.reserve(state, assignment);
+            transitions.push(
+              { kind: "assignment_state", ref, execution: { phase: "preparing" } },
               {
                 kind: "attempt_started",
                 attempt: {
                   id: active.attemptId,
-                  ref: assignment.ref,
+                  ref,
                   ordinal: 1,
-                  backend: worker.backend,
+                  backend: active.worker.backend,
                   ownerEpoch: this.host.ownerEpoch,
                 },
               },
               {
                 kind: "effect_intent",
-                effect: { id: `${active.attemptId}/prepare`, ref: assignment.ref, kind: "prepare" },
+                effect: { id: `${active.attemptId}/prepare`, ref, kind: "prepare" },
               },
-            ]);
+            );
+            const inputs = assignment.inputs.map((input) => ({
+              ref: input,
+              stored: state.results[assignmentKey(input)],
+            }));
+            reservations.push({ active, inputs: immutable(inputs) });
           }
-          const inputs: SelectedInput[] = cancelled
-            ? []
-            : assignment.inputs.map((ref) => ({ ref, stored: state.results[assignmentKey(ref)] }));
-          return { active, cancelled: Boolean(cancelled), inputs: immutable(inputs) };
+          if (transitions.length) await transaction.commitAll(transitions);
+          return reservations;
         });
-        if (!selected) break;
-        const execution = selected.cancelled
-          ? this.finishQueuedCancellation(selected.active)
-          : this.run(selected.active, selected.inputs);
-        this.track(
-          execution.finally(() => {
-            this.active.delete(assignmentKey(selected.active.assignment.ref));
-            this.wake();
-          }),
-        );
+        if ("cancelled" in selected) {
+          // The sole pump owns these queued assignments. Cancellation is
+          // permanent and no attempt can start while the artifacts sync.
+          const settlements = await mapFileBatch(selected.cancelled, (result) =>
+            this.publishResult(result),
+          );
+          await this.host.recordAll(() => settlements);
+          continue;
+        }
+        if (!selected.length) break;
+        for (const reservation of selected) {
+          const { active } = reservation;
+          const execution = this.run(active, reservation.inputs);
+          this.track(
+            execution.finally(() => {
+              this.active.delete(assignmentKey(active.assignment.ref));
+              this.wake();
+            }),
+          );
+        }
       }
     } finally {
       this.pumping = false;
@@ -478,7 +536,7 @@ export class ExecutionCoordinator {
           ownerEpoch: entry.attempt.ownerEpoch,
           recovered: true,
           controller: new AbortController(),
-          prepared: entry.prepared,
+          prepared: structuredClone(entry.prepared),
           stopped,
           resolveStopped,
           sending: new Set(),
@@ -545,7 +603,7 @@ export class ExecutionCoordinator {
           const execution = this.finalize(active, {
             outcome,
             cleanup,
-            capture: entry.capture,
+            retained: entry,
           }).finally(() => {
             this.active.delete(assignmentKey(ref));
             this.wake();
@@ -617,7 +675,7 @@ export class ExecutionCoordinator {
       if (!handle) throw new Error("Recovered cleanup lacks a retained outcome");
       if (active.controller.signal.aborted)
         this.track(this.stop(active, "recovered cancellation").then(() => undefined));
-      else this.track(this.deliverInputs(active));
+      else this.deliverInputs(active);
       const completed = handle.done.then(
         (value) => ({ kind: "outcome" as const, outcome: backendOutcomeSchema.parse(value) }),
         (error: unknown) => ({ kind: "error" as const, error }),
@@ -642,11 +700,117 @@ export class ExecutionCoordinator {
       }
       checkpoint ??= outcome.session;
     }
-    await this.finalize(active, { outcome, cleanup, checkpoint, capture: entry.capture });
+    await this.finalize(active, { outcome, cleanup, checkpoint, retained: entry });
   }
 
   private async record(transition: Transition): Promise<void> {
-    await this.host.transaction(async (transaction) => transaction.commit(transition));
+    await this.host.record(() => transition);
+  }
+
+  private async prepareLaunch(
+    active: ActiveAssignment,
+    prepared: PreparedWorkspace,
+  ): Promise<BackendLaunch | undefined> {
+    const { attemptId, worker, assignment } = active;
+    const { ref } = assignment;
+    const id = `${attemptId}/launch`;
+    await this.host.recordAll(() => [
+      { kind: "workspace_prepared", attemptId, prepared },
+      { kind: "effect_observed", effectId: `${attemptId}/prepare`, status: "completed" },
+    ]);
+    if (active.controller.signal.aborted) return;
+
+    // The assignment and settled dependencies are immutable. Steering can
+    // change the initial inbox until the launch intent is committed.
+    const continuationFor = (state: CoreState) =>
+      Object.hasOwn(state.sessions, worker.id) ? state.sessions[worker.id] : undefined;
+    const select = (state: CoreState) => {
+      const continuation = continuationFor(state);
+      if (ref.assignment > 1 && !continuation)
+        throw new DomainError(
+          "context_unavailable",
+          "Saved worker conversation is unavailable; restore it before continuing",
+        );
+      const initialMessages = this.pendingInputs(active, state);
+      const brief = {
+        task: assignment.task,
+        context: assignment.context,
+        dependencies: dependencyResults(state, assignment),
+      };
+      return {
+        ref,
+        attemptId,
+        worker,
+        cwd: prepared.cwd,
+        initialMessages,
+        brief,
+        continuation,
+      };
+    };
+    const freeze = async (launch: ReturnType<typeof select>) => {
+      const { continuation, initialMessages } = launch;
+      if (continuation) {
+        try {
+          await verifyConversationArtifact(continuation.artifact, this.host.artifacts);
+        } catch (cause) {
+          throw new DomainError(
+            "context_unavailable",
+            `Saved worker conversation cannot be restored: ${errorMessage(cause)}`,
+          );
+        }
+      }
+      const input = await this.host.artifacts.put(Buffer.from(canonicalJson(launch)));
+      const transitions: Transition[] = [
+        ...initialMessages.map((message) => inputState(active, message, "dispatch_intent")),
+        { kind: "effect_intent", effect: { id, ref, kind: "launch", input } },
+      ];
+      return { launch, transitions };
+    };
+    let pending = await freeze(this.host.read(select));
+    await this.host.recordAll((current) => {
+      if (active.controller.signal.aborted) return [];
+      const messages = this.pendingInputs(active, current);
+      const initial = pending.launch.initialMessages;
+      if (
+        pending.launch.continuation !== continuationFor(current) ||
+        initial.length !== messages.length ||
+        initial.some((message, index) => message !== messages[index])
+      )
+        return [];
+      return pending.transitions;
+    });
+    if (!this.host.read((state) => Object.hasOwn(state.effects, id))) {
+      if (active.controller.signal.aborted) return;
+      // Rebuild once under the queue to avoid starvation under continuous input.
+      const updated = await this.host.transaction(async (transaction) => {
+        if (active.controller.signal.aborted) return;
+        const next = await freeze(select(transaction.state()));
+        await transaction.commitAll(next.transitions);
+        return next;
+      });
+      if (!updated) return;
+      pending = updated;
+    }
+    for (const message of pending.launch.initialMessages) active.sending.add(message.id);
+    return {
+      ...pending.launch,
+      continuation: structuredClone(pending.launch.continuation),
+      initialMessages: immutable(pending.launch.initialMessages),
+      storeDirectory: this.host.directory,
+      artifacts: this.host.artifacts,
+      ownerEpoch: this.host.ownerEpoch,
+    };
+  }
+
+  private checkDispatchOwner(): Promise<void> {
+    // Concurrent filesystem reads can complete out of order. Check each
+    // ready effect in turn, leaving actual preparation and launch concurrent.
+    const checked = this.dispatchCheck.then(() => this.host.assertOwner());
+    this.dispatchCheck = checked.then(
+      () => {},
+      () => {},
+    );
+    return checked;
   }
 
   private async run(active: ActiveAssignment, selectedInputs: SelectedInput[]): Promise<void> {
@@ -666,7 +830,7 @@ export class ExecutionCoordinator {
           );
         return { ref, ...stored };
       });
-      await this.host.assertOwner();
+      await this.checkDispatchOwner();
       const prepared = preparedWorkspaceSchema.parse(
         await this.options.workspace.prepare(
           {
@@ -680,83 +844,7 @@ export class ExecutionCoordinator {
         ),
       );
       active.prepared = prepared;
-      // Publish the consecutive preparation/launch records in one queue turn.
-      // Deterministic preparation records share one durability barrier. Launch
-      // still waits for durable inputs and its own committed intent.
-      const launch = await this.host.transaction(async (transaction) => {
-        await transaction.commitAll([
-          {
-            kind: "workspace_prepared",
-            attemptId: active.attemptId,
-            prepared,
-          },
-          {
-            kind: "effect_observed",
-            effectId: `${active.attemptId}/prepare`,
-            status: "completed",
-          },
-        ]);
-        if (active.controller.signal.aborted) return undefined;
-        const state = transaction.state();
-        const continuation = Object.hasOwn(state.sessions, active.worker.id)
-          ? state.sessions[active.worker.id]
-          : undefined;
-        if (ref.assignment > 1 && !continuation)
-          throw new DomainError(
-            "context_unavailable",
-            "Saved worker conversation is unavailable; restore it before continuing",
-          );
-        if (continuation) {
-          try {
-            await verifyConversationArtifact(continuation.artifact, this.host.artifacts);
-          } catch (cause) {
-            throw new DomainError(
-              "context_unavailable",
-              `Saved worker conversation cannot be restored: ${errorMessage(cause)}`,
-            );
-          }
-        }
-        const initialMessages = this.pendingInputs(active, state);
-        const brief = {
-          task: active.assignment.task,
-          context: active.assignment.context,
-          dependencies: dependencyResults(state, active.assignment),
-        };
-        const input = await this.host.artifacts.put(
-          Buffer.from(
-            canonicalJson({
-              ref,
-              attemptId: active.attemptId,
-              worker: active.worker,
-              cwd: active.prepared?.cwd,
-              initialMessages,
-              brief,
-              continuation,
-            }),
-          ),
-        );
-        // Freeze the initial inbox and the launch it belongs to at the same barrier.
-        await transaction.commitAll([
-          ...initialMessages.map((message) => inputState(active, message, "dispatch_intent")),
-          {
-            kind: "effect_intent",
-            effect: { id: `${active.attemptId}/launch`, ref, kind: "launch", input },
-          },
-        ]);
-        for (const message of initialMessages) active.sending.add(message.id);
-        return {
-          ref,
-          attemptId: active.attemptId,
-          worker: active.worker,
-          cwd: active.prepared?.cwd ?? "",
-          initialMessages: immutable(initialMessages),
-          brief,
-          continuation,
-          storeDirectory: this.host.directory,
-          artifacts: this.host.artifacts,
-          ownerEpoch: this.host.ownerEpoch,
-        };
-      });
+      const launch = await this.prepareLaunch(active, prepared);
       if (!launch) {
         cleanup = this.noActivity();
         outcome = this.emptyOutcome(
@@ -768,7 +856,7 @@ export class ExecutionCoordinator {
         const backend = this.options.backends[active.worker.backend];
         if (!backend)
           throw new DomainError("unsupported", `Backend ${active.worker.backend} is unavailable`);
-        await this.host.assertOwner();
+        await this.checkDispatchOwner();
         if (active.controller.signal.aborted)
           throw new PreparationFailure("Cancelled before backend launch", {
             cleanup: this.noActivity(),
@@ -790,8 +878,7 @@ export class ExecutionCoordinator {
           },
           (cause: unknown) => ({ kind: "error" as const, error: cause }),
         );
-        await this.host.transaction(async (transaction) => {
-          const state = transaction.state();
+        await this.host.recordAll((state) => {
           const transitions: Transition[] = [
             {
               kind: "effect_observed",
@@ -805,11 +892,11 @@ export class ExecutionCoordinator {
             if (state.inbox[message.id].state !== "consumed")
               transitions.push(inputState(active, message, "transport_queued"));
           }
-          await transaction.commitAll(transitions);
+          return transitions;
         });
         if (active.controller.signal.aborted)
           this.track(this.stop(active, "cancelled").then(() => undefined));
-        else this.track(this.deliverInputs(active));
+        else this.deliverInputs(active);
         const completion = await Promise.race([
           completed,
           active.stopped.then((receipt) => ({ kind: "stopped" as const, receipt })),
@@ -880,11 +967,8 @@ export class ExecutionCoordinator {
               detail: error,
             });
         }
-        for (const message of Object.values(transaction.state().inbox)) {
-          if (
-            assignmentKey(message.target) === assignmentKey(ref) &&
-            message.state === "dispatch_intent"
-          )
+        for (const message of assignmentInputs(transaction.state(), assignmentKey(ref))) {
+          if (message.state === "dispatch_intent")
             await transaction.commit(inputState(active, message, "uncertain"));
         }
       });
@@ -905,30 +989,23 @@ export class ExecutionCoordinator {
       outcome: BackendOutcome;
       cleanup?: CleanupReceipt;
       checkpoint?: SessionCheckpoint;
-      capture?: WorkspaceCapture;
+      retained?: AttemptState;
     },
   ): Promise<void> {
     const { ref } = active.assignment;
-    const { outcome } = completion;
-    let { cleanup, checkpoint, capture } = completion;
+    const { outcome, retained } = completion;
+    let { cleanup, checkpoint } = completion;
+    let capture = retained?.capture;
     const finalizationErrors: string[] = [];
-    let captureRequested = false;
-    await this.host.transaction(async (transaction) => {
-      const state = transaction.state();
-      const entry = state.attempts[active.attemptId];
-      // New assignments never capture the checkout. Retained intents from older
-      // hosts still own their recovery work and evidence.
-      captureRequested = Object.hasOwn(state.effects, `${active.attemptId}/capture`);
-      if (!entry.outcome) {
-        const artifact = await this.host.artifacts.put(Buffer.from(canonicalJson(outcome)));
-        await transaction.commit({
-          kind: "attempt_outcome",
-          attemptId: active.attemptId,
-          outcome,
-          artifact,
-        });
-      }
-    });
+    if (!retained?.outcome) {
+      const artifact = await this.host.artifacts.put(Buffer.from(canonicalJson(outcome)));
+      await this.record({
+        kind: "attempt_outcome",
+        attemptId: active.attemptId,
+        outcome,
+        artifact,
+      });
+    }
     if (checkpoint)
       await this.record({ kind: "session_checkpoint", worker: active.worker.id, checkpoint });
     if (!checkpoint && active.handle && !cleanup) {
@@ -944,14 +1021,10 @@ export class ExecutionCoordinator {
         await this.recordEffectObservation(effectId, "failed", message);
       }
     }
-    await this.host.transaction(async (transaction) => {
-      const assignment = transaction.state().assignments[assignmentKey(ref)];
-      if (assignment.execution.phase !== "ended" && assignment.execution.phase !== "finalizing")
-        await transaction.commit({
-          kind: "assignment_state",
-          ref,
-          execution: { phase: "finalizing" },
-        });
+    await this.host.record((state) => {
+      const { phase } = state.assignments[assignmentKey(ref)].execution;
+      if (phase !== "ended" && phase !== "finalizing")
+        return { kind: "assignment_state", ref, execution: { phase: "finalizing" } };
     });
     if (!cleanup) {
       const stopped = active.handle
@@ -963,15 +1036,15 @@ export class ExecutionCoordinator {
         await this.record({ kind: "session_checkpoint", worker: active.worker.id, checkpoint });
       }
     }
-    await this.host.transaction(async (transaction) => {
-      const entry = transaction.state().attempts[active.attemptId];
-      if (entry.cleanup?.status !== "stopped")
-        await transaction.commit({
-          kind: "cleanup_observed",
-          attemptId: active.attemptId,
-          receipt: cleanup,
-        });
+    const receipt = cleanup;
+    await this.host.recordAll((current) => {
+      if (current.attempts[active.attemptId].cleanup?.status === "stopped") return [];
+      return [{ kind: "cleanup_observed", attemptId: active.attemptId, receipt }];
     });
+    // Only retained intents from older hosts require a checkout capture.
+    const captureRequested = this.host.read((state) =>
+      Object.hasOwn(state.effects, `${active.attemptId}/capture`),
+    );
     if (captureRequested && cleanup.status === "stopped" && active.prepared && !capture) {
       await this.recordEffectIntent(active, "capture");
       try {
@@ -1023,13 +1096,13 @@ export class ExecutionCoordinator {
     active: ActiveAssignment,
     kind: "checkpoint" | "capture" | "cleanup",
   ): Promise<void> {
-    await this.host.transaction(async (transaction) => {
+    await this.host.record((state) => {
       const id = `${active.attemptId}/${kind}`;
-      if (!Object.hasOwn(transaction.state().effects, id))
-        await transaction.commit({
+      if (!Object.hasOwn(state.effects, id))
+        return {
           kind: "effect_intent",
           effect: { id, ref: active.assignment.ref, kind },
-        });
+        };
     });
   }
 
@@ -1038,15 +1111,15 @@ export class ExecutionCoordinator {
     status: "completed" | "failed" | "uncertain",
     detail?: string,
   ): Promise<void> {
-    await this.host.transaction(async (transaction) => {
-      const effect = transaction.state().effects[effectId];
+    await this.host.record((state) => {
+      const effect = state.effects[effectId];
       if (effect && (effect.status === "intent" || effect.status === "uncertain"))
-        await transaction.commit({
+        return {
           kind: "effect_observed",
           effectId,
           status,
           ...(detail ? { detail } : {}),
-        });
+        };
     });
   }
 
@@ -1060,24 +1133,26 @@ export class ExecutionCoordinator {
       finalizationErrors: string[];
     },
   ): Promise<void> {
-    await this.host.transaction(async (transaction) => {
-      const state = transaction.state();
-      const ref = active.assignment.ref;
-      // A recovery may prove cleanup after an interrupted result was already delivered.
-      // Preserve that immutable result and its stable completion notification.
-      const key = assignmentKey(ref);
-      if (Object.hasOwn(state.results, key)) return;
-      const failedFinalization = assignmentEffects(state, key)
-        .filter(
-          (entry) =>
-            (entry.effect.kind === "checkpoint" || entry.effect.kind === "capture") &&
-            entry.status === "failed",
-        )
-        .map((entry) => entry.detail ?? `${entry.effect.kind} failed`);
-      const finalizationErrors = [
-        ...new Set([...completion.finalizationErrors, ...failedFinalization]),
-      ];
-      const cancelled = Object.hasOwn(state.cancelled, key);
+    const ref = active.assignment.ref;
+    // A recovery may prove cleanup after an interrupted result was already delivered.
+    // Preserve that immutable result and its stable completion notification.
+    const key = assignmentKey(ref);
+    if (this.host.read((state) => Object.hasOwn(state.results, key))) return;
+    const failedFinalization = this.host
+      .read((state) => assignmentEffects(state, key))
+      .filter(
+        (entry) =>
+          (entry.effect.kind === "checkpoint" || entry.effect.kind === "capture") &&
+          entry.status === "failed",
+      )
+      .map((entry) => entry.detail ?? `${entry.effect.kind} failed`);
+    const finalizationErrors = [
+      ...new Set([...completion.finalizationErrors, ...failedFinalization]),
+    ];
+    // Attempts and usage are sealed by the outcome and cleanup. Cancellation
+    // can still arrive while publishing the result. It only changes once.
+    for (;;) {
+      const cancelled = this.host.read((state) => Object.hasOwn(state.cancelled, key));
       const reason =
         completion.cleanup.status === "unconfirmed"
           ? "interrupted"
@@ -1103,7 +1178,7 @@ export class ExecutionCoordinator {
           ...completion.cleanup.evidence,
           ...(completion.capture?.snapshot ? [completion.capture.snapshot] : []),
         ]),
-        usage: assignmentUsage(state, ref),
+        usage: this.host.read((state) => assignmentUsage(state, ref)),
         ...(completion.outcome.report ? { report: completion.outcome.report } : {}),
         ...(completion.outcome.reportingError
           ? { reportingError: completion.outcome.reportingError }
@@ -1113,70 +1188,91 @@ export class ExecutionCoordinator {
         ...(completion.capture?.snapshot ? { snapshot: completion.capture.snapshot } : {}),
         ...(active.prepared?.worktree ? { worktree: active.prepared.worktree } : {}),
       };
-      const resultArtifact = await this.host.artifacts.put(Buffer.from(canonicalJson(result)));
-      await transaction.commit({
-        kind: "settled",
-        result,
-        resultArtifact,
-        notificationId: `${ref.run}/${ref.worker}/${ref.assignment}/completed`,
+      const settlement = await this.publishResult(result);
+      await this.host.recordAll((current) => {
+        if (
+          Object.hasOwn(current.cancelled, key) !== cancelled ||
+          Object.hasOwn(current.results, key)
+        )
+          return [];
+        return [settlement];
       });
-    });
+      if (this.host.read((state) => Object.hasOwn(state.results, key))) return;
+    }
   }
 
-  private async finishQueuedCancellation(active: ActiveAssignment): Promise<void> {
-    await this.host.transaction(async (transaction) => {
-      const ref = active.assignment.ref;
-      const result: AssignmentResult = {
-        ref,
-        summary: "Cancelled before execution",
-        execution: { phase: "ended", reason: "cancelled", cleanup: "confirmed" },
-        artifacts: [],
-        usage: assignmentUsage(transaction.state(), ref),
-      };
-      const resultArtifact = await this.host.artifacts.put(Buffer.from(canonicalJson(result)));
-      await transaction.commit({
-        kind: "settled",
-        result,
-        resultArtifact,
-        notificationId: `${ref.run}/${ref.worker}/${ref.assignment}/completed`,
-      });
-    });
+  private async publishResult(result: AssignmentResult): Promise<Transition> {
+    const { ref } = result;
+    const resultArtifact = await this.host.artifacts.put(Buffer.from(canonicalJson(result)));
+    return {
+      kind: "settled",
+      result,
+      resultArtifact,
+      notificationId: `${ref.run}/${ref.worker}/${ref.assignment}/completed`,
+    };
   }
 
   private pendingInputs(active: ActiveAssignment, state: CoreState): InboxMessage[] {
     const target = assignmentKey(active.assignment.ref);
-    return Object.values(state.inbox).filter(
-      (message) =>
-        assignmentKey(message.target) === target &&
-        message.state === "recorded" &&
-        !active.sending.has(message.id),
+    return assignmentInputs(state, target).filter(
+      (message) => message.state === "recorded" && !active.sending.has(message.id),
     );
   }
 
-  private async deliverInputs(active: ActiveAssignment): Promise<void> {
-    if (!active.handle || active.controller.signal.aborted) return;
-    const messages = await this.host.transaction(async (transaction) => {
-      const pending = this.pendingInputs(active, transaction.state());
-      await transaction.commitAll(
-        pending.map((message) => inputState(active, message, "dispatch_intent")),
-      );
-      for (const message of pending) active.sending.add(message.id);
-      return immutable(pending);
-    });
-    for (const message of messages) {
+  private deliverInputs(active: ActiveAssignment | undefined): void {
+    if (!active?.handle || active.stop || active.controller.signal.aborted) return;
+    // One sender per worker. Later arrivals wake it without overtaking an
+    // earlier batch or holding the runtime queue during backend I/O.
+    if (active.delivery) {
+      active.delivery.pending = true;
+      return;
+    }
+    // A new handle usually has only its launch inputs. Skip the writer
+    // turn in that case. Every later accepted input wakes delivery again.
+    if (this.host.read((state) => this.pendingInputs(active, state).length > 0))
+      this.track(this.drainInputs(active, active.handle));
+  }
+
+  private async drainInputs(active: ActiveAssignment, handle: BackendHandle): Promise<void> {
+    const delivery = { pending: true };
+    active.delivery = delivery;
+    try {
+      while (delivery.pending) {
+        const messages = await this.host.transaction(async (transaction) => {
+          delivery.pending = false;
+          if (active.stop || active.controller.signal.aborted) return [];
+          const pending = this.pendingInputs(active, transaction.state());
+          if (!pending.length) return [];
+          await transaction.commitAll(
+            pending.map((message) => inputState(active, message, "dispatch_intent")),
+          );
+          for (const message of pending) active.sending.add(message.id);
+          return immutable(pending);
+        });
+        await this.sendInputs(active, handle, messages);
+      }
+    } finally {
+      active.delivery = undefined;
+    }
+  }
+
+  private async sendInputs(
+    active: ActiveAssignment,
+    handle: BackendHandle,
+    messages: readonly InboxMessage[],
+  ): Promise<void> {
+    for (const [index, message] of messages.entries()) {
       let state: "transport_queued" | "transport_handled" | "uncertain" = "uncertain";
       try {
         await this.host.assertOwner();
-        const transport = transportReceiptSchema.parse(await active.handle.input(message));
+        if (active.stop || active.controller.signal.aborted) {
+          // These intents committed, but no transport call was made.
+          await this.undelivered(active, messages.slice(index));
+          return;
+        }
+        const transport = transportReceiptSchema.parse(await handle.input(message));
         if (transport.status === "undelivered") {
-          const receipt = await this.host.artifacts.put(Buffer.from(canonicalJson(transport)));
-          await this.record({
-            kind: "inbox_not_delivered",
-            messageId: message.id,
-            attemptId: `${active.attemptId}/input/${message.id}`,
-            receipt,
-          });
-          active.sending.delete(message.id);
+          await this.undelivered(active, [message]);
           continue;
         }
         state = transport.status;
@@ -1188,6 +1284,24 @@ export class ExecutionCoordinator {
           await transaction.commit(inputState(active, message, state));
       });
     }
+  }
+
+  private async undelivered(
+    active: ActiveAssignment,
+    messages: readonly InboxMessage[],
+  ): Promise<void> {
+    const receipt = await this.host.artifacts.put(
+      Buffer.from(canonicalJson({ status: "undelivered" })),
+    );
+    await this.host.recordAll(() =>
+      messages.map((message) => ({
+        kind: "inbox_not_delivered",
+        messageId: message.id,
+        attemptId: `${active.attemptId}/input/${message.id}`,
+        receipt,
+      })),
+    );
+    for (const message of messages) active.sending.delete(message.id);
   }
 
   private async observe(
@@ -1206,16 +1320,13 @@ export class ExecutionCoordinator {
         "invalid_input",
         "Recovered backend observations require stable source identities",
       );
-    await this.host.transaction(async (transaction) => {
-      const state = transaction.state();
-      const identity = source
-        ? {
-            requestId: `backend/${JSON.stringify([active.attemptId, source.sourceId, source.ordinal])}`,
-            payloadDigest: digestValue({ source, observation }),
-          }
-        : undefined;
-      const commit = (transition: Transition): Promise<void> =>
-        transaction.commit(transition, identity);
+    const identity = source
+      ? {
+          requestId: `backend/${JSON.stringify([active.attemptId, source.sourceId, source.ordinal])}`,
+          payloadDigest: digestValue({ source, observation }),
+        }
+      : undefined;
+    await this.host.record((state) => {
       switch (observation.kind) {
         case "enrolled":
           if (
@@ -1226,13 +1337,12 @@ export class ExecutionCoordinator {
               "capability_denied",
               "Backend enrollment does not match this attempt",
             );
-          await commit({
+          return {
             kind: "backend_enrolled",
             attemptId: active.attemptId,
             identity: observation.identity,
             evidence: observation.evidence,
-          });
-          return;
+          };
         case "input_consumed": {
           const message = Object.hasOwn(state.inbox, observation.messageId)
             ? state.inbox[observation.messageId]
@@ -1243,14 +1353,13 @@ export class ExecutionCoordinator {
               "Backend consumption references another assignment",
             );
           if (message.state === "consumed" && !source) return;
-          await commit({
+          return {
             kind: "inbox_state",
             messageId: message.id,
             state: "consumed",
             attemptId: `${active.attemptId}/input/${message.id}`,
             checkpoint: observation.checkpoint,
-          });
-          return;
+          };
         }
         case "model":
           if (observation.attemptId !== active.attemptId)
@@ -1258,45 +1367,41 @@ export class ExecutionCoordinator {
               "capability_denied",
               "Model observation belongs to another attempt",
             );
-          await commit({
+          return {
             kind: "model_observed",
             attemptId: active.attemptId,
             model: observation.model,
-          });
-          return;
+          };
         case "usage":
           if (observation.attemptId !== active.attemptId)
             throw new DomainError("capability_denied", "Usage belongs to another attempt");
-          await commit({
+          return {
             kind: "usage_observed",
             attemptId: active.attemptId,
             observation: observation.observation,
-          });
-          return;
+          };
         case "response":
           if (observation.attemptId !== active.attemptId)
             throw new DomainError("capability_denied", "Response belongs to another attempt");
-          await commit({
+          return {
             kind: "response_observed",
             attemptId: active.attemptId,
             responseId: observation.responseId,
             status: observation.status,
-          });
-          return;
+          };
         case "context":
           if (observation.attemptId !== active.attemptId)
             throw new DomainError(
               "capability_denied",
               "Context observation belongs to another attempt",
             );
-          await commit({
+          return {
             kind: "context_observed",
             attemptId: active.attemptId,
             context: observation.context,
-          });
-          return;
+          };
       }
-    });
+    }, identity);
   }
 
   private stop(active: ActiveAssignment, reason: string): Promise<StopReceipt> {
@@ -1307,24 +1412,29 @@ export class ExecutionCoordinator {
     active.stop = (async () => {
       let intentCommitted = false;
       try {
-        await this.host.transaction(async (transaction) => {
-          const assignment = transaction.state().assignments[assignmentKey(active.assignment.ref)];
+        await this.host.recordAll((state) => {
+          const transitions: Transition[] = [];
+          const assignment = state.assignments[assignmentKey(active.assignment.ref)];
+          // Cancellation can arrive while finalization waits for the cleanup
+          // intent. Keep that phase so confirmed cleanup can still settle.
           if (
             active.controller.signal.aborted &&
             assignment.execution.phase !== "ended" &&
+            assignment.execution.phase !== "finalizing" &&
             assignment.execution.phase !== "stopping"
           )
-            await transaction.commit({
+            transitions.push({
               kind: "assignment_state",
               ref: active.assignment.ref,
               execution: { phase: "stopping" },
             });
           const id = `${active.attemptId}/cleanup`;
-          if (!Object.hasOwn(transaction.state().effects, id))
-            await transaction.commit({
+          if (!Object.hasOwn(state.effects, id))
+            transitions.push({
               kind: "effect_intent",
               effect: { id, ref: active.assignment.ref, kind: "cleanup" },
             });
+          return transitions;
         });
         intentCommitted = true;
       } catch (error) {

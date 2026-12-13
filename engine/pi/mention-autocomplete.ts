@@ -1,7 +1,15 @@
 import type { AutocompleteItem, AutocompleteProvider } from "@earendil-works/pi-tui";
-import { assignmentKey, type CoreState, type QueryResult } from "../contracts/index.ts";
-import { requestedAccess, resultStatus, steerTarget } from "../ui/projection.ts";
-import { uiText } from "../ui/text.ts";
+import {
+  assignmentKey,
+  type Assignment,
+  type CoreState,
+  type FrozenWorker,
+  type QueryResult,
+} from "../contracts/index.ts";
+import { steeringTargets } from "../core/accept.ts";
+import { isFrozenSnapshot } from "../core/snapshot.ts";
+import { requestedAccess, resultStatus } from "../ui/projection.ts";
+import { asciiMode, uiText } from "../ui/text.ts";
 import { preview } from "./receipts.ts";
 import type { RuntimeSource } from "../sources/runtime.ts";
 import { matchingRuns, parseMention } from "./mentions.ts";
@@ -25,15 +33,9 @@ function agentDescription(
   return ["Agent", capability, preview(definition.handoffDescription, 90)].join(uiText(" · "));
 }
 
-function workerDescription(name: string, state: CoreState): string {
-  const worker = state.workers[name];
-  const ref = steerTarget(state, name) ?? {
-    worker: name,
-    run: state.run,
-    assignment: state.latest[name],
-  };
-  const assignment = state.assignments[assignmentKey(ref)];
-  if (!assignment || !worker) return "Worker";
+type WorkerLabel = { worker: FrozenWorker; ascii: boolean; description: string };
+
+function workerDescription(worker: FrozenWorker, assignment: Assignment, ascii: boolean): string {
   const execution = assignment.execution;
   const status =
     execution.phase === "ended" && execution.cleanup === "unconfirmed"
@@ -43,9 +45,36 @@ function workerDescription(name: string, state: CoreState): string {
     .filter((tool) => tool === "bash" || tool === "powershell")
     .map((tool) => (tool === "bash" ? "Bash" : "PowerShell"));
   const access = [worker.access + " access", ...tools].join(" + ");
-  return [`Worker #${ref.assignment} ${status}`, access, preview(assignment.task, 70)].join(
-    uiText(" · "),
-  );
+  return [
+    `Worker #${assignment.ref.assignment} ${status}`,
+    access,
+    preview(assignment.task, 70),
+  ].join(uiText(" · ", ascii));
+}
+
+function describeWorkers(state: CoreState, labels: WeakMap<Assignment, WorkerLabel>) {
+  const targets = steeringTargets(state);
+  const ascii = asciiMode();
+  // Only runtime snapshots guarantee immutable rows shared across revisions.
+  const cache = isFrozenSnapshot(state) ? labels : undefined;
+  return (name: string): string => {
+    const worker = state.workers[name];
+    const assignment =
+      targets.get(name) ??
+      state.assignments[
+        assignmentKey({
+          worker: name,
+          run: state.run,
+          assignment: state.latest[name],
+        })
+      ];
+    if (!assignment || !worker) return "Worker";
+    const saved = cache?.get(assignment);
+    if (saved && saved.worker === worker && saved.ascii === ascii) return saved.description;
+    const description = workerDescription(worker, assignment, ascii);
+    cache?.set(assignment, { worker, ascii, description });
+    return description;
+  };
 }
 
 export function mentionAutocomplete(
@@ -53,6 +82,7 @@ export function mentionAutocomplete(
   fleet: () => MentionFleet | undefined,
 ): AutocompleteProvider {
   const addresses = new WeakSet<AutocompleteItem>();
+  const labels = new WeakMap<Assignment, WorkerLabel>();
   let previous: { source: RuntimeSource; prefix: string; agents: Agents } | undefined;
 
   async function discoverAgents(source: RuntimeSource, prefix: string, signal: AbortSignal) {
@@ -110,16 +140,19 @@ export function mentionAutocomplete(
         items.push(item);
         addresses.add(item);
       }
-      const states = new Map<RuntimeSource, CoreState>();
+      const descriptions = new Map<RuntimeSource, (name: string) => string>();
       for (const [name, owners] of workers) {
         for (const owner of owners) {
           const qualifier =
             selector ?? (owners.length > 1 && owner !== visible.current ? owner.run : undefined);
           const value = qualifier ? `@${qualifier}:${name}` : `@${name}`;
           if (!parseMention(value)) continue;
-          const state = states.get(owner) ?? owner.snapshot().snapshot;
-          states.set(owner, state);
-          add(value, workerDescription(name, state));
+          let describe = descriptions.get(owner);
+          if (!describe) {
+            describe = describeWorkers(owner.snapshot().snapshot, labels);
+            descriptions.set(owner, describe);
+          }
+          add(value, describe(name));
         }
       }
       for (const agent of agents?.definitions ?? []) {

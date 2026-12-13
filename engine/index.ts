@@ -1,5 +1,4 @@
-// Public integration entry. Pure contracts and Runtime also have separate package
-// exports so consumers that do not host Pi sessions need not load the Pi SDK.
+// Importing the public API doesn't require Pi. Opening a host loads the SDK.
 export { openHost, type Host, type HostOptions } from "./host/index.ts";
 export { defineAgent, type AgentDefinitionInput, type DefinedAgent } from "./definitions/typed.ts";
 export { Runtime, type RuntimeOptions } from "./runtime/index.ts";

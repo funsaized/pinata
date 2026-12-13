@@ -1,10 +1,8 @@
-// Runtime callers and hooks receive their own immutable value, never a mutable projection.
-export function immutable<T>(value: T): T {
-  return freeze(structuredClone(value));
-}
+import { freezeOwned } from "../core/snapshot.ts";
 
-function freeze<T>(value: T): T {
-  if (value === null || typeof value !== "object") return value;
-  for (const child of Object.values(value)) freeze(child);
-  return Object.freeze(value);
+export { freezeOwned };
+
+// Runtime callers and hooks may share a frozen snapshot, never a mutable projection.
+export function immutable<T>(value: T): T {
+  return freezeOwned(structuredClone(value));
 }

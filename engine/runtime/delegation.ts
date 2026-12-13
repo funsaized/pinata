@@ -7,15 +7,22 @@ import {
   type ChildPort,
   type ChildWaitResult,
 } from "../contracts/delegation.ts";
-import { assignmentKey, DomainError, type AssignmentRef } from "../contracts/common.ts";
+import {
+  assignmentKey,
+  DomainError,
+  type AssignmentRef,
+  type CallerAuthority,
+} from "../contracts/common.ts";
 import { type CoreState } from "../contracts/lifecycle.ts";
 import { type CommandEnvelope } from "../contracts/commands.ts";
 import { childAuthority, descendantWorkers } from "../core/delegation.ts";
-import { occupiedAssignments } from "../core/readiness.ts";
+import { occupiedAssignments, outstandingAssignments } from "../core/indexes.ts";
 import { type Runtime } from "./index.ts";
 import { immutable } from "./immutable.ts";
 
 type ChildRuntime = Pick<Runtime, "execute" | "query" | "wait">;
+// Select synchronously under the runtime queue. Only detached values can leave that turn.
+type Read = <T>(select: (state: CoreState) => T) => Promise<T>;
 
 function awaitReply<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return pending;
@@ -38,11 +45,11 @@ function awaitReply<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
 
 export class ChildBindings {
   private readonly runtime: ChildRuntime;
-  private readonly snapshot: () => Promise<CoreState>;
+  private readonly read: Read;
   private readonly waiting = new Set<string>();
-  constructor(runtime: ChildRuntime, snapshot: () => Promise<CoreState>) {
+  constructor(runtime: ChildRuntime, read: Read) {
     this.runtime = runtime;
-    this.snapshot = snapshot;
+    this.read = read;
   }
 
   bind(parent: AssignmentRef): ChildPort {
@@ -53,8 +60,7 @@ export class ChildBindings {
       execute: async (input, signal) => {
         signal?.throwIfAborted();
         const request = childCommandEnvelopeSchema.parse(input);
-        const state = await this.snapshot();
-        const caller = childAuthority(state, bound);
+        const caller = await this.read((state) => childAuthority(state, bound));
         const command = request.command;
         let translated: CommandEnvelope["command"];
         switch (command.kind) {
@@ -94,26 +100,31 @@ export class ChildBindings {
       query: async (input, signal) => {
         signal?.throwIfAborted();
         const query = childQuerySchema.parse(input);
-        const state = await this.snapshot();
-        const caller = childAuthority(state, bound);
-        const descendants = descendantWorkers(state, bound.worker);
         if (query.kind === "status")
-          return immutable({
-            kind: "status",
-            workers: Object.values(state.workers).filter((worker) => descendants.has(worker.id)),
-            assignments: Object.values(state.assignments).filter((assignment) =>
-              descendants.has(assignment.ref.worker),
-            ),
-            notices: Object.values(state.inbox).filter(
-              (message) => message.kind === "notice" && message.target.worker === bound.worker,
-            ),
-            maxConcurrent: state.maxConcurrent,
+          return this.read((state) => {
+            childAuthority(state, bound);
+            const descendants = descendantWorkers(state, bound.worker);
+            return immutable({
+              kind: "status" as const,
+              workers: Object.values(state.workers).filter((worker) => descendants.has(worker.id)),
+              assignments: Object.values(state.assignments).filter((assignment) =>
+                descendants.has(assignment.ref.worker),
+              ),
+              notices: Object.values(state.inbox).filter(
+                (message) => message.kind === "notice" && message.target.worker === bound.worker,
+              ),
+              maxConcurrent: state.maxConcurrent,
+            });
           });
-        if (!descendants.has(query.ref.worker))
-          throw new DomainError(
-            "capability_denied",
-            "Child query targets a worker outside its parent's descendants",
-          );
+        const caller = await this.read((state) => {
+          const authority = childAuthority(state, bound);
+          if (!descendantWorkers(state, bound.worker).has(query.ref.worker))
+            throw new DomainError(
+              "capability_denied",
+              "Child query targets a worker outside its parent's descendants",
+            );
+          return authority;
+        });
         return childQueryResultSchema.parse(
           await awaitReply(
             this.runtime.query({ ...query, ref: localRef(query.ref) }, caller),
@@ -134,57 +145,73 @@ export class ChildBindings {
     const parentKey = assignmentKey(parent);
     this.waiting.add(parentKey);
     try {
-      const state = await this.snapshot();
-      const caller = childAuthority(state, parent);
-      const descendants = descendantWorkers(state, parent.worker);
-      const workers = request.workers ?? [...descendants];
-      if (workers.some((worker) => !descendants.has(worker)))
-        throw new DomainError(
-          "capability_denied",
-          "Child wait targets a worker outside its parent's descendants",
-        );
-      const selected = Object.values(state.assignments).filter(
-        (assignment) =>
-          workers.includes(assignment.ref.worker) && assignment.execution.phase !== "ended",
-      );
-      const queued = selected.filter((assignment) => assignment.execution.phase === "queued");
-      const dependsOnParent = (initial: AssignmentRef): boolean => {
-        const pending = [initial];
-        const visited = new Set<string>();
-        while (pending.length) {
-          const ref = pending.pop();
-          if (!ref) break;
-          const key = assignmentKey(ref);
-          if (key === parentKey) return true;
-          if (visited.has(key)) continue;
-          visited.add(key);
-          const assignment = state.assignments[key];
-          if (assignment && assignment.execution.phase !== "ended")
-            pending.push(...assignment.after);
-        }
-        return false;
-      };
-      const occupied = occupiedAssignments(state);
-      const dependencyBlocked = queued.some((assignment) => assignment.after.some(dependsOnParent));
-      const capacityBlocked =
-        queued.length > 0 &&
-        state.maxConcurrent !== null &&
-        occupied.length >= state.maxConcurrent &&
-        occupied.every((assignment) => this.waiting.has(assignmentKey(assignment.ref)));
-      if (dependencyBlocked || capacityBlocked)
-        return {
-          status: dependencyBlocked ? "dependency_blocked" : "capacity_blocked",
-          targets: selected.map((assignment) => assignment.ref),
-          results: [],
-          cursor: state.revision,
-          guidance:
-            "Inspect child status without blocking, then finish this parent assignment to release its ordering/capacity slot. The coordinator can explicitly continue it after the children finish.",
-        };
+      const selection = await this.read((state) => this.selectWait(state, parent, request.workers));
+      if ("status" in selection) return selection;
       return childWaitResultSchema.parse(
-        await this.runtime.wait({ workers, next: request.next }, caller, signal),
+        await this.runtime.wait(
+          { workers: selection.workers, next: request.next },
+          selection.caller,
+          signal,
+        ),
       );
     } finally {
       this.waiting.delete(parentKey);
     }
+  }
+
+  private selectWait(
+    state: CoreState,
+    parent: AssignmentRef,
+    requested?: string[],
+  ): ChildWaitResult | { workers: string[]; caller: CallerAuthority } {
+    const parentKey = assignmentKey(parent);
+    const caller = childAuthority(state, parent);
+    const descendants = descendantWorkers(state, parent.worker);
+    const workers = requested ?? [...descendants];
+    if (workers.some((worker) => !descendants.has(worker)))
+      throw new DomainError(
+        "capability_denied",
+        "Child wait targets a worker outside its parent's descendants",
+      );
+    const wanted = requested ? new Set(requested) : descendants;
+    const selected = outstandingAssignments(state).filter(
+      (assignment) => wanted.has(assignment.ref.worker) && assignment.execution.phase !== "ended",
+    );
+    const queued = selected.filter((assignment) => assignment.execution.phase === "queued");
+    // All roots ask about the same parent in one revision. A successful
+    // search ends the wait. A failed one has exhausted every visited edge.
+    const visited = new Set<string>();
+    const dependsOnParent = (initial: AssignmentRef): boolean => {
+      const pending = [initial];
+      while (pending.length) {
+        const ref = pending.pop();
+        if (!ref) break;
+        const key = assignmentKey(ref);
+        if (key === parentKey) return true;
+        if (visited.has(key)) continue;
+        visited.add(key);
+        const assignment = state.assignments[key];
+        if (assignment && assignment.execution.phase !== "ended")
+          for (const dependency of assignment.after) pending.push(dependency);
+      }
+      return false;
+    };
+    const occupied = occupiedAssignments(state);
+    const dependencyBlocked = queued.some((assignment) => assignment.after.some(dependsOnParent));
+    const capacityBlocked =
+      queued.length > 0 &&
+      state.maxConcurrent !== null &&
+      occupied.length >= state.maxConcurrent &&
+      occupied.every((assignment) => this.waiting.has(assignmentKey(assignment.ref)));
+    if (dependencyBlocked || capacityBlocked)
+      return {
+        status: dependencyBlocked ? "dependency_blocked" : "capacity_blocked",
+        targets: selected.map(({ ref }) => Object.freeze({ ...ref })),
+        results: [],
+        cursor: state.revision,
+        guidance:
+          "Inspect child status without blocking, then finish this parent assignment to release its ordering/capacity slot. The coordinator can explicitly continue it after the children finish.",
+      };
+    return { workers, caller };
   }
 }

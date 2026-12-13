@@ -23,7 +23,7 @@ import {
 import { ApplicationLock } from "./lock.ts";
 import { applicationLeaseSchema, type ApplicationLease } from "../contracts/application.ts";
 import { ApplicationHelpers, type ApplicationHelperOptions } from "./helpers.ts";
-import { applicationArtifacts } from "./artifacts.ts";
+import { applicationArtifacts, type ApplicationArtifacts } from "./artifacts.ts";
 import { repository } from "../workspace/location.ts";
 import { manifestAtTree } from "../workspace/tree.ts";
 import { selectWorktree } from "./worktree.ts";
@@ -82,7 +82,7 @@ async function ensureDirectory(path: string): Promise<void> {
 export class ApplicationStore {
   readonly destination: string;
   readonly directory: string;
-  private readonly artifacts: ArtifactPort;
+  private readonly artifacts: ApplicationArtifacts;
   private readonly fault?: FaultHook;
   private readonly lock: ApplicationLock;
   private readonly helpers: ApplicationHelpers;
@@ -482,10 +482,11 @@ export class ApplicationStore {
           return await this.receipt(journal, recorded, "already_recorded");
         }
         const git = await this.helpers.git();
+        const selection = this.artifacts.selection();
         const selected = await selectWorktree({
           ...request,
           destination: this.destination,
-          artifacts: this.artifacts,
+          artifacts: selection,
           git,
         });
         await this.fault?.("application.validation.after");
@@ -496,7 +497,7 @@ export class ApplicationStore {
           this.destination,
           cursor?.tree ?? selected.baseTree,
           git,
-          this.artifacts,
+          selection,
           request.signal,
         );
         const changes = this.changes(before, selected.current);
@@ -506,6 +507,7 @@ export class ApplicationStore {
               "conflict",
               `Destination has conflicting changes: ${change.path}`,
             );
+        await selection.retainChanges(changes, request.signal);
         await this.assertRepository(selected.repository, request.signal);
         // Git retains the selected tree for subsequent applications. Before/after
         // file blobs in the journal remain sufficient for interrupted writes.

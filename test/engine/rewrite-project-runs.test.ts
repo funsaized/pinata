@@ -1,12 +1,25 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { digestValue } from "../../engine/contracts/digest.ts";
 import { runCli } from "../../engine/headless/main.ts";
 import { newestFirst, projectRuns } from "../../engine/sources/project.ts";
+import { openSavedSource } from "../../engine/sources/saved.ts";
+import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { DurableStore } from "../../engine/storage/index.ts";
 import { discoverWorkspaceStore } from "../../engine/workspace/location.ts";
 import { UiSource, uiState } from "./rewrite-ui-fixture.ts";
@@ -31,6 +44,150 @@ async function save(workspace: string, run: string, custom?: string): Promise<st
   await store.close();
   return directory;
 }
+
+function capacity(maxConcurrent: number) {
+  const transition = { kind: "capacity_changed" as const, maxConcurrent };
+  return {
+    requestId: `capacity-${maxConcurrent}`,
+    payloadDigest: digestValue(transition),
+    transition,
+  };
+}
+
+test("a new saved reader verifies the journal, manifest and current owner before reusing state", async (t) => {
+  const root = await temporary(t);
+  const directory = await save(root, "reopen");
+  const store = await DurableStore.open({ directory });
+  const frame = await store.append(capacity(2));
+  const original = await openSavedSource(directory);
+  assert.equal(original.snapshot().ownerEpoch, store.owner.epoch);
+  await store.close();
+  const reader = await openSavedSource(directory);
+  assert.notEqual(reader, original);
+  assert.equal(reader.snapshot().ownerEpoch, `saved/${frame.digest}`);
+  const shared = reader.snapshot().snapshot.workers;
+  assert(Object.isFrozen(shared));
+  assert.equal(shared, original.snapshot().snapshot.workers);
+  const query = { method: "query", input: { kind: "events", since: 0 } };
+  const events = await reader.request(query);
+  assert(
+    events.status === "ok" &&
+      events.response.method === "query" &&
+      events.response.result.kind === "events",
+  );
+  const [event] = events.response.result.events;
+  assert.equal(event.kind, "committed");
+  assert.equal(event.ownerEpoch, reader.snapshot().ownerEpoch);
+  assert(Object.isFrozen(event.transition));
+
+  const manifest = join(directory, "run.json");
+  const bytes = await readFile(manifest);
+  await writeFile(manifest, "{}");
+  await assert.rejects(openSavedSource(directory), /manifest/);
+  await writeFile(manifest, bytes);
+
+  const path = join(directory, "journal.jsonl");
+  const info = await stat(path);
+  const record = { ...frame.record, ...capacity(3) };
+  await writeFile(path, JSON.stringify({ ...frame, record }) + "\n");
+  await utimes(path, info.atime, info.mtime);
+  assert.equal((await stat(path)).size, info.size);
+  await assert.rejects(openSavedSource(directory), /Corrupt committed journal frame/);
+  await writeFile(path, JSON.stringify({ ...frame, record, digest: digestValue(record) }) + "\n");
+  await utimes(path, info.atime, info.mtime);
+  const replacement = await openSavedSource(directory);
+  assert.equal(replacement.snapshot().snapshot.maxConcurrent, 3);
+  assert.equal(original.snapshot().snapshot.maxConcurrent, 2);
+
+  const next = await DurableStore.open({ directory });
+  await next.append(capacity(4));
+  await next.close();
+  const appended = await openSavedSource(directory);
+  assert.equal(appended.snapshot().revision, 2);
+  assert.equal(appended.snapshot().snapshot.maxConcurrent, 4);
+  assert.equal(appended.snapshot().snapshot.workers, replacement.snapshot().snapshot.workers);
+  assert.equal(replacement.snapshot().revision, 1);
+  await appendFile(path, "{");
+  await assert.rejects(openSavedSource(directory), /unresolved journal tail/);
+});
+
+test("verified journal prefixes retain exact request, digest and revision checks across blocks", async (t) => {
+  const root = await temporary(t);
+  const directory = await save(root, "journal-tail");
+  const empty = await openSavedSource(directory);
+  const store = await DurableStore.open({ directory });
+  const prior = await store.append(capacity(3));
+  const last = await store.append({ ...capacity(4), requestId: "🍭".repeat(262147) });
+  await store.close();
+  const prefix = await openSavedSource(directory);
+  assert.equal(empty.snapshot().revision, 0);
+  assert.equal(prefix.snapshot().revision, 2);
+  const path = join(directory, "journal.jsonl");
+  const original = await readFile(path);
+  const record = { ...last.record, ...capacity(5), previousDigest: last.digest, revision: 3 };
+  const encode = (value: typeof record) =>
+    JSON.stringify({
+      record: value,
+      digest: digestValue(value),
+      commit: "pinata.commit.v1",
+    }) + "\n";
+  for (const invalid of [
+    { ...record, requestId: prior.record.requestId },
+    { ...record, previousDigest: prior.digest },
+    { ...record, revision: 4 },
+  ]) {
+    await appendFile(path, encode(invalid));
+    await assert.rejects(
+      openSavedSource(directory),
+      new RegExp(`frame at byte ${original.length}`),
+    );
+    await writeFile(path, original);
+    assert.equal(prefix.snapshot().snapshot.maxConcurrent, 4);
+  }
+  await appendFile(path, encode({ ...record, requestId: "界".repeat(350000) }));
+  const [a, b] = await Promise.all([openSavedSource(directory), openSavedSource(directory)]);
+  assert.deepEqual(a.snapshot(), b.snapshot());
+  assert.equal(a.snapshot().revision, 3);
+  assert.equal(a.snapshot().snapshot.maxConcurrent, 5);
+  await writeFile(path, original);
+  const restored = await openSavedSource(directory);
+  assert.deepEqual(restored.snapshot(), prefix.snapshot());
+  assert.equal(b.snapshot().revision, 3);
+});
+
+test("saved readers recheck direct artifacts and conversation chunks after a verified replay", async (t) => {
+  const root = await temporary(t);
+  const directory = await save(root, "verified-artifacts");
+  const store = await DurableStore.open({ directory });
+  const transcript = await storeConversation(
+    Buffer.from(
+      Array.from({ length: 300 }, (_, index) => JSON.stringify({ index }) + "\n").join(""),
+    ),
+    {
+      kind: "assignment",
+      ref: { run: store.manifest.run, worker: "base", assignment: 1 },
+      session: "history",
+      fromEntry: null,
+      throughEntry: "last",
+    },
+    { put: (bytes) => store.putArtifact(bytes), read: (ref) => store.readArtifact(ref) },
+  );
+  const saved = parseConversationManifest(await store.readArtifact(transcript));
+  assert(saved);
+  const direct = await store.putArtifact(Buffer.from("evidence"));
+  await store.append({ ...capacity(2), artifacts: [transcript, direct] });
+  await store.close();
+  const original = await openSavedSource(directory);
+  const path = join(directory, "artifacts", direct.digest);
+  await writeFile(path, "modified");
+  await assert.rejects(openSavedSource(directory), /Corrupt committed journal frame at byte 0/);
+  await writeFile(path, "evidence");
+  const reopened = await openSavedSource(directory);
+  assert.equal(reopened.snapshot().snapshot.workers, original.snapshot().snapshot.workers);
+  await rm(join(directory, "artifacts", saved.chunks[1].artifact.digest));
+  await assert.rejects(openSavedSource(directory), /Corrupt committed journal frame at byte 0/);
+  assert.equal(reopened.snapshot().revision, 1);
+});
 
 test("project runs include sibling worktrees and matching bound custom stores, excluding other repositories", async (t) => {
   const root = await temporary(t);

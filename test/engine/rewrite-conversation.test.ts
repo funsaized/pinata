@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
@@ -16,9 +17,12 @@ import {
   type BackendLaunch,
 } from "../../engine/contracts/index.ts";
 import {
+  isConversationManifest,
   materializeConversation,
   parseConversationManifest,
+  readConversationPage,
   storeConversation,
+  verifyConversation,
 } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 
@@ -136,6 +140,211 @@ test("replacement conversations refuse corrupt or unknown session formats", () =
     () => validateConversation(Buffer.from(JSON.stringify(header) + "\n{bad}\n")),
     /cannot be restored/,
   );
+});
+
+test("repeated checkpoints recheck the file, isolate failed extensions and detect changes across the prefix", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-prefix-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifacts = artifactPort();
+  const path = join(directory, "session.jsonl");
+  const manager = {
+    getSessionFile: () => path,
+    getLeafId: () => "m128",
+    getSessionId: () => "session",
+  };
+  const header = { type: "session", version: 3, id: "session", timestamp: "now", cwd: directory };
+  const rows = Array.from({ length: 130 }, (_, i) =>
+    JSON.stringify({
+      type: "message",
+      timestamp: "now",
+      id: "m" + i,
+      parentId: i ? "m" + (i - 1) : null,
+    }),
+  );
+  const original = [JSON.stringify(header), ...rows].join("\n") + "\n";
+  const save = async (text: string) => {
+    await writeFile(path, text);
+    const saved = await checkpointConversation(manager, worker.id, artifacts);
+    assert.deepEqual(await materializeConversation(saved.artifact, artifacts), Buffer.from(text));
+  };
+  await save(original);
+  const branch = JSON.stringify({ type: "label", timestamp: "now", id: "branch", parentId: "m3" });
+  await assert.rejects(save(original + branch + "\n" + rows[4] + "\n"), /duplicate/);
+  await save(original + branch + "\n");
+  await assert.rejects(save(original + branch.replace("m3", "xx") + "\n"), /broken/);
+  await save(original);
+  await assert.rejects(save(original.replace("m129", "m105")), /duplicate/);
+  await save(original);
+  await assert.rejects(save(original.replace("m20", "x20")), /broken/);
+  await save(original);
+  await assert.rejects(save(original.replace('"id":"session"', '"id":"another"')), /identity/);
+  await save(original);
+  await assert.rejects(save(original.slice(0, -1)), /incomplete/);
+  await save(original.slice(0, -(rows[129].length + 1)));
+  await save(original.replace("now", "new"));
+});
+
+test("chunk publication stays bounded and drains in-flight writes before reporting failure", async () => {
+  const artifacts = artifactPort();
+  const metadata = { kind: "pi" as const, session: "session" };
+  const input = Buffer.from(
+    [
+      JSON.stringify({ type: "session", id: "session" }),
+      ...Array.from({ length: 1300 }, (_, i) => String(i)),
+    ].join("\n") + "\n",
+  );
+  for (const fail of [true, false]) {
+    let writing = 0;
+    let peak = 0;
+    let chunks = 0;
+    let manifests = 0;
+    const saved = storeConversation(input, metadata, {
+      ...artifacts,
+      async put(bytes) {
+        if (isConversationManifest(Buffer.from(bytes))) {
+          assert.equal(writing, 0);
+          manifests++;
+          return artifacts.put(bytes);
+        }
+        const index = chunks++;
+        peak = Math.max(peak, ++writing);
+        try {
+          if (index % 2 === 0) await setImmediate();
+          if (fail && index < 2) throw new Error("Failed chunk " + index);
+          return await artifacts.put(bytes);
+        } finally {
+          writing--;
+        }
+      },
+    });
+    if (fail) {
+      await assert.rejects(saved, /Failed chunk 0/);
+      assert.equal(manifests, 0);
+      assert.equal(chunks, 8);
+    } else {
+      assert.deepEqual(await materializeConversation(await saved, artifacts), input);
+      assert.equal(manifests, 1);
+      assert.equal(chunks, 11);
+    }
+    assert(peak > 1 && peak <= 8);
+    assert.equal(writing, 0);
+  }
+});
+
+test("verified pages only decode selected records and recheck every overlapping file", async (t) => {
+  const artifacts = artifactPort();
+  const metadata = { kind: "pi" as const, session: "verified" };
+  const header = { type: "session", id: metadata.session };
+  const rows = Array.from({ length: 512 }, (_, i) => ({
+    type: "message",
+    id: "m" + i,
+    parentId: i ? "m" + (i - 1) : null,
+    data: [{ text: "🌲", index: i }],
+  }));
+  const input = Buffer.from(
+    [header, ...rows].map((entry) => JSON.stringify(entry) + "\n").join(""),
+  );
+  const artifact = await storeConversation(input, metadata, artifacts);
+  const manifest = parseConversationManifest(await artifacts.read(artifact));
+  assert(manifest);
+  let reads = 0;
+  let changed = "";
+  const reader = {
+    async read(ref: { digest: string; size: number }) {
+      reads++;
+      if (ref.digest === changed) return Buffer.alloc(ref.size);
+      return artifacts.read(ref);
+    },
+  };
+  await verifyConversation(manifest, reader);
+  reads = 0;
+  const parse = t.mock.method(JSON, "parse");
+  const page = await readConversationPage(manifest, reader, 126, 4);
+  assert.deepEqual(page, rows.slice(126, 130));
+  assert.equal(reads, 2);
+  assert.equal(parse.mock.callCount(), 4);
+  parse.mock.restore();
+  const row = page[0];
+  assert(row && typeof row === "object" && !Array.isArray(row));
+  row.data = [];
+  assert.deepEqual(await readConversationPage(manifest, reader, 126, 4), rows.slice(126, 130));
+  for (const chunk of manifest.chunks.slice(0, 2)) {
+    changed = chunk.artifact.digest;
+    await assert.rejects(readConversationPage(manifest, reader, 126, 4), /content changed/);
+  }
+  changed = "";
+  await assert.rejects(
+    readConversationPage(
+      { ...manifest, metadata: { ...metadata, session: "other" } },
+      reader,
+      0,
+      1,
+    ),
+    /identity changed/,
+  );
+  const altered = structuredClone(manifest);
+  altered.chunks[0].entries--;
+  await assert.rejects(readConversationPage(altered, reader, 0, 1), /count changed/);
+});
+
+test("verified chunks recheck identity, counts and links across reordered or damaged files", async () => {
+  const artifacts = artifactPort();
+  const metadata = { kind: "pi" as const, session: "verified" };
+  const header = JSON.stringify({ type: "session", id: metadata.session });
+  const rows = Array.from({ length: 1024 }, (_, i) =>
+    JSON.stringify({ type: "message", id: "m" + i, parentId: i ? "m" + (i - 1) : null }),
+  );
+  async function store(lines: string[]) {
+    const bytes = Buffer.from([header, ...lines].join("\n") + "\n");
+    const ref = await storeConversation(bytes, metadata, artifacts);
+    const manifest = parseConversationManifest(await artifacts.read(ref));
+    assert(manifest);
+    return manifest;
+  }
+  const manifest = await store(rows);
+  let damaged = "";
+  let active = 0;
+  let peak = 0;
+  let reads = 0;
+  const reader = {
+    async read(ref: { digest: string; size: number }) {
+      reads++;
+      peak = Math.max(peak, ++active);
+      try {
+        if (ref.digest === damaged) return Buffer.alloc(ref.size);
+        await setImmediate();
+        return await artifacts.read(ref);
+      } finally {
+        active--;
+      }
+    },
+  };
+  await verifyConversation(manifest, reader);
+  assert(peak > 1 && peak <= 4);
+  await verifyConversation(manifest, reader);
+  assert.equal(reads, manifest.chunks.length * 2);
+  damaged = manifest.chunks[1].artifact.digest;
+  await assert.rejects(verifyConversation(manifest, reader), /content changed/);
+  assert.equal(active, 0);
+  damaged = "";
+  await assert.rejects(
+    verifyConversation({ ...manifest, metadata: { ...metadata, session: "other" } }, reader),
+    /identity changed/,
+  );
+  const altered = structuredClone(manifest);
+  altered.chunks[2].entries--;
+  await assert.rejects(verifyConversation(altered, reader), /count changed/);
+  const swapped = await store([
+    ...rows.slice(0, 128),
+    ...rows.slice(256, 384),
+    ...rows.slice(128, 256),
+    ...rows.slice(384),
+  ]);
+  await assert.rejects(verifyConversation(swapped, reader), /broken entry chain/);
+  const changed = [...rows];
+  changed[127] = changed[127].replace("m127", "x127");
+  await assert.rejects(verifyConversation(await store(changed), reader), /broken entry chain/);
+  await verifyConversation(manifest, reader);
 });
 
 test("chunked Pi checkpoints share immutable prefixes and restore exact bytes through branching and compaction", async (t) => {

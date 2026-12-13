@@ -9,6 +9,7 @@ import {
 } from "../contracts/common.ts";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { canonicalJson } from "../contracts/digest.ts";
+import { fileBatches, mapFileBatch } from "./file-batches.ts";
 import { digestBytes } from "./io.ts";
 
 // A byte prefix distinguishes storage manifests from arbitrary user JSON and Pi
@@ -68,58 +69,133 @@ const manifestSchema = z
 export type ConversationManifest = z.infer<typeof manifestSchema>;
 type Reader = Pick<ArtifactPort, "read">;
 
+export function isConversationManifest(bytes: Buffer): boolean {
+  return bytes.subarray(0, marker.length).equals(marker);
+}
+
 export function parseConversationManifest(input: Uint8Array): ConversationManifest | undefined {
   const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-  if (!bytes.subarray(0, marker.length).equals(marker)) return undefined;
+  if (!isConversationManifest(bytes)) return undefined;
   return manifestSchema.parse(JSON.parse(bytes.subarray(marker.length).toString("utf8")));
 }
 
 async function readBytes(reference: ArtifactRef, artifacts: Reader): Promise<Buffer> {
-  const bytes = Buffer.from(await artifacts.read(reference));
+  const bytes = Buffer.from(await artifacts.read({ ...reference }));
   if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
     throw new DomainError("context_unavailable", "Conversation artifact content changed");
   return bytes;
 }
 
-function lines(bytes: Buffer): unknown[] {
+function records(bytes: Buffer): string[] {
   if (!bytes.length) return [];
   if (bytes.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Conversation chunk has an incomplete record");
-  return bytes
-    .toString("utf8")
-    .slice(0, -1)
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  return bytes.toString("utf8").slice(0, -1).split("\n");
 }
 
-function chunkEntries(manifest: ConversationManifest, index: number, bytes: Buffer): JsonValue[] {
+function lines(bytes: Buffer): unknown[] {
+  return records(bytes).map((line) => JSON.parse(line));
+}
+
+// Only called on private JSON.parse results. Check the tree in place so a
+// page doesn't clone each record again. Defer overflow, deep nesting and
+// keys that Zod removes to the schema for exactly its normalization/errors.
+function isPlainEntry(value: unknown, depth = 0): value is JsonValue {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object" || depth > 128) return false;
+  if (Array.isArray(value)) {
+    for (const child of value) if (!isPlainEntry(child, depth + 1)) return false;
+  } else {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key) || key === "__proto__") return false;
+      if (!isPlainEntry(Reflect.get(value, key), depth + 1)) return false;
+    }
+  }
+  return true;
+}
+
+// Capture the interpretation and the reference together before awaiting I/O.
+function chunkAt(manifest: ConversationManifest, index: number) {
+  const { metadata, chunks } = manifest;
+  const { entries, firstEntry, artifact: reference } = chunks[index];
+  const artifact = { ...reference };
+  const header = metadata.kind === "pi" && index === 0 ? metadata.session : null;
+  const key = JSON.stringify([artifact.digest, metadata.kind, header, entries]);
+  return { artifact, key, header, entries, firstEntry, kind: metadata.kind };
+}
+type Chunk = ReturnType<typeof chunkAt>;
+
+function chunkEntries(chunk: Chunk, bytes: Buffer) {
   const values = lines(bytes);
-  if (manifest.metadata.kind === "pi" && index === 0) {
+  if (chunk.header !== null) {
     const header = piHeaderSchema.parse(values.shift());
-    if (header.id !== manifest.metadata.session)
+    if (header.id !== chunk.header)
       throw new DomainError("context_unavailable", "Conversation header identity changed");
   }
-  if (values.length !== manifest.chunks[index].entries)
+  if (values.length !== chunk.entries)
     throw new DomainError("context_unavailable", "Conversation chunk entry count changed");
-  return values.map((value) => jsonValueSchema.parse(value));
+  let isPlain = true;
+  const entries = values.map((value) => {
+    if (isPlainEntry(value)) return value;
+    isPlain = false;
+    return jsonValueSchema.parse(value);
+  });
+  return { entries, isPlain };
+}
+
+type EntryLink = { id: string; parentId: string | null };
+type VerifiedChunk = { links: EntryLink[]; isPlain: boolean };
+type VerifiedChunks = Map<string, VerifiedChunk>;
+const checked = new WeakMap<object, VerifiedChunks>();
+
+function verifyChunk(chunk: Chunk, bytes: Buffer): VerifiedChunk {
+  const { entries, isPlain } = chunkEntries(chunk, bytes);
+  if (chunk.kind !== "pi") return { links: [], isPlain };
+  const links = entries.map((value) => {
+    const { id, parentId } = piEntrySchema.parse(value);
+    return { id, parentId };
+  });
+  return { links, isPlain };
 }
 
 export async function verifyConversation(
   manifest: ConversationManifest,
   artifacts: Reader,
+  owner: object = artifacts,
 ): Promise<void> {
   const hash = createHash("sha256");
   const ids = new Set<string>();
-  for (const [index, chunk] of manifest.chunks.entries()) {
-    const bytes = await readBytes(chunk.artifact, artifacts);
-    hash.update(bytes);
-    const entries = chunkEntries(manifest, index, bytes);
-    if (manifest.metadata.kind !== "pi") continue;
-    for (const value of entries) {
-      const entry = piEntrySchema.parse(value);
-      if (ids.has(entry.id) || (entry.parentId !== null && !ids.has(entry.parentId)))
-        throw new DomainError("context_unavailable", "Saved conversation has a broken entry chain");
-      ids.add(entry.id);
+  // Only the last bounded verification can supply links. Rehash every file
+  // and check the entire chain in its current order, including reused chunks.
+  const previous = checked.get(owner);
+  const next: VerifiedChunks | undefined =
+    manifest.content.size <= 16 * 1024 * 1024 && manifest.entries <= 100_000
+      ? new Map()
+      : undefined;
+  let index = 0;
+  for (const batch of fileBatches(manifest.chunks, {
+    maxFiles: 4,
+    sizeOf: (chunk) => chunk.artifact.size,
+  })) {
+    const chunks = batch.map(() => chunkAt(manifest, index++));
+    const files = await Promise.allSettled(
+      chunks.map((chunk) => readBytes(chunk.artifact, artifacts)),
+    );
+    for (const [position, file] of files.entries()) {
+      if (file.status === "rejected") throw file.reason;
+      hash.update(file.value);
+      const chunk = chunks[position];
+      const verified = previous?.get(chunk.key) ?? verifyChunk(chunk, file.value);
+      next?.set(chunk.key, verified);
+      for (const { id, parentId } of verified.links) {
+        if (ids.has(id) || (parentId !== null && !ids.has(parentId)))
+          throw new DomainError(
+            "context_unavailable",
+            "Saved conversation has a broken entry chain",
+          );
+        ids.add(id);
+      }
     }
   }
   if (hash.digest("hex") !== manifest.content.digest)
@@ -127,6 +203,8 @@ export async function verifyConversation(
       "context_unavailable",
       "Conversation chunks do not match the saved content digest",
     );
+  if (next) checked.set(owner, next);
+  else checked.delete(owner);
 }
 
 export async function verifyConversationArtifact(
@@ -163,6 +241,7 @@ export async function readConversationPage(
   artifacts: Reader,
   offset: number,
   limit: number,
+  owner: object = artifacts,
 ): Promise<JsonValue[]> {
   const result: JsonValue[] = [];
   let start = 0;
@@ -174,12 +253,20 @@ export async function readConversationPage(
     else end = middle;
   }
   for (let index = start; index < manifest.chunks.length; index++) {
-    const chunk = manifest.chunks[index];
+    const chunk = chunkAt(manifest, index);
     if (chunk.firstEntry >= offset + limit) break;
-    const entries = chunkEntries(manifest, index, await readBytes(chunk.artifact, artifacts));
-    result.push(
-      ...entries.slice(Math.max(0, offset - chunk.firstEntry), offset + limit - chunk.firstEntry),
-    );
+    const bytes = await readBytes(chunk.artifact, artifacts);
+    const from = Math.max(0, offset - chunk.firstEntry);
+    const to = offset + limit - chunk.firstEntry;
+    // Rehash every read. Only skip decoding adjacent records if this exact
+    // chunk passed complete verification without any schema normalization.
+    if (checked.get(owner)?.get(chunk.key)?.isPlain) {
+      const header = chunk.header === null ? 0 : 1;
+      const selected = records(bytes).slice(from + header, to + header);
+      for (const line of selected) result.push(JSON.parse(line));
+    } else {
+      result.push(...chunkEntries(chunk, bytes).entries.slice(from, to));
+    }
   }
   return result;
 }
@@ -196,7 +283,7 @@ export async function storeConversation(
   // existing single-artifact formats for short conversations and transcripts.
   if (input.length <= 256 * 1024) {
     let records = 0;
-    for (const byte of input) if (byte === 10) records++;
+    for (let end = input.indexOf(10); end >= 0; end = input.indexOf(10, end + 1)) records++;
     const entries = records - (metadata.kind === "pi" ? 1 : 0);
     if (entries <= 128) {
       if (metadata.kind === "pi") return artifacts.put(input);
@@ -206,7 +293,7 @@ export async function storeConversation(
       );
     }
   }
-  const chunks: ConversationManifest["chunks"] = [];
+  const pieces: { offset: number; firstEntry: number; entries: number; bytes: Buffer }[] = [];
   let start = 0;
   let offset = 0;
   let entryCount = 0;
@@ -220,8 +307,8 @@ export async function storeConversation(
     if (header) header = false;
     else entryCount++;
     if (entryCount < 128 && offset - start < 256 * 1024 && offset < input.length) continue;
-    chunks.push({
-      artifact: await artifacts.put(input.subarray(start, offset)),
+    pieces.push({
+      bytes: input.subarray(start, offset),
       offset: start,
       firstEntry,
       entries: entryCount,
@@ -229,6 +316,16 @@ export async function storeConversation(
     firstEntry += entryCount;
     entryCount = 0;
     start = offset;
+  }
+  // The durable writer can publish independent chunks together. Drain each
+  // bounded batch in order and publish the manifest only after all succeed.
+  const chunks: ConversationManifest["chunks"] = [];
+  for (const batch of fileBatches(pieces, { maxFiles: 8, sizeOf: (piece) => piece.bytes.length })) {
+    const saved = await mapFileBatch(batch, async ({ bytes, ...position }) => ({
+      ...position,
+      artifact: await artifacts.put(bytes),
+    }));
+    chunks.push(...saved);
   }
   const manifest = manifestSchema.parse({
     schemaVersion: 1,

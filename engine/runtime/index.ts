@@ -1,5 +1,6 @@
 import type { LaunchInfo } from "../contracts/runtime.ts";
 import { randomUUID } from "node:crypto";
+import { ZodError } from "zod";
 import type { BackendObservation, SessionCheckpoint } from "../contracts/backend.ts";
 import {
   assignmentKey,
@@ -25,7 +26,6 @@ import {
   type ModelLayers,
 } from "../contracts/config.ts";
 import {
-  transitionSchema,
   transitionArtifacts,
   notificationAcknowledgmentRequestSchema,
   type NotificationAcknowledgmentReceipt,
@@ -52,8 +52,11 @@ import type { JournalFrame, Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
 import { prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
-import { initialState, reduce } from "../core/state.ts";
-import { DurableStore } from "../storage/index.ts";
+import { StateSnapshots, validatedTransition } from "../core/snapshot.ts";
+import { outstandingAssignments, snapshotProjection } from "../core/indexes.ts";
+import { initialState, ProjectionWriter } from "../core/state.ts";
+import { artifactReader } from "../storage/journal.ts";
+import { DurableStore, type AppendRequest } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
 import { RuntimeApplications, type RuntimeApplicationPort } from "./application.ts";
 import { readChanges } from "./changes.ts";
@@ -73,12 +76,13 @@ import {
 } from "../contracts/messages.ts";
 import type { ChildPort } from "../contracts/delegation.ts";
 import { checkChildCaller, checkChildCommand } from "../core/delegation.ts";
-import { immutable } from "./immutable.ts";
+import { freezeOwned, immutable } from "./immutable.ts";
 import { ConversationQueries, savedConversation } from "./queries.ts";
 import {
   ExecutionCoordinator,
   type ExecutionOptions,
   type ExecutionTransaction,
+  type ExecutionHost,
 } from "./execution.ts";
 import {
   CompletionDelivery,
@@ -139,13 +143,47 @@ export type RuntimeOptions = {
   onDiagnostic?: (diagnostic: RuntimeDiagnostic) => void;
 };
 
+function requestFor(
+  transition: Transition,
+  identity?: { requestId: string; payloadDigest: string },
+): AppendRequest {
+  return {
+    requestId: identity?.requestId ?? randomUUID(),
+    payloadDigest: identity?.payloadDigest ?? digestValue(transition),
+    transition,
+  };
+}
+
+type Plan = (state: ReturnType<typeof initialState>) => readonly AppendRequest[];
+type WriteGroup = { plans: Plan[]; result: Promise<Map<number, unknown>> };
+type PendingInput = { request: CommandEnvelope; caller: CallerAuthority };
+type InputGroup = {
+  inputs: PendingInput[];
+  units: number;
+  result?: Promise<CommandReceipt[] | undefined>;
+};
+
+function canSplit(error: unknown): boolean {
+  return (
+    error instanceof DomainError ||
+    error instanceof ZodError ||
+    (error instanceof StorageError && error.code === "conflict")
+  );
+}
+
 export class Runtime {
   private readonly store: DurableStore;
   private readonly options: RuntimeOptions;
   private state: ReturnType<typeof initialState>;
+  private publicState?: ReturnType<typeof initialState>;
+  private readonly snapshots = new StateSnapshots();
+  private writer?: ProjectionWriter;
   private pending: Promise<void> = Promise.resolve();
+  private collecting?: WriteGroup;
+  private steering?: InputGroup;
   private closing = false;
   private checkpointAttemptRevision = 0;
+  private checkpointPending = Promise.resolve();
   private readonly subscribers = new Set<Subscriber>();
   private readonly progress = new Map<string, AssignmentProgress>();
   private readonly failures: RuntimeDiagnostic[] = [];
@@ -157,27 +195,15 @@ export class Runtime {
   private shutdown?: Promise<ShutdownReceipt>;
   private readonly decisionWaiters = new Set<() => void>();
   private readonly waitCancellations = new Set<() => void>();
-  private readonly committedRequests = new Map<
-    string,
-    { payloadDigest: string; transitionDigest: string }
-  >();
 
   private constructor(store: DurableStore, options: RuntimeOptions) {
     this.store = store;
     this.options = options;
-    this.children = new ChildBindings(this, () =>
-      this.serialize(async () => immutable(this.state)),
+    this.children = new ChildBindings(this, (select) =>
+      this.serialize(async () => select(this.state)),
     );
-    let state = store.replayState ?? initialState(store.manifest.run);
-    this.checkpointAttemptRevision = state.revision;
-    for (const frame of store.frames) {
-      if (frame.record.revision > state.revision)
-        state = reduce(state, frame.record.transition, frame.record.revision);
-      this.committedRequests.set(frame.record.requestId, {
-        payloadDigest: frame.record.payloadDigest,
-        transitionDigest: digestValue(frame.record.transition),
-      });
-    }
+    const { state, checkpointRevision } = store.restore();
+    this.checkpointAttemptRevision = checkpointRevision;
     this.state = state;
     const transaction = <T>(
       operation: (transaction: ExecutionTransaction) => Promise<T>,
@@ -186,21 +212,13 @@ export class Runtime {
         operation({
           state: () => this.state,
           commitAll: (transitions) =>
-            this.commitBatch(
-              transitions.map((transition) => ({
-                requestId: randomUUID(),
-                payloadDigest: digestValue(transition),
-                transition,
-              })),
-            ),
-          commit: async (transition, identity) =>
-            this.commit({
-              requestId: identity?.requestId ?? randomUUID(),
-              payloadDigest: identity?.payloadDigest ?? digestValue(transition),
-              transition,
-            }),
+            this.commitBatch(transitions.map((transition) => requestFor(transition))),
+          commit: (transition, identity) => this.commit(requestFor(transition, identity)),
         }),
       );
+    const recordAll: ExecutionHost["recordAll"] = (plan) =>
+      this.record((state) => plan(state).map((transition) => requestFor(transition)));
+    const read: ExecutionHost["read"] = (select) => select(this.state);
     const artifacts = {
       put: (bytes: Uint8Array) => store.putArtifact(bytes),
       read: (artifact: ArtifactRef) => store.readArtifact(artifact),
@@ -218,15 +236,23 @@ export class Runtime {
       );
     if (options.notifications)
       this.delivery = new CompletionDelivery(
-        { transaction, artifacts, assertOwner: () => store.assertOwner() },
+        { transaction, recordAll, read, artifacts, assertOwner: () => store.assertOwner() },
         options.notifications,
+        this.state.outbox,
       );
     if (options.execution) {
       this.execution = new ExecutionCoordinator(
         {
           directory: store.directory,
           ownerEpoch: store.owner.epoch,
-          artifacts,
+          artifacts: { ...artifacts, read: artifactReader(store.directory) },
+          record: (plan, identity) =>
+            this.record((state) => {
+              const transition = plan(state);
+              return transition ? [requestFor(transition, identity)] : [];
+            }),
+          recordAll,
+          read,
           transaction,
           assertOwner: () => store.assertOwner(),
           activity: (ref, observation) => this.publishActivity(ref, observation),
@@ -249,7 +275,15 @@ export class Runtime {
     }
   }
 
+  private snapshot(): ReturnType<typeof initialState> {
+    return (this.publicState ??= snapshotProjection(this.state, this.snapshots));
+  }
+
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    // Any intervening transaction seals the preceding group. A later writer
+    // must never cross a command, query, cancellation or shutdown.
+    this.collecting = undefined;
+    this.steering = undefined;
     const pending = this.pending.then(operation);
     // A failed command is returned to its caller; subsequent commands still get a
     // turn so the caller can inspect the run or perform explicit reconciliation.
@@ -312,7 +346,7 @@ export class Runtime {
         return this.rejection(request.requestId, error);
       }
     }
-    return this.serialize(async () => {
+    const execute = async () => {
       try {
         this.authorize(caller, true);
         await this.store.assertOwner();
@@ -327,7 +361,7 @@ export class Runtime {
               "Request ID already has a different accepted payload",
               "requestId",
             );
-          return immutable(previous.receipt);
+          return this.snapshots.receipt(previous);
         }
         const prepared = await this.prepare(request, caller, parentCheckpoint);
         await this.commit({
@@ -335,11 +369,80 @@ export class Runtime {
           payloadDigest,
           transition: prepared,
         });
-        return immutable(prepared.receipt);
+        return this.snapshots.receipt(this.state.receipts[request.requestId]);
       } catch (error) {
         return this.rejection(request.requestId, error);
       }
+    };
+    const { command, requestId } = request;
+    if (command.kind !== "send" && command.kind !== "steer") return this.serialize(execute);
+    const units =
+      command.text.length +
+      (command.messageId ?? requestId).length +
+      requestId.length +
+      caller.id.length;
+    return this.enqueueInput({ request, caller }, units, execute);
+  }
+
+  private enqueueInput(
+    input: PendingInput,
+    units: number,
+    execute: () => Promise<CommandReceipt>,
+  ): Promise<CommandReceipt> {
+    // Let the first caller proceed alone. A bounded tail of inputs already
+    // waiting at the start of that turn can share the next journal sync.
+    const group = this.steering;
+    if (!group || group.units + units > 256 * 1024) {
+      const tail: InputGroup = { inputs: [], units: 0 };
+      const first = this.serialize(() => {
+        if (this.steering === tail) this.steering = undefined;
+        return execute();
+      });
+      this.steering = tail;
+      return first;
+    }
+    const index = group.inputs.push(input) - 1;
+    group.units += units;
+    const pending = this.serialize(async () => {
+      if (group.inputs.length === 1) return execute();
+      const receipts = await (group.result ??= this.trySteering(group.inputs));
+      // Keep individual turns for retries, conflicts and follow-ups. An
+      // earlier reply must never wait for a later conversation restore.
+      return receipts ? receipts[index] : execute();
     });
+    if (group.inputs.length < 16) this.steering = group;
+    return pending;
+  }
+
+  private async trySteering(
+    inputs: readonly PendingInput[],
+  ): Promise<CommandReceipt[] | undefined> {
+    const before = this.state;
+    try {
+      const plans: Plan[] = [];
+      for (const { request, caller } of inputs) {
+        this.authorize(caller, true);
+        if (Object.hasOwn(before.receipts, request.requestId)) return;
+        // Steering adds messages without changing the active assignment.
+        // Validate identity, grants and expected revision on each staged state.
+        const command = resolveCommand(before, request);
+        if (command.kind !== "steer") return;
+        await this.execution?.validateCommand(command, before);
+        plans.push((state) => {
+          const transition = prepareCommand(state, request, caller);
+          return [requestFor(transition, transition)];
+        });
+      }
+      const checks = await Promise.allSettled(inputs.map(() => this.store.assertOwner()));
+      for (const check of checks) if (check.status === "rejected") throw check.reason;
+      await this.commitBatch(plans);
+      return inputs.map(({ request }) =>
+        this.snapshots.receipt(this.state.receipts[request.requestId]),
+      );
+    } catch (error) {
+      if (this.state === before && canSplit(error)) return;
+      return inputs.map(({ request }) => this.rejection(request.requestId, error));
+    }
   }
 
   private async prepare(
@@ -556,24 +659,54 @@ export class Runtime {
     });
   }
 
-  private async commit(input: {
-    requestId: string;
-    payloadDigest: string;
-    transition: Transition;
-    artifacts?: ArtifactRef[];
-  }): Promise<void> {
+  private async record(plan: Plan): Promise<void> {
+    // Drain only observations already waiting when this turn starts. No timer
+    // delays a lone observation. Bound the work ahead of urgent controls.
+    if (!this.collecting) {
+      const plans: Plan[] = [];
+      const result = this.serialize(() => {
+        if (this.collecting?.plans === plans) this.collecting = undefined;
+        return this.flush(plans);
+      });
+      this.collecting = { plans, result };
+    }
+    const { plans, result } = this.collecting;
+    const index = plans.push(plan) - 1;
+    if (plans.length >= 32) this.collecting = undefined;
+    const errors = await result;
+    if (errors.has(index)) throw errors.get(index);
+  }
+
+  private async flush(plans: Plan[]): Promise<Map<number, unknown>> {
+    const errors = new Map<number, unknown>();
+    const before = this.state;
+    try {
+      await this.commitBatch(plans);
+    } catch (error) {
+      // Invalid evidence from one backend must not reject independent work.
+      // Only validation and pre-write conflicts are safe to split. Uncertain
+      // writes and ownership failures always fail the group together.
+      if (plans.length === 1 || this.state !== before || !canSplit(error)) throw error;
+      for (const [index, plan] of plans.entries()) {
+        try {
+          await this.commitBatch([plan]);
+        } catch (cause) {
+          errors.set(index, cause);
+        }
+      }
+    }
+    return errors;
+  }
+
+  private async commit(input: AppendRequest): Promise<void> {
     await this.commitBatch([input]);
   }
 
-  private async commitBatch(
-    inputs: readonly {
-      requestId: string;
-      payloadDigest: string;
-      transition: Transition;
-      artifacts?: ArtifactRef[];
-    }[],
-  ): Promise<void> {
-    let next = this.state;
+  private async commitBatch(inputs: readonly (AppendRequest | Plan)[]): Promise<void> {
+    // Reuse the draft only after publishing every revision in order. A
+    // failed plan or write leaves the next group starting from committed state.
+    const writer = this.writer ?? new ProjectionWriter(this.state, this.snapshots);
+    this.writer = undefined;
     const staged = new Map<
       string,
       {
@@ -583,62 +716,66 @@ export class Runtime {
           transition: Transition;
           artifacts: ArtifactRef[];
         };
-        state: ReturnType<typeof initialState>;
-        transitionDigest: string;
+        publish: () => ReturnType<typeof initialState>;
       }
     >();
-    for (const input of inputs) {
-      const transition = transitionSchema.parse(input.transition);
-      const transitionDigest = digestValue(transition);
-      const pending = staged.get(input.requestId);
-      const previous = pending
-        ? { payloadDigest: pending.input.payloadDigest, transitionDigest: pending.transitionDigest }
-        : this.committedRequests.get(input.requestId);
-      if (previous) {
-        if (
-          previous.payloadDigest !== input.payloadDigest ||
-          previous.transitionDigest !== transitionDigest
-        )
-          throw new DomainError(
-            "conflict",
-            "A committed source identity was reused with different content",
-          );
-        continue;
+    for (const operation of inputs) {
+      const requests = typeof operation === "function" ? operation(writer.current) : [operation];
+      for (const input of requests) {
+        const transition = validatedTransition(input.transition);
+        const pending = staged.get(input.requestId);
+        const previous = pending
+          ? {
+              payloadDigest: pending.input.payloadDigest,
+              transitionDigest: digestValue(pending.input.transition),
+            }
+          : this.store.requestIdentity(input.requestId);
+        if (previous) {
+          if (
+            previous.payloadDigest !== input.payloadDigest ||
+            previous.transitionDigest !== digestValue(transition)
+          )
+            throw new DomainError(
+              "conflict",
+              "A committed source identity was reused with different content",
+            );
+          continue;
+        }
+        const publish = writer.stage(transition);
+        const artifacts = [
+          ...new Map(
+            [...(input.artifacts ?? []), ...transitionArtifacts(transition)].map((artifact) => [
+              `${artifact.digest}/${artifact.size}`,
+              artifact,
+            ]),
+          ).values(),
+        ];
+        staged.set(input.requestId, {
+          input: { ...input, transition, artifacts },
+          publish,
+        });
       }
-      next = reduce(next, transition, next.revision + 1);
-      const artifacts = [
-        ...new Map(
-          [...(input.artifacts ?? []), ...transitionArtifacts(transition)].map((artifact) => [
-            `${artifact.digest}/${artifact.size}`,
-            artifact,
-          ]),
-        ).values(),
-      ];
-      staged.set(input.requestId, {
-        input: { ...input, transition, artifacts },
-        state: next,
-        transitionDigest,
-      });
     }
     if (!staged.size) {
       await this.store.assertOwner();
+      this.writer = writer;
       return;
     }
     // Stage only deterministic transitions. No state, receipt, subscriber event
     // or execution effect becomes visible until the complete sync barrier passes.
     const entries = [...staged.values()];
-    const frames = await this.store.appendBatch(entries.map((entry) => entry.input));
+    const frames = await this.store.appendBatch(
+      entries.map((entry) => entry.input),
+      { shareTransitions: true },
+    );
     for (const [index, entry] of entries.entries()) {
-      this.state = entry.state;
+      this.state = entry.publish();
+      this.publicState = undefined;
       const transition = entry.input.transition;
       if (transition.kind === "settled") this.progress.delete(assignmentKey(transition.result.ref));
-      this.committedRequests.set(entry.input.requestId, {
-        payloadDigest: entry.input.payloadDigest,
-        transitionDigest: entry.transitionDigest,
-      });
-      const event = this.event(frames[index]);
-      const subscribers = [...this.subscribers];
-      for (const subscriber of subscribers) this.deliver(subscriber, event);
+      this.delivery?.committed(transition, this.state.outbox);
+      // Store results are already detached from both the journal and state.
+      if (this.subscribers.size) this.publish(freezeOwned(this.event(frames[index])));
       if (
         (transition.kind === "accepted" && transition.decisions) ||
         transition.kind === "control_accepted" ||
@@ -648,14 +785,20 @@ export class Runtime {
         for (const check of this.decisionWaiters) check();
       this.execution?.committed(transition, this.state);
     }
-    await this.checkpoint();
+    this.writer = writer;
+    // The journal is durable. Queue the rebuildable checkpoint before
+    // returning so no later writer can pass it. Reads and exact retries
+    // need only the committed projection.
+    if (this.state.revision - this.checkpointAttemptRevision >= 256)
+      this.checkpointPending = this.checkpoint();
   }
 
   private async checkpoint(force = false): Promise<void> {
-    if (!force && this.state.revision - this.checkpointAttemptRevision < 256) return;
+    // Closing a short run needs only one encoding and no reusable snapshot.
+    const once = force && !this.checkpointAttemptRevision;
     this.checkpointAttemptRevision = this.state.revision;
     try {
-      await this.store.checkpoint(this.state);
+      await this.store.checkpoint(once ? this.state : this.snapshot());
     } catch (error) {
       this.diagnostic({
         kind: "execution_failed",
@@ -702,7 +845,7 @@ export class Runtime {
         return savedConversation(this.state, request.ref);
       });
       if (request.kind === "conversation" && (request.cursor || saved))
-        return immutable(await this.conversations.query(request, saved));
+        return this.conversations.query(request, saved, "frozen");
       if (request.kind === "conversation_preview" && saved)
         return immutable(await this.conversations.preview(request.ref, saved));
       // Backend checkpointing may flush observations through the runtime queue.
@@ -718,13 +861,13 @@ export class Runtime {
         : await this.serialize(async () => savedConversation(this.state, request.ref));
       if (request.kind === "conversation_preview")
         return immutable(await this.conversations.preview(request.ref, snapshot));
-      return immutable(await this.conversations.query(request, snapshot));
+      return this.conversations.query(request, snapshot, "frozen");
     }
     return this.serialize(async () => {
       this.authorize(caller, false);
       switch (request.kind) {
         case "status":
-          return immutable({ kind: "status", state: this.state });
+          return Object.freeze({ kind: "status", state: this.snapshot() });
         case "messages":
           return immutable(queryMessages(this.state, request));
         case "application":
@@ -738,7 +881,10 @@ export class Runtime {
           const stored = Object.hasOwn(this.state.receipts, request.requestId)
             ? this.state.receipts[request.requestId]
             : undefined;
-          return immutable({ kind: "receipt", receipt: stored?.receipt ?? null });
+          return Object.freeze({
+            kind: "receipt",
+            receipt: stored ? this.snapshots.receipt(stored) : null,
+          });
         }
         case "result": {
           const stored = this.state.results[assignmentKey(request.ref)];
@@ -749,7 +895,7 @@ export class Runtime {
           });
         }
         case "events":
-          return immutable({
+          return freezeOwned({
             kind: "events",
             events: this.store.framesSince(request.since).map((frame) => this.event(frame)),
             cursor: this.state.revision,
@@ -802,17 +948,17 @@ export class Runtime {
           "Coordinator decision requests are outside the child wait scope",
         );
       const cursor = this.state.revision;
-      const workers = request.workers ?? Object.keys(this.state.workers);
-      for (const worker of workers)
+      for (const worker of request.workers ?? [])
         if (!Object.hasOwn(this.state.workers, worker))
           throw new DomainError("invalid_input", `Unknown worker: ${worker}`, "workers");
+      const wanted = request.next && request.workers ? new Set(request.workers) : undefined;
       const selected =
         request.targets ??
         (request.next
-          ? Object.values(this.state.assignments)
-              .filter((assignment) => workers.includes(assignment.ref.worker))
+          ? outstandingAssignments(this.state)
+              .filter((assignment) => !wanted || wanted.has(assignment.ref.worker))
               .map((assignment) => assignment.ref)
-          : workers.map((worker) => ({
+          : (request.workers ?? Object.keys(this.state.workers)).map((worker) => ({
               run: this.state.run,
               worker,
               assignment: this.state.latest[worker],
@@ -937,25 +1083,35 @@ export class Runtime {
     // Registration, cursor capture and replay are synchronous: a commit cannot
     // slip between choosing the history and installing its live listener.
     if (request.since === undefined) {
-      this.deliver(subscriber, {
-        schemaVersion: 1,
-        kind: "snapshot",
-        id: `${this.store.manifest.run}/snapshot/${this.store.owner.epoch}/${this.state.revision}`,
-        ownerEpoch: this.store.owner.epoch,
-        revision: this.state.revision,
-        snapshot: this.state,
-        ...(this.progress.size ? { progress: [...this.progress.values()] } : {}),
-      });
-    } else {
-      for (const frame of this.store.framesSince(request.since))
-        this.deliver(subscriber, this.event(frame));
-      for (const progress of this.progress.values())
-        this.deliver(subscriber, {
-          ...progress,
+      this.deliver(
+        subscriber,
+        Object.freeze({
           schemaVersion: 1,
+          kind: "snapshot",
+          id: `${this.store.manifest.run}/snapshot/${this.store.owner.epoch}/${this.state.revision}`,
           ownerEpoch: this.store.owner.epoch,
           revision: this.state.revision,
-        });
+          snapshot: this.snapshot(),
+          ...(this.progress.size ? { progress: immutable([...this.progress.values()]) } : {}),
+        }),
+      );
+    } else {
+      // A subscriber can join from another subscriber's callback. A durable
+      // group may still have later revisions awaiting publication.
+      for (const frame of this.store.framesSince(request.since, this.state.revision)) {
+        if (!subscriber.active) break;
+        this.deliver(subscriber, freezeOwned(this.event(frame)));
+      }
+      for (const progress of this.progress.values())
+        this.deliver(
+          subscriber,
+          immutable({
+            ...progress,
+            schemaVersion: 1,
+            ownerEpoch: this.store.owner.epoch,
+            revision: this.state.revision,
+          }),
+        );
     }
     return () => {
       subscriber.active = false;
@@ -974,10 +1130,16 @@ export class Runtime {
     };
   }
 
+  private publish(event: RuntimeEvent): void {
+    // A hook may subscribe during delivery. Its replay already includes this event.
+    const recipients = [...this.subscribers];
+    for (const subscriber of recipients) this.deliver(subscriber, event);
+  }
+
   private deliver(subscriber: Subscriber, event: RuntimeEvent): void {
     if (!subscriber.active) return;
     try {
-      const delivery = subscriber.consume(immutable(event));
+      const delivery = subscriber.consume(event);
       if (delivery instanceof Promise)
         void delivery.catch((error: unknown) => this.subscriberFailed(subscriber, error));
     } catch (error) {
@@ -1028,8 +1190,7 @@ export class Runtime {
         return;
       this.progress.set(key, { ...observation, ref });
     }
-    const subscribers = [...this.subscribers];
-    for (const subscriber of subscribers) this.deliver(subscriber, event);
+    if (this.subscribers.size) this.publish(immutable(event));
   }
 
   diagnostics(): readonly RuntimeDiagnostic[] {
@@ -1181,6 +1342,7 @@ export class Runtime {
         for (const cancel of this.waitCancellations) cancel();
         for (const subscriber of this.subscribers) subscriber.active = false;
         this.subscribers.clear();
+        await this.checkpointPending;
         if (!confirmed || !applicationConfirmed) {
           await this.store.close({ retainOwner: true });
           return {

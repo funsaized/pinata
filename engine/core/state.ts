@@ -11,9 +11,10 @@ import {
 } from "../contracts/index.ts";
 import { reduceApplication } from "./application.ts";
 import { validateAcceptance } from "./invariants.ts";
-import { reduceLifecycle } from "./lifecycle.ts";
+import { reduceLifecycle, type UpdateEntry } from "./lifecycle.ts";
 import { validateExecutionTransition, validateSettlement } from "./execution.ts";
-import { indexTransition } from "./indexes.ts";
+import { isValidatedTransition, type StateSnapshots } from "./snapshot.ts";
+import { childCompletionId, indexPublished, indexSnapshot, indexTransition } from "./indexes.ts";
 
 export type { CoreState, EffectState } from "../contracts/index.ts";
 export type State = CoreState;
@@ -59,16 +60,188 @@ function requireAssignment(state: CoreState, key: string): Assignment {
   return assignment;
 }
 
-// Transition validation happens once at the journal boundary. The reducer never performs IO.
-export function reduce(state: CoreState, value: Transition, revision: number): CoreState {
-  return indexTransition(state, reduceTransition(state, value, revision), value);
+const copyAndSet: UpdateEntry = (record, key, value) => ({ ...record, [key]: value });
+
+const setOwned: UpdateEntry = (record, key, value) => {
+  setEntry(record, key, value);
+  return record;
+};
+
+// No intermediate revision escapes. The ordinary reducer still detaches
+// transitions and validates them in order. Index maintenance observes each
+// change before the next transition, just as it does on a live run.
+export function replayTransitions(
+  run: string,
+  frames: readonly { record: { revision: number; transition: Transition } }[],
+  // A starting projection must come from earlier semantic replay.
+  options: { through?: number; from?: CoreState } = {},
+): CoreState {
+  let state = indexSnapshot(options.from ? structuredClone(options.from) : initialState(run));
+  const through = options.through ?? frames.length;
+  if (
+    state.run !== run ||
+    !Number.isSafeInteger(through) ||
+    through < state.revision ||
+    through > frames.length
+  )
+    throw new DomainError("conflict", "Replay cursor does not belong to this journal");
+  for (let index = state.revision; index < through; index++) {
+    const { transition, revision } = frames[index].record;
+    state = indexTransition(state, transition, () =>
+      reduceTransition(state, transition, revision, setOwned),
+    );
+  }
+  return state;
 }
 
-function reduceTransition(state: CoreState, value: Transition, revision: number): CoreState {
+// The starting projection may still have readers. Copy each table only
+// on its first change, including response tables nested inside attempts.
+export function replayTail(
+  previous: CoreState,
+  frames: readonly { record: { revision: number; transition: Transition } }[],
+): CoreState {
+  const owned = new WeakSet<object>();
+  const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+    const next = owned.has(table) ? table : { ...table };
+    owned.add(next);
+    return setOwned(next, key, value);
+  };
+  let state = previous;
+  for (const { record } of frames) {
+    state = indexTransition(state, record.transition, () =>
+      reduceTransition(state, record.transition, record.revision, update),
+    );
+  }
+  return state;
+}
+
+// A subscriber can read the current projection synchronously between events.
+// Retaining a revision gives up ownership of every table, including nested
+// response maps. The next edit then forks just the table it touches.
+export class ProjectionCursor {
+  private projection: CoreState;
+  private editable?: WeakSet<object>;
+
+  constructor(snapshot: CoreState) {
+    this.projection = indexSnapshot(snapshot);
+  }
+
+  get current(): CoreState {
+    return this.projection;
+  }
+
+  retain(): CoreState {
+    this.editable = undefined;
+    return this.projection;
+  }
+
+  advance(transition: Transition, revision: number): void {
+    const undo: Array<() => void> = [];
+    const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+      if (!this.editable?.has(table)) {
+        const next = copyAndSet(table, key, value);
+        this.editable ??= new WeakSet();
+        this.editable.add(next);
+        return next;
+      }
+      // A later check in the same transition can still reject the event.
+      const prior = Object.getOwnPropertyDescriptor(table, key);
+      undo.push(() => {
+        if (prior) Object.defineProperty(table, key, prior);
+        else delete table[key];
+      });
+      return setOwned(table, key, value);
+    };
+    const state = this.projection;
+    try {
+      this.projection = indexTransition(state, transition, () =>
+        reduceTransition(state, transition, revision, update),
+      );
+    } catch (error) {
+      for (const restore of undo.reverse()) restore();
+      throw error;
+    }
+  }
+}
+
+// The runtime owns two private projections. Planning changes only the draft.
+// Each successful publication repeats just the entry replacements on the
+// committed tables. No validation, planning or IO runs a second time.
+// Readers must detach snapshots. Discard the writer after any failed group.
+export class ProjectionWriter {
+  private readonly committed = new WeakMap<object, object>();
+  private readonly snapshots?: StateSnapshots;
+  private draft: CoreState;
+
+  constructor(owned: CoreState, snapshots?: StateSnapshots) {
+    this.draft = owned;
+    this.snapshots = snapshots;
+  }
+
+  get current(): CoreState {
+    return this.draft;
+  }
+
+  // Tables occur directly on CoreState and on attempts (responses). Values
+  // with no edited tables can be shared unchanged between the two projections.
+  private forPublication<T>(value: T): T {
+    if (!value || typeof value !== "object") return value;
+    let copy: T | undefined;
+    for (const key in value) {
+      const child = value[key];
+      if (!child || typeof child !== "object") continue;
+      const table = this.committed.get(child);
+      if (!table) continue;
+      copy ??= { ...value };
+      copy[key] = table as typeof child;
+    }
+    return copy ?? value;
+  }
+
+  stage(transition: Transition): () => CoreState {
+    const edits: Array<() => void> = [];
+    const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+      // Fork a table on its first edit. Later revisions, including later
+      // groups, replace only the affected key on each side of the barrier.
+      const committed = this.committed.get(table) as Record<string, T> | undefined;
+      const destination = committed ?? table;
+      const draft = committed ? table : { ...table };
+      if (!committed) this.committed.set(draft, destination);
+      const published = this.forPublication(value);
+      edits.push(() => {
+        this.snapshots?.changed(destination);
+        setEntry(destination, key, published);
+      });
+      return setOwned(draft, key, value);
+    };
+    const state = this.draft;
+    this.draft = indexTransition(state, transition, () =>
+      reduceTransition(state, transition, state.revision + 1, update),
+    );
+    const projection = indexPublished(this.forPublication(this.draft), this.draft);
+    return () => {
+      for (const edit of edits) edit();
+      this.snapshots?.published(projection, transition);
+      return projection;
+    };
+  }
+}
+
+// Transition validation happens once at the journal boundary. The reducer never performs IO.
+export function reduce(state: CoreState, value: Transition, revision: number): CoreState {
+  return indexTransition(state, value, () => reduceTransition(state, value, revision, copyAndSet));
+}
+
+function reduceTransition(
+  state: CoreState,
+  value: Transition,
+  revision: number,
+  update: UpdateEntry,
+): CoreState {
   if (revision !== state.revision + 1)
     throw new DomainError("conflict", "Journal revision is not contiguous");
   const next = { ...state };
-  const transition = structuredClone(value);
+  const transition = isValidatedTransition(value) ? value : structuredClone(value);
   next.revision = revision;
   switch (transition.kind) {
     case "message_sent":
@@ -87,15 +260,25 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
           next.messages[decisionId] = { ...state.messages[decisionId], answer: { text, revision } };
         }
       }
-      next.workers = { ...state.workers };
-      next.assignments = { ...state.assignments };
-      next.latest = { ...state.latest };
-      next.inbox = { ...state.inbox };
-      next.receipts = { ...state.receipts };
+      // Single additions and sends use the writer's point updates. Copy
+      // each affected table once for a batch, even in the public reducer.
+      const batch =
+        transition.workers.length > 1 ||
+        transition.assignments.length > 1 ||
+        transition.messages.length > 1;
+      const insert = batch ? setOwned : update;
+      if (batch) {
+        if (transition.workers.length) next.workers = { ...state.workers };
+        if (transition.assignments.length) {
+          next.assignments = { ...state.assignments };
+          next.latest = { ...state.latest };
+        }
+        if (transition.messages.length) next.inbox = { ...state.inbox };
+      }
       for (const worker of transition.workers) {
         if (Object.hasOwn(next.workers, worker.id))
           throw new DomainError("conflict", `Worker already accepted: ${worker.id}`);
-        next.workers[worker.id] = worker;
+        next.workers = insert(next.workers, worker.id, worker);
       }
       for (const assignment of transition.assignments) {
         const key = assignmentKey(assignment.ref);
@@ -110,17 +293,17 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
           assignment.sequence !== next.nextSequence
         )
           throw new DomainError("conflict", `Invalid accepted assignment: ${key}`);
-        next.assignments[key] = assignment;
-        next.latest[assignment.ref.worker] = assignment.ref.assignment;
+        next.assignments = insert(next.assignments, key, assignment);
+        next.latest = insert(next.latest, assignment.ref.worker, assignment.ref.assignment);
         next.nextSequence += 1;
       }
       for (const message of transition.messages) {
         if (Object.hasOwn(next.inbox, message.id))
           throw new DomainError("conflict", `Message already accepted: ${message.id}`);
         requireAssignment(next, assignmentKey(message.target));
-        setEntry(next.inbox, message.id, message);
+        next.inbox = insert(next.inbox, message.id, message);
       }
-      setEntry(next.receipts, transition.requestId, {
+      next.receipts = update(state.receipts, transition.requestId, {
         payloadDigest: transition.payloadDigest,
         receipt: transition.receipt,
       });
@@ -140,8 +323,10 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
       requireAssignment(next, assignmentKey(transition.effect.ref));
       if (Object.hasOwn(next.effects, transition.effect.id))
         throw new DomainError("conflict", `Effect already recorded: ${transition.effect.id}`);
-      next.effects = { ...state.effects };
-      setEntry(next.effects, transition.effect.id, { effect: transition.effect, status: "intent" });
+      next.effects = update(state.effects, transition.effect.id, {
+        effect: transition.effect,
+        status: "intent",
+      });
       return next;
     }
     case "effect_observed": {
@@ -150,8 +335,7 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
         : undefined;
       if (!effect || (effect.status !== "intent" && effect.status !== "uncertain"))
         throw new DomainError("conflict", `Effect cannot be observed: ${transition.effectId}`);
-      next.effects = { ...state.effects };
-      setEntry(next.effects, transition.effectId, {
+      next.effects = update(state.effects, transition.effectId, {
         ...effect,
         status: transition.status,
         ...(transition.detail === undefined ? {} : { detail: transition.detail }),
@@ -162,10 +346,10 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
       const key = assignmentKey(transition.ref);
       const assignment = requireAssignment(next, key);
       validateExecutionTransition(state, assignment, transition.execution);
-      next.assignments = {
-        ...state.assignments,
-        [key]: { ...assignment, execution: transition.execution },
-      };
+      next.assignments = update(state.assignments, key, {
+        ...assignment,
+        execution: transition.execution,
+      });
       return next;
     }
     case "settled": {
@@ -178,18 +362,18 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
         Object.hasOwn(next.outbox, transition.notificationId)
       )
         throw new DomainError("conflict", "Settlement must be unique and ended");
-      next.assignments = {
-        ...state.assignments,
-        [key]: { ...assignment, execution: transition.result.execution },
-      };
-      next.results = {
-        ...state.results,
-        [key]: { result: transition.result, artifact: transition.resultArtifact },
-      };
+      next.assignments = update(state.assignments, key, {
+        ...assignment,
+        execution: transition.result.execution,
+      });
+      next.results = update(state.results, key, {
+        result: transition.result,
+        artifact: transition.resultArtifact,
+      });
       const parent = state.workers[transition.result.ref.worker].parentAssignment;
       if (parent) {
         const message = {
-          id: `child-completion:${transition.notificationId}`,
+          id: childCompletionId(transition.notificationId),
           target: parent,
           sender: "runtime",
           kind: "notice" as const,
@@ -207,8 +391,7 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
           throw new DomainError("conflict", "Child completion notice identity is already used");
         next.inbox = { ...state.inbox, [message.id]: message };
       }
-      next.outbox = { ...state.outbox };
-      setEntry(next.outbox, transition.notificationId, {
+      next.outbox = update(state.outbox, transition.notificationId, {
         ref: transition.result.ref,
         result: transition.resultArtifact,
         state: "recorded",
@@ -252,8 +435,7 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
         message.attempts.at(-1)?.id !== transition.attemptId
       )
         throw new DomainError("conflict", "Input observation names a different dispatch attempt");
-      next.inbox = { ...state.inbox };
-      setEntry(next.inbox, transition.messageId, {
+      next.inbox = update(state.inbox, transition.messageId, {
         ...message,
         state: transition.state,
         attempts: [
@@ -271,7 +453,7 @@ function reduceTransition(state: CoreState, value: Transition, revision: number)
       next.maxConcurrent = transition.maxConcurrent;
       return next;
     default:
-      return reduceLifecycle(state, transition, revision);
+      return reduceLifecycle(state, transition, revision, update);
   }
 }
 

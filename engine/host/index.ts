@@ -3,13 +3,14 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
   DomainError,
   digestValue,
   grantsSchema,
   manifestSchema,
   workspacePlanSchema,
+  type ArtifactRef,
   type BackendPort,
   type CallerAuthority,
   type Config,
@@ -20,14 +21,13 @@ import {
   type FrozenWorker,
   type WorkspacePort,
 } from "../contracts/index.ts";
+import type { WorkerResolverOptions } from "../definitions/index.ts";
 import {
-  createWorkerResolver,
-  availableDefinitions,
-  resolveConfig,
-  type WorkerResolverOptions,
-} from "../definitions/index.ts";
-import { Runtime, type NotificationPort, type RuntimeDiagnostic } from "../runtime/index.ts";
-import { InProcessBackend } from "../backends/in-process.ts";
+  Runtime,
+  type NotificationPort,
+  type RuntimeDiagnostic,
+  type WorkerResolver,
+} from "../runtime/index.ts";
 import { ProcessBackend } from "../backends/process.ts";
 import { HerdrBackend } from "../backends/herdr.ts";
 import { supervisedSessionProcesses } from "../agent/processes.ts";
@@ -39,7 +39,6 @@ import { verifyArtifact } from "../storage/journal.ts";
 import { isMissing } from "../storage/io.ts";
 import { readConfigLayers, resolveRunConfig, webToolNames } from "../definitions/config.ts";
 import { builtinTools } from "./tools.ts";
-import { freezeConversationSeed } from "../context/conversation.ts";
 import { processArtifacts } from "../backends/process-transport.ts";
 import { loadBootstrap } from "../definitions/typed.ts";
 
@@ -79,6 +78,18 @@ export type Host = {
 // The host binds filesystem, provider and caller authority once. Surfaces translate
 // requests to this runtime; they do not each own a scheduler or a workspace policy.
 export async function openHost(options: HostOptions): Promise<Host> {
+  // Keep SDK imports out of the public entry until a caller needs a live host.
+  const [
+    { getAgentDir, ModelRuntime },
+    { createWorkerResolver, availableDefinitions, resolveConfig },
+    { InProcessBackend },
+    { childContextForCommand },
+  ] = await Promise.all([
+    import("@earendil-works/pi-coding-agent"),
+    import("../definitions/index.ts"),
+    import("../backends/in-process.ts"),
+    import("../context/conversation.ts"),
+  ]);
   let existing: ReturnType<typeof manifestSchema.parse> | undefined;
   if (options.directory) {
     try {
@@ -207,6 +218,47 @@ export async function openHost(options: HostOptions): Promise<Host> {
     capture: (request, signal) => workspaceLayer.capture(request, signal),
     release: (request) => workspaceLayer.release(request),
   };
+  function commandResolver(settings: WorkerResolverOptions): WorkerResolver {
+    return (requests, caller, storage, context) => {
+      // Consecutive independent worktrees share one source observation per
+      // command. Never carry it across parent captures or subsequent commands.
+      let planFor: ((worker: string) => Promise<ArtifactRef>) | undefined;
+      const resolve = createWorkerResolver({
+        ...settings,
+        parentContext:
+          caller.kind === "worker"
+            ? childContextForCommand(context?.parentCheckpoint, processArtifacts(directory))
+            : settings.parentContext,
+        async freezeWorker(worker, _request, authority, artifacts) {
+          const port = { ...artifacts, read: (ref: ArtifactRef) => verifyArtifact(directory, ref) };
+          if (
+            authority.kind === "coordinator" &&
+            worker.workspace === "worktree" &&
+            !worker.grants.inheritContext
+          ) {
+            planFor ??= await workspaceLayer.freezeWorktrees(authority.run, port);
+            return { ...worker, workspacePlan: await planFor(worker.id) };
+          }
+          planFor = undefined;
+          const layer =
+            authority.kind === "worker" && authority.parentAssignment
+              ? new WorkspaceLayer({
+                  ...workspaceOptions,
+                  root: await parentRoot(authority.parentAssignment),
+                })
+              : workspaceLayer;
+          return {
+            ...worker,
+            workspacePlan: await layer.freeze(
+              { run: authority.run, worker: worker.id, mode: worker.workspace },
+              port,
+            ),
+          };
+        },
+      });
+      return resolve(requests, caller, storage, context);
+    };
+  }
   const definitions = options.definitionDirectories ?? [
     fileURLToPath(new URL("../../agents", import.meta.url)),
     join(agentDir, "pinata", "agents"),
@@ -248,33 +300,17 @@ export async function openHost(options: HostOptions): Promise<Host> {
         Object.entries(backends).map(([kind, backend]) => [kind, backend.capabilities]),
       ),
     }),
-    resolveWorkers: createWorkerResolver({
+    resolveWorkers: commandResolver({
       cwd: workspace,
       agentDir,
       definitionDirectories: definitions,
       bootstrap,
       config: configLayers,
       parentModel: options.parentModel,
-      parentContext: async (request, authority, checkpoint) => {
-        if (authority.kind !== "worker") {
-          if (!options.parentContext)
-            throw new DomainError(
-              "context_unavailable",
-              "Parent conversation import is unavailable",
-            );
-          return options.parentContext(request, authority);
-        }
-        if (!checkpoint)
-          throw new DomainError(
-            "context_unavailable",
-            "Delegating parent has no captured conversation",
-          );
-        return (
-          await freezeConversationSeed({
-            checkpoint,
-            artifacts: processArtifacts(directory),
-          })
-        ).artifact;
+      parentContext: async (request, authority) => {
+        if (!options.parentContext)
+          throw new DomainError("context_unavailable", "Parent conversation import is unavailable");
+        return options.parentContext(request, authority);
       },
       tools,
       backends: Object.fromEntries(
@@ -289,22 +325,6 @@ export async function openHost(options: HostOptions): Promise<Host> {
             .some(
               (available) => available.provider === model.provider && available.id === model.id,
             )),
-      async freezeWorker(worker, _request, authority, artifacts) {
-        const layer =
-          authority.kind === "worker" && authority.parentAssignment
-            ? new WorkspaceLayer({
-                ...workspaceOptions,
-                root: await parentRoot(authority.parentAssignment),
-              })
-            : workspaceLayer;
-        return {
-          ...worker,
-          workspacePlan: await layer.freeze(
-            { run: authority.run, worker: worker.id, mode: worker.workspace },
-            { ...artifacts, read: (ref) => verifyArtifact(directory, ref) },
-          ),
-        };
-      },
     }),
     execution: { backends, workspace: options.workspacePort ?? scopedWorkspace },
     notifications: options.notifications,

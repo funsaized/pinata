@@ -1,14 +1,109 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { readFile, readdir } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import { processIdentitySchema, processKey, type ProcessIdentity } from "./contracts.ts";
 import { observeWindowsProcess } from "./windows-helper.ts";
 
 const executeFile = promisify(execFile);
 
+async function linuxBootId(): Promise<string> {
+  const id = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+  if (!id) throw new Error("Linux boot identity is unavailable");
+  return id;
+}
+
+function disappeared(error: unknown): boolean {
+  return (
+    error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ESRCH")
+  );
+}
+
+async function linuxStat(pid: number): Promise<string | undefined> {
+  try {
+    return await readFile("/proc/" + pid + "/stat", "utf8");
+  } catch (error) {
+    if (disappeared(error)) return undefined;
+    throw error;
+  }
+}
+
+function linuxProcess(pid: number, stat: string, boot: string): ProcessIdentity | undefined {
+  // comm can contain spaces, newlines and closing parentheses. The fields
+  // after its final delimiter start with state (3) and include starttime (22).
+  const end = stat.lastIndexOf(")");
+  if (!stat.startsWith(String(pid) + " (") || end < 0)
+    throw new Error("Process observation contains an unrecognized row");
+  const fields = stat.slice(end + 2).split(/\s+/, 20);
+  if (!/^\d+$/.test(fields[19])) throw new Error("Process start identity is incomplete");
+  if (fields[2] === "-1") return undefined;
+  return processIdentitySchema.parse({
+    pid,
+    parent: Number(fields[1]),
+    group: Number(fields[2]),
+    state: fields[0],
+    startIdentity: "linux:" + boot + ":" + fields[19],
+  });
+}
+
+// A task can lose its process group during a stat read. Reopen the file
+// once. Only a confirmed exit permits us to omit the PID from the scan.
+async function recheckLinuxProcess(
+  pid: number,
+  boot: string,
+): Promise<ProcessIdentity | undefined> {
+  const stat = await linuxStat(pid);
+  if (stat === undefined) return undefined;
+  const current = linuxProcess(pid, stat, boot);
+  if (!current) throw new Error(`Process group is unavailable for PID ${pid}`);
+  return current;
+}
+
+async function linuxProcesses(): Promise<ProcessIdentity[]> {
+  const [names, boot] = await Promise.all([readdir("/proc"), linuxBootId()]);
+  const pids = names
+    .filter((name) => /^\d+$/.test(name))
+    .map(Number)
+    .sort((a, b) => a - b);
+  const processes: ProcessIdentity[] = [];
+  // Keep only one proc file open per scan. Yield to pending stop messages
+  // and output drains even on hosts with thousands of processes.
+  for (const [index, pid] of pids.entries()) {
+    if (index && index % 32 === 0) await setImmediate();
+    try {
+      const stat = readFileSync("/proc/" + pid + "/stat", "utf8");
+      const current = linuxProcess(pid, stat, boot) ?? (await recheckLinuxProcess(pid, boot));
+      if (current) processes.push(current);
+    } catch (error) {
+      if (!disappeared(error)) throw error;
+    }
+  }
+  if (!processes.some((entry) => entry.pid === process.pid))
+    throw new Error("Linux process table omits its observer");
+  return processes;
+}
+
 export async function observeProcesses(): Promise<ProcessIdentity[]> {
-  if (process.platform !== "linux" && process.platform !== "darwin")
+  if (process.platform === "darwin") return processRows();
+  if (process.platform !== "linux")
     throw new Error(`POSIX process observation is unavailable on ${process.platform}`);
+  try {
+    return await linuxProcesses();
+  } catch (error) {
+    // A restricted proc mount may deny individual reads. Discard the
+    // partial table and fall back to the original full observation.
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "EACCES" || error.code === "EPERM")
+    )
+      return processRows();
+    throw error;
+  }
+}
+
+async function processRows(): Promise<ProcessIdentity[]> {
   const { stdout } = await executeFile("ps", ["-axo", "pid=,ppid=,pgid=,stat=,lstart="], {
     maxBuffer: 16 * 1024 * 1024,
     timeout: 5000,
@@ -33,30 +128,12 @@ export async function observeProcesses(): Promise<ProcessIdentity[]> {
 
 export async function observeProcess(pid: number): Promise<ProcessIdentity | undefined> {
   if (process.platform === "win32") return observeWindowsProcess(pid);
-  const observed = (await observeProcesses()).find((identity) => identity.pid === pid);
-  if (!observed) return undefined;
-  if (process.platform === "linux") {
-    const [stat, boot] = await Promise.all([
-      readFile(`/proc/${pid}/stat`, "utf8").catch((error: unknown) => {
-        if (
-          error instanceof Error &&
-          "code" in error &&
-          (error.code === "ENOENT" || error.code === "ESRCH")
-        )
-          return undefined;
-        throw error;
-      }),
-      readFile("/proc/sys/kernel/random/boot_id", "utf8"),
-    ]);
-    if (stat === undefined) return undefined;
-    const fields = stat
-      .slice(stat.lastIndexOf(")") + 2)
-      .trim()
-      .split(/\s+/);
-    if (!fields[19]) throw new Error("Process start identity is incomplete");
-    return { ...observed, startIdentity: `linux:${boot.trim()}:${fields[19]}` };
-  }
-  return observed;
+  if (process.platform !== "linux")
+    return (await observeProcesses()).find((identity) => identity.pid === pid);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  const [stat, boot] = await Promise.all([linuxStat(pid), linuxBootId()]);
+  if (stat === undefined) return undefined;
+  return linuxProcess(pid, stat, boot) ?? recheckLinuxProcess(pid, boot);
 }
 
 export function activeProcess(identity: ProcessIdentity): boolean {

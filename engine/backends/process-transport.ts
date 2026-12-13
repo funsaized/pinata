@@ -1,5 +1,5 @@
 import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import {
   backendIdentitySchema,
@@ -22,8 +22,8 @@ import {
   transportReceiptSchema,
   type ArtifactPort,
 } from "../contracts/index.ts";
-import { digestBytes, isMissing, publishImmutable } from "../storage/io.ts";
-import { verifyArtifactBytes } from "../storage/journal.ts";
+import { digestBytes, isMissing, publishImmutable, syncDirectory } from "../storage/io.ts";
+import { artifactReader } from "../storage/journal.ts";
 import { supervisorIdentitySchema } from "./supervision/contracts.ts";
 
 export const processOptionsSchema = z.strictObject({
@@ -138,17 +138,42 @@ export async function writeRecord(path: string, value: unknown): Promise<void> {
     "process-transport",
   );
 }
-export async function readRecord<T>(path: string, schema: z.ZodType<T>): Promise<T | undefined> {
+async function readFrame<T>(
+  path: string,
+  schema: z.ZodType<T>,
+): Promise<{ value: T; digest: string } | undefined> {
   try {
     const frame = transportFrameSchema.parse(JSON.parse(await readFile(path, "utf8")));
     if (digestValue(frame.payload) !== frame.digest)
       throw new Error("Worker transport payload digest does not match its retained frame");
-    return schema.parse(frame.payload);
+    return { value: schema.parse(frame.payload), digest: frame.digest };
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw error;
   }
 }
+export async function readRecord<T>(path: string, schema: z.ZodType<T>): Promise<T | undefined> {
+  return (await readFrame(path, schema))?.value;
+}
+
+export class ControlReader {
+  private synced?: { path: string; digest: string };
+
+  async read<T>(path: string, schema: z.ZodType<T>): Promise<T | undefined> {
+    const previous = this.synced;
+    this.synced = undefined;
+    const frame = await readFrame(path, schema);
+    if (!frame) return;
+    // A file event can arrive before the publisher's directory sync.
+    // Only an exact retry of the last verified record has already crossed
+    // this barrier. Retain no command or response content.
+    if (previous?.path !== path || previous.digest !== frame.digest)
+      await syncDirectory(dirname(path));
+    this.synced = { path, digest: frame.digest };
+    return frame.value;
+  }
+}
+
 export async function readCommands(directory: string): Promise<ProcessCommand[]> {
   let entries: string[];
   try {
@@ -181,6 +206,6 @@ export function processArtifacts(storeDirectory: string): ArtifactPort {
       );
       return reference;
     },
-    read: (reference) => verifyArtifactBytes(storeDirectory, reference),
+    read: artifactReader(storeDirectory),
   };
 }

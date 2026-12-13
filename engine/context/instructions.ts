@@ -1,11 +1,12 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import { type ArtifactPort } from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef } from "../contracts/common.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { instructionSnapshotSchema, type InstructionSnapshot } from "../contracts/context.ts";
-import { digestBytes, isMissing } from "../storage/io.ts";
+import { digestBytes, isMissing, statOptional } from "../storage/io.ts";
 
 const filenames = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 
@@ -24,8 +25,10 @@ function candidates(cwd: string, agentDir: string): string[] {
 async function discover(paths: readonly string[]): Promise<InstructionSnapshot["candidates"]> {
   return Promise.all(
     paths.map(async (path) => {
+      const file = await statOptional(path);
+      if (!file) return { path, state: "missing" as const };
+      if (!file.isFile()) return { path, state: "other" as const };
       try {
-        if (!(await stat(path)).isFile()) return { path, state: "other" as const };
         return { path, state: "file" as const, digest: digestBytes(await readFile(path)) };
       } catch (error) {
         if (isMissing(error)) return { path, state: "missing" as const };
@@ -62,9 +65,8 @@ export async function freezeInstructions(options: {
     frozen.push({ path: file.path, artifact: await options.artifacts.put(bytes) });
   }
   if (
-    canonicalJson(before) !== canonicalJson(await discover(paths)) ||
-    canonicalJson(files) !==
-      canonicalJson(loadProjectContextFiles({ cwd, agentDir: options.agentDir }))
+    !isDeepStrictEqual(before, await discover(paths)) ||
+    !isDeepStrictEqual(files, loadProjectContextFiles({ cwd, agentDir: options.agentDir }))
   )
     throw new DomainError("conflict", "Project instruction discovery changed during capture");
   const snapshot = instructionSnapshotSchema.parse({

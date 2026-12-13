@@ -30,10 +30,15 @@ import {
   getKeybindings,
   TuiAltScreen,
   stripTerminalSequences,
+  truncateToWidth,
   type Component,
 } from "@earendil-works/pi-tui";
 import { PinataScreen } from "../../engine/ui/screen.ts";
-import { MemoryTerminal } from "./rewrite-ui-fixture.ts";
+import { uiText } from "../../engine/ui/text.ts";
+import { MemoryTerminal, UiSource, uiState } from "./rewrite-ui-fixture.ts";
+import { StateSnapshots } from "../../engine/core/snapshot.ts";
+import { safePreview } from "../../engine/sources/preview.ts";
+import { preview } from "../../engine/pi/receipts.ts";
 import { mentionAutocomplete } from "../../engine/pi/mention-autocomplete.ts";
 import { createPinataExtension } from "../../engine/pi/extension.ts";
 import { resultGroups } from "../../engine/pi/result-groups.ts";
@@ -2187,3 +2192,100 @@ test(
     assert.deepEqual(f.errors, []);
   },
 );
+
+test("address suggestions scan a run once and keep the earliest open task across keystrokes", async () => {
+  const source = new UiSource(uiState(128));
+  const state = source.state;
+  const first = { run: source.run, worker: "worker-1", assignment: 1 };
+  const second = { ...first, assignment: 2 };
+  const task = state.assignments[assignmentKey(first)];
+  state.assignments[assignmentKey(second)] = {
+    ...task,
+    ref: second,
+    task: "Continue the review",
+    after: [first],
+    sequence: state.nextSequence++,
+  };
+  state.latest[first.worker] = 2;
+  let scans = 0;
+  let snapshots = 0;
+  const snapshot = source.snapshot();
+  // An adapter may return a mutable, deserialized snapshot without private indexes.
+  snapshot.snapshot.assignments = new Proxy(state.assignments, {
+    ownKeys(rows) {
+      scans++;
+      return Reflect.ownKeys(rows);
+    },
+  });
+  source.snapshot = () => {
+    snapshots++;
+    return snapshot;
+  };
+  const workers = new Map([[source, new Set(Object.keys(state.workers))]]);
+  const menu = mentionAutocomplete(
+    {
+      getSuggestions: async () => null,
+      applyCompletion() {
+        throw new Error("Unexpected file completion");
+      },
+    },
+    () => ({ current: source, workers }),
+  );
+  const suggestions = (prefix: string) =>
+    menu.getSuggestions([prefix], 0, prefix.length, { signal: new AbortController().signal });
+  const all = await suggestions("@");
+  assert.equal(all?.items.length, workers.get(source)?.size);
+  assert.equal(snapshots, 1);
+  assert(scans <= 1);
+  const selected = (item: { value: string }) => item.value === "@worker-1";
+  assert.match(all?.items.find(selected)?.description ?? "", /Worker #1 .*Inspect worker-1/);
+  task.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  const narrowed = await suggestions("@worker-1");
+  assert.match(
+    narrowed?.items.find(selected)?.description ?? "",
+    /Worker #2 .*Continue the review/,
+  );
+  assert.equal(snapshots, 2);
+  assert(scans <= 2);
+
+  const publisher = new StateSnapshots();
+  snapshot.snapshot = publisher.capture(state);
+  const description = async () =>
+    (await suggestions("@worker-1"))?.items.find(selected)?.description ?? "";
+  assert.match(await description(), /Worker #2 .*Continue the review/);
+  const worker = state.workers[first.worker];
+  state.workers[first.worker] = { ...worker, tools: [...worker.tools, "bash"] };
+  snapshot.snapshot = publisher.capture(state);
+  assert.match(await description(), /Bash/);
+  const key = assignmentKey(second);
+  state.assignments[key] = { ...state.assignments[key], task: "Inspect revised file" };
+  snapshot.snapshot = publisher.capture(state);
+  assert.match(await description(), /Inspect revised file/);
+  const ascii = process.env.PINATA_ASCII;
+  try {
+    process.env.PINATA_ASCII = "1";
+    assert.match(await description(), / \| Inspect revised file/);
+  } finally {
+    if (ascii === undefined) delete process.env.PINATA_ASCII;
+    else process.env.PINATA_ASCII = ascii;
+  }
+});
+
+test("receipt previews agree with Pi on sanitized Unicode around the width limit", () => {
+  for (const value of [
+    "",
+    "text",
+    "\t中e\u0301🍬",
+    "\x1b[31m茶️\n👨🏾‍⚖️",
+    "🧪 PASSWORD=hidden",
+    "مرحبا",
+    "1️⃣",
+    "👍🏾",
+  ]) {
+    const text = safePreview(value);
+    for (const width of [0, 1, 2, 3, text.length * 2 - 1, text.length * 2, 70]) {
+      assert.equal(preview(value, width), truncateToWidth(text, width, uiText("…")));
+      assert.doesNotMatch(preview(value, width), /hidden/);
+    }
+  }
+});

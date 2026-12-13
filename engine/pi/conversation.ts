@@ -22,9 +22,22 @@ export function piConversationPresentation(
   } as const;
   const markdown = { ...getMarkdownTheme(), codeBlockIndent: options.codeBlockIndent };
   const outputPad = options.outputPad ?? 1;
+  function user(text: string, width: number) {
+    // Pi prompt-zone markers belong to the parent transcript, not this overlay.
+    return new UserMessageComponent(displayText(text), markdown, width > 2 ? outputPad : 0)
+      .render(width)
+      .map((line) =>
+        ["A", "B", "C"].reduce(
+          (text, zone) => text.replaceAll(`\u001b]133;${zone}\u0007`, ""),
+          line,
+        ),
+      );
+  }
+  user.lineHeight = (width: number) => user("M", width).length;
   return {
     markdown,
     outputPad,
+    user,
     cacheKey: [
       outputPad,
       options.codeBlockIndent,
@@ -52,17 +65,6 @@ export function piConversationPresentation(
           },
         }
       : {}),
-    user(text, width) {
-      // Pi prompt-zone markers belong to the parent transcript, not this overlay.
-      return new UserMessageComponent(displayText(text), markdown, width > 2 ? outputPad : 0)
-        .render(width)
-        .map((line) =>
-          ["A", "B", "C"].reduce(
-            (text, zone) => text.replaceAll(`\u001b]133;${zone}\u0007`, ""),
-            line,
-          ),
-        );
-    },
     file(text, path, width) {
       return highlightCode(displayText(text), getLanguageFromPath(path))
         .flatMap((line) => wrapTextWithAnsi(line, width))
