@@ -122,3 +122,134 @@ capture 26 ms and model recording 51 ms. Over the 837 ms to the last
 first request, event loop pauses overlapped 595 ms. Journal sync
 overlapped 13 ms. These are overlapping intervals, so adding the two
 would double count time. First isolate what runs between callbacks.
+
+### Which work blocked the loop
+
+The Node 26.14 CPU profile in `release/fanout-64-cpu` attributes 391
+samples to Pi's synchronous PATH check and 321 to starting ripgrep
+itself. The listing tool also made one stat call per entry in order,
+up to 25,600 calls in this workload. The run recorded 196 ms of GC
+and a 63 ms p99 timer delay. These are diagnostic samples. The
+uninstrumented Node 26.14 cell in `release/node-26.json` took 1,728 ms
+to reach command p95 and 2,524 ms through cleanup. The corresponding
+native Pi cell in `release/pi-26.json` took 1,076 and 1,745 ms. The
+native launcher has its own runtime. Both runs report Pi SDK 1.5.0.
+
+I isolated executable resolution with a link to the same ripgrep binary
+in a disposable agent directory. All 128 searches still ran. On tmpfs
+the Node 24.19 p95 fell from 1,880 to 1,373 ms and the first settlement
+from 2,302 to 1,701 ms. Using directory entry types as well gave
+1,399 and 1,639 ms. See `screen-node/summary`. The native Pi setup
+median was still 103 ms with both changes in `screen-pi/summary`.
+The link is diagnostic only. Piñata must leave the user's agent
+directory, SDK and PATH alone.
+
+### Competing launch designs
+
+These are single 64-worker screens on tmpfs with the same Pi launcher.
+The patches and resource reports are in each mode directory. Reproduce
+the modes with `lab2/{screen,pipe,join,stages2,actual,priority,inline,mix,search-exp}.sh`
+and the saved patches. The unmodified wrapper remains the gate.
+
+- In `screen-pipe/`, instruction capture during enrollment took setup
+  from 108 to 80 ms. Synchronous ownership checks alone took 110 ms.
+  Issuing usage, response completion and context observations together
+  delayed stop p95 from 31 to 76 ms. The combination of parallel checks,
+  shared discovery, overlapping capture and grouped observations still
+  took 99 ms in setup. Keep ownership checks asynchronous.
+- In `screen-join/`, one writer turn for workspace preparation and
+  launch intent cut spawn time but left setup at 114 ms. A yield before
+  tools did little. The first version of the enrollment experiment
+  rejected the idle profile's follow-ups. The failed cell remains in
+  `screen-stages/`. The correction in `screen-stages2/` recorded the
+  model and enrollment together after creating a session. Setup took
+  66 ms. Delaying the enrollment barrier would also complicate failure
+  recovery. Keep that barrier ahead of worker effects.
+- In `screen-actual/` the first direct search implementation reached
+  675 ms command p95. That version still used Pi's original directory
+  tool. Adding the directory change and overlapping capture gave 83 ms
+  setup, 722 ms command p95 and 889 ms to first settlement.
+- In `screen-priority/`, shrinking speculative reservation groups as
+  unfinished launches accumulated and joining waiting observations
+  brought setup to 31 ms and first settlement to 525 ms. Command p95
+  rose to 976 ms and journal sync groups to 192. The existing launch
+  gate alone would reward that trade. Reject this version. Waiting on
+  short timers or yielding within session construction also failed to
+  improve both ends of the run.
+- A loader for explicit inline extensions skipped the package scan.
+  It still took 81 ms in setup with capture overlapped, and would need
+  to duplicate part of Pi's registration API. See `screen-inline/`.
+  Keep Pi's loader. The first scripting errors in `screen-join/` and
+  `screen-inline/` matched two code sites. Reruns used the corrected
+  edits in `screen-stages2/` and `screen-mix/`.
+
+The Pi trace uses a 1 ms timer and labels the entire interval when the
+gap exceeds 3.5 ms. That bounds delayed turns and includes normal time
+between callbacks. It cannot identify the responsible code on its own.
+
+### Worker tools
+
+Use Pi's listing definition with per-call directory entry types. Keep
+stat for links, inaccessible directories and ambiguous names. Use Pi
+unchanged for limits through 16. Yield every 128 hits. Ordinary PATH
+searches now start ripgrep once and await exit even on abort. Keep
+Pi's definition, rendering, installation, path aliases, custom binaries
+and context searches. Binary matches that need file reads fall back to
+a second search with Pi. Neither optimization applies on Windows or
+with external extension paths.
+
+Seven alternated pairs in `tools-yield/summary` used Node 26.14, Pi SDK
+1.5.0 and Btrfs. The paired column gives median release time divided
+by candidate time and the full range across pairs. Times are ms. The
+outer command includes loading and exit. All output hashes matched.
+The first harness in `tools-pairs/` incorrectly expected the 5,000 rows
+to fit in one tool reply. The rerun checks Pi's byte truncation metadata.
+
+| Work                               | Release | Candidate |            Paired | Outer command |   Timer p99 |
+| ---------------------------------- | ------: | --------: | ----------------: | ------------: | ----------: |
+| List 30 directories of 500 entries |     240 |        36 | 6.88× (5.98–7.05) |     651 → 439 | 1.14 → 2.03 |
+| List 5,000 entries ten times       |     747 |       104 | 7.22× (6.48–7.37) |   1,149 → 514 | 1.38 → 3.04 |
+| Return one entry 30 times          |    10.6 |      10.4 | 1.03× (0.91–1.30) |     420 → 425 | 1.15 → 1.19 |
+| Search 500 files 50 times          |     561 |       420 | 1.34× (1.32–1.35) |     985 → 829 | 3.99 → 3.45 |
+
+Without the yield, wide listings took 106 ms with a 13 ms timer p99.
+Lists still spend more time in one turn than the release. See
+`tools-recheck/`. The five Node service pairs in `v2-tools-service/stats`
+measure that earlier version with no yields. At 64 workers, command
+p95 fell from 1,826 to 1,374 ms, paired 1.31× (1.27–1.35). First
+settlement fell from 2,235 to 1,715 ms and both subsequent request
+gaps at p95 fell from roughly 190 to under 80 ms. Cell wall fell from
+2,602 to 2,039 ms, CPU from 2,991 to 2,456 ms and p99 loop delay from
+38 to 30 ms. Peak RSS was 234 and 232 MiB. Stop and notification p95
+rose from 63 to 64 and 56 to 59 ms. Eight-worker launch varied too
+much to claim a gain. At one worker first request took 46 and 41 ms.
+
+With the tool changes, one worker at the 64-worker p95 spent 57 ms
+in admission, 821 in the queue, 253 in preparation and 243 in setup.
+Enrollment, instruction capture and model recording accounted for
+60, 117 and 59 ms of that setup. See `v2-tools-service/rows`. A
+faster queue alone would leave work on both sides of the 550 ms
+target. The direct Pi profile must be measured separately.
+
+### Idle ownership on the release
+
+`lab2/long-host.sh host-release "$R/before" 5` ran the full queue five
+times in one Node 26.14 process. Each run produced 26,001 journal
+frames and about 75.9 MB of evidence. Time inside the cell ranged
+from 28.1 to 31.0 seconds and whole calls from 39.1 to 43.2 seconds.
+These include the original log delivery checks. GC took 0.95–1.03
+seconds per call. The benchmark still held the results when it
+reported 41.6 MiB of collected growth in the first run and 34.9–35.1
+in later runs.
+
+After callers released the results and two explicit collections, live
+heap measured 53.02, 53.02, 53.11, 53.29 and 53.47 MiB. Two seconds
+later it was 52.55 MiB, up from 45.84 at startup. RSS fell from 396
+to 237 MiB at idle. V8 found no live runtimes, stores, backends, Pi
+sessions, session managers or loaders. Weak references cleared, no
+active resources remained and process listener counts were unchanged.
+The descriptor count rose once by one. A repeat with two eight-worker
+teams in `host-fds/` identified the extra descriptor as `/dev/null`.
+See `host-release/{log,resources.json,gc.json}` and `lab2/host.py`.
+These runs show a warm footprint and persistent on-disk history.
+They cannot exclude slower growth or retention within one open run.

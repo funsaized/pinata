@@ -41,6 +41,8 @@ import { storeConversation } from "../storage/conversation.ts";
 import { checkpointConversation, openConversation } from "../agent/conversation.ts";
 import { guardToolCall } from "../agent/guard.ts";
 import { reportTool, workerExtension } from "../agent/extension.ts";
+import { listTool } from "../agent/list.ts";
+import { searchTool } from "../agent/search.ts";
 import { memoryTools } from "../agent/memory.ts";
 import { childExtension, childTools } from "../agent/delegation.ts";
 import { messageExtension, messageTool } from "../agent/messages.ts";
@@ -369,6 +371,15 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
               },
             };
           });
+        }
+        // Preserve extension tool precedence and Windows path semantics.
+        if (
+          process.platform !== "win32" &&
+          !providerPaths.length &&
+          !this.options.extensions?.length
+        ) {
+          if (launch.worker.tools.includes("grep")) pi.registerTool(searchTool(launch.cwd));
+          if (launch.worker.tools.includes("ls")) pi.registerTool(listTool(launch.cwd));
         }
         if (processes) {
           if (launch.worker.tools.includes("bash"))
