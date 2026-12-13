@@ -1,3 +1,4 @@
+import { WorkerResources, type WorkerExtension } from "../agent/resources.ts";
 import { randomUUID } from "node:crypto";
 import { SessionProgress } from "./session-progress.ts";
 import { join } from "node:path";
@@ -6,7 +7,6 @@ import {
   createBashToolDefinition,
   createPowerShellToolDefinition,
   createCodemodeExtension,
-  DefaultResourceLoader,
   loadSkills,
   SettingsManager,
   AgentSessionRuntime,
@@ -15,7 +15,6 @@ import {
   type AgentSessionEvent,
   type BashOperations,
   type ModelRuntime,
-  type ExtensionFactory,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -355,7 +354,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         launch.worker.workspace === "shared"
       )
         search = this.searches.join(launch.ownerEpoch, launch.cwd);
-      const processExtension: ExtensionFactory = (pi) => {
+      const processExtension: WorkerExtension = (pi) => {
         if (this.options.interactive) {
           // The coordinator checkpoints this specific conversation at settlement.
           const keepAssignment = (_event: unknown, ctx: ExtensionContext) => {
@@ -411,7 +410,29 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           }
         }
       };
-      const loader = new DefaultResourceLoader({
+      const paths = [...new Set([...(this.options.extensions ?? []), ...providerPaths])];
+      const factories: WorkerExtension[] = [
+        extension,
+        processExtension,
+        ...(messages ? [messageExtension(messages)] : []),
+        ...(memory ? [memory.extension] : []),
+        ...(children
+          ? [
+              childExtension(
+                children,
+                new ToolPages({
+                  artifacts: launch.artifacts,
+                  scope: launch.attemptId,
+                }),
+                launch.worker.grants.delegation.models,
+              ),
+            ]
+          : []),
+        ...(dependencyTools.length ? [dependencyExtension(launch)] : []),
+      ];
+      const files = { agentsFiles: instructions.files };
+      const append = [definition.instructions, ...(memory ? [memory.prompt] : [])];
+      const loader = new WorkerResources({
         cwd: launch.cwd,
         agentDir: this.options.agentDir,
         settingsManager: settings,
@@ -421,38 +442,18 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: true,
-        additionalExtensionPaths: [
-          ...new Set([...(this.options.extensions ?? []), ...providerPaths]),
-        ],
+        additionalExtensionPaths: paths,
         extensionFactories: [
-          extension,
-          processExtension,
-          ...(messages ? [messageExtension(messages)] : []),
-          ...(memory ? [memory.extension] : []),
-          ...(children
-            ? [
-                childExtension(
-                  children,
-                  new ToolPages({
-                    artifacts: launch.artifacts,
-                    scope: launch.attemptId,
-                  }),
-                  launch.worker.grants.delegation.models,
-                ),
-              ]
-            : []),
-          ...(dependencyTools.length ? [dependencyExtension(launch)] : []),
+          ...factories,
           ...(this.options.codemode ? [createCodemodeExtension({ models: false })] : []),
         ],
-        agentsFilesOverride: () => ({ agentsFiles: instructions.files }),
+        agentsFilesOverride: () => files,
         skillsOverride: () => selectedSkills,
         systemPromptOverride: () => undefined,
-        appendSystemPromptOverride: () => [
-          definition.instructions,
-          ...(memory ? [memory.prompt] : []),
-        ],
+        appendSystemPromptOverride: () => append,
       });
-      await loader.reload();
+      if (this.options.interactive || this.options.codemode || paths.length) await loader.reload();
+      else loader.initialize({ files, skills: selectedSkills, append }, factories);
       const created = await createAgentSession({
         cwd: launch.cwd,
         agentDir: this.options.agentDir,

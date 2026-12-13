@@ -1450,3 +1450,189 @@ also handles changed environments and results above 1,000 matches.
 The threshold selects a transport and leaves the requested limit
 unchanged. The native Pi trials with a separate Node executable
 (`screen-ipc-guard-pi/`) do not justify a new runtime dependency.
+
+### How long does a queued observation wait?
+
+`screen-late/summary` tests when the runtime should stop accepting
+new plans into the next write. `lab2/{late.py,late.sh}` retains the
+variants. These are 13 single 64-worker Pi trials on tmpfs. The
+control at `fd7c490` had 104 journal sync groups, 100 ms setup,
+664 ms command p95 and the first result at 885 ms. Sealing after
+the ownership check took 98 ms setup and 625 to command p95. Also
+admitting new reservations to those groups gave 74 syncs, 129 ms
+setup and 608 to command p95. Reducing reservations under load took
+setup to 60 ms but command p95 to 784. It also changes when a plan
+can reject an invalid transition. Keep the original grouping rule.
+
+`trace-depth-rel/` and `trace-depth-v2/` follow each assignment from
+the command to settlement, including both tool rounds. These are
+two instrumented Pi runs each at 32 and 64 workers, first on
+`9025f4f` and then the release. They explain costs. They aren't
+paired speed measurements. See `lab2/{depth.sh,depth.py}` and
+`depth-table.py`. Each `.spans` file gives mean, median, p95 and
+maximum. The corresponding JSON has per-worker timings and ranks.
+The second 64-worker trace on each side gives these means in ms.
+
+| Interval | v0.2.2 | Branch |
+| --- | ---: | ---: |
+| Admission | 31.3 | 30.8 |
+| Acceptance to reservation | 172.9 | 139.5 |
+| Reserving, through commit | 14.0 | 9.1 |
+| Wait for workspace dispatch | 2.0 | 1.5 |
+| Workspace preparation | 29.5 | 22.0 |
+| Prepared to input capture | 43.1 | 26.1 |
+| Capture and publish input | 21.8 | 16.0 |
+| Frozen input to committed launch intent and resume | 61.2 | 42.8 |
+| Wait for backend dispatch | 5.1 | 3.1 |
+| Backend setup to provider | 151.0 | 103.7 |
+| First request to second | 135.8 | 46.7 |
+| Second request to third | 129.7 | 48.1 |
+| Third request to finalization | 433.7 | 328.9 |
+| Finalization to backend stop | 70.3 | 60.3 |
+| Backend stop invocation to settlement | 64.4 | 59.3 |
+
+The first round of read, grep and ls took 8.1, 15.8 and 83.0 ms
+on the release and 5.5, 10.7 and 6.1 on the branch. They overlap.
+The scripted provider and turn handling occupied the first 35.4
+ms of the branch's 46.7 ms request gap before any tool started.
+
+Inside that 103.7 ms setup interval, enrollment waited 16.1 ms
+behind earlier transactions and 6.1 for the store. Its own group
+took 10.0 ms including staging, verification, writes, syncs,
+publication and resuming the worker. The corresponding model
+observation spent 24.3, 8.4 and 12.1 ms. Syncs took 0.16 and 0.45
+ms within those groups. Publication of the instruction snapshot
+through resuming its caller took 18.2 ms. The other branch trial
+saw 28.7 and 40.0 ms of waiting for the two groups and 22.0 ms
+for snapshot publication. SDK reload itself averaged 1.2 ms per
+worker in the second trial. Other workers still wait while the
+coordinator runs that code.
+
+### Capturing instructions while enrollment waits
+
+In `screen-capture/` (`9025f4f`, Pi 1.5, tmpfs), starting discovery
+and the immutable loadout read with enrollment and gating all
+publication on the receipt took setup from 109 to 97 ms. The first
+result went from 863 to 874 ms. Preparing bytes in memory, verifying
+them after enrollment and publishing during session creation took
+113 ms. Allowing even the model observation to start before that
+verification finished took 84 ms, but command p95 reached 754 and
+a failed publication could still record a model.
+
+Checking a previously published file independently of the store
+gave 77 ms setup and 640 to command p95. Checking it after pending
+writes took 107 and 678. The independent check could report success
+even if an earlier write failed. Throttling speculative reservations
+on top of that unsafe version gave 49 ms setup and 877 to command
+p95. These are individual diagnostics. A recursive filename search
+in the old evidence overlapped part of the fifth trial. None of
+these variants changed production. See `lab2/{capture.sh,capture.py}`.
+
+### Why does a worker scan unused skills?
+
+`profile-jsc-{rel,v2}/` samples the JavaScriptCore thread of the
+native Pi 1.5.0 executable (Bun 1.4.4). The profiler runs in the
+benchmark extension, with timing markers at both ends. See
+`lab2/{jsc.sh,jsc.py,sampling.py,caller-stats.py}`. The two rates
+are 240 and 410 µs. With 240 µs sampling, `9025f4f` took 1,050 ms to
+command p95 and had 59 ms loop p99, vs 786 and 14 at 410 µs.
+Use these runs for attribution only.
+
+In the second run, 92 of 1,054 launch samples included package
+resolution and 88 included automatic discovery. On the first,
+93 samples between command and last first request had skill
+collection as the innermost Pi frame, 53 had context emission
+and 42 had session persistence. The SDK scans project and home
+skill trees even when the caller asks it to disable all default
+resources and supplies an explicit skill list. Each worker then
+discards the discovered skills.
+
+#### Give the session its assigned resources directly
+
+I revisited the early inline prototype with separate skill trees.
+`lab2/homes.sh` creates one file per skill under a disposable
+`HOME/.agents/skills`. No assignment selects any of them. The
+`screen-home-{0,256,1024,current}/` fixtures vary only that tree
+and the way the worker loads resources. Command p95 at 64 was
+596 vs 547 ms with no skills, 1,020 vs 510 with 256, and 2,190
+vs 621 with 1,024. These single trials explain why the original
+small-fixture screen missed the larger opportunity.
+
+The typed implementation uses Pi's public extension and loader
+types. Only Piñata's own synchronous registrations qualify. Each
+receives a private handler list, tool registry and fresh SDK
+runtime. They see the frozen instructions, explicitly loaded
+skills, definition and any authorized memory prompt. Interactive
+sessions, codemode, provider extension paths, custom extensions
+and explicit reloads keep the full Pi loader. No worker borrows
+another's loader or registration.
+
+`assigned-pi-{1024,current}/` alternates five pairs of fresh Pi
+processes per fixture. The control is `9025f4f`. Both arms use
+Node 24.19, native Pi 1.5 and tmpfs, including the original idle
+profile and all 1, 32 and 64 worker cells. `stats` and `pairs.json`
+include every trial. See `lab2/{homes-pi.sh,assign-copy.py,paired-cell.py}`.
+Use the saved patch and source hashes to reproduce the candidate.
+The timed prototype preceded two registry metadata corrections.
+
+| Home skills | Workers | Setup p50 | Command p95 | Paired range | First result | Cell wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Usual | 1 | 5.8 → 4.1 | 15.2 → 13.6 | 1.18× (1.05–1.24) | 96 → 93 | 101 → 98 |
+| Usual | 32 | 66 → 47 | 299 → 267 | 1.16× (1.07–1.19) | 467 → 439 | 528 → 496 |
+| Usual | 64 | 98 → 85 | 622 → 541 | 1.17× (1.09–1.19) | 829 → 727 | 989 → 896 |
+| 1,024 | 1 | 34 → 4 | 44 → 14 | 3.24× (3.11–3.44) | 125 → 94 | 131 → 99 |
+| 1,024 | 32 | 407 → 47 | 1,218 → 281 | 4.28× (4.18–4.54) | 1,370 → 465 | 1,450 → 517 |
+| 1,024 | 64 | 414 → 93 | 2,409 → 590 | 4.20× (3.79–4.25) | 2,631 → 787 | 2,793 → 941 |
+
+Command p95 improved in every pair. At 64 its standard deviation
+went from 20 to 7 ms on the usual home and 68 to 30 on the large
+one. On the large home, the two request gaps at p95 fell from 236
+and 240 ms to 63 and 64. Loop p99 fell from 75 to 11 ms, CPU from
+3,641 to 1,627 ms, peak cell RSS from 314 to 285 MiB and stop p95
+from 30 to 28 ms. The whole wrapper including exit took 18.72 vs
+13.78 seconds with 19.27 vs 13.87 CPU seconds and 725 vs 719 MiB
+of sampled family RSS.
+
+The usual home gave smaller gains and exposed contention. The first
+gap at 32 rose from 67 to 82 ms. The middle 16 launches were slowest.
+At 64 the gaps rose from 64 and 59 to 66 and 63 ms. Both subsequent
+requests still arrived earlier from the command at both sizes. At
+64, CPU fell from 1,684 to 1,554 ms, loop p99 from 11 to 10 ms,
+peak RSS rose from 286 to 288 MiB and notification lag p95 rose
+from 30 to 33 ms. Stop p95 remained 28 ms. Through wrapper exit
+the difference was 13.62 vs 13.44 s, with 13.69 vs 13.35 CPU seconds
+and 712 vs 714 MiB family RSS. Every cell closed, released its leases
+and reported complete usage. The wrapper found no surviving child.
+This is a loader reversal on tmpfs. The 541 ms result doesn't
+establish the direct Pi goal or a strict pass.
+
+#### Check the collected heap after releasing results
+
+With 1,024 skills at 32 workers, the collected change while holding
+the results went from 13.39 to 16.20 MiB. On the usual home it went
+from 16.69 to 16.57. I repeated the large-home case in two native
+hosts, ten teams per host, with three explicit collections after
+releasing each result. See `retention-pi-1024/{stats,gaps}` and
+`lab2/{bun-retention,retention-table,turn-drops}.py`. Each run had
+1,089 revisions and 262 artifact file syncs. In both hosts all the
+weak references to sessions, loaders and managers cleared. Each
+kept eight descriptors and 21 listeners. Collected heap after the
+first team, after ten and two seconds later was 63.5, 64.4 and
+64.4 MiB on the control, vs 58.2, 58.1 and 57.7 on the candidate.
+Idle RSS was 251 vs 219 MiB. The candidate reached 64.4 MiB of heap
+at seven, then fell to 57.9. This does not establish a permanent
+growth rate. Within the candidate host setup fell from 47.8 ms
+to 21.7 by team ten. Don't apply that warm result to a fresh host.
+
+The reload comparison initially caught an absent renderer map and
+an extra undefined base directory on extension and tool sources.
+After correcting both, registry, source, handler, unsubscribe, skill,
+prompt and isolation checks matched on Node 22.19, 24.19 and 26.14
+(`lab2/assigned-unit2-*`). Another 63 focused tests on 24.19 covered
+tool guards, child authority, nested models, typed outputs, recovery,
+processes and Herdr (`lab2/assigned-tests1`).
+
+`loading-compat-11` and `loading-compat-15` passed native Pi
+scripted smokes on 1.1.0 and 1.5.0 respectively. The latter
+also passed code, API and reference checks and the full suite
+(914 passed, seven skipped).

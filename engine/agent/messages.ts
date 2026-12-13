@@ -1,4 +1,4 @@
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { WorkerExtension } from "./resources.ts";
 import type { MessagePort } from "../contracts/messages.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { piParameters } from "../pi/schema.ts";
@@ -6,7 +6,7 @@ import { workerToolSchemas } from "./tool-schemas.ts";
 
 export const messageTool = "pinata_message";
 
-export function messageExtension(port: MessagePort): ExtensionFactory {
+export function messageExtension(port: MessagePort): WorkerExtension {
   return (pi) => {
     pi.registerTool({
       name: messageTool,

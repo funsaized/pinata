@@ -1,4 +1,5 @@
-import type { AgentToolResult, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { WorkerExtension } from "./resources.ts";
+import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import type { z } from "zod";
 import {
   reportedResultSchema,
@@ -23,7 +24,7 @@ export function workerExtension(options: {
   onReport(report: ReportedResult): Promise<void>;
   onReportingError(value: unknown, message: string): Promise<void>;
   beforeRequest(): Promise<void>;
-}): ExtensionFactory {
+}): WorkerExtension {
   const outputSchema =
     options.outputSchema ??
     (options.outputType

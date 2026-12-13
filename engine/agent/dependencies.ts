@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { WorkerExtension } from "./resources.ts";
 import type { BackendLaunch } from "../contracts/backend.ts";
 import { assignmentKey, DomainError } from "../contracts/common.ts";
 import { canonicalJson } from "../contracts/digest.ts";
@@ -172,7 +172,7 @@ export async function readDependency(
 
 // The closure exposes only references frozen into this launch. Model input cannot
 // select another run's artifact or widen filesystem/tool authority.
-export function dependencyExtension(launch: SessionLaunch): ExtensionFactory {
+export function dependencyExtension(launch: SessionLaunch): WorkerExtension {
   return (pi) => {
     pi.registerTool({
       name: dependencyTool,
