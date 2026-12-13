@@ -18,7 +18,12 @@ import {
   type UsageObservation,
   type CoreState,
 } from "../../engine/contracts/index.ts";
-import { prepareCommand, steeringTargets, steerTarget } from "../../engine/core/accept.ts";
+import {
+  messageTarget,
+  prepareCommand,
+  steeringTargets,
+  steerTarget,
+} from "../../engine/core/accept.ts";
 import { prepareControl } from "../../engine/core/control.ts";
 import { descendantWorkers, isDescendant } from "../../engine/core/delegation.ts";
 import {
@@ -1510,6 +1515,11 @@ test("steering follows active work, queued ordinals and cleanup through replay",
     wire.assignments = Object.fromEntries(Object.entries(wire.assignments).reverse());
     for (const copy of [state, wire, indexSnapshot(wire)]) {
       assert.deepEqual(steerTarget(copy, target.worker), expected);
+      const recipient = { worker: target.worker };
+      if (expected) assert.deepEqual(messageTarget(copy, ref("idle"), recipient), expected);
+      else
+        assert.throws(() => messageTarget(copy, ref("idle"), recipient), /no pending assignment/);
+      assert.deepEqual(messageTarget(copy, ref("idle"), { ...recipient, assignment: 1 }), target);
       const targets = steeringTargets(copy);
       assert.deepEqual(targets.get(target.worker)?.ref, expected);
       assert.deepEqual(targets.get("idle")?.ref, ref("idle"));
@@ -1517,6 +1527,58 @@ test("steering follows active work, queued ordinals and cleanup through replay",
       assert.equal(steerTarget(copy, "unknown"), undefined);
     }
   }
+});
+
+test("worker sends publish one message and one delivery at a time across a decision batch", () => {
+  const world = fixture([{ id: "sender" }, { id: "peer" }]);
+  const from = ref("sender");
+  world.start(from);
+  const base = world.state;
+  const snapshots = new StateSnapshots();
+  const committed = structuredClone(base);
+  const writer = new ProjectionWriter(committed, snapshots);
+  const cursor = new ProjectionCursor(structuredClone(base));
+  for (const [i, id] of ["question", "7", "__proto__", "003", "0", "constructor"].entries()) {
+    world.commit({
+      kind: "message_sent",
+      message: {
+        id,
+        requestDigest: digestValue(id),
+        revision: world.state.revision + 1,
+        from,
+        to: i % 2 ? ref("peer") : "coordinator",
+        text: id,
+        ...(i % 2 ? {} : { decision: "continue" }),
+      },
+    });
+  }
+  world.command("answer", {
+    kind: "answer_decisions",
+    answers: ["0", "__proto__", "question"].map((decisionId) => ({ decisionId, text: "ok" })),
+  });
+  const frames = world.history.map((transition, i) => ({
+    record: { revision: i + 1, transition },
+  }));
+  const tail = frames.slice(base.revision);
+  const publish = tail.map(({ record }) => writer.stage(record.transition));
+  assert.deepEqual(committed, base);
+  const retained = [];
+  let expected = base;
+  for (const [i, { record }] of tail.entries()) {
+    expected = reduce(expected, record.transition, record.revision);
+    cursor.advance(record.transition, record.revision);
+    const current = publish[i]();
+    assert.deepEqual(current, expected);
+    assert.deepEqual(cursor.current, expected);
+    retained.push({ snapshot: snapshots.capture(current), previous: cursor.retain(), expected });
+  }
+  for (const entry of retained) {
+    assert.deepEqual(entry.snapshot, entry.expected);
+    assert.deepEqual(entry.previous, entry.expected);
+  }
+  assert.deepEqual(replayTransitions("run", frames), world.state);
+  assert.deepEqual(replayTail(base, tail), world.state);
+  assert.deepEqual(Object.keys(base.messages), []);
 });
 
 test("staging messages leaves committed tables untouched and preserves inbox and receipt order", () => {

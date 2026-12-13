@@ -11,6 +11,8 @@ import {
   type CommandEnvelope,
   type FrozenWorker,
   type InboxMessage,
+  type WorkerMessage,
+  type WorkerMessageRequest,
   type WorkerRequest,
   type RuntimeCommand,
 } from "../contracts/index.ts";
@@ -67,6 +69,24 @@ export function steerTarget(state: CoreState, worker: string): AssignmentRef | u
     if (only) return only.execution.phase === "ended" ? undefined : only.ref;
   }
   return steeringTargets(state, worker).get(worker)?.ref;
+}
+
+export function messageTarget(
+  state: CoreState,
+  from: AssignmentRef,
+  to: WorkerMessageRequest["to"],
+): WorkerMessage["to"] {
+  if (to === "coordinator") return to;
+  if (to === "parent") return state.workers[from.worker]?.parentAssignment ?? "coordinator";
+  if (to.assignment !== undefined) return { run: state.run, ...to, assignment: to.assignment };
+  const target = steerTarget(state, to.worker);
+  if (!target)
+    throw new DomainError(
+      "conflict",
+      `Worker ${to.worker} has no pending assignment; ask the coordinator to continue it`,
+      "to",
+    );
+  return target;
 }
 
 export function resolveCommand(state: CoreState, envelope: CommandEnvelope): RuntimeCommand {

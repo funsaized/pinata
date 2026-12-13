@@ -257,7 +257,7 @@ function reduceTransition(
   next.revision = revision;
   switch (transition.kind) {
     case "message_sent":
-      return recordMessage(state, transition.message, revision);
+      return recordMessage(state, transition.message, next, update);
     case "schedule_changed":
     case "schedule_occurrence":
       return reduceSchedule(state, transition, revision, reduce);

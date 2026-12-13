@@ -50,7 +50,7 @@ import {
 import { exportSchemas } from "../contracts/schemas.ts";
 import type { JournalFrame, Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
-import { prepareCommand, resolveCommand } from "../core/accept.ts";
+import { messageTarget, prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
 import { StateSnapshots, validatedTransition } from "../core/snapshot.ts";
 import {
@@ -69,7 +69,6 @@ import {
   decisionInScope,
   isOpenDecision,
   messageReceipt,
-  messageTarget,
   queryMessages,
   validateMessage,
 } from "../core/messages.ts";

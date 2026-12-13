@@ -3464,3 +3464,80 @@ Whole-process elapsed was 15,442 → 7,571 ms (paired 2.04×,
 10,836 ms and descriptors 37 → 37. The existing settlement
 changes account for the speed difference. The saved-reader
 change limits temporary retention.
+
+### Worker messages and coordinator decisions
+
+A busy channel exposed two more full-table operations per send.
+`mail-prof/branch-1.prof` assigned 3,614 of 8,696 CPU samples
+to recording a message, 611 to queries and 320 to selecting
+the recipient. Copying every prior message plus the entire
+destination table on each send costs quadratic work. A worker
+address also scanned every assignment. The profile includes
+both the live host and reopening the saved journal.
+
+`lab2/family-mail.ts` binds a real message port to a scripted
+sender. A queued recipient gets three out of four sends. The
+coordinator gets the rest and two decisions to answer in
+reverse order. Check exact retry, changed-payload rejection,
+delivery, deduplication, consumption of both answers, first
+read, repeated queries, shutdown, recovery and full message
+equality. The extra peers wait on the sender. These tests end
+the host with the unstarted jobs still queued. Peer delivery
+remains recorded in the saved snapshot.
+
+In `mail-screen/`, two exploratory trials at `44c8514` with
+10,000 extra peers and 256 sends took 1,200 ms. Just narrowing
+the search took 820, just updating individual rows took 686,
+both together took 344. For 3,000 sends and one extra peer,
+updating rows alone took 1,226 instead of 2,753 and cut
+verified reopen from 1,639 to 106. The narrower search alone
+did little in that case. A formatter started near the end of
+the last control. Keep these as diagnostics. See
+`lab2/mail-variants.py`.
+
+Use the same targeting function as steering and autocomplete.
+An explicit assignment, parent address or coordinator still
+bypasses that choice. The reducer writes only the new message
+and its inbox or outbox entry through the projection's update
+function. Public reduction still copies each edited table.
+Cursor rollback, writer publication, snapshot invalidation and
+private replay all use their existing ownership rules. The new
+tests cover target selection during cleanup, numeric
+and prototype-like IDs, staged sends, retained snapshots and
+the reversed decision batch. All 223 focused tests passed on
+each Node version. `npm run check` passed. See
+`lab2/mail-single-*`.
+
+#### Sends and recovery against v0.2.2
+
+`mail-writes-pairs/summary`, seven interleaved Node 26.14 pairs,
+tmpfs. Times in ms. Send totals exclude the harness yield every
+16 sends. End and process exit include it. Percentiles are
+within a process, then median across trials.
+
+| Extra peers / sends | Step | Release | Branch | Paired median (range) |
+| --- | --- | ---: | ---: | ---: |
+| 2 / 64 | Send total | 34.1 | 34.1 | 0.99× (0.92–1.12) |
+| 10,000 / 256 | Send total | 1,174 | 329 | 3.55× (3.34–3.71) |
+| 10,000 / 256 | One send p95 | 5.51 | 0.54 | 10.46× (6.32–11.21) |
+| 10,000 / 256 | End | 3,486 | 2,207 | 1.57× (1.56–1.66) |
+| 1 / 3,000 | Send total | 2,687 | 1,182 | 2.27× (2.08–2.39) |
+| 1 / 3,000 | One send p95 | 1.46 | 0.43 | 3.39× (2.91–3.75) |
+| 1 / 3,000 | Deliver notices | 106 | 105 | 1.07× (0.92–1.26) |
+| 1 / 3,000 | Verified reopen | 1,558 | 106 | 14.72× (13.46–16.07) |
+| 1 / 3,000 | End | 5,091 | 2,150 | 2.36× (2.23–2.48) |
+
+All three together through process exit took 8,890 → 4,683 ms,
+paired 1.90× (1.84–1.96), standard deviation 104 → 86 ms.
+CPU fell from 10,969 to 6,556 ms. Peak RSS measured 478 → 441
+MiB (five wins), descriptors 22 on both, no surviving children.
+Each run produced 128, 416 and 4,532 revisions respectively.
+
+The long send at 10,000 peers still cost 198 → 194 ms. The p99
+interval on a 1 ms timer during sends **rose** from 7.36 to
+31.58 ms with the shorter workload. The maximum stayed near
+41 ms. At 3,000 sends, p99 rose from 1.86 to 2.27 ms and the
+maximum from 7.56 to 8.24. Count and locate the stalls, check
+absolute blocked time and address the long operations. Repeated
+polls still cost about 130 ms per 300 calls with one recent
+message or no change.
