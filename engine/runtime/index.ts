@@ -69,7 +69,7 @@ import {
   decisionInScope,
   isOpenDecision,
   messageReceipt,
-  queryMessages,
+  MessageQueries,
   validateMessage,
 } from "../core/messages.ts";
 import {
@@ -180,6 +180,7 @@ export class Runtime {
   private state: ReturnType<typeof initialState>;
   private publicState?: ReturnType<typeof initialState>;
   private readonly snapshots = new StateSnapshots();
+  private readonly messages = new MessageQueries();
   private writer?: ProjectionWriter;
   private pending: Promise<void> = Promise.resolve();
   private collecting?: WriteGroup;
@@ -787,6 +788,7 @@ export class Runtime {
       this.publicState = undefined;
       const transition = entry.input.transition;
       if (transition.kind === "settled") this.progress.delete(assignmentKey(transition.result.ref));
+      this.messages.committed(this.state, transition);
       this.delivery?.committed(transition, this.state.outbox);
       // Store results are already detached from both the journal and state.
       if (this.subscribers.size) this.publish(freezeOwned(this.event(frames[index])));
@@ -883,7 +885,7 @@ export class Runtime {
         case "status":
           return Object.freeze({ kind: "status", state: this.snapshot() });
         case "messages":
-          return immutable(queryMessages(this.state, request));
+          return immutable(this.messages.query(this.state, request));
         case "application":
           return immutable({
             kind: "application",

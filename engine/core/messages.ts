@@ -1,6 +1,6 @@
 import { assignmentKey, DomainError, type AssignmentRef } from "../contracts/common.ts";
 import { canonicalJson } from "../contracts/digest.ts";
-import type { CoreState, InboxMessage } from "../contracts/lifecycle.ts";
+import type { CoreState, InboxMessage, Transition } from "../contracts/lifecycle.ts";
 import type {
   DecisionAnswer,
   StoredWorkerMessage,
@@ -10,21 +10,73 @@ import type {
 import { assignmentAttempts } from "./indexes.ts";
 import type { UpdateEntry } from "./lifecycle.ts";
 
-export function queryMessages(
-  state: CoreState,
-  query: { since: number; worker?: string },
-): { kind: "messages"; messages: StoredWorkerMessage[]; cursor: number } {
-  return {
-    kind: "messages",
-    messages: Object.values(state.messages).filter(
-      (message) =>
-        (message.answer?.revision ?? message.revision) > query.since &&
-        (!query.worker ||
-          message.from.worker === query.worker ||
-          (message.to !== "coordinator" && message.to.worker === query.worker)),
-    ),
-    cursor: state.revision,
-  };
+const recentLimit = 64;
+
+function changedAt(message: StoredWorkerMessage): number {
+  return message.answer?.revision ?? message.revision;
+}
+
+// Each reader tracks a suffix of its own committed messages. Keep only
+// keys and always read the latest answers from the current projection.
+export class MessageQueries {
+  private since = Infinity;
+  private ids: string[] = [];
+
+  committed(state: CoreState, transition: Transition): void {
+    if (this.since === Infinity) return;
+    const change = transition.kind === "schedule_occurrence" ? transition.acceptance : transition;
+    if (change?.kind === "message_sent") {
+      if (this.ids.length === recentLimit) {
+        this.since = Math.max(this.since, changedAt(state.messages[this.ids[0]]));
+        this.ids.shift();
+      }
+      this.ids.push(change.message.id);
+    } else if (change?.kind === "accepted" && change.decisions) {
+      // An older question can reappear anywhere in the table. Rescan
+      // once if the caller wants a cursor that includes such an answer.
+      if (change.decisions.answers.some(({ decisionId }) => !this.ids.includes(decisionId))) {
+        this.since = state.revision;
+        this.ids = [];
+      }
+    }
+  }
+
+  private changed(state: CoreState, since: number): StoredWorkerMessage[] {
+    if (this.since === Infinity) this.since = state.revision;
+    if (since >= state.revision) return [];
+    if (since < this.since) {
+      const rows = Object.values(state.messages).filter((message) => changedAt(message) > since);
+      if (rows.length <= recentLimit) {
+        this.since = since;
+        this.ids = rows.map((message) => message.id);
+      }
+      return rows;
+    }
+    const rows = [];
+    for (const id of this.ids) {
+      const message = state.messages[id];
+      if (changedAt(message) > since) rows.push(message);
+    }
+    // Newly appended integer keys enumerate ahead of earlier string keys.
+    return rows.length < 2
+      ? rows
+      : Object.values(Object.fromEntries(rows.map((row) => [row.id, row])));
+  }
+
+  query(
+    state: CoreState,
+    { since, worker }: { since: number; worker?: string },
+  ): { kind: "messages"; messages: StoredWorkerMessage[]; cursor: number } {
+    const rows = this.changed(state, since);
+    const messages = worker
+      ? rows.filter(
+          (message) =>
+            message.from.worker === worker ||
+            (message.to !== "coordinator" && message.to.worker === worker),
+        )
+      : rows;
+    return { kind: "messages", messages, cursor: state.revision };
+  }
 }
 
 export function messageReceipt(message: WorkerMessage): WorkerMessageReceipt {

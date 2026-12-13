@@ -26,6 +26,7 @@ import {
 } from "../../engine/core/accept.ts";
 import { prepareControl } from "../../engine/core/control.ts";
 import { descendantWorkers, isDescendant } from "../../engine/core/delegation.ts";
+import { MessageQueries } from "../../engine/core/messages.ts";
 import {
   initialState,
   ProjectionCursor,
@@ -1564,10 +1565,14 @@ test("worker sends publish one message and one delivery at a time across a decis
   assert.deepEqual(committed, base);
   const retained = [];
   let expected = base;
+  const live = new MessageQueries();
+  assert.deepEqual(live.query(base, { since: 0 }).messages, []);
   for (const [i, { record }] of tail.entries()) {
     expected = reduce(expected, record.transition, record.revision);
     cursor.advance(record.transition, record.revision);
     const current = publish[i]();
+    live.committed(current, record.transition);
+    assert.deepEqual(live.query(current, { since: 0 }).messages, Object.values(expected.messages));
     assert.deepEqual(current, expected);
     assert.deepEqual(cursor.current, expected);
     retained.push({ snapshot: snapshots.capture(current), previous: cursor.retain(), expected });
@@ -1576,9 +1581,84 @@ test("worker sends publish one message and one delivery at a time across a decis
     assert.deepEqual(entry.snapshot, entry.expected);
     assert.deepEqual(entry.previous, entry.expected);
   }
+  for (const state of [world.state, writer.current, cursor.current, replayTail(base, tail)]) {
+    const reader = new MessageQueries();
+    for (let since = 0; since <= state.revision + 1; since++) {
+      const expected = Object.values(state.messages).filter(
+        (message) => (message.answer?.revision ?? message.revision) > since,
+      );
+      assert.deepEqual(
+        reader.query(state, { since, worker: "peer" }).messages,
+        expected.filter((message) => message.to !== "coordinator"),
+      );
+      assert.deepEqual(reader.query(state, { since }).messages, expected);
+    }
+  }
   assert.deepEqual(replayTransitions("run", frames), world.state);
   assert.deepEqual(replayTail(base, tail), world.state);
   assert.deepEqual(Object.keys(base.messages), []);
+});
+
+test("message cursors preserve wide answers and restored key order at the history boundary", () => {
+  const world = fixture([{ id: "sender" }]);
+  const from = ref("sender");
+  world.start(from);
+  const questions = Array.from({ length: 70 }, (_, i) => `question-${i}`);
+  const live = new MessageQueries();
+  live.query(world.state, { since: world.state.revision });
+  for (const id of questions) {
+    world.commit({
+      kind: "message_sent",
+      message: {
+        id,
+        requestDigest: digestValue(id),
+        revision: world.state.revision + 1,
+        from,
+        to: "coordinator",
+        text: id,
+        decision: "continue",
+      },
+    });
+    const transition = world.history.at(-1);
+    assert(transition);
+    live.committed(world.state, transition);
+  }
+  const since = world.state.revision;
+  const restored = structuredClone(world.state);
+  restored.messages = Object.fromEntries(Object.entries(restored.messages).reverse());
+  const cursor = new ProjectionCursor(restored);
+  const reader = new MessageQueries();
+  reader.query(cursor.current, { since: since - 64 });
+  for (const ids of [questions.slice(0, 3), questions.slice(3)]) {
+    const previous = world.state.revision;
+    world.command(ids[0], {
+      kind: "answer_decisions",
+      answers: ids.toReversed().map((decisionId) => ({ decisionId, text: "yes" })),
+    });
+    const transition = world.history.at(-1);
+    assert(transition);
+    cursor.advance(transition, world.state.revision);
+    for (const [state, queries] of [
+      [world.state, live],
+      [cursor.current, reader],
+    ] as const) {
+      queries.committed(state, transition);
+      for (const start of [
+        previous,
+        since - 65,
+        since - 64,
+        since - 63,
+        since,
+        previous,
+        state.revision,
+      ]) {
+        const expected = Object.values(state.messages).filter(
+          (message) => (message.answer?.revision ?? message.revision) > start,
+        );
+        assert.deepEqual(queries.query(state, { since: start }).messages, expected);
+      }
+    }
+  }
 });
 
 test("staging messages leaves committed tables untouched and preserves inbox and receipt order", () => {

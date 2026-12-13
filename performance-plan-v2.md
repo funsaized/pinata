@@ -3541,3 +3541,156 @@ maximum from 7.56 to 8.24. Count and locate the stalls, check
 absolute blocked time and address the long operations. Repeated
 polls still cost about 130 ms per 300 calls with one recent
 message or no change.
+
+#### Recent messages, including old questions with new answers
+
+In `mail-screen/`, skipping only a poll at the current revision
+took care of empty results. A scan of the last 128 journal
+records found the last send quickly, but the notification
+records pushed the answers outside that window. A lazy sorted
+copy per revision, a list linking all changes and a rolling
+list of the last 64 edits all looked fast on repeated queries.
+Challenge those results by changing the input between polls.
+
+`mail-poll-screen/` makes one query after **each** of 3,000
+durable sends. Check the exact new ID before advancing the
+cursor. Three rotations against `2111da1` put total poll time
+at 628 ms. The sorted copy took 654. The journal suffix,
+linked list and rolling list took 37 each. The linked list
+retains one record per change indefinitely. The journal suffix
+makes the store and both readers reason about which transitions
+affect the result and still misses some recent answers.
+
+The first version used a bounded list on the private projection.
+It stored an ID and the revision of a send or decision answer.
+It shared the list across unrelated transitions, deduplicated
+answers and restored the order of integer and string keys. It
+fell back to enumeration for a partial batch or a restored table
+that could have a different order. No row or original history is
+kept alive by an index. The public API, schema and saved bytes
+are unchanged. Regression tests compare the scan across
+publication, replay, cursor retention, worker filters, numeric
+IDs, reversed history and a 67-answer batch. All 233 tests in
+`lab2/mail-cursor-*` passed on each of the three Node versions.
+`npm run check` passed.
+
+`mail-tail-pairs/summary` repeats the 64, 256 and 3,000 sends
+against v0.2.2, seven fresh pairs on Node 26.14 with tmpfs.
+Durations for 300 checked queries on the longest channel in ms.
+
+| Query | Release | Branch | Paired median (range) |
+| --- | ---: | ---: | ---: |
+| Already current | 132.03 | 1.33 | 100.87× (78.66–103.84) |
+| Last revision by worker | 132.49 | 2.55 | 52.19× (44.08–54.77) |
+| Two new answers and a send | 131.57 | 3.97 | 32.97× (30.78–37.75) |
+| Same cursor, peer filter | 131.01 | 3.00 | 44.31× (41.01–46.97) |
+| Saved source, both answers and send | 141.05 | 3.69 | 39.91× (34.52–43.71) |
+
+The 3,000 sends, delivery, polls, close, reopen and checks
+took 5,130 → 1,535 ms (3.37×, 3.25–3.44). Reopen still won
+all pairs at 1,559 → 118 ms (13.24×), though it took 12 ms
+more than in the preceding experiment. With 10,000 peers, p95
+per send measured 5.30 → 0.55 ms (9.54×). Treat 10× there as
+borderline. Across all three cases through exit, elapsed was
+8,886 → 4,070 ms (2.19×, 2.15–2.23, standard deviation 81 →
+39 ms), CPU 10,978 → 5,925 and peak RSS 479 → 443 MiB. Both
+peaked at 22 descriptors. No children remained.
+
+`mail-poll-pairs/summary` isolates the index change against
+`2111da1`, seven pairs with one poll per send, then 60 repeated
+calls per query. The 3,000 individual queries took 627 → 45 ms
+(14.15×, 13.73–14.43). The final 500 took 210 → 6.6 ms and p95
+per poll fell from 0.44 to 0.021. The process took 2,492 → 1,753
+ms (1.41×, 1.37–1.46), CPU 3,067 → 2,242 ms and peak RSS
+189 → 188 MiB. Verified reopen regressed in all seven pairs,
+114 → 124 ms. Timer p99 rose from 1.48 to 1.75 ms. Look at the
+cost of updating a small frozen array on every send before
+accepting this version.
+
+#### Charge the lookup to readers
+
+In `mail-array-screen/`, four rotations, copying 64 frozen
+entries by hand, using a preallocated array, spreading first,
+using `toSpliced` and keeping only 16 entries each recovered
+some time. The fastest median reopen with an index still took
+123 ms vs 112 with no index. `mail-lazy-screen/` compared a
+separate list of recent IDs for the live host and for each
+saved reader. Keeping the work out of the reducer cost 115–116
+ms on reopen vs 113 without an index and 126 with the private
+projection list. With a poll on each send, query time dropped
+from 621 to 35–37 ms. See `lab2/mail-array.py`,
+`lab2/mail-lazy.py`, `lab2/mail-poll.ts` and the rejected
+`lab2/query-window-primary.patch`.
+
+Use one `MessageQueries` instance per runtime or saved reader.
+It tracks up to 64 keys after the first read. The live host
+adds a key at durable publication. Dropping a key advances
+the oldest supported cursor past its latest answer as well as
+its send. An answer outside the list invalidates that range.
+An older cursor scans the full table and can refresh the list.
+Apply worker filters only after forming this unfiltered result.
+Tests check cold and warm reads against enumeration, including
+the transition that reintroduces old questions and a restored
+table in reverse order. The 233 focused tests passed on all
+three Node versions, along with `npm run check`. See
+`lab2/mail-active-*`.
+
+`mail-active-release/summary` repeats the same protocol against
+v0.2.2 with the on-demand reader, seven fresh pairs. These
+supersede the private projection results. Times in ms.
+
+| Step | Release | Branch | Paired median (range) |
+| --- | ---: | ---: | ---: |
+| 2 peers, 64 sends | 34.9 | 36.8 | 0.94× (0.86–1.01) |
+| 10,000 peers, 256 sends | 1,195 | 326 | 3.60× (3.38–3.84) |
+| 10,000 peers, send p95 | 6.02 | 0.54 | 10.44× (9.63–13.95) |
+| 1 peer, 3,000 sends | 2,761 | 1,192 | 2.27× (2.23–2.37) |
+| Deliver | 110 | 100 | 1.12× (1.05–1.17) |
+| Close | 14.4 | 12.6 | 1.14× (1.08–1.24) |
+| Verified reopen | 1,589 | 107 | 14.76× (13.85–15.21) |
+| 300 current queries | 134.75 | 1.39 | 98.40× (91.76–119.27) |
+| 300 last-message queries | 134.86 | 2.87 | 45.62× (38.84–49.46) |
+| 300 answer queries | 134.36 | 4.18 | 31.72× (30.40–34.75) |
+| 300 filtered queries | 132.08 | 2.68 | 49.91× (33.23–57.54) |
+| 300 saved answer queries | 140.51 | 3.85 | 36.72× (34.19–40.71) |
+| Entire 3,000-send case | 5,248 | 1,504 | 3.41× (3.35–3.54) |
+| All cases through exit | 8,952 | 4,028 | 2.25× (2.19–2.27) |
+
+Elapsed standard deviation fell from 168 to 104 ms, CPU from
+11,058 to 5,983 ms. Peak RSS was 463 → 445 MiB (five wins).
+Both runs peaked at 22 descriptors, with no surviving children.
+The shortest case regressed in six pairs, 165 → 170 ms end to
+end. No query gains can offset much work on a short channel.
+Keep that result with the large case.
+
+`mail-active-poll/` isolates the reader against `2111da1` in
+nine changing-poll pairs. Total time inside the 3,000 polls
+fell from 629 to 44 ms (14.29×, 13.81–15.22), p95 from 0.442
+to 0.021 ms. The last 500 took 213 → 6.1 ms. Exit took
+2,518 → 1,732 ms (1.44×, 1.38–1.51, standard deviation
+25 → 49 ms). CPU fell from 3,084 to 2,240 and peak RSS
+remained near 190 MiB. Send timer p99 rose from 1.53 to
+1.83 ms. Reopen took 112 → 117 ms and lost in all nine pairs
+despite no message indexing during replay. Do not treat a
+difference in the preceding release comparison as proof that
+there is no cost.
+
+In `mail-active-small/`, 21 isolated pairs for just the shortest
+case, elapsed through verification was 165.1 → 165.9 ms (0.997×,
+0.96–1.10). Sends took 34.3 → 35.1 ms, slower in 17 pairs.
+Timer p99 measured 1.14 → 1.11 ms, process exit 281.6 → 281.8 ms,
+CPU 339 → 341 ms and peak RSS 97.4 → 97.8 MiB. The five-millisecond
+end-to-end loss did not repeat. There may be a small cost per
+send on very short channels.
+
+`mail-natural/` observed garbage collection during seven more
+pairs starting at `2111da1`. Reopen measured 111 → 116 ms.
+GC entries account for 5.7 → 6.5 ms. With two forced
+collections before reopening (`mail-collect/`, seven pairs),
+heap converged to 27.0 MiB on each side and reopen took
+114 → 117 ms (five losses). Including collection, 125 → 130 ms.
+Process exit still won all 14 pairs. These diagnostics cannot
+fully attribute the difference to collection. See
+`lab2/mail-cooling.ts`. Keep the reader for the measured poll
+and whole-process gains. Retain the small send, interval and
+reopen regressions as limits.

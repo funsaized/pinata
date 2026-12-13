@@ -16,7 +16,7 @@ import {
 } from "../contracts/index.ts";
 import { replayTransitions, replayTail } from "../core/state.ts";
 import { snapshotProjection } from "../core/indexes.ts";
-import { queryMessages } from "../core/messages.ts";
+import { MessageQueries } from "../core/messages.ts";
 import {
   inspectSavedStore,
   recheckSavedStore,
@@ -125,6 +125,7 @@ async function readView(directory: string): Promise<Inspection> {
 export async function openSavedSource(directory: string): Promise<RuntimeSource> {
   const { view, owner } = await inspect(resolve(directory));
   const { state } = view;
+  const messages = new MessageQueries();
   const ownerEpoch = owner?.epoch ?? `saved/${view.history.at(-1)?.digest ?? "empty"}`;
   // A saved projection never changes. Keep its private indexes out of the
   // public object and freeze it only when a full snapshot is requested.
@@ -233,7 +234,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
           case "messages":
             return {
               status: "ok",
-              response: { method: "query", result: structuredClone(queryMessages(state, query)) },
+              response: { method: "query", result: structuredClone(messages.query(state, query)) },
             };
           case "application":
             return {
