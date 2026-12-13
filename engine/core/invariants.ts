@@ -1,9 +1,8 @@
-import { isDeepStrictEqual } from "node:util";
 import {
   assignmentKey,
   digestValue,
   DomainError,
-  type AcceptedReceipt,
+  receiptMatches,
   type AcceptedTransition,
   type CoreState,
   type InboxMessage,
@@ -11,17 +10,6 @@ import {
 import { validateAssignmentGraph } from "./graph.ts";
 import { prepareDecisionAnswers } from "./messages.ts";
 import { validateChildWorker } from "./delegation.ts";
-
-type ReceiptData =
-  | AcceptedReceipt["assignments"]
-  | AcceptedReceipt["resolved"]
-  | AcceptedReceipt["resolved"][number];
-
-// Receipt rows are JSON data. An exact match needs no serialization.
-// Keep the canonical comparison for omitted optional fields on replay.
-export function receiptMatches(left: ReceiptData, right: ReceiptData): boolean {
-  return isDeepStrictEqual(left, right) || digestValue(left) === digestValue(right);
-}
 
 export function validateAcceptance(
   state: CoreState,

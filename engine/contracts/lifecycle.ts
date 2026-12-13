@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { digestValue } from "./digest.ts";
 import { scheduleStateSchema, scheduleOccurrenceSchema } from "./legacy-schedule.ts";
 import {
   decisionAnswersSchema,
@@ -107,6 +109,18 @@ export const acceptedReceiptSchema = z.strictObject({
   resolved: z.array(resolvedAssignmentSchema),
 });
 export type AcceptedReceipt = z.infer<typeof acceptedReceiptSchema>;
+
+type ReceiptData =
+  | AcceptedReceipt["assignments"]
+  | AcceptedReceipt["resolved"]
+  | AcceptedReceipt["resolved"][number];
+
+// Receipt rows are JSON data. An exact match needs no serialization.
+// Keep the canonical comparison for omitted optional fields on replay.
+export function receiptMatches(left: ReceiptData, right: ReceiptData): boolean {
+  return isDeepStrictEqual(left, right) || digestValue(left) === digestValue(right);
+}
+
 export const rejectedReceiptSchema = z.strictObject({
   status: z.literal("rejected"),
   requestId: identitySchema,

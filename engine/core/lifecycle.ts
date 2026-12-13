@@ -2,12 +2,12 @@ import {
   assignmentKey,
   digestValue,
   DomainError,
+  receiptMatches,
   type AttemptState,
   type CoreState,
   type Transition,
 } from "../contracts/index.ts";
 import { assignmentAttempts } from "./indexes.ts";
-import { receiptMatches } from "./invariants.ts";
 
 type LifecycleTransition = Exclude<
   Transition,
