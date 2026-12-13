@@ -3068,3 +3068,71 @@ Delivery took 7,640 → 3,589 ms, paired 2.16× (2.04–2.23),
 standard deviations 281 and 109 ms. Timer p99 fell from 8.09 to
 5.66 ms. Through exit took 8.80 → 4.71 s and CPU 10.68 → 6.69 s.
 The change reduced CPU and wall time in all seven pairs.
+
+### What does a parent pay for one child?
+
+`family-profile/` uses the release's scripted execution fixture
+with a parent, a child and a grandchild. The grandchild finishes
+while the other two remain active. The coordinator queues unrelated
+workers behind the parent. The parent reads the grandchild's
+result, checks status, waits by name, retries the exact add,
+tries to read an unrelated sibling, then steers the child. A
+separate loop exercises target selection. The child finishes and
+the script checks its notice, stops the host with the unrelated
+work still queued and verifies the saved state. There's no
+provider. These are large teams at 128 revisions, distinct from
+a long history with few workers.
+
+Even to inspect one descendant, v0.2.2 repeatedly enumerated every
+worker until it found no more descendants. In the CPU profile
+1,453 of 4,874 samples landed in that loop. For one target,
+walk from the target towards the parent instead. Detect cycles.
+A cancellation, changed parent or loss of authority must take
+effect on the next call. Keep the full ordered enumeration for
+requests that actually need the whole subtree.
+
+`family-screen/` and `family-catalog/` compare eight and seven
+variants. See `lab2/family.{sh,ts,py}`, each directory's copy of
+the experiment, and `lab2/family-report.py`. At 10,000 unrelated
+workers, 160 result lookups took 541 ms on the release, 283
+building an adjacency list per request, 13 remembering the last
+enumeration for one state, 10 sharing an index based on table
+identity and assignment count, and 9 following the parent links.
+The table can change in place, and a permission must never depend
+on refreshing a cache in time. The walk needs no retained data.
+
+#### Seven fresh Node 26.14 pairs on tmpfs
+
+`family-walk-pairs/summary` compares just that change on
+`2d35ac2` against v0.2.2. Below are the 10,000 unrelated workers.
+Sum the individual call intervals in each process, excluding the
+yield after every 16 calls or every steering request. The last
+column takes p95 across calls within a trial, then the median
+across trials. Times in ms.
+
+| Operation | Count | Sum | Paired | p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Result | 200 | 685 → 11.8 | 57.96× (48.58–59.47) | 3.54 → 0.074 |
+| Status | 50 | 446 → 432 | 1.04× (0.88–1.07) | 10.70 → 9.74 |
+| Wait for leaf | 50 | 200 → 29.2 | 6.78× (6.60–7.75) | 5.43 → 0.76 |
+| Retry | 50 | 175 → 6.9 | 25.30× (16.34–28.66) | 3.60 → 0.18 |
+| Denied read | 50 | 172 → 0.90 | 190.75× (166.80–196.22) | 4.18 → 0.029 |
+| Steer | 24 | 210 → 41.4 | 4.92× (4.58–5.40) | 9.50 → 2.06 |
+
+Result CPU went from 686 to 14 ms, elapsed standard deviation
+from 8.6 to 0.8 ms and the p99 interval on a 1 ms timer from
+108 to 2.4 ms. The same optimization was flat at one unrelated
+worker and 1.23× (0.83–1.41) at 1,000. Don't extrapolate the
+large object enumeration cost to smaller tables or other engines.
+
+The large trial took 4,182 → 2,792 ms. Startup through warmup took
+973 → 961, stop 254 → 256 and verified reopen 871 → 863. The
+three sizes together including process exit took 5,053 → 3,631
+ms, paired 1.39× (1.24–1.41), standard deviations 63 → 187 ms.
+CPU went from 6,409 to 5,041 ms, peak tree RSS from 538 to 532 MiB
+and both descriptor peaks were 22. No sampled children survived.
+`npm run check` passed with the same warnings. All 159 focused
+tests passed on each of the three Node versions. The tests check
+membership in both worker orders, missing names, cycles, reparenting,
+cancellation, nested grants and inherited models. See
+`lab2/family-walk-*`.

@@ -15,7 +15,7 @@ import {
 } from "../contracts/common.ts";
 import { type CoreState } from "../contracts/lifecycle.ts";
 import { type CommandEnvelope } from "../contracts/commands.ts";
-import { childAuthority, descendantWorkers } from "../core/delegation.ts";
+import { childAuthority, descendantWorkers, isDescendant } from "../core/delegation.ts";
 import { occupiedAssignments, outstandingAssignments } from "../core/indexes.ts";
 import { type Runtime } from "./index.ts";
 import { immutable } from "./immutable.ts";
@@ -118,7 +118,7 @@ export class ChildBindings {
           });
         const caller = await this.read((state) => {
           const authority = childAuthority(state, bound);
-          if (!descendantWorkers(state, bound.worker).has(query.ref.worker))
+          if (!isDescendant(state, bound.worker, query.ref.worker))
             throw new DomainError(
               "capability_denied",
               "Child query targets a worker outside its parent's descendants",
@@ -166,14 +166,13 @@ export class ChildBindings {
   ): ChildWaitResult | { workers: string[]; caller: CallerAuthority } {
     const parentKey = assignmentKey(parent);
     const caller = childAuthority(state, parent);
-    const descendants = descendantWorkers(state, parent.worker);
-    const workers = requested ?? [...descendants];
-    if (workers.some((worker) => !descendants.has(worker)))
+    const wanted = requested ? new Set(requested) : descendantWorkers(state, parent.worker);
+    if (requested?.some((worker) => !isDescendant(state, parent.worker, worker)))
       throw new DomainError(
         "capability_denied",
         "Child wait targets a worker outside its parent's descendants",
       );
-    const wanted = requested ? new Set(requested) : descendants;
+    const workers = requested ?? [...wanted];
     const selected = outstandingAssignments(state).filter(
       (assignment) => wanted.has(assignment.ref.worker) && assignment.execution.phase !== "ended",
     );

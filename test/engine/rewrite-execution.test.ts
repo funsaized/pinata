@@ -3124,6 +3124,24 @@ test(
         .execute({ requestId: "spawn", command: { kind: "add", workers: [worker("grandchild")] } }),
     );
     await fixture.backend.waitStarted(ref("grandchild"));
+    const snapshot = structuredClone(await fixture.status());
+    const sibling = snapshot.workers.sibling;
+    let siblingReads = 0;
+    Object.defineProperty(snapshot.workers, "sibling", {
+      enumerable: true,
+      get() {
+        siblingReads++;
+        return sibling;
+      },
+    });
+    const bound = new ChildBindings(fixture.runtime, async (select) => select(snapshot)).bind(
+      ref("parent"),
+    );
+    const lookup = { kind: "result", ref: { worker: "grandchild", assignment: 1 } };
+    assert.deepEqual(await bound.query(lookup), { kind: "result", result: null });
+    assert.equal(siblingReads, 0);
+    snapshot.workers.child.parentAssignment = ref("sibling");
+    await assert.rejects(bound.query(lookup), { code: "capability_denied" });
     await assert.rejects(
       fixture.runtime
         .bindChild(ref("grandchild"))
@@ -3146,6 +3164,7 @@ test(
       ),
     );
     await fixture.runtime.wait({ workers: ["parent", "child", "grandchild"] }, caller);
+    await assert.rejects(children.query(lookup), { code: "capability_denied" });
     const state = await fixture.status();
     for (const id of ["parent", "child", "grandchild"]) {
       const execution = state.results[assignmentKey(ref(id))].result.execution;

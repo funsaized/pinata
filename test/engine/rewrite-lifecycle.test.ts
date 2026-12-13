@@ -20,6 +20,7 @@ import {
 } from "../../engine/contracts/index.ts";
 import { prepareCommand, steeringTargets, steerTarget } from "../../engine/core/accept.ts";
 import { prepareControl } from "../../engine/core/control.ts";
+import { descendantWorkers, isDescendant } from "../../engine/core/delegation.ts";
 import {
   initialState,
   ProjectionCursor,
@@ -204,6 +205,25 @@ function fixture(
     },
   };
 }
+
+test("targeted child checks agree with enumeration in both worker orders", () => {
+  const names = Array.from({ length: 96 }, (_, index) => "w" + index);
+  const state = structuredClone(fixture(names.map((id) => ({ id }))).state);
+  for (let index = 3; index < names.length; index++)
+    state.workers[names[index]].parentAssignment = ref(names[Math.floor(index / 3) - 1]);
+  for (const order of [names, names.toReversed()]) {
+    state.workers = Object.fromEntries(order.map((id) => [id, state.workers[id]]));
+    for (const parent of names) {
+      const descendants = descendantWorkers(state, parent);
+      for (const id of names) assert.equal(isDescendant(state, parent, id), descendants.has(id));
+      assert.equal(isDescendant(state, parent, "missing"), false);
+      assert.equal(isDescendant(state, parent, "constructor"), false);
+    }
+  }
+  state.workers.w0.parentAssignment = ref("w3");
+  assert.equal(isDescendant(state, "w1", "w3"), false);
+  assert.equal(isDescendant(state, "w0", "w0"), false);
+});
 
 test("replacement readiness keeps FIFO, dependency and capacity waits distinct", () => {
   const world = fixture(

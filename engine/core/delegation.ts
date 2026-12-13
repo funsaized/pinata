@@ -11,6 +11,21 @@ import {
 import { digestValue } from "../contracts/digest.ts";
 import { assignmentAttempts } from "./indexes.ts";
 
+// A targeted request needs only the chain above that worker. Follow the
+// recorded parent links, never a claimed depth or a previous permission.
+export function isDescendant(state: CoreState, parent: string, worker: string): boolean {
+  const seen = new Set<string>();
+  let current = worker;
+  while (current !== parent && Object.hasOwn(state.workers, current) && !seen.has(current)) {
+    const ancestor = state.workers[current].parentAssignment?.worker;
+    if (!ancestor) return false;
+    if (ancestor === parent) return true;
+    seen.add(current);
+    current = ancestor;
+  }
+  return false;
+}
+
 export function descendantWorkers(state: CoreState, parent: string): Set<string> {
   const descendants = new Set<string>();
   for (;;) {
@@ -92,9 +107,8 @@ export function checkChildCommand(
   const parent = caller.parentAssignment;
   if (!parent)
     throw new DomainError("capability_denied", "Child caller lacks its parent assignment");
-  const descendants = descendantWorkers(state, parent.worker);
   const allowed = (worker: string) => {
-    if (!descendants.has(worker))
+    if (!isDescendant(state, parent.worker, worker))
       throw new DomainError(
         "capability_denied",
         "Child control is limited to the parent's descendants",
