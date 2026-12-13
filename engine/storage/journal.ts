@@ -1,6 +1,7 @@
-import { createHash, type Hash } from "node:crypto";
+import { createHash, hash, type Hash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { digestValue } from "../contracts/digest.ts";
 import {
@@ -229,6 +230,49 @@ export function readJournal(directory: string): Promise<{ frames: JournalFrame[]
   return scanJournal(directory);
 }
 
+// Only the scanner can use this schema. It checks the exact revision, prior
+// digest and freshly computed SHA-256 below. Keep all record refinements,
+// including receipt identity and the inventory of referenced artifacts.
+const linkedFrame = journalFrameSchema.safeExtend({
+  digest: z.string(),
+  record: journalFrameSchema.shape.record.safeExtend({
+    previousDigest: z.string(),
+    revision: z.number(),
+  }),
+});
+
+function recordDigest(record: JournalFrame["record"]): string {
+  // These two flat records dominate long histories. Construct their keys in
+  // canonical order so JSON.stringify can encode the whole record in one pass.
+  // Fall back if a future schema introduces any additional fields.
+  const { artifacts, payloadDigest, previousDigest, requestId, revision, schemaVersion } = record;
+  const event = record.transition;
+  if (artifacts.length || Object.keys(record).length !== 7) return digestValue(record);
+  let transition;
+  if (event.kind === "capacity_changed" && Object.keys(event).length === 2)
+    transition = { kind: event.kind, maxConcurrent: event.maxConcurrent };
+  else if (event.kind === "response_observed" && Object.keys(event).length === 4)
+    transition = {
+      attemptId: event.attemptId,
+      kind: event.kind,
+      responseId: event.responseId,
+      status: event.status,
+    };
+  else return digestValue(record);
+  return hash(
+    "sha256",
+    JSON.stringify({
+      artifacts,
+      payloadDigest,
+      previousDigest,
+      requestId,
+      revision,
+      schemaVersion,
+      transition,
+    } satisfies JournalFrame["record"]),
+  );
+}
+
 async function scanJournal(
   directory: string,
   capture?: JournalRead,
@@ -266,9 +310,9 @@ async function scanJournal(
       }
       let frame: JournalFrame;
       try {
-        frame = journalFrameSchema.parse(JSON.parse(line.toString("utf8")));
+        frame = linkedFrame.parse(JSON.parse(line.toString("utf8")));
         if (
-          frame.digest !== digestValue(frame.record) ||
+          frame.digest !== recordDigest(frame.record) ||
           frame.record.previousDigest !== previousDigest ||
           frame.record.revision !== priorRevisions + frames.length + 1 ||
           prefix?.check.requests.has(frame.record.requestId) ||
@@ -373,6 +417,12 @@ export async function recheckSavedStore(
   check: SavedCheck,
 ): Promise<(StoreInspection & { check: SavedCheck }) | undefined> {
   const { directory } = check;
+  if (
+    check.requests.size
+      ? !digestSchema.safeParse(check.previousDigest).success
+      : check.previousDigest !== ""
+  )
+    return undefined;
   const manifest = await readManifest(directory);
   if (digestValue(manifest) !== digestValue(check.manifest)) return undefined;
   const hash = createHash("sha256");

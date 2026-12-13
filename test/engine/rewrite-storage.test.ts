@@ -31,6 +31,7 @@ import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import { initialState } from "../../engine/core/state.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { inspectSavedStore, recheckSavedStore } from "../../engine/storage/journal.ts";
 import { assertNoReconciliation } from "../../engine/storage/owner.ts";
 import { DurableStore, inspectStore, reconcileStore } from "../../engine/storage/index.ts";
 
@@ -277,6 +278,89 @@ test("rewrite store: exact request retries are stable and conflicting payloads a
   } finally {
     await store.close();
   }
+});
+
+test("journal verification matches canonical hashes for flat records and reordered history", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const proof = await store.putArtifact(Buffer.from("extra evidence"));
+  const ids = ['quote"\\\t\n', "鳴🪅", "e\u0301", "\ud800", "__proto__", "1"];
+  const frames = await store.appendBatch([
+    ...ids.map((id, index) => ({
+      requestId: id,
+      payloadDigest: digestValue(id),
+      transition: {
+        responseId: id,
+        attemptId: "attempt-" + id,
+        kind: "response_observed" as const,
+        status: (["started", "completed", "interrupted"] as const)[index % 3],
+      },
+    })),
+    ...[1, null, Number.MAX_SAFE_INTEGER].map((maxConcurrent) => ({
+      requestId: "limit-" + maxConcurrent,
+      payloadDigest: digestValue(maxConcurrent),
+      transition: { kind: "capacity_changed" as const, maxConcurrent },
+    })),
+    {
+      requestId: "with-artifact",
+      payloadDigest: digestValue(proof),
+      transition: { kind: "capacity_changed", maxConcurrent: 3 },
+      artifacts: [proof],
+    },
+    entry(),
+  ]);
+  await store.close();
+  const path = join(directory, "journal.jsonl");
+  const lines = frames.map(({ record, digest, commit }) => {
+    assert.equal(digest, digestValue(record));
+    const reversed: Record<string, unknown> = Object.fromEntries(Object.entries(record).reverse());
+    reversed.transition = Object.fromEntries(Object.entries(record.transition).reverse());
+    if (!record.artifacts.length) delete reversed.artifacts;
+    return JSON.stringify({ commit, digest, record: reversed }) + "\n";
+  });
+  await writeFile(path, lines.slice(0, 3).join(""));
+  const prefix = await inspectSavedStore(directory);
+  await appendFile(path, lines.slice(3).join(""));
+  assert.deepEqual((await recheckSavedStore(prefix.check))?.frames, frames.slice(3));
+  assert.deepEqual((await inspectStore(directory)).frames, frames);
+});
+
+test("full and incremental journal verification reject malformed links and extra fields", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  await store.append(entry());
+  await store.close();
+  const path = join(directory, "journal.jsonl");
+  const original = await readFile(path);
+  const { check } = await inspectSavedStore(directory);
+  const transition = { kind: "capacity_changed", maxConcurrent: 1 };
+  const valid = {
+    schemaVersion: 1,
+    revision: 2,
+    requestId: "next",
+    previousDigest: check.previousDigest,
+    payloadDigest: digestValue(transition),
+    transition,
+    artifacts: [],
+  };
+  for (const changes of [
+    { previousDigest: "" },
+    { previousDigest: "x".repeat(64) },
+    { revision: 1.5 },
+    { revision: "2" },
+    { revision: Number.MAX_SAFE_INTEGER + 1 },
+    { payloadDigest: "?" },
+    { transition: { ...transition, extra: true } },
+    { extra: true },
+  ]) {
+    const record = { ...valid, ...changes };
+    const frame = { record, digest: digestValue(record), commit: "pinata.commit.v1" };
+    await writeFile(path, original);
+    await appendFile(path, JSON.stringify(frame) + "\n");
+    await assert.rejects(inspectStore(directory), { code: "conflict" });
+    await assert.rejects(recheckSavedStore(check), { code: "conflict" });
+  }
+  assert.equal(await recheckSavedStore({ ...check, previousDigest: "?" }), undefined);
 });
 
 test("rewrite store: incomplete tails remain evidence and committed corruption is never skipped", async (t) => {

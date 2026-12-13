@@ -2009,3 +2009,121 @@ sample the session before publication, and a matching leaf alone
 cannot prove the underlying bytes are unchanged. Continue with the
 shared writer and the cost of restoring long records. Scripts and
 per-variant diffs are in the result directory.
+
+### Which receipt has to come first?
+
+The setup clock starts on entry to the backend. Reserving an
+in-process identity with launch intent took 64-worker setup from
+90 to 57 ms in `screen-bind/` (Pi 1.5.0, Node 24.19, tmpfs).
+Command p95 moved from 561 to 573 ms and the first settlement
+from 751 to 748. This changes the evidence on a failed preflight.
+Guessing the effective model at reservation would also miss SDK
+fallbacks and could misattribute the choice.
+
+One combination took 14 ms in setup. Discard it. The scripted
+provider bypasses the payload callback, so a request can start
+before the model observation is durable. In `screen-bind-check/`
+I gated the session's context transform before the stream function
+and waited on the same receipt before returning a handle. These
+are single trials in ms. See `lab2/bind.py` and the saved patches.
+
+| 64 workers | Setup | Command p95 | First settlement | Through cleanup | Loop p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `97c333a` | 84 | 537 | 740 | 903 | 10 |
+| Gate the transform and handle | 76 | 538 | 727 | 891 | 11 |
+| Also reserve the identity early | 51 | 560 | 750 | 905 | 10 |
+| Also overlap opening and join duplicate puts | 54 | 545 | 730 | 879 | 16 |
+
+An independent file check during opening reached 39.5 ms with
+reservation and both gates. It still risks acknowledging a put
+past a failed writer. Command p95 rose to 562 ms and loop p99 to
+17 ms. Keep enrollment, model recording and publication in order.
+
+### What a verifier checks twice
+
+`decode-profile/` instruments the first verified open on Node
+26.14 and Btrfs. For 100,000 mixed revisions at `97c333a`, one
+1,222 ms scan spent 185 ms decoding, 421 checking
+schemas, 355 hashing and 109 on artifact checks. On the fixed
+history, decoding took 128 ms, schema checks 312 and hashing 256.
+Replay itself took 9.5 ms on the fixed history and 290 on mixed.
+These are diagnostic timings. See `lab/replay-speed.sh`.
+
+Every frame must match the exact next revision, the preceding
+verified digest and its own SHA-256. Inside this scanner those
+equalities also establish the numeric bounds and digest format.
+Validate the preceding digest when resuming a saved check. Retain
+the public schemas and all other checks, including receipt binding
+and referenced artifacts. For two common flat events without
+artifacts, construct a record in canonical key order and let
+`JSON.stringify` escape and encode it in one pass. Other shapes
+still use the general encoder. No storage or writer format changes.
+
+Three rotations each in `decode-special/` and `decode-layout/`
+used `lab2/replay-special.{sh,py}`. In the first screen the fixed
+case took 814 ms before, 709 with linked checks alone, 741 with
+handwritten field ordering alone and 601 with both. Skipping
+validation and hashing would still take 267 ms on fixed and 622
+on mixed. In the second, composing the ordered object brought
+fixed from 815 to 536 ms, mixed from 1,362 to 1,089 and 10,000
+long records from 138 to 109. Hand-escaping strings took 547 and
+1,074 on the large cases. Keep the simpler encoder. A cache keyed
+on user fields retains input-dependent shapes, and an array of
+keys as a replacer took 695 ms on fixed.
+
+`chain-release/` uses seven release pairs per workload and
+`chain-250k/` extends the mixed case to 2,500 workers in five pairs.
+Each fresh process uses the same runtime and compile cache policy.
+`lab/history-frozen.sh` clones a byte-identical release fixture for
+each side, checks all retained files after each read and allows
+only new ownership evidence after reopen. No other files changed.
+Times in ms below include schema checks, digests, references and
+replay. Ratios are paired medians and full ranges for the first
+verified open. CPU and peak RSS (MiB) refer to this open.
+
+| Revisions | Open on v0.2.2 | Open here | Speedup | CPU | RSS | Owner reopen |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1k mixed | 62 | 52 | 1.16× (0.96–1.29) | 117 → 96 | 103 → 100 | 70 → 63 |
+| 10k mixed | 215 | 165 | 1.29× (1.23–1.42) | 311 → 256 | 126 → 124 | 255 → 208 |
+| 10k long | 212 | 149 | 1.47× (1.37–1.71) | 321 → 248 | 128 → 126 | 223 → 163 |
+| 100k fixed | 1,009 | 569 | 1.77× (1.26–1.91) | 1,314 → 855 | 234 → 219 | 991 → 575 |
+| 100k mixed | 1,707 | 1,142 | 1.49× (1.43–1.70) | 2,341 → 1,697 | 256 → 253 | 2,091 → 1,543 |
+| 250k mixed | 3,582 | 2,474 | 1.45× (1.42–1.51) | 4,356 → 3,319 | 388 → 385 | 4,517 → 3,342 |
+
+Through process exit at 100k mixed, the saved queries took
+2,119 → 1,511 ms, latest status 1,999 → 1,396, exact result
+1,777 → 1,275 and the owner workflow 2,523 → 2,019. At 250k
+those four comparisons were 4,184 → 3,079, 4,042 → 2,860,
+3,652 → 2,493 and 5,285 → 4,102. See both `table.txt` files
+for spread and short phases that got slower. For example, listing
+the fixed 100k run took 1.4 → 5.6 ms. A first open still reads
+every record and keeps the history. No claim of constant time or
+a substantial reduction in retained memory.
+
+For the incremental effect, `chain-isolate-r2/` compares just
+`engine/storage/journal.ts` against `97c333a` in nine pairs. The
+first attempt copied an existing seed to a different bound path.
+The catalog correctly omitted it. The rerun creates the seed in
+place and checks its inventory. See `lab2/chain-isolate.sh`.
+
+| First verified open | Before ± SD | After ± SD | Paired speedup and range |
+| --- | ---: | ---: | ---: |
+| 100k fixed | 810 ± 17 | 557 ± 16 | 1.45× (1.40–1.57) |
+| 100k mixed | 1,341 ± 40 | 1,102 ± 24 | 1.22× (1.17–1.26) |
+| 10k long | 142 ± 7 | 110 ± 4 | 1.27× (1.22–1.52) |
+
+Times are medians and sample standard deviations. `dispersion`
+in each result directory adds CPU, heap and process measurements
+(`lab2/replay-both.py`). At 100k mixed the release and candidate
+standard deviations were 132 and 48 ms, at 250k mixed 72 and 111.
+
+The first differential generator allowed NUL in a supposedly
+valid identifier. Both readers refused it. With the corrected
+generator (`chain-corruption/verify-frame-r2.mjs`), both read 300
+complete histories, isolated 34 partial tails and rejected 1,766
+others per runtime. All frames, offsets, tails and public errors
+matched on Node 22.19, 24.19 and 26.14. Tests cover reordered
+Unicode, defaults, receipt and artifact checks, added fields and
+broken links on full opens and suffixes. See `lab2/chain-tests-*`
+(84 passes per runtime) and `lab2/chain-check`. The earlier type
+check caught the test's inferred dictionary type.
