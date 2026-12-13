@@ -522,6 +522,26 @@ export function outstandingAssignments(state: CoreState): Assignment[] {
   return assignments;
 }
 
+function outstandingLookupLimit(known: Indexes): number {
+  return (known.queued.length + known.occupied.length) / 16;
+}
+
+// A descendant must have a parent link. Only collect these candidates
+// when the list is small. The control still checks the exact ancestry.
+export function cancellationCandidates(
+  state: CoreState,
+  worker: string | undefined,
+  descendants: boolean,
+): Assignment[] {
+  const known = attached(state) ?? published.get(state);
+  if (known && worker) {
+    const nested = descendants ? known.nested : [];
+    if (nested.length + 1 <= outstandingLookupLimit(known))
+      return assignmentsForWorkers(state, new Set(nested).add(worker), "outstanding");
+  }
+  return outstandingAssignments(state);
+}
+
 export function assignmentsForWorkers(
   state: CoreState,
   workers: ReadonlySet<string>,
@@ -535,7 +555,7 @@ export function assignmentsForWorkers(
     ? 0
     : scope === "all"
       ? known.ordered.length / 32
-      : (known.queued.length + known.occupied.length) / 16;
+      : outstandingLookupLimit(known);
   if (workers.size <= remaining) {
     for (const worker of workers) {
       if (Object.hasOwn(state.latest, worker)) remaining -= state.latest[worker];

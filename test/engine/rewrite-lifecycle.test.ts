@@ -1388,6 +1388,49 @@ test("cancellation follows the exact parent assignment through a settled ancesto
   );
 });
 
+test("a targeted cancellation skips unrelated roots and checks each candidate's exact parent", () => {
+  const world = fixture(Array.from({ length: 192 }, (_, index) => ({ id: "w" + index })));
+  world.command("next", { kind: "follow_up", worker: "w0", messageId: "next", text: "again" });
+  const state = structuredClone(world.state);
+  for (const [id, parent] of [
+    ["w2", ref("w0")],
+    ["w3", ref("w0", 2)],
+    ["w4", ref("w2")],
+    ["w5", ref("w1")],
+  ] as const) {
+    state.workers[id].parentAssignment = parent;
+    state.workers[id].depth = state.workers[parent.worker].depth + 1;
+  }
+  const select = (snapshot: CoreState, command: object) =>
+    prepareControl(
+      snapshot,
+      commandEnvelopeSchema.parse({
+        requestId: "stop",
+        command: { kind: "cancel", worker: "w0", ...command },
+      }),
+      caller,
+    ).receipt;
+  const indexed = indexSnapshot(structuredClone(state));
+  Object.defineProperty(indexed.assignments, assignmentKey(ref("w191")), {
+    get() {
+      assert.fail("Unrelated root cannot be a cancellation target");
+    },
+  });
+  for (const command of [
+    { scope: "worker" },
+    { scope: "worker", descendants: false },
+    { scope: "assignment", assignment: 1 },
+    { scope: "assignment", assignment: 2 },
+    { scope: "assignment", assignment: 1, descendants: false },
+  ])
+    assert.deepEqual(select(indexed, command), select(state, command));
+  assert.deepEqual(select(indexed, { scope: "assignment", assignment: 1 }).assignments, [
+    ref("w0"),
+    ref("w2"),
+    ref("w4"),
+  ]);
+});
+
 test("steering follows active work, queued ordinals and cleanup through replay", () => {
   const world = fixture([{ id: "listener" }, { id: "idle" }]);
   const target = ref("listener");

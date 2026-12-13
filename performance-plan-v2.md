@@ -3222,3 +3222,52 @@ and 162 focused tests on each Node version passed. See
 `lab2/scope-c-*`, including order across parent follow-ups,
 retained notices, unconfirmed cleanup and a long-history
 worker in a short queue.
+
+#### Cancelling one worker in a large queue
+
+`family-stop-prof/` has 305 of 3,413 samples in collecting
+outstanding assignments and 90 checking ancestry. `family-stop-screen/`
+tries four alternatives on the same parent, child and finished
+grandchild. Limiting direct lookup to explicit opt-outs from
+descendant cancellation saves little for the default. Building
+the subtree or including all workers with parents both cut the
+time for 250 previews of an unrelated root from 148 ms to 4–5.
+Building either set can cost more than the original scan in a
+deep team or after most workers have finished.
+
+Use the root and every nested ID as candidates only if they
+fit the same lookup limit as a named wait. Check the full
+ancestry and exact assignment on every candidate, including
+through an ended ancestor. Keep the original scan for run
+cancellation, large sets and unindexed state. An instrumented
+test rejects reads from an unrelated root in a wide queue,
+and compares full receipts with the scan for five scopes.
+
+`family-stop-pairs/summary` is nine interleaved pairs against
+v0.2.2 on Node 26.14 and tmpfs. Each size ended at 158
+revisions. The preview calls prepare the actual control and
+receipt without applying them. At 10,000 unrelated workers,
+250 previews with default descendants took 152 → 4.38 ms.
+For the first parent assignment, including its child, they
+took 146 → 6.02. For an already finished grandchild they
+took 140 → 1.67.
+
+Then cancel 48 different queued roots one at a time, including
+descendants in two of three requests. Verify the exact durable
+receipt, wait for confirmed cancellation and check every saved
+result. Acceptance took 57.8 → 24.4 ms total, paired 2.37×
+(2.07–2.61), p95 1.74 → 0.59. From there through settlement
+took 43.5 → 42.3 ms, p95 1.13 → 1.03. The 48 complete calls
+took 101 → 66.9 ms, paired 1.52× (1.33–1.68), standard deviation
+4.0 → 2.9 ms, p95 2.73 → 1.68 and CPU 133 → 82 ms. A 1 ms
+timer saw a p99 interval of 2.09 → 1.17 ms. At 64 unrelated
+workers the calls were flat and at 1,000 they improved 1.08×.
+
+All sizes, previews, fixture work, verified reopen and exit
+took 3,900 → 3,077 ms, paired 1.25× (1.23–1.33). CPU fell
+from 5,454 to 4,544 ms. Peak tree RSS was 522 → 530 MiB
+(paired 1.00×, 0.89–1.03). Descriptor peaks were 22 and no
+sampled children survived. These are queued targets. They
+don't measure backend stop or launch races. `npm run check`
+and 163 focused tests per Node version passed. See
+`lab2/family-{stop.py,cancel-ack.ts}` and `lab2/scope-stop-*`.
