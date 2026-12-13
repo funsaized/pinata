@@ -5,12 +5,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkStagedFiles, stagePackage } from "./stage-package.mjs";
 
 const REGISTRY = "https://registry.npmjs.org";
 const NAME = "pi-pinata";
 const REPOSITORY = "git+https://github.com/funsaized/pinata.git";
-const npm = (args) =>
+const npm = (args, cwd) =>
   execFileSync("npm", [...args, "--registry", REGISTRY], {
+    cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -81,10 +83,14 @@ export async function release(tag) {
   const lock = JSON.parse(await fs.readFile("package-lock.json", "utf8"));
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pinata-release-"));
   try {
+    const [preview] = JSON.parse(npm(["pack", "--ignore-scripts", "--json", "--dry-run"]));
+    validateRelease(tag, manifest, lock, preview);
+    const source = await stagePackage(process.cwd(), dir, preview.files);
     const [packed] = JSON.parse(
-      npm(["pack", "--ignore-scripts", "--json", "--pack-destination", dir]),
+      npm(["pack", "--ignore-scripts", "--json", "--pack-destination", dir], source),
     );
     validateRelease(tag, manifest, lock, packed);
+    checkStagedFiles(preview, packed);
     const tarball = path.join(dir, packed.filename);
     const integrity =
       "sha512-" +

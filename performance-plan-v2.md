@@ -604,3 +604,106 @@ setup from 163 to 133 and first settlement from 1,168 to 1,005.
 Notification p95 rose from 55 to 58 ms. The last rotation overlapped
 short test commands. See `screen-reap-disk/summary`. These screens
 do not justify a second process owner or a change to search parallelism.
+
+### What a process loads before reaching a tool
+
+`process-first/summary` traces a surviving process on Node 24.19. Two
+diagnostic rotations, each with a new compile cache and a second run
+using that cache. OS file caches may be warm throughout. From command
+to first callback took 939 and 786 ms. Reattaching took 7.5 and 6.8 ms.
+Cancellation took 200 and 217 ms. The family of three processes used
+81 descriptors and peaked at 410 and 354 MiB. Including handoff, reattachment,
+an idle window, cancellation and exit took 2,758 and 2,537 ms. CPU was
+1,984 and 1,544 ms.
+
+In separate instrumented runs, the first reply requested a real file
+read. The second request had to include the result. The guardian
+received authorization at 179 and 129 ms. The worker started at 187
+and 136 ms and finished module loading at 802 and 696 ms. Local model
+refresh completed at 858 and 752 ms. The model observation reached its
+barrier at 881 and 777 ms. Provider entry came at 890 and 785 ms. The
+tool ran at 892–895 and 788–790 ms. The next request followed at 896
+and 792 ms. See `lab2/process-{turn.sh,marks.py,turn.py}`. The worker
+still spends most of its first turn importing the SDK and its own
+dependencies. Prestarting a worker would move this cost to a different
+part of the command and change the enrollment boundary.
+
+### Preparing the installed TypeScript loader
+
+In `lab2/installed-native/`, Node 22.19, 24.19 and 26.14 all refused to
+strip TypeScript in node_modules even with an explicit format hook.
+Keeping each source URL and peer import intact, three Node 24.19
+rotations in `build-installed/` measured 235 ms for a cold root import.
+Precompiled neighbors took 174 ms, a table of JavaScript sources took
+172 and a compressed table took 173. All three nearly doubled the
+compressed size of the engine, manifest and CLI. In `build-source/`,
+native TypeScript with a warm compile cache was already faster than
+the tables. Leave native loading alone.
+
+Instead record just the byte ranges that Node blanks or replaces with
+a semicolon. Key by the SHA-256 of the original file and verify the
+result against the SHA-256 of Node's output before using it. Retain
+the same source URL, declarations, module graph and original TypeScript.
+An absent or broken index, an edited source or an unsupported transform
+uses the existing stripping hook. No new dependency or install script.
+Only the isolated package staging step adds the index. An ordinary
+`npm pack --ignore-scripts` from the checkout still works without it.
+
+`build-map-{22.19.0,24.19.0,26.14.0}/` compared this change alone on
+release source. All three generated the same index. In seven 24.19 pairs
+the warm root import went from 202 to 133 ms. Preparing the index once
+took 156 ms including startup. `lab2/pack-start.sh` then compared
+actual local npm tarballs with all branch changes to this point.
+The release used 2,544,423 bytes, the branch 2,595,496. Packing, including
+npm's file preview and copying, took 575 vs 1,251 ms, 715 vs 1,645 ms
+CPU and 185 vs 219 MiB peak RSS. A second build took 1,320 ms and
+produced an identical tarball. See `pack-trials/{summary,*.build}`.
+
+Seven alternating pairs on Node 24.19. Cold means a fresh empty compile
+cache for that trial, warm means another fresh process using that cache.
+Times in ms include exit. The result lookup uses the same 1k journal.
+Open creates and closes the host. Each command checks output or exports.
+
+| Installed path |      Cold |            Paired |      Warm |            Paired |  Warm CPU | Warm peak MiB |
+| -------------- | --------: | ----------------: | --------: | ----------------: | --------: | ------------: |
+| Contracts      | 152 → 114 | 1.33× (1.30–1.48) |  128 → 94 | 1.39× (1.30–1.55) | 221 → 120 |      102 → 76 |
+| Public API     | 253 → 175 | 1.44× (1.35–1.52) | 211 → 141 | 1.52× (1.39–1.66) | 370 → 186 |      111 → 86 |
+| Schema         | 217 → 158 | 1.37× (1.25–1.46) | 185 → 123 | 1.49× (1.33–1.52) | 320 → 163 |      110 → 80 |
+| Result         | 273 → 198 | 1.36× (1.30–1.45) | 234 → 176 | 1.32× (1.27–1.45) | 405 → 243 |      126 → 99 |
+| Open           | 939 → 834 | 1.10× (1.00–1.16) | 666 → 602 | 1.10× (1.01–1.21) | 986 → 759 |     200 → 180 |
+
+Cold standard deviations were 8 and 6 ms on root import and 25 and 43
+on open. The package smoke installed a local tarball, first exercising
+the CLI without optional peers and then completing 40 scripted commands
+with native Pi 1.5. No tag or registry operation. The new loader test
+failed on the original loader, then passed on all three Node versions.
+It compares exact output, edits the source, damages the digest and
+truncates the index. See `lab2/loader-*` and `loader-install-24/`.
+
+### Installed workers through shutdown
+
+`lab2/process-packed.sh` runs the same backend fixture from outside
+each installed engine. Each trial starts a surviving worker, waits
+800 ms at idle, checks six inputs and retries, requests six checkpoints,
+hands off ownership after the third input, reattaches and cancels.
+The final proof checks observation order, retained receipts, cancelled
+outcome and confirmed cleanup. `process-packed/` has five pairs.
+`process-packed-more/` adds seven after a noisy stop result.
+`lab2/process-packed-stats` combines all 12. Times are in ms.
+
+| Cache | First callback |            Paired |  Reattach |    Cancel |  Through exit |           CPU | Peak family MiB |
+| ----- | -------------: | ----------------: | --------: | --------: | ------------: | ------------: | --------------: |
+| Cold  |      931 → 894 | 1.06× (0.88–1.13) | 6.6 → 7.0 | 214 → 217 | 2,777 → 2,719 | 2,059 → 1,802 |       413 → 372 |
+| Warm  |      890 → 841 | 1.08× (0.97–1.10) | 6.4 → 6.3 | 214 → 222 | 2,704 → 2,619 | 1,991 → 1,751 |       414 → 357 |
+
+Cold first-callback standard deviation rose from 40 to 53 ms and warm
+from 32 to 37. Median host CPU during idle increased from about 1 to
+1.3 ms. All trials saw three processes and 81 descriptors at idle.
+No sampled descendants survived. The warm stop ratio was 0.95×
+(0.85–1.06). In `lab2/process-phases`, file timestamps put 25 vs 32 ms
+between cancellation and the outcome file. The delay between guardian
+status and armed proof was 95 ms on both sides. These are approximate
+write times, not sync receipts. Test process scanning separately.
+All three Node versions passed the final package smoke with the
+additional check that npm preserved the original file list, sizes and
+modes. See `loader-pkg-*/package.log`.

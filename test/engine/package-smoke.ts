@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runPiSmoke } from "./pi-smoke.ts";
 import { validateRelease } from "../../scripts/release-npm.mjs";
+import { checkStagedFiles, stagePackage } from "../../scripts/stage-package.mjs";
 
 const root = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const npmBinary = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -34,9 +35,13 @@ async function main() {
     const candidate = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
     assert(candidate.dependencies?.zod, "zod must be a runtime dependency");
     assert.equal(candidate.dependencies?.["cron-parser"], undefined);
-    const packed = pack(root, directory);
+    const [preview] = JSON.parse(npm(["pack", "--ignore-scripts", "--json", "--dry-run"], root));
     const installedLock = JSON.parse(await readFile(join(root, "package-lock.json"), "utf8"));
+    validateRelease(`v${candidate.version}`, candidate, installedLock, preview);
+    const source = await stagePackage(root, directory, preview.files);
+    const packed = pack(source, directory);
     validateRelease(`v${candidate.version}`, candidate, installedLock, packed);
+    checkStagedFiles(preview, packed);
     const files: string[] = packed.files.map((entry: { path: string }) =>
       entry.path.replaceAll("\\", "/"),
     );
@@ -48,6 +53,7 @@ async function main() {
       "engine/pi/events.ts",
       "engine/ui/tree.ts",
       "engine/typescript.mjs",
+      "engine/typescript-map.json",
       "bin/pinata.mjs",
       "agents/scout.md",
       "agents/builder.md",

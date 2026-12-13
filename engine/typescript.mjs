@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as nodeModule from "node:module";
 
@@ -14,6 +15,42 @@ if (!process.versions.bun) {
 // need a hook scoped to our engine. Bun loads TypeScript directly.
 const engine = new URL("./", import.meta.url).href;
 const native = process.features?.typescript && !/\/node_modules\//i.test(engine);
+const prepared = !process.versions.bun && !native && readIndex();
+
+function readIndex() {
+  try {
+    return JSON.parse(readFileSync(new URL("typescript-map.json", engine), "utf8"));
+  } catch {
+    // A source checkout or an ordinary npm pack need not include the index.
+    return undefined;
+  }
+}
+
+function digest(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function sourceFor(url) {
+  const bytes = readFileSync(new URL(url));
+  const entry = prepared && prepared[digest(bytes)];
+  if (Array.isArray(entry?.spans)) {
+    const output = Buffer.from(bytes);
+    const { spans } = entry;
+    for (let index = 0; index < spans.length; index += 2) {
+      const start = spans[index];
+      const end = spans[index + 1];
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) break;
+      if (start < 0 || start >= output.length || end < 0 || end > output.length) break;
+      if (end === 0) output[start] = 59;
+      else output.fill(32, start, end);
+    }
+    // Preserve Node's exact output, including the import's own source URL.
+    if (digest(output) === entry.digest)
+      return output.toString("utf8") + "\n\n//# sourceURL=" + url;
+  }
+  return nodeModule.stripTypeScriptTypes(bytes.toString("utf8"), { sourceUrl: url });
+}
+
 export const hooks =
   process.versions.bun || native
     ? undefined
@@ -23,9 +60,7 @@ export const hooks =
             return nextLoad(url, context);
           return {
             format: "module",
-            source: nodeModule.stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), {
-              sourceUrl: url,
-            }),
+            source: sourceFor(url),
             shortCircuit: true,
           };
         },

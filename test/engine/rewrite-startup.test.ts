@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalJson, digestValue } from "../../engine/contracts/digest.ts";
 import { writeRecord } from "../../engine/backends/process-transport.ts";
 import { usage } from "../../engine/headless/arguments.ts";
+import { stagePackage } from "../../scripts/stage-package.mjs";
 
 const execute = promisify(execFile);
 const loader = new URL("../../engine/typescript.mjs", import.meta.url).href;
@@ -103,6 +104,63 @@ test("Node uses native TypeScript when available and scopes fallback hooks to th
       await execute(process.execPath, [...flags, "--input-type=module", "-e", probe]);
     }
   }
+});
+
+test("installed modules reuse Node's exact output only for matching source and erasures", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pinata types-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const parent = join(root, "node_modules");
+  await mkdir(parent);
+  await mkdir(join(root, "engine"));
+  await copyFile(fileURLToPath(loader), join(root, "engine/typescript.mjs"));
+  await writeFile(join(root, "package.json"), '{"type":"module"}');
+  const original = 'export const value: string = "Piñata";\n';
+  await writeFile(join(root, "engine/entry.ts"), original);
+  const files = ["package.json", "engine/typescript.mjs", "engine/entry.ts"].map((path) => ({
+    path,
+  }));
+  const installed = await stagePackage(root, parent, files);
+  const entry = join(installed, "engine/entry.ts");
+  const index = join(installed, "engine/typescript-map.json");
+  const valid = await readFile(index, "utf8");
+  const probe = async (expected: string, calls: number) => {
+    const program = `
+      import assert from "node:assert/strict";
+      import { readFileSync } from "node:fs";
+      import api, { registerHooks, syncBuiltinESMExports } from "node:module";
+      const strip = api.stripTypeScriptTypes;
+      let calls = 0;
+      api.stripTypeScriptTypes = (...args) => {
+        calls++;
+        return strip(...args);
+      };
+      syncBuiltinESMExports();
+      await import("./engine/typescript.mjs");
+      const href = new URL("./engine/entry.ts?installed=yes", import.meta.url).href;
+      registerHooks({
+        load(url, context, next) {
+          const result = next(url, context);
+          if (url === href) {
+            const text = readFileSync(new URL(url), "utf8");
+            assert.equal(result.source, strip(text, { sourceUrl: url }));
+          }
+          return result;
+        }
+      });
+      assert.equal((await import(href)).value, ${JSON.stringify(expected)});
+      assert.equal(calls, ${calls});
+    `;
+    await execute(process.execPath, ["--input-type=module", "-e", program], { cwd: installed });
+  };
+  await probe("Piñata", 0);
+  await writeFile(entry, original.replace("Piñata", "Edited"));
+  await probe("Edited", 1);
+  await writeFile(entry, original);
+  await writeFile(index, valid.replace(/"digest":"\w+"/, '"digest":"wrong"'));
+  await probe("Piñata", 1);
+  await writeFile(index, valid.slice(0, -1));
+  await probe("Piñata", 1);
+  await assert.rejects(readFile(join(root, "engine/typescript-map.json")), { code: "ENOENT" });
 });
 
 test(
