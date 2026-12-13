@@ -4462,3 +4462,166 @@ dispatch of every reserved assignment alone.
 The control took longer than in the preceding screen. Repeat
 the promising boundaries. Reject any design that needs to
 wait for two more turns on a slow disk just to pass setup.
+#### How much does validation explain?
+
+`screen-digest-floor/gaps` uses disposable runs from
+`907e31f`. In `lab2/digest-floor.py` the control took
+83 ms setup, 554 ms command p95 and 877 ms wall. Removing
+the transition parse took 81, 473 and 829. Also trusting raw
+backend observations and journal envelopes took 75, 521 and
+815. Those probes discard guarantees. The eligible changes
+reusing encoded field names, testing the previous digest in
+one expression or avoiding a clone of an empty list took
+82–88 ms setup and 861–877 ms wall. Each got only one trial.
+Nothing here explains the remaining gap to 40 ms. Keep the
+checks without introducing another fast path.
+
+#### Try a read instead of a repeat submission
+
+In `screen-instruction-hint/gaps`, an in-process backend
+remembered only the most recent digest and owner epoch.
+Each worker repeated both instruction scans, hashed its own
+snapshot and tried its current artifact reader on a match.
+Setup fell from 85 to 66 ms, command p95 from 554 to 530,
+and first settlement from 747 to 700. Gaps rose from 54 / 52
+to 64 / 64 ms. Also waiting for the runtime tail before
+joining the next reservation took 47, 553 and 646 with gaps
+58 / 57 and loop p99 15 vs 9. The promising owner-check
+boundary from the preceding screen gave 67, 564 and 747 on
+its own. See `lab2/hint.py` and the individual patches.
+
+Reject the hint. A successful read could name an identical
+replacement that this owner has never flushed. Probe a
+separate operation that checks the owner's record of durable
+publication. Keep original puts ordered, and keep the cost
+of submitting the bytes in the benchmark even on a hit.
+#### Reuse proof and callback scheduling
+
+`screen-confirmed/gaps` and `lab2/confirmed.py` compare an
+optional port operation on disposable checkouts. It takes
+the new bytes after both scans. It can confirm an earlier
+publication only while the current owner's live file version
+matches. A miss takes the ordinary ordered path. The same
+observer counts every submitted byte, including on a hit.
+The storage hooks still observe the real syncs. The second
+variant also checks final reports. All 64 reports here say
+the same thing, which makes that a poor proxy for real use.
+
+| One controlled trial | Setup | Command p95 | Gaps p95 | First result | Wall | Loop p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 90 | 596 | 76 / 75 | 783 | 953 | 9 |
+| Check snapshot | 67 | 582 | 64 / 70 | 753 | 904 | 13 |
+| Also check report | 66 | 530 | 65 / 67 | 703 | 848 | 12 |
+| Check snapshot and join after writing bytes | 55 | 507 | 66 / 70 | 685 | 838 | 17 |
+| Check snapshot and join after runtime tail | 48 | 580 | 63 / 58 | 673 | 871 | 14 |
+| Check snapshot and join after waiting observation group | 46 | 580 | 69 / 67 | 673 | 872 | 18 |
+| Check snapshot and wait for both queues | 49 | 635 | 60 / 66 | 639 | 913 | 11 |
+
+`screen-arrival-pacer/gaps` tests yielding as those callbacks
+resume on native Pi 1.5. At most three workers resume in
+one batch before opening their conversations and after
+recording the model. With the snapshot check and the runtime
+tail wait, setup fell from 78 to 42 ms. First result fell
+from 717 to 697. But command p95 rose from 556 to 592 and
+wall from 873 to 908. Moving the two pauses to just before
+loadout and prompt took 47, 670, 567 and 877 ms respectively.
+With the earlier join after writing bytes and no additional
+pauses, the same four times were 51, 694, 523 and 845. Drop
+the callback scheduler in `lab2/arrival-pacer.py` and repeat
+the simpler alternatives.
+#### Prepare the workspace operation at the same time
+
+`screen-arrival-workspace/gaps` and `lab2/setup-workspace.py`
+start the second copy of the initial workspace record while
+the store publishes the artifact. The prototype still waits
+for the matching receipt before linking the separate file,
+runs both syncs and waits for both operations even on failure.
+Command p95 moved from 573 to 549 ms, setup from 88 to 85,
+wall from 910 to 913. Gaps rose from 57 / 59 to 68 / 77 ms,
+loop p99 from 8 to 14. With the snapshot check, setup went
+from 67 to 69 and wall from 898 to 932. One combination
+with pacing, the runtime wait and the snapshot check gave
+42 ms setup, 552 ms command p95, 55 / 56 ms gaps and
+873 ms wall. Each was tried once. Keep the publication
+order and avoid creating another recovery case.
+
+#### Which gains survive a reversal?
+
+For `arrival-five/` I rotated the control and four alternatives
+through five starting positions on the controlled Pi profile.
+See `lab2/{confirmed,arrival,screen-compare,paired-cell}.py`.
+Two decisions vary independently. Check for already published
+snapshots and let reservations join after journal bytes are
+written. The fifth version checks snapshots but waits for the
+runtime queue as it stood at the time of the request.
+
+These tests estimate what a separate read could save. The
+prototype can't go into production. The version map is private
+to the writer. A file can enter it while a sibling in the same
+publication group can still fail. Readers need to distinguish
+versions that have passed the entire barrier. Test that fix
+independently, including a failed sibling.
+Median times in ms. Each cell has three real calls per
+worker to the scripted provider and both rounds of tools.
+P95 gaps are consecutive calls from one worker. The remaining
+columns are also per-process statistics, then medians over
+processes.
+
+| Workers | Change | Setup p50 | Command p95 | Gaps p95 | First result | Wall | Loop p99 | CPU |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | Control | 65 | 254 | 71 / 63 | 407 | 461 | 8.6 | 867 |
+| 32 | Check | 31 | 252 | 66 / 67 | 422 | 476 | 8.9 | 885 |
+| 32 | Rejoin after write | 48 | 248 | 77 / 68 | 411 | 486 | 12.5 | 900 |
+| 32 | Both | 31 | 256 | 67 / 72 | 406 | 465 | 18.8 | 870 |
+| 32 | Check and wait for runtime | 31 | 264 | 62 / 64 | 407 | 467 | 15.3 | 868 |
+| 64 | Control | 83 | 552 | 64 / 63 | 734 | 894 | 10.5 | 1,533 |
+| 64 | Check | 67 | 547 | 65 / 64 | 717 | 869 | 11.3 | 1,497 |
+| 64 | Rejoin after write | 58 | 531 | 62 / 64 | 713 | 880 | 12.0 | 1,532 |
+| 64 | Both | 59 | 537 | 64 / 65 | 703 | 852 | 10.6 | 1,487 |
+| 64 | Check and wait for runtime | 49 | 563 | 62 / 63 | 654 | 849 | 12.7 | 1,492 |
+
+At 64 workers, waiting for the runtime with the check improved
+setup 1.59× (1.55–2.22), first result 1.11× (1.04–1.18) and
+wall 1.03× (0.97–1.10). The setup SD remained 6 ms. Despite
+the lower first gap median, that interval improved in only
+two pairs. The second gap improved once. The paired command
+ratio was 1.00× (0.92–1.02). Process elapsed including both
+sizes fell from 11.51 to 11.43 seconds, CPU from 11.19 to
+11.05 seconds, peak tree RSS from 717 to 714 MiB. No
+subprocesses remained.
+
+The check on its own improved setup at 32 in five of five but
+delayed the first result in **all five**. Joining after writing
+bytes without that check helped most at 64, command p95 by
+1.03× and first result by 1.04×. It delayed the first result
+at 32 in three pairs. No version earned the extra coupling
+between the store and the scheduler.
+#### Check the failure case before tuning the queue
+
+`lab2/proof-races.mjs` holds the second file at its sync
+barrier, waits for the first version to enter the writer's
+index, then asks to reuse that version before injecting a
+failure. The `arrival-five/src` prototype returned early in
+all 15 trials across Node 22.19, 24.19 and 26.14. In
+`screen-runtime-turn/src` only a whole confirmed group makes
+its versions available for reuse. All 15 requests waited
+and rejected with `commit_unknown`. Ordinary queued puts
+rejected on both sides. Replacing a file with equal bytes
+forced another sync. Each version detected same-size changes,
+a lost owner and a closed store. See `proof-fault/` for
+both source files, logs and the retained failed stores.
+These are prototype tests. No released code exposes that
+index to concurrent readers.
+
+`lab2/{observed-version,yield-reservation}.py` compare
+scheduling points visible to the runtime alone. A counter
+covers just the interval of a backend start. In one 64-worker
+run per variant, giving a pending observation group a chance
+to start took setup from 82 to 67 ms. Command p95 went
+534 → 508, gaps 65 / 68 → 53 / 57, first settlement
+707 → 715, wall 850 → 872. With the checked version,
+the same policy took 61, 525, 56 / 70, 698 and 847.
+Waiting for all queued runtime work with the check took
+50, 591, 75 / 73, 703 and 908. Checking ownership and
+then the file in series took 52, 588, 68 / 71, 688 and
+899. See `screen-runtime-turn/gaps`. None met 40 ms.
