@@ -2789,3 +2789,168 @@ resource and backend tests passed on each Node version. The
 test includes overlapping pages, a UTF-8 code point across two
 reads, edited files, long first lines, GIF fallback and abort.
 `npm run check` passed with the same five workspace warnings.
+
+### Whose work is delaying a launch?
+
+I went back to the Pi process at `5a9bba9`. In
+`profile-jsc-text/` two recordings at 410 and 640 µs put
+70 of 943 and 51 of 618 launch samples in native spawn. Pi
+itself (including calling into native code) accounted for 356
+and 235. Zod accounted for 104 and 43, spread across observations,
+checkpoints and storage. These categories overlap.
+
+The two new `depth-text/` traces at 64 workers agree on 81–83 ms
+mean setup. In the second, enrollment took 26.7 ms including 18.8
+waiting for an earlier turn or for storage. Model recording took
+38.2 including 28.3 waiting. Only 0.12 ms of each interval fell
+between the file sync callbacks for its group. Fresh instruction
+discovery took 1.83 ms, snapshot publication 12.08, creation of
+the SDK session 0.15 and starting the prompt 1.73. The two average
+request gaps were 45 and 46 ms. From the final request, reaching
+finalization took another 280 ms, reaching stop another 59, and
+settling another 58.
+
+`coupled-64/` records the sampler and event timeline together.
+`lab2/coupled-stats.py` weights each sample by the number of
+workers still waiting in a stage. It aligns the profiler to the
+elapsed clock using endpoints with 2–4 ms of drift. The 380 and
+640 µs profiles both attribute 35% of weighted samples in
+enrollment, capture and model recording to Pi, 15% to running
+ripgrep and 8–9% to Zod. A group publishing at least one new
+artifact was pending in 37–43% of the enrollment and model
+samples. Checking repeat publications accounted for another
+9–15%. The journal was writing in 6–22%. These intervals include
+unrelated work while a callback waits. Test the file operations
+in isolation and in the session.
+
+#### Can both receipts arrive together?
+
+`bound-cohort/gaps` is a counterfactual on the scripted provider.
+No guessed selection or reuse of a run's first instruction capture
+is eligible for production. An extension, fallback or edit can
+invalidate either assumption. Times are from one native Pi 1.5
+run each at 64 workers on tmpfs with Node 24.19.
+
+| Change | Setup p50 | Command p95 | Gaps p95 | First result | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 84 | 532 | 54 / 52 | 710 | 865 |
+| Begin discovery with enrollment, gate puts on receipt | 86 | 533 | 51 / 56 | 729 | 875 |
+| Also join captures until verification | 66 | 509 | 81 / 66 | 687 | 847 |
+| Start opening before receipt | 60 | 580 | 56 / 56 | 726 | 878 |
+| Defer enrollment until the actual model is known | 54 | 554 | 57 / 60 | 737 | 883 |
+| Submit the predicted model with enrollment, gate puts | 48 | 539 | 53 / 57 | 722 | 877 |
+| Also reuse the first capture | 30 | 532 | 70 / 68 | 716 | 862 |
+| Also group dispatch checks and parallelize stat calls | 31 | 486 | 55 / 56 | 667 | 789 |
+
+In `screen-road/gaps` the control took 90 ms setup, 595 ms
+command p95 and 792 to the first result. Starting candidate
+checks with enrollment, waiting for enrollment before the loader
+and grouping outstanding scans with cheaper storage took 73,
+502 and 694. It can join an already started check. Letting
+creation proceed even before enrollment returned and gating
+the provider and handle on real model confirmation took 59,
+566 and 731. Reordering evidence is still a bad trade.
+
+`screen-credit/gaps` tests letting a waiting prompt, search
+or next turn resume on every first, fourth or eighth journal
+write, with a timer to prevent starvation on slow storage. They
+took 89–96 ms in setup against 84. Covering observations as
+well, with cheaper storage, gave 432 ms command p95 against
+510. But gaps went from 59 / 57 to 128 / 109 and the first
+result from 729 to 771 ms. Reject the scheduler. See
+`lab2/{bound-cohort,load-road,credit,setup-gaps}.py` and the
+corresponding patches. All three screens include cleanup.
+
+#### What if each publication were cheaper?
+
+`store-fast-pairs/` repeats the callback, stat, reference and
+write changes from `screen-cascade/` at `5a9bba9` in nine fresh
+pairs on the controlled profile. At 64 workers setup went from
+84.8 to 81.3 ms. Command p95 went from 528 to 535 ms, paired
+1.02× (0.86–1.11). Wall went from 871 to 851 ms, paired 1.00×,
+and the first result from 718 to 713 ms. Gaps p95 rose from 57
+and 60 to 62 and 62 ms. Loop p99 went from 11 to 10 ms, CPU
+from 1,498 to 1,506 ms and stop p95 from 27.8 to 24.8 ms. At
+32 workers setup was 45.2 and 45.5, wall 474 and 470, first
+result 420 and 417 ms. Full elapsed time for both sizes was
+11.37 and 11.32 s. Drop the extra branches and bookkeeping.
+
+I also replayed the 189 actual publication groups in the second
+`depth-text/` trace in order, without other work. There are 895
+submissions and 518 distinct files. The probe checks digests and
+receipts, repeats the groups on the same owner, compares every
+file, checks fault hook counts and closes. First-pass times below
+exclude those checks outside the replay. See `lab2/stage-probe.*`,
+`lab2/stage-fd.py` and `stage-{pi2,node}/summary`. The earlier
+`stage-screen/` stopped at a patch mismatch. Each corrected
+screen uses three rotations of eleven modes.
+
+- Native Pi 1.5 on tmpfs took 49.8 ms. Verifying through the
+  original open descriptor after publication took 53.9 ms. Using
+  callbacks and one directory barrier after all the links in
+  each group took 53.7 ms.
+- Node 26.14 on Btrfs took 349, 355 and 302 ms. The last variant
+  used 354 instead of 436 ms CPU. Paired elapsed speedup varied
+  from 0.75× to 1.16×.
+- `work-stagefd/summary` repeats six versions in the full dirty
+  3,000-file setup, inspection, apply and rollback workflow.
+  Across two rotations the control took 2,027 ms for freeze
+  and 9,723 through exit. Grouping directory syncs gave 1,923
+  and 9,396. Adding callbacks gave 1,955 and 9,384. This is too
+  small and variable to justify a second synchronization protocol.
+
+#### Can the destination have its own writers?
+
+`work-write-script/summary` and `lab2/work-write.py` try an
+ephemeral pool just for exclusive file creation, writing, syncing
+and closing. The main thread still checks paths, reads through
+the artifact port, verifies the bytes and checks cancellation.
+The children take verified bytes, paths and modes as data, with
+no inherited environment or SDK. They join before preparation
+returns. These are single screens on the same dirty 3,000-file
+workflow with Node 26.14 and Btrfs.
+
+| Writers | Prepare ms | Whole process ms | CPU ms | Peak tree MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Existing async | 2,267 | 9,246 | 12,907 | 408 |
+| Callback descriptors | 2,129 | 9,190 | 12,950 | 394 |
+| Synchronous main thread | 3,954 | 11,288 | 13,827 | 397 |
+| 1 | 4,061 | 11,073 | 13,810 | 399 |
+| 2 | 3,935 | 11,312 | 14,189 | 406 |
+| 4 | 2,707 | 9,871 | 14,042 | 431 |
+| 8 | 2,436 | 9,812 | 13,902 | 445 |
+| 16 | 2,515 | 9,948 | 13,864 | 476 |
+
+Making four writers also sync destination directories took 4,032
+ms for preparation. Batching path checks and directory syncs
+around the same writers took 2,582 ms. Reject the pool. Check the
+simpler descriptor changes on the original 10,000-file workload.
+
+`work-presized-screen/summary` compares descriptor callbacks,
+direct callback reads and reading just the expected length plus
+one byte through a descriptor. The latter still rejects either a
+short read at EOF or an appended byte. Across two 10,000-file
+rotations only the ordinary callback read looked promising.
+In seven pairs against `5a9bba9` in `work-callback-blobs/summary`,
+preparation instead took 4,618 → 4,771 ms, paired 0.94×
+(0.80–1.63), standard deviations 1,176 and 386 ms. Exit took
+18.28 → 18.33 s, CPU 28.75 → 28.96 s, peak tree RSS 435 →
+437 MiB and descriptor peaks were both 108. Keep the existing
+reader. See `lab2/{work-presized,work-timing}.py`.
+
+#### Who was ahead in the storage queue?
+
+`lab2/{downstream,writer-load}.py` intersects the earlier
+`depth-text/` storage spans with every journal group's wait.
+In the two 64-worker traces from command through the last first
+request (570 and 541 ms), there were 52 and 51 journal groups
+whose runtime turn started in that interval. Time waiting on a
+group publishing at least one new file was 177 and 142 ms. A
+group checking repeat versions accounted for another 57 and 73,
+and four checkpoints for 39 and 37. Full journal service took
+224 and 212 ms. The final group can extend beyond the last
+request. All times include unrelated work on the event loop.
+`depth-text/{breakdown,writer-load}` records the groups and the
+most frequent repeated digests. Two files account for almost
+all waits on repeat publications. Dropping their checks would
+still leave most of the queue.
