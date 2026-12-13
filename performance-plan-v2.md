@@ -1636,3 +1636,101 @@ processes and Herdr (`lab2/assigned-tests1`).
 scripted smokes on 1.1.0 and 1.5.0 respectively. The latter
 also passed code, API and reference checks and the full suite
 (914 passed, seven skipped).
+
+### Why eight messages took half a second
+
+The leader in `bench/steering.ts` holds its first provider response
+until the subscriber sees **all** transport receipts. Each injected
+message gets a separate model request. Acknowledging the command,
+enqueuing at Pi, observing the text at the provider and committing
+consumption against a saved session measure four different intervals.
+The prompt uses codemode on for eight inputs and off for 64. The
+64-worker case has 63 streaming peers. The second schedule waits for
+every peer to reach the provider before letting them stream.
+
+In `steer-resource-{launch,together}/`, seven pairs against the release,
+`3b6ea7c` moved launch provider p95 from 484 to 477 ms at eight
+inputs. The tool and resource changes alone didn't help. The first
+instrumented run in `screen-steer-queue/` took 80 ms to reply,
+141 to commit dispatch intents and 591 to queue the last input.
+The last seven transport writes each waited another 26–50 ms for
+earlier writer turns. Three rotations on Node 26.14 and Btrfs gave
+these diagnostic medians for 64 workers. Times are in ms.
+
+| Variant | Reply p95 | Enqueued p95 | Provider p95 | Consumption p95 | Through close |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 72 | 549 | 561 | 1,167 | 1,562 |
+| Let each receipt share an observation group | 68 | 503 | 526 | 1,089 | 1,513 |
+| Give delivery one extra turn before reserving more | 65 | 408 | 424 | 984 | 1,366 |
+| Pause reservations for the burst | 70 | 320 | 336 | 997 | 1,388 |
+| Submit one batch and release the writer | 66 | 151 | 178 | 985 | 1,339 |
+| Also hold the writer over the backend call | 71 | 125 | 146 | 959 | 1,328 |
+
+Reject the last design. A delayed backend call would block inspection
+and cancellation. Reject pausing reservations for the same reason.
+The other controls still require eight trips through the writer.
+`screen-steer-buffers/` compares delivery designs in three more
+rotations. Submitting all eight at once took 167 ms to the provider.
+Awaiting each acknowledgment with one ownership check per group
+took 172. Keeping each check took 182. At 64 inputs, groups of eight
+took 490 vs 319 with groups of 32. Use the latter bound for an
+uninterrupted run of successful local queue acknowledgments.
+
+Pi's streaming custom message path calls the agent's FIFO enqueue
+before returning its promise. The backend checks that it is still
+streaming for each call. Only this handle advertises synchronous
+enqueue. Await every call, validate each reply and recheck ownership
+and cancellation before the next. Save adjacent queue receipts with
+one ordered write. Flush a pending prefix before reporting a refusal,
+uncertainty or cancellation. Never overwrite consumption. An abrupt
+failure can leave up to 32 local messages with durable dispatch
+intents but no durable transport confirmation. These intents do not
+authorize automatic redelivery. Process, Herdr and ordinary backend
+calls still wait for each committed receipt. Single sends keep their
+old path.
+
+The five new tests pass on 22.19, 24.19 and 26.14 (`lab2/queue-test2-*`).
+They contrast the two transport contracts, cancel during delivery and
+fail the second record or the directory sync. No receipt was published
+after failed sync. The first two or all 32 frames remained on disk
+and the last three inputs never reached the backend. Code checks and
+150 execution, lifecycle, backend and messaging tests passed on 24.19
+(`lab2/steer-check3`, `lab2/queue-focus`).
+
+`queue-buffer-{launch,together}/` compares the branch with the
+release in nine fresh alternating pairs per cell. Run
+`lab/host-steer.sh` with `MEASURE_THREADS=1`, `STREAMS=launch` or
+`together` and `9 64-8-on 64-64-off 8-8-on` on Node 26.14. Then
+run `lab2/steer-pairs.py` with both result directories. The `stats`
+and `pairs.json` files include p50, p95, p99, standard deviations,
+ratios and resource counters. These probes use the real Pi SDK
+and a local scripted provider. Median trial p95s follow in ms.
+The ratio is the median of the paired provider ratios.
+
+| Schedule | Workers / inputs | Reply | Transport | Provider | Paired range | Checkpointed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Launch | 8 / 8 | 8.9 → 8.8 | 24 → 14 | 43 → 31 | 1.36× (1.25–2.00) | 105 → 95 |
+| Launch | 64 / 8 | 74 → 72 | 532 → 176 | 546 → 205 | 2.66× (2.45–2.94) | 1,087 → 1,099 |
+| Launch | 64 / 64 | 96 → 69 | 1,228 → 186 | 1,337 → 324 | 3.82× (3.35–4.77) | 1,711 → 1,341 |
+| Together | 8 / 8 | 7.1 → 6.2 | 21 → 11 | 39 → 29 | 1.41× (1.20–1.60) | 103 → 95 |
+| Together | 64 / 8 | 22 → 25 | 46 → 31 | 67 → 55 | 1.32× (1.10–1.49) | 156 → 143 |
+| Together | 64 / 64 | 53 → 52 | 185 → 68 | 331 → 207 | 1.55× (1.23–2.00) | 980 → 1,120 |
+
+Every pair improved provider arrival. At 64 workers each run
+emitted 7,182 peer events and either 1,601 revisions and 72 calls
+or 2,049 and 128. Shorter transport meant fewer events overlapped
+the burst. At launch for eight inputs the overlap fell from 4,806
+to 1,072. For simultaneous streaming it fell from 1,350 to 893.
+All workers still ran. Every saved input had one dispatch intent
+and checkpoint evidence and every process exited without survivors.
+
+Delivery is only part of the result. At launch with eight inputs
+the paired ratio for consumption was 1.03 (0.93–1.10). CPU was
+2,934 vs 3,062 ms, RSS 234 vs 232 MiB and elapsed including
+exit 2,209 vs 2,278 ms. With 64 inputs it was 3,094 vs 2,872 ms
+CPU, 235 vs 238 MiB RSS and 2,830 vs 2,356 ms through exit. At
+64 inputs with simultaneous streams the paired consumption ratio
+was 0.99 (0.80–1.19), exit 1.02 (0.89–1.10). The interval after
+releasing the leader grew in all nine of those trials. Earlier
+release leaves more uncommitted observations in flight. Investigate
+the time to finish the session separately.

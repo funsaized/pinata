@@ -219,6 +219,9 @@ export type BackendLaunch = {
 export type BackendHandle = {
   identity: BackendIdentity;
   done: Promise<BackendOutcome>;
+  // Only for a local FIFO that enqueues each input before returning its
+  // promise. Other transports need a durable receipt before the next call.
+  readonly queuesInputsSynchronously?: true;
   input(message: InboxMessage): Promise<TransportReceipt>;
   stop(
     reason: string,

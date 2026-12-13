@@ -19,6 +19,7 @@ import {
   type CleanupReceipt,
   type PreparedWorkspace,
   type SessionCheckpoint,
+  type TransportReceipt,
   type WorkspaceCapture,
   type WorkspacePort,
 } from "../contracts/backend.ts";
@@ -1261,23 +1262,40 @@ export class ExecutionCoordinator {
     handle: BackendHandle,
     messages: readonly InboxMessage[],
   ): Promise<void> {
+    const queued: InboxMessage[] = [];
     for (const [index, message] of messages.entries()) {
-      let state: "transport_queued" | "transport_handled" | "uncertain" = "uncertain";
+      let state: TransportReceipt["status"] | "uncertain" | "stopped" = "uncertain";
       try {
         await this.host.assertOwner();
-        if (active.stop || active.controller.signal.aborted) {
-          // These intents committed, but no transport call was made.
-          await this.undelivered(active, messages.slice(index));
-          return;
-        }
-        const transport = transportReceiptSchema.parse(await handle.input(message));
-        if (transport.status === "undelivered") {
-          await this.undelivered(active, [message]);
-          continue;
-        }
-        state = transport.status;
+        if (active.stop || active.controller.signal.aborted) state = "stopped";
+        else state = transportReceiptSchema.parse(await handle.input(message)).status;
       } catch (error) {
         this.host.diagnostic(`Input ${message.id} transport is uncertain: ${errorMessage(error)}`);
+      }
+
+      // Only synchronous local enqueues can share a receipt write. Still
+      // check ownership, cancellation and each acknowledgment in order.
+      if (state === "transport_queued" && handle.queuesInputsSynchronously && messages.length > 1) {
+        queued.push(message);
+        if (queued.length < 32 && index + 1 < messages.length) continue;
+      }
+      if (queued.length) {
+        await this.host.recordAll((current) =>
+          queued
+            .filter((item) => current.inbox[item.id].state !== "consumed")
+            .map((item) => inputState(active, item, "transport_queued")),
+        );
+        queued.length = 0;
+        if (state === "transport_queued") continue;
+      }
+      if (state === "stopped") {
+        // These intents committed, but no transport call was made.
+        await this.undelivered(active, messages.slice(index));
+        return;
+      }
+      if (state === "undelivered") {
+        await this.undelivered(active, [message]);
+        continue;
       }
       await this.host.transaction(async (transaction) => {
         if (transaction.state().inbox[message.id].state !== "consumed")

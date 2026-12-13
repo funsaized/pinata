@@ -989,6 +989,9 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         done,
         stop,
         checkpoint,
+        // While streaming, Pi puts custom steering messages straight into
+        // the agent's queue. Never start a separate turn from this path.
+        queuesInputsSynchronously: true,
         async input(message) {
           if (reported || isFinished || isStopping || !activeSession.isStreaming)
             return { status: "undelivered" };

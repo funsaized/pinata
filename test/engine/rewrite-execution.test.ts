@@ -738,6 +738,201 @@ for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
   });
 }
 
+async function burstDuringStart(
+  t: TestContext,
+  fixture: Awaited<ReturnType<typeof world>>,
+  ids: string[],
+  input: BackendHandle["input"],
+  queuesInputsSynchronously?: true,
+) {
+  const entering = deferred<void>();
+  const resume = deferred<void>();
+  const { backend, runtime } = fixture;
+  const start = backend.start.bind(backend);
+  const startQueue: typeof backend.start = async (...args) => ({
+    ...(await start(...args)),
+    queuesInputsSynchronously,
+    input,
+  });
+  t.mock.method(backend, "start", startQueue);
+  backend.startHook = async () => {
+    entering.resolve();
+    await resume.promise;
+  };
+  accepted(await runtime.execute(createBase, caller));
+  try {
+    await entering.promise;
+    for (const id of ids) accepted(await runtime.execute(sendInput(id), caller));
+  } finally {
+    resume.resolve();
+  }
+}
+
+for (const local of [false, true]) {
+  test(
+    local
+      ? "a local queue flushes ordered receipts around uncertain and undelivered inputs"
+      : "a transport without a local queue commits each receipt before the next call",
+    { timeout: 10_000 },
+    async (t) => {
+      const f = await world(t);
+      const ids = ["one", "two", "lost", "three", "four", "refused", "five"];
+      const sent: string[] = [];
+      const committed: string[] = [];
+      const priorReceipts: number[] = [];
+      const complete = deferred<void>();
+      t.after(
+        f.runtime.subscribe({}, caller, (event) => {
+          if (event.kind !== "committed") return;
+          const change = event.transition;
+          if (
+            change.kind === "inbox_not_delivered" ||
+            (change.kind === "inbox_state" &&
+              change.state !== "dispatch_intent" &&
+              ids.includes(change.messageId))
+          ) {
+            committed.push(change.messageId);
+            if (change.messageId === "five") complete.resolve();
+          }
+        }),
+      );
+      await burstDuringStart(
+        t,
+        f,
+        ids,
+        async ({ id }) => {
+          sent.push(id);
+          priorReceipts.push(committed.length);
+          if (id === "lost") throw new Error("Injected transport failure");
+          return { status: id === "refused" ? "undelivered" : "transport_queued" };
+        },
+        local ? true : undefined,
+      );
+      await complete.promise;
+      assert.deepEqual(sent, ids);
+      assert.deepEqual(committed, ids);
+      assert.deepEqual(priorReceipts, local ? [0, 0, 0, 3, 3, 3, 6] : [0, 1, 2, 3, 4, 5, 6]);
+      await f.backend.complete(ref("base"));
+      await f.runtime.wait({}, caller);
+      await f.reopen();
+      const { inbox } = await f.status();
+      assert.deepEqual(
+        ids.map((id) => inbox[id].state),
+        [
+          "transport_queued",
+          "transport_queued",
+          "uncertain",
+          "transport_queued",
+          "transport_queued",
+          "recorded",
+          "transport_queued",
+        ],
+      );
+      for (const id of ids)
+        assert.equal(
+          inbox[id].attempts.filter((attempt) => attempt.state === "dispatch_intent").length,
+          1,
+        );
+    },
+  );
+}
+
+test(
+  "cancelling a local queue keeps the sent receipt and returns remaining intents",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = await world(t);
+    const sent: string[] = [];
+    await burstDuringStart(
+      t,
+      f,
+      ["first", "second", "third"],
+      async ({ id }) => {
+        sent.push(id);
+        if (id === "first")
+          accepted(
+            await f.runtime.execute(
+              { requestId: "stop", command: { kind: "cancel", scope: "run" } },
+              caller,
+            ),
+          );
+        return { status: "transport_queued" };
+      },
+      true,
+    );
+    await f.runtime.wait({}, caller);
+    await f.reopen();
+    assert.deepEqual(sent, ["first"]);
+    const { inbox } = await f.status();
+    assert.equal(inbox.first.state, "transport_queued");
+    for (const id of ["second", "third"]) {
+      assert.equal(inbox[id].state, "recorded");
+      assert.deepEqual(
+        inbox[id].attempts.map((a) => a.state),
+        ["dispatch_intent"],
+      );
+    }
+  },
+);
+
+for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
+  test(
+    "a failed local queue receipt at " + point + " fences later handoffs",
+    { timeout: 10_000 },
+    async (t) => {
+      const sent: string[] = [];
+      const published: string[] = [];
+      const injected = deferred<void>();
+      let written = 0;
+      const f = await world(t, {
+        expectFence: true,
+        fault(at) {
+          if (!sent.length) return;
+          if (at === "journal.write.after") written++;
+          if (at === point && written >= 2) {
+            injected.resolve();
+            throw new Error("Injected transport receipt failure");
+          }
+        },
+      });
+      const ids = Array.from({ length: 35 }, (_, i) => "queue-" + i);
+      t.after(
+        f.runtime.subscribe({}, caller, (event) => {
+          if (
+            event.kind === "committed" &&
+            event.transition.kind === "inbox_state" &&
+            event.transition.state === "transport_queued"
+          )
+            published.push(event.transition.messageId);
+        }),
+      );
+      await burstDuringStart(
+        t,
+        f,
+        ids,
+        async ({ id }) => {
+          sent.push(id);
+          return { status: "transport_queued" };
+        },
+        true,
+      );
+      await injected.promise;
+      await assert.rejects(f.runtime.close(), { code: "commit_unknown" });
+      assert.deepEqual(published, []);
+      assert.deepEqual(sent, ids.slice(0, 32));
+      const inspection = await inspectStore(f.directory);
+      assert(inspection.owner);
+      assert.equal(written, point === "journal.write.after" ? 2 : 32);
+      const receipts = inspection.frames.flatMap(({ record: { transition } }) =>
+        transition.kind === "inbox_state" && transition.state === "transport_queued"
+          ? [transition.messageId]
+          : [],
+      );
+      assert.deepEqual(receipts, sent.slice(0, written));
+    },
+  );
+}
+
 test(
   "a burst of live inputs reaches the backend in order with independent consumption evidence",
   { timeout: 10_000 },
