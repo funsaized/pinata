@@ -2721,6 +2721,60 @@ test(
 
 for (const kind of ["prepare", "launch"] as const) {
   test(
+    `cancellation during the ${kind} ownership check leaves no unconfirmed activity`,
+    { timeout: 10_000 },
+    async (t) => {
+      const { runtime, backend, workspace } = await world(t);
+      const entered = deferred<void>();
+      const resume = deferred<void>();
+      const host = runtime["execution"]?.["host"];
+      assert(host);
+      const assertOwner = host.assertOwner.bind(host);
+      let ready = false;
+      const unsubscribe = runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "committed" && event.transition.kind === "effect_intent")
+          ready = event.transition.effect.kind === kind;
+      });
+      t.mock.method(host, "assertOwner", async () => {
+        if (ready) {
+          entered.resolve();
+          await resume.promise;
+        }
+        await assertOwner();
+      });
+      const prepare = t.mock.method(workspace, "prepare");
+      workspace.prepareHook = async (_request, signal) => signal.throwIfAborted();
+      try {
+        accepted(
+          await runtime.execute(
+            { requestId: "create", command: { kind: "create", workers: [worker("a")] } },
+            caller,
+          ),
+        );
+        await entered.promise;
+        accepted(
+          await runtime.execute(
+            { requestId: "cancel", command: { kind: "cancel", scope: "run" } },
+            caller,
+          ),
+        );
+      } finally {
+        unsubscribe();
+        resume.resolve();
+      }
+      const [result] = (await runtime.wait({}, caller)).results;
+      assert.equal(result.execution.phase, "ended");
+      assert.equal(result.execution.reason, "cancelled");
+      assert.equal(result.execution.cleanup, "confirmed");
+      assert.equal(result.usage.total?.input, 0);
+      assert.equal(prepare.mock.callCount(), kind === "prepare" ? 0 : 1);
+      assert.equal(backend.launches.length, 0);
+      assert.equal((await runtime.close()).status, "closed");
+      assert.deepEqual(workspace.released, workspace.prepared);
+    },
+  );
+
+  test(
     `a slow ${kind} ownership check cannot reorder ready workers`,
     { timeout: 10_000 },
     async (t) => {

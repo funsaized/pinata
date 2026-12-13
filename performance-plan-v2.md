@@ -1448,8 +1448,9 @@ a shared checkout and a single owner. The threshold of ten active
 sessions avoids starting the helper on small teams. A direct call
 also handles changed environments and results above 1,000 matches.
 The threshold selects a transport and leaves the requested limit
-unchanged. The native Pi trials with a separate Node executable
-(`screen-ipc-guard-pi/`) do not justify a new runtime dependency.
+unchanged. The first native Pi trial with a separate Node executable
+(`screen-ipc-guard-pi/`) left the choice open. Piñata already
+requires Node on the path for process workers.
 
 ### How long does a queued observation wait?
 
@@ -1824,3 +1825,96 @@ scripted backend tests passed on all three Node versions, including
 the lost receipt case with 40 inputs. The first type check caught a
 missing phase guard in the new assertion. See `lab2/proof-check2`
 and `lab2/proof-scripted-*`.
+
+### Can native Pi delegate only the search syscall?
+
+After reducing resource discovery, a native profile in
+`profile-jsc-loader/` still had 105 of 1,531 launch samples in
+`native!spawn`. Zod work accounted for 182 inclusive samples,
+spread across record, transition, backend and other schemas.
+Of 96 structured clone samples, 44 ran inside Pi's context hook.
+The profile is for attribution only. A disk inventory overlapped
+the end of collection.
+
+`lab2/bun-work.py` tries path resolution, buffering a child stream
+and starting one thread on demand. Unlike the earlier SDK worker
+experiments, the thread runs only the approved search code. It
+starts when searches overlap in a large team. Each search has
+a child, an independent scope and Linux parent-death protection.
+The 64-worker command p95 in `screen-bun-work/` was 599 ms before,
+601 with path lookup, 571 with buffering and 493 with the thread.
+Removing the guard took 501 ms. These are single trials.
+
+`bun-lazy-pairs/stats` repeats the guarded thread experiment
+against `ec5f6cc` in seven pairs on Pi 1.5, Node 24.19 and tmpfs.
+At 64 workers the command p95 fell from 561 to 489 ms, paired
+1.17× (1.06–1.28), and setup from 90 to 73 ms. First result fell
+from 745 to 670 ms. The second request gap p95 rose from 61 to
+68 ms, loop delay from 10 to 12 ms and CPU from 1,570 to 1,718 ms.
+At 32 workers CPU rose in every pair, 888 to 1,010 ms. Across both
+sizes the full process took 11.38 and 11.33 s and consumed 10.69
+and 11.18 CPU seconds. Peak tree RSS stayed near 722 MiB.
+
+Reject the thread. In `native-fault-r1/`, after terminating it
+during two concurrent searches, the process IDs still existed.
+`native-fault-r2/` shows all 12 were zombies, two repetitions
+on Pi 1.1, 1.5 and the installed binary. The parent failed to
+reap them while the session stayed open. Correctly reporting
+unconfirmed cleanup does not fix the resource leak.
+
+The separate Node launcher with JSON IPC reaped the children even
+on forced helper loss (`native-fault-ipc/`). The probes in
+`lab2/native-{check.ts,fault.sh}` use disposable child fixtures.
+`bun-ipc-disk/stats` measures that alternative in seven Btrfs
+pairs, installed Pi 1.10.0 and Node 26.14. At 32 workers the
+first result fell from 681 to 617 ms in seven of seven, but both
+request gaps worsened in six. At 64 workers the command p95
+shifted from 880 to 773 ms, paired 1.07× (0.89–1.31). Wall
+improved in three pairs and notifications in one. Full elapsed
+time was 14.60 and 14.70 s, CPU 14.38 and 14.48 s, peak tree
+RSS 589 and 600 MiB. Leave this transport off on native Pi.
+
+### Cancellation between intent and dispatch
+
+`lab2/abort-timing.{sh,ts}` times both serializers, including
+queue entry, start and finish. In the first candidate activity
+trace (`abort-trace-v2/trace`, 64 workers on Node 26, Btrfs),
+a 71 ms acknowledgment spent 29 ms finishing a reservation,
+21 ms in a waiting observation group and 20 ms in the command.
+Three journal writes took 11 ms combined. A rebuildable checkpoint
+took 10 and 12 publication groups occupied most of the rest. New
+writes could still enter the store ahead of the command after its
+arrival in the runtime.
+
+`abort-hold-screen/` and `abort-pause-screen/` test six ways
+each to defer work. See their local `abort-mode.py` copies.
+In three rotations, holding new execution artifacts until the
+control returned cut acknowledgment at preparation 16 from 66 to
+28 ms and at request 32 from 61 to 40 ms. At first activity it
+fell from 91 to 65 but drain rose from 373 to 407. Disabling
+checkpoints was diagnostic only. Combining the hold with pausing
+new reservations, dispatch and launch capture gave 61 to 18 ms
+at preparation 16 and 63 to 34 ms at request 32. First activity
+still had a slower drain, 318 to 341 ms. These are screening
+results with independent sources of noise.
+
+The `late` variant in the second experiment exposed a race.
+If the runtime accepted cancellation during a preparation owner
+check, it still called the workspace with an aborted signal.
+The built-in workspace threw before starting and the coordinator
+correctly refused to assume that an arbitrary throwing port had
+done nothing. The lost proof left the run fenced. See the first
+`cleanup_observed` with unconfirmed status in
+`abort-pause-screen/prior+late-1-64-activity-1-on/run/journal.jsonl`.
+The first test checked release too soon. The corrected test
+waits for shutdown and reproduced the interrupted result on
+`ec5f6cc` (`lab2/dispatch-red2`).
+
+Check the signal before invoking the workspace, as the coordinator
+already did before invoking a backend. Only the coordinator knows
+that dispatch never happened. Keep the normal evidence requirements
+after invocation. The new tests hold both checks open, verify zero
+input usage, release of any prepared workspace and confirmed
+shutdown. All 119 execution and lifecycle tests passed on Node
+22.19, 24.19 and 26.14. See `lab2/dispatch-tests-*` and
+`lab2/dispatch-check`.

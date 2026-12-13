@@ -832,6 +832,11 @@ export class ExecutionCoordinator {
         return { ref, ...stored };
       });
       await this.checkDispatchOwner();
+      if (active.controller.signal.aborted)
+        throw new PreparationFailure("Stopped before workspace preparation", {
+          cleanup: this.noActivity(),
+          artifacts: [],
+        });
       const prepared = preparedWorkspaceSchema.parse(
         await this.options.workspace.prepare(
           {
