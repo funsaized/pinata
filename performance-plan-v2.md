@@ -351,3 +351,52 @@ side. The smaller cold dependency burst saw maximum delay increase
 from 5.9 to 6.8 ms. These are calls against one artifact in one host.
 They say nothing about throughput for 256 independent jobs. Cases
 spread over time still need a better representation for large results.
+
+### Serial paging across the cache boundary
+
+The release budget includes both the verified bytes and twice the
+decoded string length. At 5.5 MB this fixture fit but left no room for
+a reusable block. At 6 MB each page needed another digest, decode,
+JSON parse and schema validation. `page-simple/` tested keeping only
+verified bytes and the assignment key. That reduced 6 MB traversal
+to 2.64 seconds, but still decoded all 6 MB per page. At 12 MB it
+took 17.65 seconds. See `lab2/{dep-simple.py,simple-run.sh}`.
+
+For large valid UTF-8 results, keep the verified source and two
+32-bit positions every 12,000 UTF-16 units instead. One gives the
+start in bytes, the other the exact character offset after backing
+up over a split surrogate pair. Decode at most two blocks for an
+arbitrary seek. Preserve the original decoder for malformed UTF-8.
+Account for the index and scratch space within the same cache limit.
+The initial test in `page-index/` left no room for the scratch block
+at 5.5 MB. The revised decoder reserves that space when possible.
+
+`page-sparse/stats` reports five alternated Node 26.14 pairs per
+size. Each traversal keeps the returned pages and verifies exact
+reassembly. Times are ms. The 12 MB case still read 11,458 MiB on
+each side. Full-byte comparison remains the floor for independent
+continuations under the current storage contract.
+
+| Summary bytes, roughly | Pages |  First page |      All pages |               Paired |            CPU | Peak RSS in MiB |
+| ---------------------- | ----: | ----------: | -------------: | -------------------: | -------------: | --------------: |
+| 1.2 MB                 |   101 |   8.1 → 7.7 |        42 → 41 |                1.01× |        45 → 45 |         96 → 95 |
+| 5.5 MB                 |   459 | 19.8 → 20.7 |      710 → 318 |    2.10× (1.75–2.36) |    1,322 → 335 |       218 → 173 |
+| 6 MB                   |   501 | 21.1 → 22.2 |    6,445 → 371 | 17.34× (16.49–18.27) |    7,893 → 388 |     5,941 → 185 |
+| 12 MB                  | 1,001 | 39.4 → 40.2 | 30,660 → 1,517 | 20.06× (17.62–21.16) | 37,009 → 1,567 |    18,934 → 258 |
+
+At 12 MB, traversal standard deviations were 626 and 153 ms.
+The whole command fell from 32.92 to 1.88 seconds, paired 17.55×
+(15.54–18.65). Timer p99 fell from 44 to 1.1 ms and GC from 1,228
+to 13 ms. Retaining the returned pages added 23.6 MiB of collected
+JS heap on the candidate. The release retained more than 11 GiB
+outside that heap. Independent process sampling confirmed the
+peak. Check how much of that came from holding the returned strings.
+
+With both changes, 64 simultaneous first reads of the 6 MB result
+took 742 and 26 ms, paired 27.97× (26.44–30.87). At 12 MB and 256
+readers the same operation took 6,150 and 57 ms, paired 105.89×
+(90.18–113.01). Standard deviations were 86 and 6 ms. CPU fell from
+8,229 to 61 ms and peak RSS from 6,469 to 227 MiB. First reply took
+402 and 57 ms. The whole command took 6,812 and 381 ms, paired
+18.45× (17.21–19.84). These figures include the shared cold read
+above. They do not multiply the earlier ratios.

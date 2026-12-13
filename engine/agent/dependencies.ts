@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { BackendLaunch } from "../contracts/backend.ts";
 import { assignmentKey, DomainError } from "../contracts/common.ts";
@@ -16,12 +17,36 @@ const entriesPerPage = 8;
 const summaryLength = 512;
 const resultPageLength = 12_000;
 const contentBytes = 32_768;
-const verified = new VerifiedPages((bytes) => {
-  const text = bytes.toString("utf8");
-  const result = resultSchema.parse(JSON.parse(text));
-  const key = assignmentKey(result.ref);
-  return { value: { text, key }, decodedBytes: 2 * (text.length + key.length) };
-});
+
+type IndexedResult = {
+  bytes: Buffer;
+  length: number;
+  units: Uint32Array;
+  offsets: Uint32Array;
+};
+
+const verified = new VerifiedPages<{ key: string; source: string | IndexedResult }>(
+  (bytes, available) => {
+    const text = bytes.toString("utf8");
+    const result = resultSchema.parse(JSON.parse(text));
+    const key = assignmentKey(result.ref);
+    const decodedBytes = 2 * (text.length + key.length);
+    // Larger results can fit as verified UTF-8 plus two offsets per page.
+    // Preserve Buffer's replacement semantics for malformed historical UTF-8.
+    const blocks = 1 + Math.floor(text.length / resultPageLength);
+    const cost = 2 * key.length + 2 * blocks * Uint32Array.BYTES_PER_ELEMENT;
+    if (decodedBytes <= available || available < 0 || !isUtf8(bytes))
+      return { value: { key, source: text }, decodedBytes };
+    const units = new Uint32Array(blocks);
+    const offsets = new Uint32Array(blocks);
+    for (let i = 1; i < blocks; i++) {
+      units[i] = endOfPage(text, 0, i * resultPageLength);
+      offsets[i] = offsets[i - 1] + Buffer.byteLength(text.slice(units[i - 1], units[i]));
+    }
+    const source = { bytes, length: text.length, units, offsets };
+    return { value: { key, source }, decodedBytes: cost };
+  },
+);
 
 function endOfPage(text: string, offset: number, length: number): number {
   const end = Math.min(text.length, offset + length);
@@ -92,28 +117,36 @@ export async function readDependency(
       "capability_denied",
       "Only this assignment's frozen dependency results are available",
     );
-  const { text, key } = await verified.read(launch.artifacts, dependency.artifact);
+  const { source, key } = await verified.read(launch.artifacts, dependency.artifact);
   if (key !== requested)
     throw new DomainError(
       "context_unavailable",
       "Retained dependency artifact has a different assignment identity",
     );
-  if (
-    query.offset > text.length ||
-    (query.offset > 0 && /[\uDC00-\uDFFF]/.test(text[query.offset] ?? ""))
-  )
+  if (query.offset > source.length)
+    throw new DomainError("invalid_input", "Use a returned dependency page offset");
+  // The offset is in UTF-16 code units. An arbitrary page spans at most
+  // two blocks, including boundaries moved back to keep a pair together.
+  const block = Math.floor(query.offset / resultPageLength);
+  const start = typeof source === "string" ? 0 : source.units[block];
+  const text =
+    typeof source === "string"
+      ? source
+      : source.bytes.toString("utf8", source.offsets[block], source.offsets[block + 2]);
+  const offset = query.offset - start;
+  if (/[\uDC00-\uDFFF]/.test(text[offset] ?? ""))
     throw new DomainError("invalid_input", "Use a returned dependency page offset");
   let length = resultPageLength;
   for (;;) {
-    const end = endOfPage(text, query.offset, length);
+    const end = endOfPage(text, offset, length);
     const page: DependencyPage = {
       kind: "result",
       ref: dependency.ref,
       artifact: dependency.artifact,
       offset: query.offset,
-      total: text.length,
-      text: text.slice(query.offset, end),
-      ...(end < text.length ? { next: end } : {}),
+      total: source.length,
+      text: text.slice(offset, end),
+      ...(start + end < source.length ? { next: start + end } : {}),
     };
     if (Buffer.byteLength(canonicalJson(page)) <= contentBytes) return page;
     length = Math.floor(length / 2);

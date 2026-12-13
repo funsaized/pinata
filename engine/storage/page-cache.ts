@@ -6,6 +6,7 @@ import { digestBytes, StorageError } from "./io.ts";
 type Snapshot<T> = { bytes: Buffer; value: T; file?: FileComparison };
 type Entry<T> = { size: number; readers: WeakMap<ArtifactPort, Snapshot<T>> };
 const byteLimit = 16 * 1024 * 1024;
+type Decoder<T> = (bytes: Buffer, available: number) => { value: T; decodedBytes: number };
 
 // A port can return the same mutable array on every read. Compare every byte
 // against a private verified copy before reusing its decoded representation.
@@ -13,10 +14,10 @@ const byteLimit = 16 * 1024 * 1024;
 export class VerifiedPages<T> {
   private readonly entries = new Map<string, Entry<T>>();
   private readonly pending = new WeakMap<FileVerifier, Map<string, Promise<T>>>();
-  private readonly decode: (bytes: Buffer) => { value: T; decodedBytes: number };
+  private readonly decode: Decoder<T>;
   private retained = 0;
 
-  constructor(decode: (bytes: Buffer) => { value: T; decodedBytes: number }) {
+  constructor(decode: Decoder<T>) {
     this.decode = decode;
   }
 
@@ -72,16 +73,15 @@ export class VerifiedPages<T> {
       if (fromFile) throw new StorageError("conflict", `Referenced artifact is corrupt: ${digest}`);
       throw new DomainError("context_unavailable", "Retained artifact integrity failure");
     }
-    const { value, decodedBytes } = this.decode(bytes);
     // Use readFile for files that fit in one block. Reserve scratch space only
     // when a block can replace repeated allocations of a larger buffer.
+    const block = FileComparison.blockSize;
+    const remaining = byteLimit - bytes.length;
+    const reserve = fromFile && size > block && remaining >= block ? block : 0;
+    const { value, decodedBytes } = this.decode(bytes, remaining - reserve);
     const content = bytes.length + decodedBytes;
     if (content <= byteLimit && size >= 12_000) {
-      const block = FileComparison.blockSize;
-      const file =
-        fromFile && size > block && content + block <= byteLimit
-          ? new FileComparison(bytes)
-          : undefined;
+      const file = reserve && content + block <= byteLimit ? new FileComparison(bytes) : undefined;
       const cost = content + (file ? block : 0);
       if (entry) this.evict(digest);
       while (this.entries.size >= 32 || this.retained + cost > byteLimit) {

@@ -25,6 +25,70 @@ import {
   installDependencyProvider,
 } from "./fixtures/rewrite-dependency-provider.ts";
 
+test("large results retain exact offsets across split pairs, escaped pages and edits", async () => {
+  const result: AssignmentResult = {
+    ref: { run: "run", worker: "base", assignment: 1 },
+    summary: "",
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+    artifacts: [],
+    usage: { expectedAttempts: [], observations: [], complete: true },
+  };
+  const marker = '"summary":"';
+  const prefix = canonicalJson(result).indexOf(marker) + marker.length;
+  // Put a pair across two successive 12,000-unit boundaries. Escapes and
+  // three-byte characters force a smaller page to fit the wire limit.
+  result.summary =
+    "a".repeat(11_999 - prefix) +
+    "🍬" +
+    "é".repeat(11_998) +
+    "🍬" +
+    "\\".repeat(600) +
+    "漢".repeat(14_000) +
+    "abc".repeat(2_000_000);
+  const text = canonicalJson(result);
+  const bytes = Buffer.from(text);
+  const artifact = { digest: createHash("sha256").update(bytes).digest("hex"), size: bytes.length };
+  const launch = {
+    brief: { task: "consume", context: [], dependencies: [{ ref: result.ref, result, artifact }] },
+    artifacts: { put: async () => artifact, read: async () => bytes },
+  };
+  const read = (offset: number) =>
+    readDependency(launch, { kind: "result", ref: result.ref, offset });
+  for (const offset of [
+    0,
+    1,
+    11_998,
+    11_999,
+    12_001,
+    23_999,
+    24_001,
+    40_123,
+    text.length - 1,
+    text.length,
+  ]) {
+    const page = await read(offset);
+    assert(page.kind === "result");
+    assert.equal(page.offset, offset);
+    assert.equal(page.total, text.length);
+    assert.equal(page.text, text.slice(offset, page.next));
+    assert(Buffer.byteLength(canonicalJson(page)) <= 32_768);
+    assert.equal(Buffer.from(page.text).toString(), page.text);
+    if (offset === 0) assert.equal(page.next, 11_999);
+    if (offset === 24_001) assert.equal(page.next, offset + 6_000);
+    if (offset === text.length) assert.equal(page.next, undefined);
+  }
+  for (const offset of [12_000, 24_000, text.length + 1])
+    await assert.rejects(read(offset), { code: "invalid_input" });
+  bytes[bytes.length - 1] ^= 1;
+  await assert.rejects(read(0), /integrity failure/);
+  bytes[bytes.length - 1] ^= 1;
+  bytes[prefix] = 0xff;
+  artifact.digest = createHash("sha256").update(bytes).digest("hex");
+  const historical = await read(1);
+  assert(historical.kind === "result");
+  assert.equal(historical.text, bytes.toString("utf8").slice(1, historical.next));
+});
+
 test("dependency fan-in previews stay bounded while every exact result remains readable", async () => {
   const summary = 'Evidence 🙂 \\"\u0001 with a long retained answer. '.repeat(3000);
   const result: AssignmentResult = {
