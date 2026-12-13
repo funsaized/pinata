@@ -11,7 +11,11 @@ export const childLargeAnswer = 'child-completed 🙂 \\"\n'.repeat(4000);
 export function installChildProvider(runtime: ModelRuntime, directory?: string): void {
   const provider = fauxProvider({
     provider: "child-fixture",
-    models: [{ id: "script", contextWindow: 200_000, maxTokens: 4096 }],
+    models: ["script", "coordinator"].map((id) => ({
+      id,
+      contextWindow: 200_000,
+      maxTokens: 4096,
+    })),
     // Exercise result paging without a randomized tiny-chunk throughput workload.
     tokenSize: { min: 1024, max: 1024 },
   });

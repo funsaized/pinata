@@ -266,6 +266,33 @@ test("worker resolution freezes precedence, fallbacks and backend capabilities b
   assert.equal((await f.resolve()).model?.id, "parent");
 });
 
+test("a resolver cannot enlarge the model grant or substitute an unauthorized fallback", async (t) => {
+  const f = await fixture(t);
+  const allowed = model("allowed");
+  const other = model("other");
+  const parent: CallerAuthority = {
+    ...caller,
+    kind: "worker",
+    grants: {
+      ...caller.grants,
+      delegation: { ...caller.grants.delegation, maxDepth: 1, models: [allowed] },
+    },
+  };
+  const request = workerRequestSchema.parse({ agent: "reader", task: "Read", model: allowed });
+  const resolved = await f.resolve({}, request);
+  checkResolvedWorker(request, resolved, parent);
+  assert.throws(
+    () => checkResolvedWorker(request, { ...resolved, model: other, fallbacks: [other] }, parent),
+    { code: "capability_denied", field: "model" },
+  );
+  const delegation = { ...parent.grants.delegation, models: [allowed, other] };
+  const grants = { ...resolved.grants, delegation };
+  assert.throws(() => checkResolvedWorker(request, { ...resolved, grants }, parent), {
+    code: "capability_denied",
+    field: "delegation",
+  });
+});
+
 test("explicit web provider compatibility freezes one source and refuses ambiguous registrations", async (t) => {
   const f = await fixture(t);
   const extension = join(f.directory, "web-provider.ts");

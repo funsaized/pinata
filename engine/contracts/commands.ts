@@ -15,7 +15,7 @@ import {
   textSchema,
   workspaceSchema,
 } from "./common.ts";
-import { configLayerSchema } from "./config.ts";
+import { configLayerSchema, modelLayerSchema } from "./config.ts";
 import { decisionAnswersSchema } from "./messages.ts";
 import { applicationCommandSchema } from "./application.ts";
 
@@ -49,6 +49,12 @@ export function withWorkerId<T extends { agent: string; id?: string }>(
 }
 export const workerRequestSchema = workerRequestInputSchema.transform(withWorkerId);
 export type WorkerRequest = z.infer<typeof workerRequestSchema>;
+export const modelSourceSchema = z.strictObject({
+  kind: z.enum(["task", "agent-config", "definition", "default-config", "parent", "fallback"]),
+  layer: modelLayerSchema.optional(),
+  index: revisionSchema.positive().optional(),
+});
+export type ModelSource = z.infer<typeof modelSourceSchema>;
 export const frozenWorkerSchema = z.strictObject({
   id: idSchema,
   agent: idSchema,
@@ -56,6 +62,7 @@ export const frozenWorkerSchema = z.strictObject({
   color: agentColorSchema.optional(),
   loadout: artifactRefSchema.optional(),
   model: modelSchema.optional(),
+  modelSource: modelSourceSchema.optional(),
   fallbacks: z.array(modelSchema),
   tools: z.array(textSchema),
   access: accessSchema,

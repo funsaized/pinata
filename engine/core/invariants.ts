@@ -15,6 +15,8 @@ export function validateAcceptance(
   revision: number,
 ): void {
   const receipt = transition.receipt;
+  if (transition.modelLayers && !transition.config)
+    throw new DomainError("conflict", "Model sources require a frozen run configuration");
   if (
     receipt.revision !== revision ||
     receipt.requestId !== transition.requestId ||

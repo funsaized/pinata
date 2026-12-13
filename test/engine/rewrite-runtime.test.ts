@@ -689,6 +689,47 @@ test("runtime freezes resolved config layers without turning omitted fields into
   assert.deepEqual(Object.keys(state.state.workers).sort(), ["fixture", "later"]);
 });
 
+test("later launches use the frozen source of model entries after a restart", async (t) => {
+  const { resolveRunConfig } = await import("../../engine/definitions/config.ts");
+  const model = { provider: "fixture", id: "same", thinking: "low" };
+  const local = {
+    personal: { models: { default: model, fixture: model } },
+    project: { models: { fixture: model }, fallbacks: { default: [model] } },
+  };
+  const world = await fixture(t, {
+    resolveConfig: (layer) => resolveRunConfig(local, layer),
+  });
+  accepted(
+    await world.runtime.execute(
+      {
+        ...create,
+        command: { ...create.command, config: { models: { default: model } } },
+      },
+      caller,
+    ),
+  );
+  await world.reopen({
+    resolveConfig: () => resolveRunConfig({ personal: local.personal }),
+    resolveWorkers: async (requests, authority, artifacts, context) => {
+      assert.deepEqual(context?.modelLayers, {
+        "models.fixture": "project",
+        "models.default": "run",
+        "fallbacks.default": "project",
+      });
+      return resolveWorkers(requests, authority, artifacts, context);
+    },
+  });
+  accepted(
+    await world.runtime.execute(
+      {
+        requestId: "later",
+        command: { kind: "add", workers: [worker("later")] },
+      },
+      caller,
+    ),
+  );
+});
+
 test("reduced state checkpoints preserve replayed tails, exact receipts and semantic validation", async (t) => {
   const world = await fixture(t);
   accepted(await world.runtime.execute(create, caller));

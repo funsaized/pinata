@@ -406,6 +406,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
                     artifacts: launch.artifacts,
                     scope: launch.attemptId,
                   }),
+                  launch.worker.grants.delegation.models,
                 ),
               ]
             : []),

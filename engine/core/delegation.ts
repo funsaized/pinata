@@ -1,11 +1,12 @@
 import {
   assignmentKey,
+  delegatesModel,
   DomainError,
   type AssignmentRef,
   type CallerAuthority,
   type CoreState,
   type FrozenWorker,
-  type RuntimeCommand,
+  type CommandEnvelope,
 } from "../contracts/index.ts";
 import { digestValue } from "../contracts/digest.ts";
 import { assignmentAttempts } from "./indexes.ts";
@@ -64,10 +65,8 @@ export function childAuthority(state: CoreState, parent: AssignmentRef): CallerA
       inheritContext: worker.grants.inheritContext,
       memory: { scope: "none", access: "read" },
       delegation: {
+        ...structuredClone(delegated),
         maxDepth: delegated.maxDepth - 1,
-        agents: [...delegated.agents],
-        tools: [...delegated.tools],
-        workspaces: [...delegated.workspaces],
       },
     },
   };
@@ -87,7 +86,7 @@ export function checkChildCaller(state: CoreState, caller: CallerAuthority): voi
 export function checkChildCommand(
   state: CoreState,
   caller: CallerAuthority,
-  command: RuntimeCommand,
+  { command, requestId }: CommandEnvelope,
 ): void {
   checkChildCaller(state, caller);
   const parent = caller.parentAssignment;
@@ -105,8 +104,17 @@ export function checkChildCommand(
   switch (command.kind) {
     case "add": {
       const parentWorker = state.workers[parent.worker];
+      // Accepted requests, including pre-grant ones, go through the runtime's
+      // exact payload check. They cannot select or launch another model.
+      const accepted = Object.hasOwn(state.receipts, requestId);
       const additions = new Set(command.workers.map((worker) => worker.id));
       for (const request of command.workers) {
+        if (!accepted && request.model && !delegatesModel(caller.grants, request.model))
+          throw new DomainError(
+            "capability_denied",
+            `Worker ${request.id}: child model override is not granted. Omit model to use configured selection or inherit from the parent.`,
+            "model",
+          );
         if (!parentWorker.grants.delegation.agents.includes(request.agent))
           throw new DomainError(
             "capability_denied",
@@ -158,6 +166,9 @@ export function validateChildWorker(state: CoreState, worker: FrozenWorker): voi
     worker.tools.some((tool) => !caller.grants.tools.includes(tool)) ||
     !caller.grants.workspaces.includes(worker.workspace) ||
     worker.grants.delegation.maxDepth > caller.grants.delegation.maxDepth ||
+    worker.grants.delegation.models?.some((model) => !delegatesModel(caller.grants, model)) ||
+    (worker.modelSource?.kind === "task" &&
+      (!worker.model || !delegatesModel(caller.grants, worker.model))) ||
     worker.grants.delegation.agents.some(
       (agent) => !caller.grants.delegation.agents.includes(agent),
     ) ||

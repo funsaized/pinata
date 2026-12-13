@@ -6,12 +6,19 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  getCurrentTools,
+  validateToolArguments,
+} from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
   grantsSchema,
   childWaitResultSchema,
   type LaunchInfo,
+  type ModelRef,
 } from "../../engine/contracts/index.ts";
 import { parseDefinitionMarkdown } from "../../engine/definitions/index.ts";
 import { delegationAvailability } from "../../engine/pi/discovery.ts";
@@ -90,9 +97,33 @@ test("nested planning is gated by definitions, host grants, discovered handoffs 
   );
 });
 
-for (const capacity of [1, 3])
+const primary = { provider: "nested-example", id: "script", thinking: "off" } as const;
+const alternate = { provider: "nested-example", id: "alternate", thinking: "low" } as const;
+
+function batch(model?: ModelRef) {
+  return {
+    requestId: "team/batch",
+    command: {
+      kind: "add",
+      workers: ["team-a", "team-b"].map((id) => ({
+        id,
+        agent: "builder",
+        task: `Inspect ${id} and report evidence without editing files.`,
+        ...(model && id === "team-a" ? { model } : {}),
+      })),
+    },
+  };
+}
+
+for (const { capacity, models } of [
+  { capacity: 1 },
+  { capacity: 3 },
+  { capacity: 3, models: [primary, alternate] },
+])
   test(
-    `shipped nested recipe batches children, delivers results and synthesizes at capacity ${capacity}`,
+    models
+      ? "codemode applies the exact granted model to the requested child only"
+      : `shipped nested recipe batches children, delivers results and synthesizes at capacity ${capacity}`,
     { timeout: 30_000 },
     async (t) => {
       const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-nested-workflow-")));
@@ -108,7 +139,11 @@ for (const capacity of [1, 3])
       });
       const provider = fauxProvider({
         provider: "nested-example",
-        models: [{ id: "script", contextWindow: 200_000, maxTokens: 4096 }],
+        models: [primary, alternate].map(({ id }) => ({
+          id,
+          contextWindow: 200_000,
+          maxTokens: 4096,
+        })),
       });
       let batches = 0;
       let waits = 0;
@@ -116,27 +151,31 @@ for (const capacity of [1, 3])
       provider.setResponses(
         Array.from({ length: 20 }, () => async (context) => {
           turns++;
-          const isParent = context.messages.some(
-            (message) =>
-              message.role === "system" && JSON.stringify(message).includes("pinata_children"),
+          const tool = getCurrentTools(context.messages).find(
+            (tool) => tool.name === "pinata_children",
           );
-          if (!isParent) return fauxAssistantMessage("child evidence");
+          if (!tool) return fauxAssistantMessage("child evidence");
+          const addTool = models ? "codemode" : tool.name;
           const submitted = context.messages.some(
-            (message) => message.role === "toolResult" && message.toolName === "pinata_children",
+            (message) => message.role === "toolResult" && message.toolName === addTool,
           );
           if (!submitted) {
             batches++;
+            const validate = (model?: ModelRef) =>
+              validateToolArguments(tool, fauxToolCall(tool.name, batch(model)));
+            validate();
+            if (!models) {
+              assert.doesNotMatch(JSON.stringify(tool.parameters), /"model"/);
+              assert.throws(() => validate(primary), /model/);
+              return fauxAssistantMessage([fauxToolCall(tool.name, batch())]);
+            }
+            for (const model of models) validate(model);
+            assert.throws(() => validate({ ...primary, provider: "other" }), /model/);
+            assert.throws(() => validate({ ...primary, id: alternate.id }), /model/);
+            assert.throws(() => validate({ ...primary, thinking: alternate.thinking }), /model/);
             return fauxAssistantMessage([
-              fauxToolCall("pinata_children", {
-                requestId: "team/batch",
-                command: {
-                  kind: "add",
-                  workers: ["team-a", "team-b"].map((id) => ({
-                    id,
-                    agent: "builder",
-                    task: `Inspect ${id} and report evidence without editing files.`,
-                  })),
-                },
+              fauxToolCall("codemode", {
+                code: `return await tools.pinata_children(${JSON.stringify(batch(alternate))})`,
               }),
             ]);
           }
@@ -189,9 +228,9 @@ for (const capacity of [1, 3])
         directory: join(directory, "run"),
         modelRuntime,
         definitionDirectories: [join(root, "agents"), join(root, "examples/agents")],
-        grants,
-        parentModel: { provider: "nested-example", id: "script", thinking: "off" },
-        config: { run: { codemode: false, execution: { maxConcurrent: capacity } } },
+        grants: models ? { ...grants, delegation: { ...grants.delegation, models } } : grants,
+        parentModel: primary,
+        config: { run: { codemode: Boolean(models), execution: { maxConcurrent: capacity } } },
       });
       t.after(async () => {
         await host.close("Nested example finished");
@@ -200,10 +239,11 @@ for (const capacity of [1, 3])
       const discovered = await host.runtime.query({ kind: "definitions" }, host.caller);
       assert.equal(discovered.kind, "definitions");
       if (discovered.kind !== "definitions") throw new Error("Expected definitions");
-      assert.equal(
-        delegationAvailability(discovered.definitions, discovered.launch).get("delegator")?.enabled,
-        true,
+      const scope = delegationAvailability(discovered.definitions, discovered.launch).get(
+        "delegator",
       );
+      assert(scope?.enabled);
+      assert.deepEqual(scope.models, models);
       const created = await host.runtime.execute(
         {
           requestId: "lead",
@@ -225,6 +265,8 @@ for (const capacity of [1, 3])
         await host.runtime.wait({}, host.caller, AbortSignal.timeout(20_000));
       const status = await host.runtime.query({ kind: "status" }, host.caller);
       assert(status.kind === "status");
+      assert.deepEqual(status.state.workers["team-a"]?.model, models ? alternate : primary);
+      assert.deepEqual(status.state.workers["team-b"]?.model, primary);
       const parent = { run: host.caller.run, worker: "team", assignment: 1 };
       for (const id of ["team-a", "team-b"]) {
         assert.deepEqual(status.state.workers[id].parentAssignment, parent);

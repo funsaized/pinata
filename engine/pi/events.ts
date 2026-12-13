@@ -106,6 +106,7 @@ class EventIdentities {
     return worker
       ? {
           model: worker.model,
+          ...(worker.modelSource ? { modelSource: worker.modelSource } : {}),
           backend: worker.backend,
           workspace: worker.workspace,
           lifetime: worker.lifetime,

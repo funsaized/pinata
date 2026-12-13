@@ -859,12 +859,6 @@ corresponding field. Worker overrides resolve into frozen launch data.
 | `includeUncommitted`                 | `true`; include dirty content in a new isolated base.                                    |
 | `ui.palette`, `ui.motion`, `ui.keys` | `inherit`, `full`, `{}`.                                                                 |
 
-Model precedence is worker request, per-agent config, definition, default config,
-then parent model. Definition reasoning defaults to `off` when its model is selected.
-Fallback candidates resolve before launch and retain provenance; execution failure
-does not silently rerun on another model. Model objects contain `provider`, `id` and
-`thinking`. Definition discovery alone does not promise model availability.
-
 Key actions are `openFleet`, `parentScreen`, `previousWorker`, `nextWorker`,
 `previousAssignment`, `nextAssignment`, `stop`,
 `background`, `recover`, `refresh`, `scrollUp` and `scrollDown`. Invalid/reserved or
@@ -876,6 +870,32 @@ unless host code classifies them otherwise; known web-provider tools are read-or
 Requests must fit the frozen tool list and grant. Loader and control environment names such
 as `NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` and `PINATA_*` are refused
 in `passEnv`.
+
+### How Piñata picks a model
+
+The coordinator can specify `provider`, `id` and `thinking` in a worker request’s
+`model` object. If you omit `model`, Piñata uses the first setting that applies.
+
+1. `models.<agent>` in the run's merged configuration, such as `models.scout`.
+2. The agent definition's `model` and reasoning effort (default `off`).
+3. `models.default`.
+4. The coordinator's model for a top-level worker, or the immediate parent's
+   frozen model for a nested worker. Inheritance includes the thinking level.
+
+For example, a lead using a different model from the coordinator still launches
+scouts with `models.scout` when that entry exists. A [nested parent](#nested-delegation)
+needs a separate host grant to override this choice.
+
+If the selected model is unavailable, Piñata checks the configured fallback list
+before launch. It uses `fallbacks.<agent>` if present, otherwise the definition's
+nonempty list, then `fallbacks.default`. An empty per-agent list disables fallbacks.
+Discovery alone cannot confirm availability. An execution failure never triggers
+an automatic rerun on a different model.
+
+Press `d` in Fleet or run `pinata status --latest --human` to see the provider,
+model ID, thinking level and source, such as `project models.scout`. If the latest
+attempt reports a different model or thinking level, it appears under `Observed`.
+In JSON, check the worker's `model` and `modelSource`. Older runs may lack the source.
 
 ### Host grants
 
@@ -952,6 +972,27 @@ Children use their definitions within the parent's ceiling. Read-only parents ca
 grant write access. Child tools control only descendants and never receive a root
 source or supervisor credentials. IDs share the run namespace; prefix them by workstream and
 batch independent children in one add call.
+
+By default, `pinata_children` omits the `model` field. To let parents choose from
+specific models, set `delegation.models` in the [host grant](#host-grants).
+Replace the `delegation` object in the example grant with the following, using
+a provider and model ID available in your environment.
+
+```json
+{
+  "maxDepth": 1,
+  "agents": ["builder"],
+  "tools": ["read", "write", "edit", "bash"],
+  "workspaces": ["shared"],
+  "models": [{ "provider": "provider", "id": "model", "thinking": "low" }]
+}
+```
+
+`pinata_agents` lists these choices for enabled parents. An override must match
+all three fields of one entry. Piñata rejects the whole batch if a parent requests
+a choice outside the list. Only listed fallbacks qualify for an explicit override.
+Omitting `model` keeps [normal model selection](#how-piñata-picks-a-model), even
+if the configured model is outside the list.
 
 Descendants share root assignment capacity. A waiting parent occupies a slot. At
 capacity one, `pinata_child_wait` returns `capacity_blocked`: finish the parent with
@@ -1389,8 +1430,7 @@ For example, if one command starts two workers, follow either worker like this:
 1. **Find its acceptance.** The bus emits one `accepted` event per new assignment.
    The two events share a journal revision but have different IDs and refs.
    `resolved` tells you the backend, workspace, lifetime and, when available,
-   model chosen at acceptance. Acceptance means the host recorded the work;
-   the worker may still be queued.
+   the chosen `model` and its `modelSource`. The worker may still be queued.
 2. **Follow the attempt.** `attempt_started` identifies the attempt. Use
    `assignment_state` for execution phases such as preparing or running, and
    activity and progress for the live display. If Pi reports its effective

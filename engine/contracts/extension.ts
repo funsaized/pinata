@@ -10,7 +10,7 @@ import {
   revisionSchema,
   workspaceSchema,
 } from "./common.ts";
-import { commandEnvelopeSchema, runtimeCommandSchema } from "./commands.ts";
+import { commandEnvelopeSchema, modelSourceSchema, runtimeCommandSchema } from "./commands.ts";
 import {
   executionSchema,
   notificationAcknowledgmentRequestSchema,
@@ -154,6 +154,7 @@ export const extensionEventSchema = z.discriminatedUnion("kind", [
     resolved: z
       .strictObject({
         model: modelSchema.optional(),
+        modelSource: modelSourceSchema.optional(),
         backend: backendSchema,
         workspace: workspaceSchema,
         lifetime: lifetimeSchema,

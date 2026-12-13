@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DomainError } from "../contracts/common.ts";
-import { configSchema, type Config } from "../contracts/config.ts";
+import { configSchema, type Config, type ModelLayers } from "../contracts/config.ts";
 import { isMissing } from "../storage/io.ts";
 
 export async function readConfigFile(path: string): Promise<unknown | undefined> {
@@ -48,8 +48,25 @@ export async function readConfigLayers(
 export const entryMergeFields = ["models", "fallbacks", "toolProviders"] as const;
 
 export function resolveConfig(layers: readonly unknown[]): Config {
+  return mergeConfig(layers.map((value) => ({ value }))).config;
+}
+
+export function resolveRunConfig(
+  layers: { personal?: unknown; project?: unknown; run?: unknown },
+  command?: unknown,
+): { config: Config; modelLayers: ModelLayers } {
+  return mergeConfig([
+    { source: "personal", value: layers.personal },
+    { source: "project", value: layers.project },
+    { source: "run", value: layers.run },
+    { source: "run", value: command },
+  ]);
+}
+
+function mergeConfig(layers: readonly { value: unknown; source?: ModelLayers[string] }[]) {
   let merged: Record<string, unknown> = {};
-  for (const layer of layers) {
+  const modelLayers: ModelLayers = {};
+  for (const { value: layer, source } of layers) {
     if (layer === undefined) continue;
     if (!layer || typeof layer !== "object" || Array.isArray(layer))
       throw new DomainError("invalid_input", "Configuration layer must be an object", "config");
@@ -68,10 +85,13 @@ export function resolveConfig(layers: readonly unknown[]): Config {
     const previous = merged;
     merged = { ...merged, ...supplied };
     for (const name of entryMergeFields)
-      if (Object.hasOwn(layer, name))
+      if (Object.hasOwn(layer, name)) {
         merged[name] = { ...(previous[name] as object | undefined), ...parsed.data[name] };
+        if (source && name !== "toolProviders")
+          for (const key of Object.keys(parsed.data[name])) modelLayers[`${name}.${key}`] = source;
+      }
   }
-  return configSchema.parse(merged);
+  return { config: configSchema.parse(merged), modelLayers };
 }
 
 export const webToolNames: readonly string[] = [

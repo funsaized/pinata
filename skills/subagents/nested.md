@@ -26,6 +26,12 @@ capacity constraints. The parent owns decisions about decomposition; the root
 coordinator owns overall checks and acceptance. Batch independent parents in one
 `launch` command. Each parent should batch its ready children in one `add` command.
 
+Leave `model` out of child requests. Piñata checks the per-agent configuration,
+agent definition and run default before inheriting the immediate parent's model
+and thinking level. If the task explicitly calls for a different model and the
+parent has `delegation.models`, copy one complete granted entry. Never guess a
+provider, ID or thinking level.
+
 Inside the parent, use the already-supplied child tools:
 
 ```json

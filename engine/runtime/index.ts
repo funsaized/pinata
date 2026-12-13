@@ -8,6 +8,7 @@ import {
   type AssignmentRef,
   type CallerAuthority,
   type CommandError,
+  type ModelRef,
 } from "../contracts/common.ts";
 import {
   commandEnvelopeSchema,
@@ -16,7 +17,13 @@ import {
   type WorkerRequest,
 } from "../contracts/commands.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
-import { configSchema, type Config, type ConfigLayer } from "../contracts/config.ts";
+import {
+  configSchema,
+  modelLayersSchema,
+  type Config,
+  type ConfigLayer,
+  type ModelLayers,
+} from "../contracts/config.ts";
 import {
   transitionSchema,
   transitionArtifacts,
@@ -92,7 +99,12 @@ export type WorkerResolver = (
   requests: readonly WorkerRequest[],
   caller: CallerAuthority,
   artifacts: { putArtifact(bytes: Uint8Array): Promise<ArtifactRef> },
-  context?: { config?: Config; parentCheckpoint?: SessionCheckpoint },
+  context?: {
+    config?: Config;
+    modelLayers?: ModelLayers;
+    parentModel?: ModelRef;
+    parentCheckpoint?: SessionCheckpoint;
+  },
 ) => Promise<FrozenWorker[]>;
 
 export type EffectObservation = {
@@ -110,13 +122,14 @@ export type RuntimeDiagnostic = { kind: "subscriber_failed" | "execution_failed"
 export type { QueryResult } from "../contracts/runtime.ts";
 
 type Subscriber = { active: boolean; consume: (event: RuntimeEvent) => void | Promise<void> };
+type ConfigResolution = Config | { config: Config; modelLayers: ModelLayers };
 
 export type RuntimeOptions = {
   directory: string;
   manifest?: Manifest;
   fault?: FaultHook;
   resolveWorkers?: WorkerResolver;
-  resolveConfig?: (config?: ConfigLayer) => Config | Promise<Config>;
+  resolveConfig?: (config?: ConfigLayer) => ConfigResolution | Promise<ConfigResolution>;
   launchInfo?: (caller: CallerAuthority, config?: Config) => LaunchInfo;
   discoverDefinitions?: () => Promise<DefinitionSummary[]>;
   effectPort?: InertEffectPort;
@@ -273,9 +286,10 @@ export class Runtime {
     if (caller.kind === "worker") {
       try {
         this.authorize(caller, true);
-        checkChildCommand(this.state, caller, request.command);
+        checkChildCommand(this.state, caller, request);
         if (
           request.command.kind === "add" &&
+          !Object.hasOwn(this.state.receipts, request.requestId) &&
           caller.grants.inheritContext &&
           caller.parentAssignment
         )
@@ -346,31 +360,39 @@ export class Runtime {
         "No worker definition resolver is configured",
         "command.workers",
       );
-    const acceptedConfig = this.state.config
-      ? configSchema.parse(
-          JSON.parse(
-            Buffer.from(await this.store.readArtifact(this.state.config)).toString("utf8"),
-          ),
-        )
-      : undefined;
-    const resolvedConfig =
-      command.kind === "create"
-        ? this.options.resolveConfig
-          ? configSchema.parse(await this.options.resolveConfig(command.config))
-          : command.config
-            ? configSchema.parse(command.config)
-            : undefined
-        : acceptedConfig;
+    let resolvedConfig: Config | undefined;
+    let modelLayers: ModelLayers | undefined;
+    if (command.kind === "create") {
+      const resolved = this.options.resolveConfig
+        ? await this.options.resolveConfig(command.config)
+        : command.config;
+      if (resolved && "config" in resolved) {
+        resolvedConfig = configSchema.parse(resolved.config);
+        modelLayers = modelLayersSchema.parse(resolved.modelLayers);
+      } else if (resolved) resolvedConfig = configSchema.parse(resolved);
+    } else if (this.state.config) {
+      const bytes = await this.store.readArtifact(this.state.config);
+      resolvedConfig = configSchema.parse(JSON.parse(Buffer.from(bytes).toString("utf8")));
+      modelLayers = this.state.modelLayers;
+    }
+    const parent =
+      caller.kind === "worker" && caller.parentAssignment
+        ? this.state.workers[caller.parentAssignment.worker]
+        : undefined;
     const workers = await resolveWorkers(
       immutable(command.workers),
       immutable(caller),
       {
         putArtifact: (bytes) => this.store.putArtifact(bytes),
       },
-      immutable({ config: resolvedConfig, ...(parentCheckpoint ? { parentCheckpoint } : {}) }),
+      immutable({
+        config: resolvedConfig,
+        modelLayers,
+        parentModel: parent?.model,
+        ...(parentCheckpoint ? { parentCheckpoint } : {}),
+      }),
     );
-    if (caller.kind === "worker" && caller.parentAssignment) {
-      const parent = this.state.workers[caller.parentAssignment.worker];
+    if (parent && caller.parentAssignment) {
       for (const worker of workers) {
         worker.parentAssignment = structuredClone(caller.parentAssignment);
         worker.depth = parent.depth + 1;
@@ -381,7 +403,12 @@ export class Runtime {
       command.kind === "create" && resolvedConfig
         ? await this.store.putArtifact(Buffer.from(canonicalJson(resolvedConfig)))
         : undefined;
-    return prepareCommand(this.state, request, caller, { workers, config, resolvedConfig });
+    return prepareCommand(this.state, request, caller, {
+      workers,
+      config,
+      resolvedConfig,
+      modelLayers,
+    });
   }
 
   async focusWorkspace(
@@ -744,12 +771,17 @@ export class Runtime {
                 ),
               )
             : undefined;
+          const launch = this.options.launchInfo?.(caller, config);
+          const parent =
+            caller.kind === "worker" && caller.parentAssignment
+              ? this.state.workers[caller.parentAssignment.worker]
+              : undefined;
           return immutable(
             queryResultSchema.parse({
               kind: "definitions",
               definitions: (await this.options.discoverDefinitions?.()) ?? [],
-              ...(this.options.launchInfo
-                ? { launch: this.options.launchInfo(caller, config) }
+              ...(launch
+                ? { launch: parent ? { ...launch, parentModel: parent.model } : launch }
                 : {}),
             }),
           );
