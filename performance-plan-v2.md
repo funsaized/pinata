@@ -12239,6 +12239,49 @@ regular HEAD file. Use Git's separate symbolic-ref lookup
 for other layouts, chains and unfamiliar output. Never
 reuse the index digest or skip checking the operation lock.
 
+##### Guarded repository checks in application and rollback
+
+`ref-proof-{22.19.0,24.19.0,26.14.0}` rerun both v0.2.2 and
+`g-ready` through all 177 observations. The digest matched.
+Across this set of deliberately awkward layouts the fallback
+raised the total command count 394 → 453. Reuse the freshly
+returned commit when the fields are unambiguous, even if Git
+still needs to determine the branch. Check the raw HEAD
+file only on a clean match with the expected Git commit and
+branch in the files layout. `edge-*` repeats all three
+versions on this shorter implementation, `g-compact`. Same
+digest. Total commands 379.
+
+`git-proof` uses the 96-file change on 256 dirty files.
+Six rotations before simplifying the fallback, with the
+same measuring hooks for all three builds. Times in ms.
+
+| Stage | Release | Starting branch | Guarded | Release / guarded | Range | SD | Wins |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| Apply | 4,512 | 4,645 | 3,025 | 1.58 | 1.38–2.28 | 0.32 | 6 |
+| Retry | 321 | 335 | 331 | 0.97 | 0.93–1.02 | 0.04 | 2 |
+| Roll back | 4,104 | 4,071 | 2,643 | 1.56 | 1.47–1.65 | 0.09 | 6 |
+| Three stages | 8,955 | 9,171 | 6,003 | 1.54 | 1.40–1.87 | 0.16 | 6 |
+| Through exit | 13,084 | 13,364 | 10,236 | 1.31 | 1.23–1.58 | 0.13 | 6 |
+| CPU | 12,505 | 12,482 | 9,932 | 1.25 | 1.22–1.28 | 0.03 | 6 |
+
+Peak process tree RSS 327 / 323 / 324 MiB, at most 108
+descriptors, no observed survivors. Apply loop p99 1.69 /
+1.68 / 1.67 ms. Largest gaps on the 2 ms timer 4.46 / 4.11 /
+5.80 ms. This got worse in all six pairs. Check it again
+with the compact implementation and the final branch.
+
+`logs/git-loc-*` and `logs/compact-loc-*` passed formatting,
+`npm run check`, 247 focused cases, public API, reference
+and package checks. Installed native Pi 1.10.0 completed five
+scripted assignments and 40 commands on Node 24.19. Five
+targeted cases passed on each of the three Node versions.
+Tests switch branches at the same commit after syncing a
+file, stage an unrelated edit during rollback, then restore
+the expected metadata and reconcile. Check malformed replies,
+reftable, symbolic chains, an older Git option echo and a
+shadowed unborn branch too.
+
 ##### Applying saved snapshots and preparing explicit inputs
 
 `lab/work-snapshot.py` adds capture of the edited worktree,

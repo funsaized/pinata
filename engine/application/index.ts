@@ -403,7 +403,7 @@ export class ApplicationStore {
     if (!this.lease)
       throw new DomainError("owner_unconfirmed", "Application has no operation lock");
     await this.lock.assert(this.lease);
-    const current = await repository(this.destination, await this.helpers.git(), signal);
+    const current = await repository(this.destination, await this.helpers.git(), signal, expected);
     if (!current || digestValue(current) !== digestValue(expected))
       throw new DomainError(
         "conflict",

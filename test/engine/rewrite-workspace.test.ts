@@ -115,6 +115,56 @@ test("checkout observation combines repository facts and falls back for ambiguou
   assert(unborn.branch);
 });
 
+test("checkout rechecks require a matching direct HEAD before trusting the joined reply", async (t) => {
+  const { root, git, setup } = await fixture(t);
+  const current = await repository(root, git);
+  assert(current?.branch && current.head);
+  const joined =
+    [
+      current.objectFormat,
+      root,
+      current.commonDirectory,
+      current.gitDirectory,
+      "files",
+      current.head,
+      current.branch,
+    ].join("\n") + "\n";
+  const run = git.run.bind(git);
+  let reply = joined;
+  const commands: string[] = [];
+  git.run = async (cwd, args, options) => {
+    commands.push(args[0]);
+    if (args.includes("--symbolic-full-name"))
+      return { code: 0, stdout: Buffer.from(reply), stderr: "" };
+    return run(cwd, args, options);
+  };
+  const check = () => repository(root, git, undefined, current);
+  const head = join(current.gitDirectory, "HEAD");
+  const file = await readFile(head, "utf8");
+  assert.deepEqual(await check(), current);
+  if (file === "ref: " + current.branch + "\n") assert.deepEqual(commands, ["rev-parse"]);
+  for (const variant of [
+    joined + "extra\n",
+    joined.replace("\nfiles\n", "\nreftable\n"),
+    joined.replace("\nfiles\n", "\n--show-ref-format\n"),
+  ]) {
+    commands.length = 0;
+    reply = variant;
+    assert.deepEqual(await check(), current);
+    assert(commands.includes("symbolic-ref"));
+  }
+  reply = joined;
+  await setup("branch", "other", current.head);
+  await setup("symbolic-ref", "HEAD", "refs/heads/other");
+  assert.equal((await check())?.branch, "refs/heads/other");
+  await setup("symbolic-ref", "refs/heads/redirect", "refs/heads/other");
+  await setup("symbolic-ref", "HEAD", "refs/heads/redirect");
+  assert.equal((await check())?.branch, "refs/heads/other");
+  await setup("symbolic-ref", "HEAD", "refs/heads/unborn");
+  await setup("symbolic-ref", "refs/heads/HEAD", current.branch);
+  assert.equal((await check())?.branch, "refs/heads/unborn");
+});
+
 test("the host captures one worktree base per team and sees an edit in the next command", async (t) => {
   const { root, directory } = await fixture(t);
   const { openHost } = await import("./fixtures/rewrite-cli-factory.ts");

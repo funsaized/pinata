@@ -308,6 +308,59 @@ test(
 );
 
 test(
+  "application rechecks same-commit branch switches and staged edits after syncing each file",
+  { timeout: 30_000 },
+  async (t) => {
+    let change: (() => Promise<void>) | undefined;
+    const afterSync = async (point: string) => {
+      if (point === "application.file.file.txt.sync.after") await change?.();
+    };
+    const fixture = await applicationFixture(afterSync);
+    let recovered: ApplicationStore | undefined;
+    t.after(async () => {
+      await recovered?.close();
+      await fixture.store.close();
+      await rm(fixture.directory, { recursive: true, force: true });
+    });
+    const { root, repo, git } = fixture;
+    assert(repo.head && repo.branch);
+    const snapshot = await fixture.snapshot(1, after("verified\n"));
+    const target = join(root, "file.txt");
+    const index = join(repo.gitDirectory, "index");
+    const before = await readFile(index);
+    await git.run(root, ["branch", "other", repo.head]);
+    change = async () => {
+      await git.run(root, ["symbolic-ref", "HEAD", "refs/heads/other"]);
+    };
+    await assert.rejects(fixture.store.apply({ snapshot }), /HEAD, branch or index/);
+    assert.equal(await readFile(target, "utf8"), "base\n");
+    assert.deepEqual(await readFile(index), before);
+    change = undefined;
+    await fixture.store.close();
+    recovered = await fixture.reopen(afterSync);
+    await assert.rejects(recovered.reconcile(), /HEAD, branch or index/);
+    await git.run(root, ["symbolic-ref", "HEAD", repo.branch]);
+    const receipt = await recovered.reconcile();
+    assert(receipt);
+    assert.equal(receipt.status, "applied");
+    change = async () => {
+      await writeFile(join(root, "user.txt"), "user edit\n");
+      await git.run(root, ["add", "user.txt"]);
+    };
+    await assert.rejects(recovered.rollback(receipt.operationId), /HEAD, branch or index/);
+    assert.equal(await readFile(target, "utf8"), "verified\n");
+    assert.notDeepEqual(await readFile(index), before);
+    change = undefined;
+    await recovered.close();
+    await writeFile(index, before);
+    recovered = await fixture.reopen();
+    assert.equal((await recovered.reconcile())?.status, "rolled_back");
+    assert.equal(await readFile(target, "utf8"), "base\n");
+    assert.equal(await readFile(join(root, "user.txt"), "utf8"), "user edit\n");
+  },
+);
+
+test(
   "application validates changed secret paths, symlinks, gitlinks, destination links and repository metadata",
   { timeout: 30_000 },
   async (t) => {
