@@ -25,7 +25,7 @@ import {
   composerHint,
   requestedAccess,
 } from "./projection.ts";
-import { agentAccent, modelAccent, type Paint } from "./palette.ts";
+import { agentAccent, modelAccent, nativeRows, type Paint } from "./palette.ts";
 import { inputAction } from "./actions.ts";
 import { inspectRows, recoveryDetails } from "./inspection.ts";
 import {
@@ -598,7 +598,10 @@ export function screenRows(router: ScreenRouter, options: RenderOptions): string
       // Reserve the focus, feedback and shortcut rows even when feedback is empty.
       const available = Math.max(0, height - output.length - 3);
       const visible = view.visible(body, available, !!view.follow);
-      output.push(...Array.from({ length: available - visible.length }, () => ""), ...visible);
+      output.push(
+        ...Array.from({ length: available - visible.length }, () => ""),
+        ...(options.presentation ? nativeRows(visible, paint) : visible),
+      );
       footer.push(conversationFocus(router, assignment.ref, view, layout));
     }
   }

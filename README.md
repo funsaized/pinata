@@ -204,10 +204,14 @@ favorite across sessions.
 Pi defaults to `inherit`, which follows the host theme. In the standalone
 viewer, `inherit` uses the terminal's own colors. Try `pinata demo` for the
 Piñata palette, or `pinata demo --palette rose-pine-dawn` for a light palette.
-Named palettes support 24-bit RGB and 256-color terminals. Basic terminals,
-`TERM=dumb`, `NO_COLOR`, and `terminal-default` use plain labels and selection
-markers. `PINATA_ASCII=1` and `TERM=dumb` select ASCII decorations while
-preserving your text.
+Named palettes support 24-bit RGB and 256-color terminals. If Pi's syntax
+highlighting or tool text blends into the background, Piñata adjusts the text
+color against the palette or the tool card's own background. Choose `inherit`
+to keep Pi's colors unchanged.
+
+Basic terminals, `TERM=dumb`, `NO_COLOR`, and `terminal-default` use plain
+labels and selection markers. `PINATA_ASCII=1` and `TERM=dumb` select ASCII
+decorations while preserving your text.
 
 With `ui.motion: "full"`, the candy character moves on a fixed track.
 A diamond traces dependency release. A check marks completion and a short

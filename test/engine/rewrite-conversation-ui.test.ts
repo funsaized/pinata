@@ -19,7 +19,7 @@ import {
   conversationMarkdown,
   renderConversation,
 } from "../../engine/ui/conversation.ts";
-import { createPaint } from "../../engine/ui/palette.ts";
+import { createPaint, nativeRows } from "../../engine/ui/palette.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { PinataScreen } from "../../engine/ui/screen.ts";
 import { displayText } from "../../engine/ui/text.ts";
@@ -805,6 +805,48 @@ test("addressed follow-ups show the exact assignment and keep the retry token in
       assert.match(content, /\/pinata-retry/);
       assert.match(content, /test-input/);
     } else assert.doesNotMatch(content, /[{}]|token|input|request|older run/);
+  }
+});
+
+test("mixed Pi themes keep the syntax, card and overlay colors separate on resize", () => {
+  initTheme("dark", false);
+  const pale = "\u001b[38;2;222;224;225m";
+  const dark = "\u001b[48;2;37;65;49m";
+  const presentation = piConversationPresentation({
+    fg: (_token, text) => pale + text + "\u001b[39m",
+    bg: (_token, text) => dark + text + "\u001b[49m",
+  });
+  presentation.markdown.highlightCode = (text) => [pale + text + "\u001b[39m"];
+  const entries = [
+    { message: { role: "assistant", content: "```ts\nconst answer = 42\n```" } },
+    { message: { role: "toolResult", toolCallId: "read", toolName: "read", content: "value" } },
+  ];
+  const layoutOwner = {};
+  for (const width of [120, 60, 30]) {
+    const render = (name: "one-light" | "pinata" | "inherit") => {
+      const paint = createPaint(name);
+      const rows = renderConversation(entries, {
+        width,
+        paint,
+        expanded: false,
+        layoutOwner,
+        presentation,
+      });
+      assert(rows.some((line) => line.includes("answer") && line.includes(pale)));
+      return nativeRows(rows, paint);
+    };
+    const light = render("one-light");
+    const code = light.find((line) => line.includes("answer"));
+    const card = light.find((line) => line.includes("value"));
+    assert(code && !code.includes(pale) && code.includes("\u001b[38;2;"));
+    assert(card && card.includes(pale) && card.includes(dark));
+    assert(light.every((line) => visibleWidth(line) <= width));
+    for (const name of ["pinata", "inherit"] as const) {
+      const rows = render(name);
+      assert(rows.some((line) => line.includes("answer") && line.includes(pale)));
+      assert.deepEqual(rows.map(stripTerminalSequences), light.map(stripTerminalSequences));
+    }
+    assert.deepEqual(render("one-light"), light);
   }
 });
 

@@ -26,7 +26,7 @@ import {
 } from "../../engine/contracts/index.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { PinataScreen, resolveKeys } from "../../engine/ui/screen.ts";
-import { createPaint, modelAccent } from "../../engine/ui/palette.ts";
+import { createPaint, modelAccent, nativeRows } from "../../engine/ui/palette.ts";
 import { displayText, fit, lines, padded } from "../../engine/ui/text.ts";
 import { invokeCoordinatorTool } from "../../engine/pi/tools.ts";
 import { activityIndicator, paintActivity } from "../../engine/ui/tree.ts";
@@ -261,6 +261,32 @@ function luminance(hex: string): number {
     .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
 }
 
+test("native colors leave terminal slots and unknown codes alone and respect a reset", () => {
+  const light = createPaint("one-light");
+  const pale = "\u001b[38;2;251;253;255m";
+  const rows = [
+    "\u001b[38;5;3mbase",
+    "\u001b[48;5;9m" + pale + "base",
+    "\u001b[38;2;999;1;1munknown",
+    "\u001b[38;5;256munknown",
+    "\u001b[38;2;1;2mshort",
+    "\u001b[1;38;5;231mcombined",
+  ];
+  assert.deepEqual(nativeRows(rows, light), rows);
+  const [corrected] = nativeRows([pale + "canvas"], light);
+  assert(!corrected.includes(pale));
+  const prefix = "\u001b[48;5;16m" + pale + "card\u001b[0m";
+  assert.deepEqual(nativeRows([prefix + pale + "canvas"], light), [prefix + corrected]);
+  const original = [pale + "unchanged"];
+  for (const paint of [
+    createPaint("inherit", { inherit: (_, text) => text }),
+    createPaint("terminal-default"),
+    createPaint("one-light", { noColor: true }),
+  ]) {
+    assert.deepEqual(nativeRows(original, paint), original);
+  }
+});
+
 test("every palette has readable text, semantic accents and explicit terminal fallbacks", () => {
   for (const name of paletteSchema.options) {
     for (const options of [{ noColor: true }, { terminal: "dumb" }, { enabled: false }])
@@ -282,6 +308,28 @@ test("every palette has readable text, semantic accents and explicit terminal fa
             : "#" + channels.map((channel) => channel.toString(16).padStart(2, "0")).join(""),
         );
       };
+      const canvas = ink(paint("background", ""), 48);
+      for (const color of mode === "truecolor"
+        ? ["2;250;250;250", "2;56;58;66", "2;105;173;208", "2;157;165;169"]
+        : ["5;16", "5;231", "5;102", "5;178"]) {
+        const token = "\u001b[38;" + color + "m";
+        const surface = "\u001b[48;" + color + "m";
+        const row = token + "code" + surface + token + "card\u001b[49m" + token + "back";
+        const [rendered] = nativeRows([row], paint);
+        assert.equal(stripTerminalSequences(rendered), "codecardback");
+        assert(rendered.includes(surface));
+        const [start, card, end] = rendered.split(/code|card/);
+        for (const [fg, bg] of [
+          [ink(start, 38), canvas],
+          [ink(card, 38), ink(surface, 48)],
+          [ink(end, 38), canvas],
+        ]) {
+          assert(
+            (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05) >= 4.5,
+            `${name}/${mode}/${color}`,
+          );
+        }
+      }
       for (const token of [
         "text",
         "muted",

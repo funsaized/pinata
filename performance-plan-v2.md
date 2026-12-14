@@ -16299,3 +16299,137 @@ the worker runs nor makes the durable queue shorter.
 `logs/uo-checked-*` passed 183 focused tests, four
 on each supported Node line, check, API, reference,
 docs and installation. See also `logs/live-turn-*`.
+
+### Pi syntax and tool colors on a named canvas
+
+In the dark Pi theme, switching Piñata to One Light left
+syntax nearly invisible. On the other hand, the dark
+surfaces under Pi's own cards still need light text.
+Keep Pi's layout. On named palettes, follow the separate
+foreground, background and reset codes Pi emits. Adjust
+just a foreground below 4.5 on its current surface. Test
+the actual RGB or xterm value after each tint step.
+A reset restores the named canvas for subsequent ink.
+Leave inherited and unstyled terminals, terminal-defined
+slots 0–15 and unknown sequences alone. A bounded cache
+of 256 color pairs contains no screen or worker text.
+
+- `uv-good` corrected colors in the conversation layout
+  cache. It changed source rows after a palette switch
+  and failed two existing tests. See `logs/p6-contrast`.
+  Keep those rows untouched. `uw-good` corrects the
+  visible conversation rows and Fleet Markdown previews
+  at display time. `uo-final` is the same UI before
+  color correction.
+- `uw-network` used six fresh pairs for each mode of
+  the reconnect exercise in offline Pi 1.10.0. I checked
+  the colored captures in `uw-shots`, including the
+  One Light frame at 60 columns and the draft below it.
+  `lab/ui-contrast.py` follows explicit foreground and
+  background runs in the actual rows. In the One Light
+  frame 540 of 540 sampled code runs below 4.5 fell
+  to zero. Minimum contrast rose from 1.269 to 4.530,
+  still with five distinct foregrounds. Heading failures
+  fell from 54 of 162 to zero, tool failures from 54
+  of 324 to zero. Minima rose from 2.441 to 4.631 and
+  4.464 to 4.681 respectively. At 120 columns Pi owns
+  both colors. Its tool surface still had 108 of 648
+  samples at 4.464. No contrast inference for terminal
+  defaults at 30. All 216 reconnect frames passed the
+  identity and draft checks.
+- Summaries in `uw-network/paired` are medians across
+  six runs of each session statistic. PTY arrival follows
+  the emitted bytes. It excludes physical display time.
+
+| Mode | Input to request p95 ms | Input to PTY p95 ms | Activity to PTY p95 ms | Total composition ms | CPU / elapsed ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Background, off | 3.23 → 3.72 | 7.18 → 8.01 | 3.90 → 4.12 | 43.6 → 45.9 | 1029 / 3643 → 1047 / 3657 | 189 → 188 |
+| Burst, full | 3.01 → 3.64 | 6.31 → 7.39 | 4.60 → 4.17 | 75.1 → 78.4 | 1304 / 3701 → 1205 / 3660 | 192 → 193 |
+| Steady, reduced | 3.39 → 3.43 | 6.95 → 6.87 | 3.90 → 4.03 | 69.9 → 76.5 | 1163 / 3662 → 1224 / 3693 | 191 → 190 |
+
+The paired input-to-PTY ratios were 0.95× (0.74–1.25,
+SD 0.20), 0.85× (0.77–1.17, SD 0.15) and 1.04×
+(0.67–1.45, SD 0.29). The input-to-request gate stays
+at 100 ms. This fixes readability at some cost.
+
+The pinned Pi 1.5.0 CLI can emit a loading frame first
+on both sides. The stricter first-frame assumption in
+`uv-first` failed. `lab/uw-native.sh` records both
+frames for the same Enter. In the single `uw-first`
+pair, the interval from the loading frame to the
+first loaded frame was 26.46 → 28.86 ms.
+
+#### Can correction skip repeated work?
+
+`lab/un-redraw.mjs` repeatedly renders 42 lines of
+highlighted TypeScript at 60 columns. `un-trace`
+captured one profile per operation. In 144 static
+frames, foreground lookup and its replacement callback
+each took about 2–3 ms of main-thread samples. In
+`un-input` each trial renders 480 frames per case
+after 60 warmups. Six rotations, fresh processes.
+Times in ms, medians of the per-process statistics.
+
+| Variant | Static | Scroll | Edit | Change palette | Plain | Scroll p95 per frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier UI | 92 | 64 | 150 | 71 | 37 | 0.14 |
+| Pattern, `un-view` | 99 | 81 | 165 | 86 | 34 | 0.18 |
+| Hand scanner | 103 | 87 | 173 | 90 | 35 | 0.21 |
+| Same position | 84 | 86 | 151 | 88 | 37 | 0.20 |
+| Any position last frame | 83 | 66 | 148 | 89 | 36 | 0.16 |
+
+Scroll elapsed with the pattern was 0.80× (0.74–0.87,
+SD 0.05, no wins) and scroll CPU rose 86 → 106 ms.
+Keeping the last frame saved about 0.03 ms per scroll
+frame but slowed palette changes and kept previous
+conversation text alive. Drop it and the manual parser.
+All 42 text checks matched, with a single common color
+digest among all six corrected variants. See
+`lab/un-variants.py`, `lab/p6-redraw.sh` and the
+individual reports for sizes, loop delay and tails.
+
+#### Reconnect from a release checkout
+
+`lab/p6-tested.sh`, `ux-network`, system Pi 1.10.0
+on Node 26.14. Six pairs per mode against the release.
+`ux-checked` includes the display correction with a named
+escape character in the matcher. Its colored frame hashes
+matched `uw-good` in all six `ux-repeat` rotations.
+`ux-first/opening` shows two more pairs on the installed
+Pi 1.5.0 CLI with first loaded frames about 27 ms after
+the start of the loading frame on both sides.
+
+| Mode | Input to request p95 ms | Input to PTY p95 ms | Activity to PTY p95 ms | Total composition ms | Terminal kB | CPU / elapsed ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Background, off | 3.32 → 4.48 | 6.79 → 8.85 | 4.75 → 4.44 | 55 → 50 | 161 → 144 | 1120 / 3712 → 1164 / 3742 | 189 → 189 |
+| Burst, full | 4.40 → 3.37 | 9.79 → 6.81 | 5.69 → 4.96 | 125 → 73 | 255 → 242 | 1444 / 3753 → 1254 / 3687 | 193 → 192 |
+| Steady, reduced | 3.40 → 3.29 | 7.21 → 6.91 | 4.87 → 4.32 | 103 → 78 | 183 → 173 | 1270 / 3688 → 1249 / 3687 | 191 → 191 |
+
+The input-to-PTY ratios were 0.84× (0.69–1.08,
+SD 0.15), 1.34× (0.87–1.73, SD 0.35) and 1.03×
+(0.79–1.06, SD 0.11). The first Fleet render took
+roughly 5–6 ms instead of 11–12. First Enter rose
+from 7–8 to 11 ms in every pair. The paired ratios for
+the sum of these two times were 1.03×, 1.12× and
+1.17× with losses in each set. Background input to request
+also regressed in all six. See `paired` for the full
+spread, `table` for pooled inputs and `checked` for
+216 reconnect frames. No sampled survivors.
+
+I inspected all six captures in `ux-shots`. The first
+120-column Fleet showed eight active workers, 24
+queued and the selected worker in both panes.
+The conversation kept the selection, Markdown and
+three distinct native surfaces. At 60 columns the
+light background left the headings and code readable.
+Across disconnect and reconnect the draft stayed
+visible. At 30 columns the header showed worker and
+assignment, state, checkout, access and all of
+`Ctx 12.0%`. The footer switched between commands
+and steering. On One Light, 270 of 324 sampled tool
+runs had been below 4.5 on release, the worst at
+1.015. None fell below 4.5 on this branch. The
+120-column host still chooses its own colors.
+`logs/ux-tested-*` passed 185 focused tests, seven
+per supported Node version, check, API, reference,
+installation and docs.

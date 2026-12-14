@@ -19,7 +19,7 @@ import {
   showsProgress,
   type FleetFilter,
 } from "./projection.ts";
-import { agentAccent, type Paint } from "./palette.ts";
+import { agentAccent, nativeRows, type Paint } from "./palette.ts";
 import type { DependencyRow, ScreenRouter } from "./router.ts";
 import { recoveryDetails } from "./inspection.ts";
 import { safePreview, safePreviewBlock } from "../sources/preview.ts";
@@ -206,7 +206,10 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
       preview = `Preview incomplete. ${enterHint}`;
   }
   const sectionLimit = Math.max(1, Math.floor((height - 8) / 2));
-  const markdown = (value: string) => conversationMarkdown(value, width, paint, presentation);
+  const markdown = (value: string) => {
+    const rows = conversationMarkdown(value, width, paint, presentation);
+    return presentation ? nativeRows(rows, paint) : rows;
+  };
   const waiting = assignmentDecisions(router.viewState, ref)?.open[0]?.decision === "wait";
   const agent = worker.agent === worker.id ? "" : worker.agent;
   const { model, source } = modelSelection(worker, ascii);
