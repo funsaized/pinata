@@ -1,6 +1,6 @@
 import type { BigIntStats, Stats } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstat, mkdir, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DomainError } from "../contracts/index.ts";
 import { mapFileBatch } from "../storage/file-batches.ts";
 import { isMissing } from "../storage/io.ts";
@@ -122,6 +122,43 @@ export async function inspectWorkspaceFiles<T>(
       parents,
     });
     return inspect(path, absolute);
+  });
+}
+
+// Finish initial checks and parent creation before a reader or hook can
+// move a sibling's directory. Each write still checks its own path again.
+export async function prepareWorkspaceFiles<T extends { path: string }>(
+  root: string,
+  entries: readonly T[],
+  signal: AbortSignal,
+  write: (entry: T, path: string) => Promise<void>,
+): Promise<void> {
+  signal.throwIfAborted();
+  if ((await canonicalWorkspace(root)) !== root)
+    throw new DomainError("conflict", "Workspace moved during preparation");
+
+  const parents = new Map<string, Promise<Stats>>();
+  const directories = new Map<string, Promise<string | undefined>>();
+  const prepare = async (entry: T) => {
+    const path = await resolveEntry(root, workspaceParts(entry.path), { parents });
+    signal.throwIfAborted();
+    const directory = dirname(path);
+    let pending = directories.get(directory);
+    if (!pending) {
+      pending = mkdir(directory, { recursive: true });
+      directories.set(directory, pending);
+    }
+    await pending;
+    return path;
+  };
+  // A failed parent must not cancel independent writes or take precedence
+  // over an earlier error in manifest order.
+  const paths = await Promise.allSettled(entries.map(prepare));
+  await mapFileBatch(entries, async (entry, index) => {
+    const result = paths[index];
+    if (result.status === "rejected") throw result.reason;
+    signal.throwIfAborted();
+    await write(entry, result.value);
   });
 }
 

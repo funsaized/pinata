@@ -11,8 +11,17 @@ evidence remains in `bench/results/perf-20261212/`. All providers in this
 study are scripted or local loopbacks.
 
 The [follow-up on priorities 2–6](#continuing-priorities-2-to-6)
-starts at `ee04ead`. The time limit applied to launch work.
-The first set of results below describes the branch at that point.
+starts at `ee04ead`. Its evidence is in
+`bench/results/perf-v2-followup-20261214/`. The time limit
+applied to launch work. The first set of results below describes
+the branch at that point.
+
+| Follow-up | Where to start |
+| --- | --- |
+| Finishing work | [Shell cleanup](#stop-the-shell-processes-owned-by-one-worker), [five rounds on one host](#five-turns-on-every-worker-in-the-same-run), [lost acknowledgments](#recovery-after-every-send-loses-its-reply) |
+| Cold processes | [First supervised tool](#repeat-the-first-supervised-tool), [idle writes](#keep-the-process-observations-reduce-idle-writes), [installed CLI](#generate-exact-cli-replies-with-the-package) |
+| Long sessions | [First open](#recovery-without-three-copies-of-the-run), [large results](#paging-a-result-larger-than-the-cache), [128 rounds](#recheck-128-rounds-on-eight-live-sessions) |
+| Workspaces | [10k baseline](#the-unchanged-10000-file-benchmark), [handing off a patch](#applying-after-100000-checkout-operations), [preparation](#preparing-independent-files), [non-Git capture](#discovery-outside-git) |
 
 ## What to review first
 
@@ -11901,7 +11910,7 @@ six pairs. Peak sampled RSS 524 → 370 MiB, held heap
 descriptors, no observed survivors. Neither exercise times
 visible terminal frames.
 
-### Large checkouts from capture through patch handoff
+## Large checkouts from capture through patch handoff
 
 Return to the 10,000-file case. Use v0.2.2 as control,
 `e517a92` as the starting branch. The earlier descriptor
@@ -11957,7 +11966,7 @@ calls, worker and patch checks are separate from the original
 no-worker benchmark. The helper close and application close
 remain charged in both.
 
-#### The unchanged 10,000-file benchmark
+### The unchanged 10,000-file benchmark
 
 `ws-base` has six alternating pairs, dirty, setup, durable.
 Times are trial medians in ms, ratios are paired
@@ -11982,7 +11991,7 @@ observed survivors. The branch already helps repeated capture
 and inspection. First freeze and preparation are unresolved.
 The larger wins over `4f0109f` predate v0.2.2.
 
-#### Where the time goes
+### Where the time goes
 
 `ws-profile` and `ws-profile-old` add a CPU profile and
 logical call intervals. Use `lab/ws-report.py` to see the
@@ -12028,7 +12037,7 @@ a second validation of a private snapshot. Reject a faster
 encoder that changes one byte, skips a malformed object or
 opens a window for caller mutations.
 
-#### Actual workers and setup
+### Actual workers and setup
 
 The first `worker-check` and `worker-local` drivers granted
 setup tools without installing the in-process supervisor.
@@ -12077,7 +12086,7 @@ setup command checks access to an included file. Do not
 extrapolate that cost to installing dependencies. Up to 109
 descriptors, no observed survivors.
 
-#### How low can the write cost go?
+### How low can the write cost go?
 
 `lab/ws-atoms.mjs` separates the work to make independent
 files from the cost to prove the experiment correct. Each
@@ -12120,13 +12129,13 @@ Btrfs. No claim about how many physical extents were shared.
 Do not replace the portable small-file path with shell copies
 or change the large-file threshold on these results.
 
-#### Manifest, snapshot and patch experiments
+### Manifest, snapshot and patch experiments
 
 Record these screens separately. All use private copies of
 the source. Keep the original protocol and controls available
 for release comparisons once a candidate is ready.
 
-##### Manifest processing
+#### Manifest processing
 
 `lab/manifest-proto.py` first changes only the SHA-256 input
 construction, then the complete canonical encoding, then
@@ -12191,7 +12200,7 @@ strict schema and fall back to the existing whole parser on
 an uncertain boundary, bad record or different layout. Add
 malformed and mutation cases at the actual split points.
 
-##### Can verified manifests stay responsive during handoff?
+#### Can verified manifests stay responsive during handoff?
 
 `lab/mg-gen.py` reuses the journal's bounded array
 decoder, validates entries in groups, checks every path
@@ -12227,7 +12236,7 @@ First freeze took 5,153 → 5,204 ms and preparation
 4,394 → 4,895. Retest. None of these variants removes
 the cost of materialization or durability.
 
-##### Verified manifest reader against the release
+#### Verified manifest reader against the release
 
 `lab/mg-ready.py` combines the candidate with the Git changes.
 `trees/m-final` has the formatted implementation. Pass private
@@ -12276,7 +12285,7 @@ All sizes and independent checks through exit took
 5,952 → 3,444 ms, peak RSS 643 → 465 MiB. Peak descriptors
 21, no observed survivors.
 
-##### What changes in a dirty 10k checkout?
+#### What changes in a dirty 10k checkout?
 
 `mg-real` repeats the metered durable run with setup in
 six rotations. `release` uses the engine from v0.2.2.
@@ -12326,7 +12335,7 @@ Against the reversal, preparation and elapsed time
 each lost five pairs. Keep the responsiveness gain.
 No claim for overall time on this fixture.
 
-##### Repository identity on repeated file changes
+#### Repository identity on repeated file changes
 
 `lab/g-checkout.py`, `lab/g-test.mjs`, `g-sha` and `g-other`
 compare fresh Git replies with separate queries. Cover SHA-1,
@@ -12374,7 +12383,7 @@ regular HEAD file. Use Git's separate symbolic-ref lookup
 for other layouts, chains and unfamiliar output. Never
 reuse the index digest or skip checking the operation lock.
 
-##### Guarded repository checks in application and rollback
+#### Guarded repository checks in application and rollback
 
 `ref-proof-{22.19.0,24.19.0,26.14.0}` rerun both v0.2.2 and
 `g-ready` through all 177 observations. The digest matched.
@@ -12439,7 +12448,7 @@ not reproduce consistently. Peak RSS 330 → 321 MiB, up to
 108 descriptors, no observed survivors. No change to how
 many times the operation checks its lease and destination.
 
-##### Applying saved snapshots and preparing explicit inputs
+#### Applying saved snapshots and preparing explicit inputs
 
 `lab/work-snapshot.py` adds capture of the edited worktree,
 a second prepared worker using that snapshot as an input,
@@ -12503,7 +12512,7 @@ Inspect historical journals separately. The retained state
 checks can dominate a later application even with one file
 in the next change.
 
-##### Fewer changes to retain a snapshot
+#### Fewer changes to retain a snapshot
 
 `lab/app-simple.py` varies which operations overlap.
 `snap-slim` runs two rotations on 2,000 dirty files. Times
@@ -12543,7 +12552,7 @@ passed individually on Node 22.19, 24.19 and 26.14. They
 include a blocked sibling during a failed sync and recovery
 and rollback after deleting the original run artifacts.
 
-##### Snapshot handoff against the release
+#### Snapshot handoff against the release
 
 `snapshot-proof` compares v0.2.2 and `d2e8c70`, six
 alternating fresh pairs, 3,000 dirty files with setup.
@@ -12570,7 +12579,7 @@ gap 7.51 → 8.76. Retry p99 3.11 → 3.52, largest gap
 3.31 → 4.27, higher in all six pairs. The group reduces
 new copies. Retry still has to prove the whole snapshot.
 
-##### Repeated reads of application history
+#### Repeated reads of application history
 
 `lab/app-history.mjs` performs a real one-file application
 and rollback. It repeats that pair in a synthetic journal,
@@ -12612,7 +12621,7 @@ a fresh parse, so a second deep copy would repeat that work.
 Even after yielding in the verification loop, parsing the
 large document in one call still costs 74 ms.
 
-##### Does the savings survive another apply and rollback?
+#### Does the savings survive another apply and rollback?
 
 `lab/app-write.mjs` adds a fresh one-file apply, an identical
 retry and rollback after each history. It checks status,
@@ -12658,7 +12667,7 @@ Rebuild everything from disk on retry or recovery.
   every block took 321 vs 311 ms with no clear p99 benefit.
   Halving the short settings again took 324 ms with p99 2.2.
 
-##### Read, publish and interrupt the first implementation
+#### Read, publish and interrupt the first implementation
 
 `j-direct` adds reference checks for the prefix. The
 decoder accepts a split only when the surrounding document
@@ -12716,7 +12725,7 @@ syntax errors. The probes vary alias keys, UTF-8, escaped
 delimiters, historical defaults, truncation and damage near
 each split.
 
-##### The remaining stall at 100,000 operations
+#### The remaining stall at 100,000 operations
 
 `lab/app-scale.mjs` generates 1k, 10k and 100k operations
 without retaining a second full fixture. It streams a fresh
@@ -12742,7 +12751,7 @@ the last two took 679 ms from apply through rollback vs
 results and failures. Verify negative zero, changed order
 and every field of both directions before acceptance.
 
-##### A linear scan before the first yield
+#### A linear scan before the first yield
 
 `lab/j-end.py` and `jend-screen` timed reading bytes,
 locating the end of the operations array, decoding and
@@ -12767,7 +12776,7 @@ deep comparison with canonical fallback on schema-checked
 snapshot, worktree and cursor data. Keep all content hashes, read every
 distinct blob and reject any inconsistent size.
 
-##### Final inspection and handoff measurements
+#### Final inspection and handoff measurements
 
 `j-proof`, six fresh pairs on Node 26.14 and Btrfs.
 `logs/journal-done-*` covers the check, 344 focused tests,
@@ -12826,7 +12835,7 @@ agreed within each series.
 | Handoff | 7,223 → 3,579 | 9,469 → 4,690 | 401 → 356 | 2.02 (1.97–2.04, 0.03) |
 | Three sizes | 27,363 → 5,524 | 29,613 → 6,861 | 1,636 → 729 | 4.96 (4.82–5.17, 0.14) |
 
-##### Input during inspection
+#### Input during inspection
 
 `lab/app-pipe.py` builds `lab/app-pipe.mjs`. An independent
 process sends numbered, timestamped lines every 2 ms.
@@ -12866,7 +12875,7 @@ samples the monitor missed included more than 100 ms
 of waiting on the release. These measurements say nothing
 about Pi's time to show the next frame.
 
-##### Can a large handoff avoid the last copy?
+#### Can a large handoff avoid the last copy?
 
 `lab/app-commit.mjs` uses the same generated checkout
 history, then applies a saved change, retries it and rolls
@@ -12910,7 +12919,7 @@ reuse history across handoffs. Keep the exclusive staged
 file, sync, rename and directory sync. Cap groups by
 both bytes and count and handle partial writes explicitly.
 
-##### Vector writes at three sizes
+#### Vector writes at three sizes
 
 `logs/journal-vectors-*` passed 353 focused cases, the
 repository check, public API, reference, docs and installed
@@ -12944,7 +12953,7 @@ together through exit took 6.14 → 2.49 → 2.22 s, CPU
 Peak descriptors 32, no observed survivors. All 18 sets
 of receipts, revisions and freshness matched.
 
-##### Applying after 100,000 checkout operations
+#### Applying after 100,000 checkout operations
 
 `jv-proof` repeats the large synthetic checkout case in
 six alternating pairs against v0.2.2. Two small retained
@@ -12987,7 +12996,7 @@ graph. Charge every byte read and hashed to the caller.
 Reject any difference in authorization, corruption checks,
 canonical output, errors or cleanup.
 
-##### What is left in application journal publication?
+#### What is left in application journal publication?
 
 `lab/je-scan.mjs`, `lab/je-a.mjs` and `lab/je-order.ts`
 time the prefix encoding by itself. Rotate six methods
@@ -13056,7 +13065,7 @@ globalThis in the harness without TypeScript declarations.
 `jq-typed-eq` matched all 87 cases. Keep instrumentation
 out of the production source and check the actual checkout.
 
-##### Field projection with validation intact
+#### Field projection with validation intact
 
 `engine/application/operation-json.ts` uses a type that
 requires listing even optional fields. For unfamiliar
@@ -13105,7 +13114,7 @@ to 0.26 on all three after collection. Collected heap
 13.26 → 13.98 → 14.01 MiB. Peak descriptors 32, no
 observed survivors. Recheck memory at the largest size.
 
-##### Does the projection hold up at 100k?
+#### Does the projection hold up at 100k?
 
 `jr-large` repeats the same six rotations with 100,000
 prior checkout operations. All 18 runs agreed on the
@@ -13144,7 +13153,7 @@ then 0.26 on all three after collection. Collected heap
 12.94 → 13.49 → 13.62 MiB, RSS 1,609 → 814 → 770.
 Peak descriptors 32. No observed survivors.
 
-##### Preview under buffer pressure
+#### Preview under buffer pressure
 
 `w-spill-first` adds a 16 MiB minus 1 KiB file sorting before
 3k small files. The branch used 2,158 and 2,123 ms to inspect
@@ -13198,7 +13207,186 @@ freeze on the padded input. Prefer the simple reservation
 if a more compact spill strategy fails to reproduce the
 wider wins or risks losing any cleanup evidence.
 
-##### Untracked files and the cost of staging
+#### Isolate the cost of spilling previews
+
+`lab/pv-gen.py` extracts each prototype's actual staging
+code. `lab/pv-staging.mjs` puts every input, reads it
+back and compares bytes. Repeat the first and last two,
+mutate copies, check wrong sizes and still read the
+original frozen artifact. Time only filling and reading
+all items once. The outer time also includes making
+the inputs, checks and scratch removal. Two rotations
+in `pv-buffer`. These numbers omit Git and the worktree
+scans. The text fixture uses 6,144 different 4 KiB
+records filled from engine source. The first column
+has a 16 MiB minus 1 KiB file followed by 4,095 tiny
+ones. The count fixture has 19,456 tiny files. Time
+in ms, peak process memory in MiB.
+
+| Approach | Large first | Text | Text CPU | Max text gap | Count | Through exit | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 1,488 | 867 | 1,200 | 18 | 1,295 | 5,878 | 281 |
+| Single file cap 8 MiB | 62 | 1,006 | 1,211 | 18 | 1,129 | 4,196 | 290 |
+| Reserve 8 MiB for files up to 256 KiB | 62 | 1,888 | 1,219 | 18 | 1,316 | 5,690 | 296 |
+| Reserve plus 256 KiB pages | 55 | 229 | 209 | 17 | 242 | 1,727 | 266 |
+| Reserve plus 128 KiB pages | 55 | 232 | 196 | 17 | 245 | 1,667 | 268 |
+| Reserve plus Zstandard | 54 | 182 | 284 | 182 | 1,017 | 2,524 | 388 |
+| Reserve plus Deflate | 57 | 262 | 368 | 262 | 1,069 | 2,702 | 382 |
+| Zstandard and pages | 56 | 180 | 288 | 180 | 327 | 1,580 | 376 |
+
+A full buffer put 4,041 files on disk in the large-first
+case. Reserving space put one there. With 128 KiB pages,
+text needed 64 scratch writes instead of 2,048. Removing
+that directory separately took 2.2 instead of 59.7 ms.
+Synchronous compression when the buffer passed 8 MiB
+was fast for repeated text. But it blocked input for
+almost the entire text test, spent more CPU on entropy
+and cost about 100 MiB of peak memory. Reject it. All
+16 byte checks agreed in `pv-buffer`. In `pv-verify`
+the corruption injection never reached disk on the
+three compressed arms. They answered normally, so do
+not count them as passing that fault test.
+
+`lab/pv-candidate.py`, `lab/pv-spill.ts` and `pb-screen`
+repeat with a smaller 1 MiB reservation and a page
+header listing each digest and length. A private page
+takes up to 32 items from one capture batch. Each read
+checks both the whole page and the file. Overlapping
+reads can share a pending verification. A later read
+still reopens the page. Keep the same shared buffer
+limit and spill big items individually.
+
+| Two rotations | Large first | Text | Count | 80 files of 380 KiB | Through exit | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 1,476 | 2,421 | 1,192 | 61 | 7,824 | 284 |
+| Reserve | 60 | 860 | 1,164 | 91 | 4,073 | 294 |
+| Group only | 339 | 252 | 270 | 70 | 1,974 | 256 |
+| Both, pages of 128 KiB | 55 | 327 | 255 | 68 | 1,787 | 260 |
+| Both, 256 KiB | 58 | 217 | 224 | 64 | 1,642 | 263 |
+| Both, 64 KiB | 56 | 286 | 247 | 67 | 1,833 | 255 |
+
+Control text wall time varied more than CPU. Treat these
+as screens. On 80 large files the reservation pushed
+40 files to disk instead of 37. On the count fixture
+the largest timer gap rose from 20.7 to 23.6 ms with
+both changes at 128 KiB. No observed survivors.
+
+`pb-guards` uses real Git with 384 files of 8 KiB plus
+a large initial asset. The preview still worked after
+removing an inherited copy. Altering a byte in scratch
+before use failed with a conflict. Cancelling and
+concurrent requests passed. On an uncertain stop,
+all six arms retained all 385 files. On each grouped
+arm an injected conflict when restoring one file kept
+the other 384 and reported unconfirmed ownership.
+But one bad byte at close affects an entire page.
+For example, at 128 KiB the prototype only expanded
+369 individual files and left a damaged page behind.
+Those bytes are still inspectable. Prefer an approach
+that preserves independent recovery as well.
+
+#### What the extra spill code buys
+
+`pb-big` and `pb-thick` repeat the workspace preview,
+edit and refresh twice. Use 3k files plus the early
+asset, then 6,144 padded by 3,072 bytes. Inspection /
+its CPU in ms. Control 3,669 / 5,069 and 2,846 / 3,414,
+grouping 2,016 / 1,788 and 2,479 / 2,716. Combine the
+reservation and grouping for 1,676 / 1,560 and 2,439 /
+2,649. Reservation alone on the first fixture took
+1,721 / 1,594.
+
+`lab/pc-live.mjs` starts from a real worker checkout.
+Time a preview of new files, change a tracked file
+at the same size and timestamp, preview again, then
+inspect with two viewers at once. After each, compare
+every Git blob ID, displayed patch, source, HEAD and
+index. Close the host and check removal. The 32 KiB
+display limit stays. In single trials, ms for all four
+views combined, with simultaneous ones timed together.
+
+| Trial | Release | Before | Reserve | Both |
+| --- | ---: | ---: | ---: | ---: |
+| `pc-small`, 128 × 4 KiB plus 1 MiB | 1,664 | 1,610 | 1,701 | 1,694 |
+| `pc-heavy`, 2,560 plus the early asset | 8,265 | 6,396 | 2,843 | 2,861 |
+| `pc-mass`, 3,072 × 8 KiB | 8,237 | 7,162 | 6,838 | 4,357 |
+
+`lab/pd-build.py` keeps the 1 MiB reservation for
+files of up to 1 MiB. `lab/pd-page.ts` also tries
+to extract intact files from a damaged page after
+a stop failure. Never use these bytes to show a patch.
+`pd-bytes-<version>` passed 12 checks on Node 22.19,
+24.19 and 26.14. In `pd-guard`, altering a single byte
+or truncating the page kept 384 of 385 independent
+copies. Damaging the header alone preserved all 385.
+But removing one page cost 16 files with 128 KiB pages
+and 32 with 256 KiB. Reject this change.
+
+The following two rotations also cover the chance
+of spilling too early. Each row times the same four
+views as above. Late small files follow an early asset
+in `pd-heavy` and `pd-slim`. Sum process IO counters
+around the three inspection intervals. These deltas come from
+`/proc/self/io` and can include other writes during
+the same interval.
+
+| Case | Before ms | Reserve ms | Group ms | Both ms | CPU before → reserve → both | Write MiB before → reserve → both |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| `pd-slim`, 8 files plus 15.5 MiB | 1,832 | 1,877 | — | 1,891 | 777 → 770 → 823 | 117 → 163 → 163 |
+| `pd-wide`, 3,072 × 8 KiB | 6,448 | 6,851 | 6,418 | 4,923 | 7,074 → 7,219 → 3,971 | 335 → 328 → 186 |
+| `pd-heavy`, 3,072 plus early asset | 7,069 | 3,040 | 3,707 | 3,102 | 9,838 → 2,933 → 2,925 | 410 → 128 → 132 |
+
+The slim case paid for a large scratch write even when
+everything fit. In the wide case, grouping helped the
+two simultaneous viewers most. The median with grouping
+alone for that pair was 1,430 ms instead of 2,763.
+But the added code and weaker recovery after file loss
+outweigh that win. All 22 trials agreed within each
+scenario. No observed survivors. Try choosing when to
+reserve space from the first scan or waiting for an
+actual overflow.
+
+#### Choose which file to keep
+
+`lab/pe-create.py` tries four alternatives to the
+fixed reservation. Cross 32 paths, count file bytes
+in the first scan, also reserve when two inspectors
+are active, or move one large buffered file to private
+storage the first time a file of at most 32 KiB would
+overflow. The last option keeps accounting for the
+large file until the write succeeds. The byte and count
+predictions pass through both selection and capture.
+
+`pe-probe` passed the source loss, corruption, forced
+disconnect, cancellation, concurrent and repeat cases
+on all six. The following two rotations cover four
+inspections as above. Each cell gives elapsed ms and
+the change in the process write counter in MiB.
+
+| Approach | 8 tiny files | 512 tiny files | 1,536 tiny files | 768 binary files |
+| --- | --- | --- | --- | --- |
+| Before | 1,925 / 117 | 2,091 / 70 | 4,565 / 245 | 3,370 / 165 |
+| Fixed reservation | 2,036 / 164 | 2,012 / 117 | 2,467 / 122 | 3,600 / 166 |
+| Count | 2,709 / 117 | 2,052 / 116 | 2,447 / 121 | 3,755 / 169 |
+| Bytes | 2,517 / 117 | 2,096 / 71 | 2,426 / 123 | 3,917 / 172 |
+| Bytes or concurrent | 1,988 / 133 | 2,078 / 85 | 2,589 / 121 | 3,306 / 161 |
+| Move on demand | 2,004 / 118 | 2,005 / 70 | 2,435 / 123 | 2,719 / 122 |
+
+`pe-tiny` and `pe-middle` start with a 15.5 MiB file.
+`pe-big` starts just 1 KiB under the limit. In `pe-binary`
+a 13 MiB file comes before 768 files of 8 KiB each.
+Moving on demand also reduced caller CPU from 5,279 to
+1,907 ms and 2,647 to 1,628 on these last two. Checks
+agreed in all 48 runs. Prefer the local decision. Check
+the case where one extra small file would displace a
+large one. Keep the shared limits across viewers.
+
+There is also a failure case to test. If a helper stop
+is uncertain and one buffered item conflicts during
+retention, the original serial loop exits. Verify that
+the remaining independent items still make it to disk.
+
+#### Untracked files and the cost of staging
 
 The ordinary dirty fixture already has most objects in Git.
 `lab/work-loose.py` commits two source files and two control
@@ -13241,7 +13429,7 @@ More importantly, the Git service retains its requests.
 copies of the marker from file contents. Reject this
 transport. The checkout already has its own artifact store.
 
-##### Can a staged group keep the evidence small?
+#### Can a staged group keep the evidence small?
 
 `lab/spooled.py` stages concatenated bytes privately and
 sends lengths in the request. The live notice carries
@@ -13267,7 +13455,7 @@ CPU 37.97 → 29.50 s. Peak RSS 460 → 430 MiB. Up to
 files shrank from 6,235,210 to 3,588,278 bytes and
 contained no source markers. See `logs/ub-bytes`.
 
-##### What about repeated changes?
+#### What about repeated changes?
 
 `lab/git-bursts.mjs` tests real tree creation with synthetic
 in-memory artifacts in one process and one Git scope. It
@@ -13294,7 +13482,7 @@ experiment.
   `uc-small` confirmed 12 batches of 128 still used
   the original method.
 
-##### Who should frame the data?
+#### Who should frame the data?
 
 `lab/uc-proto.py` puts lengths and delimiters in the staged
 file instead of the retained request. Only a digest, size
@@ -13330,7 +13518,7 @@ source artifacts before importing the first group. Keep
 the installed Git's choice about unpacking. Test missing
 commands and old flags before attempting any import.
 
-##### Check cancellation on both sides of Git dispatch
+#### Check cancellation on both sides of Git dispatch
 
 `lab/ut-gen.py` and `lab/ut0.ts` through `lab/ut4.ts`
 assemble a candidate with one capability query, a single
@@ -13386,7 +13574,7 @@ the repository check, API, reference and installed package
 passed. The package smoke used scripted Pi 1.10.0 on Node
 24.19. No launch scheduler change.
 
-##### Full Git import with an authenticated input
+#### Full Git import with an authenticated input
 
 In two rotations of the prototypes, `ut-threshold` took
 2,437 → 710 ms to write eight trees of 512 new blobs each.
@@ -13441,7 +13629,7 @@ SD 0.855), 6.14× in CPU (5.71–6.52, SD 0.280). Peak
 descriptors 107 → 88. No observed survivors. These
 measurements do not include source capture or preparation.
 
-##### Does that help a full checkout?
+#### Does that help a full checkout?
 
 `lab/work-loose.py` changes the initial index in the
 workspace harness. Keep the first two files and metadata
@@ -13484,7 +13672,7 @@ source marker never appeared in these import requests.
 These sizes exclude the temporary input and Git output
 records. Process measurements include both.
 
-##### Recheck binary checkouts after splitting manifest work
+#### Recheck binary checkouts after splitting manifest work
 
 `mg-binary` and `mg-binary256` use the same protocols as
 `ut-raw` and `ut-raw256`. `m-end` points to `trees/m-final`.
@@ -13512,7 +13700,7 @@ no observed survivors. No clear effect on preparation time
 or on the retry alone. The gain on the full script came
 mostly from importing new objects more efficiently.
 
-#### Preparing independent files
+### Preparing independent files
 
 The old measurements identified roughly three seconds
 in materialization. Separate it from setup, Git work and
@@ -13568,7 +13756,7 @@ Do not impose a global thread pool or require anyone to
 change their environment. These trials isolate file IO,
 without any competing application work.
 
-##### Destination changes while preparing
+#### Destination changes while preparing
 
 `lab/mt-change.mjs` exercises stop, read and sync failures
 at the materializer itself. A controlled hook moves a
@@ -13630,7 +13818,7 @@ The end-to-end test confirms the stop, preserves the
 unrelated file and refuses to rebuild an incomplete
 destination. Keep this fix independently of timing.
 
-##### Does the extra check cost time?
+#### Does the extra check cost time?
 
 `ms-prove` runs six rotations of `lab/mat-stage.mjs`.
 Use v0.2.2, `ms-good` with the guards on this branch
@@ -13655,7 +13843,152 @@ MiB. Peak descriptors 52, no observed survivors.
 Medians of maximum timer gaps stayed within 2.9–3.4
 ms across layouts. Seek a cheaper way to do the checks.
 
-##### A real package manager
+#### Can the guards run more cheaply?
+
+`lab/mt-reduce.py` and `ma-wave` run three rotations
+of the same 2,048-file materialization cases. CPU and
+wall in ms. Share the initial parent checks and mkdir
+only. Even with sharing, resolve again after each
+reader or hook and before every creation attempt.
+
+| Method | Basic | Split | Deep | Deep CPU | Memory source | Through exit | Tree CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Guarded | 703 | 1,144 | 940 | 1,019 | 639 | 3,942 | 4,706 |
+| Callback metadata | 660 | 1,113 | 857 | 1,068 | 549 | 3,901 | 4,725 |
+| Resolve missing leaf without throwing | 708 | 1,117 | 954 | 1,093 | 622 | 4,116 | 4,836 |
+| Share initial checks | 554 | 1,158 | 720 | 751 | 780 | 3,878 | 4,347 |
+| Callback writes with flush | 771 | 1,110 | 938 | 988 | 566 | 3,947 | 4,771 |
+| All except callback writes | 604 | 1,087 | 646 | 744 | 580 | 3,468 | 4,125 |
+| All | 610 | 1,135 | 582 | 728 | 622 | 3,722 | 4,153 |
+| Skip final leaf check | 658 | 1,072 | 653 | 715 | 715 | 3,641 | 4,236 |
+
+`ma-fault` and `ma-flush` inject 15 cases on each.
+Skipping the final leaf check changed the reported
+error on a substituted symlink to EEXIST. Reject it.
+The remaining variants agreed including the two
+failed syncs. No missing files or changed checks on
+any `ma-wave` run. Peak descriptors 52, no observed
+survivor. The seven other arms used 117–131 MiB.
+Keep testing sharing. Avoid changing the entire path
+API for very little gain.
+
+`lab/mb-gen.py` separates creating directories from
+running custom callbacks. The early version can call
+a reader while preparing a sibling's parent. Prefer
+finishing initial checks and mkdir for all siblings
+before a reader or hook can move a parent. Preserve
+the first error in input order while still draining
+each unaffected write. Repeat the full path check on
+every real attempt to create a file. `mb-guard` and
+`mb-shape` agreed on the 15 faults and on seven layouts,
+including links, submodules, padding and empty files.
+Three rotations of `mb-scale`, 2,048 files per layout.
+
+| Method | Basic | Split | Deep | Deep CPU | Through exit | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Guarded | 597 | 954 | 801 | 1,037 | 3,538 | 4,854 |
+| Early | 519 | 915 | 593 | 740 | 3,120 | 4,157 |
+| Share mkdir only | 574 | 955 | 657 | 899 | 3,331 | 4,582 |
+| Finish upfront | 544 | 913 | 608 | 740 | 3,209 | 4,313 |
+| Also callback metadata | 514 | 902 | 571 | 731 | 3,039 | 4,065 |
+| Also resolve missing leaves instead of callbacks on all metadata | 530 | 904 | 594 | 744 | 3,185 | 4,203 |
+| All | 533 | 912 | 600 | 735 | 3,119 | 4,251 |
+
+All 21 runs agreed. Maximum timer gaps were typically
+3 ms. No observed survivors. Peak descriptors 52.
+
+`mb-full` runs the basic 3,072-file dirty checkout
+with setup and a durable store three times. Preparation
+2,307 → 2,261 ms, CPU 1,469 → 1,331. Also switching to
+callbacks took 2,283 ms and 1,314 CPU. Keep the ordinary
+filesystem APIs in the next trial.
+
+#### Sharing only the initial work
+
+`mb-prove` rotates the release, the guarded branch
+at `490d754` and the change six times. Each process
+materializes 2,048 files in each of four layouts.
+`lab/mat-stage.mjs` wraps the reader to measure
+concurrency. It checks paths, byte identities, modes
+and inodes, then edits selected destinations and reads
+the original bytes back. CPU and elapsed in ms.
+
+| Layout | Time release → before → after | Release ratio (range, SD) wins | Before ratio (range, SD) wins | CPU release → before → after |
+| --- | --- | --- | --- | --- |
+| Same directory | 687 → 676 → 704 | 0.98 (0.86–1.13, 0.116) 3 | 0.97 (0.79–1.37, 0.193) 1 | 796 → 774 → 692 |
+| Split | 1,208 → 1,161 → 1,122 | 1.05 (0.97–1.09, 0.041) 5 | 1.06 (0.76–1.26, 0.179) 5 | 998 → 976 → 922 |
+| Deep | 940 → 974 → 734 | 1.31 (1.08–1.53, 0.151) 6 | 1.35 (0.94–1.61, 0.247) 5 | 1,058 → 1,046 → 742 |
+| Memory reader | 659 → 672 → 617 | 1.09 (1.02–1.48, 0.179) 6 | 1.11 (0.90–1.30, 0.129) 5 | 673 → 737 → 605 |
+| Through exit | 4,047 → 3,994 → 3,744 | 1.09 (1.06–1.17, 0.043) 6 | 1.04 (0.97–1.25, 0.119) 5 | 4,768 → 4,830 → 4,229 |
+
+Whole CPU improved in all six rotations against both
+controls. Peak RSS got worse in every one. 117 →
+129 → 142 MiB, mostly in the last layout. Loop p99
+medians were between 1.65 and 1.76 ms. The worst gap
+on split files went 3.14 → 3.01 → 3.34, one win against
+either control. Up to 52 descriptors, no observed
+survivor. All 18 matched. `mb-cover` matched seven
+layouts at 840 files, including links and empty files.
+
+`mb-verify-<version>` matched the guarded code on all
+15 fault cases on Node 22.19, 24.19 and 26.14. Two new
+tests move a directory between batches and mix a write
+failure with a parent error and an independent write.
+The earlier error wins in manifest order. The other
+writes finish. See `logs/create-parents-*` for 450
+focused tests, six selected per runtime, check, public
+API, reference, prose and installation with scripted
+Pi 1.10.
+
+`mb-proof` uses `bench/work-metered.ts` on 4,096 dirty
+files, including setup on persistent storage. Same order
+of columns. All 18 checks matched. Paired ratios against
+`490d754` isolate this change.
+
+| Measurement | Release | Before | After | Release ratio (range, SD) wins | Before ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- | --- |
+| Prepare ms | 2,930 | 2,748 | 2,572 | 1.12 (0.98–1.24, 0.097) 5 | 1.03 (0.98–1.20, 0.082) 4 |
+| Prepare CPU ms | 1,934 | 1,954 | 1,742 | 1.13 (1.04–1.18, 0.060) 6 | 1.11 (1.06–1.18, 0.045) 6 |
+| Prepare worst gap ms | 21.27 | 5.51 | 4.87 | 4.32 (3.97–5.52, 0.672) 6 | 1.12 (0.97–1.55, 0.221) 5 |
+| Through exit ms | 12,040 | 10,673 | 10,712 | 1.11 (1.07–1.19, 0.043) 6 | 0.99 (0.98–1.13, 0.059) 2 |
+| Tree CPU ms | 16,066 | 15,356 | 15,165 | 1.05 (1.02–1.10, 0.029) 6 | 1.01 (0.98–1.05, 0.023) 4 |
+| Peak MiB | 392 | 373 | 363 | 1.08 (1.02–1.10, 0.030) 6 | 1.02 (1.01–1.06, 0.021) 6 |
+
+Loop p99 during preparation 1.82 → 1.81 → 1.83 ms.
+No surviving descendants observed, at most 117 open
+descriptors across the tree. Keep the CPU saving and
+the barrier before invoking a reader. No clear change
+in total elapsed time against the guarded code.
+
+`lab/mc-memory.py` measures heap spaces and forces three
+collections on separate turns after each case. In
+`mc-gc` (three rotations) the last layout used
+20.01 → 27.59 → 27.79 MiB of heap before collection and
+14.24 → 14.71 → 14.72 after. The latter are within 0.01
+MiB of that layout's starting point. RSS after collection
+114 → 114 → 115. Clearing the parent maps early or
+splitting the function changed collected heap by at most
+0.03 MiB. This diagnostic changes collection timing.
+It leaves the higher uninstrumented peak to budget for.
+
+In two `mc-many` rotations with 8,192 files and a
+memory reader, the collected delta was 0.30 → 0.34 →
+0.32 MiB. That includes the probe and the live test
+fixture. The second control and candidate took much
+longer than their first trials. Use these as retention
+checks only. Both alternatives retained about the same
+amount and would add code solely to shorten the lifetime
+of maps already scoped to at most 32 manifest entries
+and their ancestors. All 25 memory checks agreed.
+
+The staging directories inherit a `REV` file from the
+starting archive. Later experiments layer the individual
+patches on top. I compared the full `engine` and `test`
+trees again. `dd-good` matches `490d754`, `mb-good` adds
+these parent checks and `gi-good` adds the Git service
+changes below.
+
+#### A real package manager
 
 `lab/npm-fresh.py` creates a local lockfile and 128
 deterministic package archives with six files each.
@@ -13676,7 +14009,7 @@ intent and command return, then 82 ms until the outcome.
 and 322. The command interval includes dispatch. It
 does not estimate a network install.
 
-#### Discovery outside Git
+### Discovery outside Git
 
 Shared workspaces can have no Git checkout. The release
 visits every listed name, resolves the root again and
@@ -13747,7 +14080,7 @@ passed. Thirteen selected tests passed on each of
 Node 22.19, 24.19 and 26.14. `ng-same-<version>`
 matched all 60 outcomes against v0.2.2 on each.
 
-##### Capture after a same-size edit
+#### Capture after a same-size edit
 
 `ng-small` and `ng-tower` rotate the release, `jr-good`
 and `ng-good` six times on 256 files one level down
@@ -13819,7 +14152,7 @@ SD 0.103, ten wins). CPU 483 → 399 ms (1.24,
 1.10–1.29, SD 0.061, 12). Through exit 1,195 → 1,142
 (1.03, 0.90–1.11, SD 0.067, nine). Peak 273 → 274 MiB.
 
-##### Input arriving during capture
+#### Input arriving during capture
 
 `ng-keys` adds `lab/ng-keys.py` to the tall case. Another
 process sends numbered lines every 2 ms, about 485 per
@@ -13849,7 +14182,7 @@ peak 390 → 357 MiB. At most 131 descriptors, no observed
 survivors. All 40 runs in these two repeats agreed with
 the matching release checks.
 
-#### Repeated file content
+### Repeated file content
 
 `lab/d-generate.py` tries sharing a publication for
 identical bytes at the durable writer. Each logical
@@ -13898,7 +14231,7 @@ neither. Reject all four, even though retries worked.
 Changing the writer changes the recovery boundary for
 independent callers.
 
-##### Combine identical files within one capture
+#### Combine identical files within one capture
 
 One capture already drains the whole batch and fails
 as a unit. `lab/dc-gen.py` keeps all reads, paths,
@@ -13953,7 +14286,7 @@ The unique fixture got slower compared to the preceding
 branch. Most of the difference came later in preparation.
 Repeat on fresh trees.
 
-##### Recheck equal contents on fresh repositories
+#### Recheck equal contents on fresh repositories
 
 `dd-repeated` and `dd-unique` rotate v0.2.2, the
 preceding branch (`e484040`) and the change (`dd-good`)
@@ -14005,3 +14338,87 @@ selected tests per version also passed. See
 format, check, API, reference, prose and installation
 with scripted Pi 1.10 on Node 24.19. Keep sharing
 identical bytes within a capture batch only.
+
+### Do adjacent files need separate directory syncs?
+
+`lab/af-gen.py` keeps the same immutable files, stages,
+sync points and owner checks. Split up the first 2,048
+unique puts, followed by those same puts, then repeat
+in a second store with 4,010 bytes of padding per file.
+`af-pass` first tried 64 entries. `af-perf` runs two
+rotations. All 26 agreed on bytes and checks after
+reopening. At most 53 descriptors, no observed survivors.
+CPU and wall in ms. Times exclude generation and readback
+unless labeled exit.
+
+| Variant | Small, cold | CPU | Repeat | Padded, cold | CPU | Exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 866 | 1,103 | 27 | 688 | 1,062 | 2,005 |
+| Wait one turn for more links | 705 | 1,134 | 26 | 699 | 1,111 | 1,848 |
+| Wait 1 ms | 672 | 1,022 | 22 | 682 | 1,015 | 1,777 |
+| Wait for all the links | 693 | 1,030 | 28 | 699 | 1,052 | 1,832 |
+| Create directory once per group | 716 | 1,095 | 25 | 669 | 1,080 | 1,824 |
+| Callback probe for existing content | 675 | 1,121 | 23 | 668 | 1,073 | 1,767 |
+| Callback verification | 675 | 1,117 | 22 | 677 | 1,102 | 1,779 |
+| Callback write | 756 | 1,138 | 24 | 752 | 1,099 | 1,945 |
+| Callback write with flush when unobserved | 753 | 1,117 | 28 | 756 | 1,081 | 2,061 |
+| Callback directory sync | 810 | 1,161 | 23 | 684 | 1,122 | 1,930 |
+| Callback probe, verification and write | 669 | 1,096 | 22 | 641 | 1,025 | 1,740 |
+| Also one mkdir and wait a turn | 632 | 1,070 | 26 | 644 | 1,045 | 1,716 |
+| Also one mkdir and wait for all | 626 | 951 | 25 | 623 | 919 | 1,678 |
+
+Control small times were 971 and 762 ms. Don't assume
+the 866 ms baseline would repeat. `af-order` matched the
+release exactly on the 18 recovery cases for all 13
+arms. `lab/af-turns.mjs` instruments the start of each
+directory sync, identifying files already linked
+and ready before it starts. Test a held file, a late
+arrival during a sync, failed file and directory syncs,
+changed bytes, conflicts and a partly populated store.
+`af-guard` omits only the variant using a different
+file interface for the sync.
+
+A full barrier takes 32 directory calls down to one.
+But hold the first file until another file reaches
+directory-sync completion and the group can't progress.
+The probe released it after 180 ms. Reject both full
+barriers. They would deadlock without this release.
+Waiting one turn made 25 calls in that ordinary group,
+waiting a millisecond made three. Try closing the
+window as soon as the last file is ready or when a
+directory descriptor opens.
+
+`lab/ag-gen.py` accidentally removed the only mkdir
+from a prototype that creates the directory once.
+Both `ag-fault` and `ag-perf` hit `ENOENT` and the owner
+reported `commit_unknown`. Keep those stores and discard
+the timings. `lab/ag-fix.py` preserves mkdir. `ag-fixed`
+ran all nine scenarios on nine arms without a stall.
+The ordinary group needed one to three physical directory
+syncs instead of 32. All logical barriers still waited
+for a sync starting after the corresponding link.
+
+`ag-confirm` repeats the small and padded shapes in
+four rotations, ms. Timers release early on the last
+arrival except for the fixed 1 ms comparison. Combined
+variants also use callbacks and one mkdir.
+
+| Method | Small | CPU | Group p95 | Repeat | Padded | CPU | Exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 679 | 1,085 | 15.1 | 24 | 677 | 1,054 | 1,812 |
+| Fixed 1 ms | 715 | 1,089 | 14.3 | 23 | 700 | 1,066 | 1,849 |
+| During directory open | 669 | 1,020 | 12.9 | 23 | 664 | 1,002 | 1,745 |
+| Up to 1 ms | 739 | 1,074 | 15.5 | 21 | 726 | 1,057 | 1,893 |
+| Up to 2 ms | 803 | 1,091 | 16.4 | 26 | 726 | 1,023 | 1,975 |
+| Up to 1 ms for at least 16 | 765 | 1,067 | 15.4 | 22 | 721 | 1,040 | 1,927 |
+| Combined, open | 714 | 1,012 | 14.2 | 25 | 699 | 974 | 1,857 |
+| Combined, 1 ms | 748 | 1,066 | 14.8 | 26 | 746 | 983 | 1,897 |
+| Combined, 2 ms for at least 16 | 721 | 1,017 | 14.1 | 24 | 744 | 1,014 | 1,909 |
+
+All 36 agreed on bytes and reopening. Up to 53
+descriptors, no observed survivors. Peak RSS 131–135
+MiB. Even the best variant saved only 10 and 13 ms
+in the two cold writes. Sharing the descriptor also
+makes it harder to reason about directory replacement
+between two links. Keep the per-file barriers. The
+original cold freeze remains dominated by file work.

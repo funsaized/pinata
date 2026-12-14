@@ -32,7 +32,7 @@ import {
   syncDirectory,
   type FaultHook,
 } from "../storage/io.ts";
-import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
+import { fileBatches } from "../storage/file-batches.ts";
 import { fileVerifier } from "../storage/artifact-reader.ts";
 import { manifestBytes, readManifest } from "./manifest.ts";
 import { captureManifest, writeTree } from "./capture.ts";
@@ -48,7 +48,7 @@ import {
 } from "./include.ts";
 import { completionCheckpoint, retainWorktreeHead, workspaceRefPrefix } from "./checkpoints.ts";
 import { copyLargeFile } from "./copy.ts";
-import { canonicalWorkspace, workspacePath } from "./paths.ts";
+import { canonicalWorkspace, prepareWorkspaceFiles, workspacePath } from "./paths.ts";
 import { repository } from "./location.ts";
 import { manifestAtTree } from "./tree.ts";
 
@@ -885,16 +885,12 @@ export class WorkspaceLayer implements WorkspacePort {
       isolate: (entry) => entry.mode === "120000",
       sizeOf: (entry) => (entry.mode === "160000" ? 0 : entry.blob.size),
     })) {
-      await mapFileBatch(batch, async (entry) => {
-        signal.throwIfAborted();
-        const path = join(root, entry.path);
+      await prepareWorkspaceFiles(root, batch, signal, async (entry, path) => {
         const checkPath = async () => {
           if ((await workspacePath(root, entry.path)) !== path)
             throw new DomainError("conflict", "Workspace moved during preparation");
           signal.throwIfAborted();
         };
-        await checkPath();
-        await mkdir(dirname(path), { recursive: true });
         if (entry.mode === "160000") {
           await checkPath();
           await mkdir(path);
