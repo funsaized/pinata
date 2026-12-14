@@ -80,53 +80,79 @@ export function dependencyPreview({ ref, result, artifact }: FullDependency): De
   };
 }
 
-export function dependencyList(
-  dependencies: SessionLaunch["brief"]["dependencies"],
-  offset = 0,
-): Extract<DependencyPage, { kind: "list" }> {
+type Dependencies = SessionLaunch["brief"]["dependencies"];
+type ListPage = Extract<DependencyPage, { kind: "list" }>;
+type EncodedPage<T = DependencyPage> = { page: T; content: string };
+
+export function dependencyList(dependencies: Dependencies, offset = 0): ListPage {
+  return listPage(dependencies, offset).page;
+}
+
+function listPage(dependencies: Dependencies, offset: number): EncodedPage<ListPage> {
   if (offset > dependencies.length)
     throw new DomainError("invalid_input", "Dependency page offset exceeds the list length");
-  const entries: Extract<DependencyPage, { kind: "list" }>["entries"] = [];
-  const page = (): Extract<DependencyPage, { kind: "list" }> => {
+  // Try one encoding of the whole page. Bound even the first attempt for
+  // very long run IDs. Each code unit costs at least one byte on the wire.
+  const entries: DependencyPreview[] = [];
+  let units = 0;
+  for (const dependency of dependencies.slice(offset, offset + entriesPerPage)) {
+    const preview = "result" in dependency ? dependencyPreview(dependency) : dependency;
+    units += preview.ref.run.length + preview.summary.length;
+    if (units > contentBytes) break;
+    entries.push(preview);
+  }
+  while (entries.length || offset === dependencies.length) {
     const next = offset + entries.length;
-    return {
+    const page: ListPage = {
       kind: "list",
       offset,
       total: dependencies.length,
       entries,
       ...(next < dependencies.length ? { next } : {}),
     };
-  };
-  for (const dependency of dependencies.slice(offset, offset + entriesPerPage)) {
-    entries.push("result" in dependency ? dependencyPreview(dependency) : dependency);
-    if (Buffer.byteLength(canonicalJson(page())) > contentBytes) {
-      entries.pop();
-      if (!entries.length)
-        throw new DomainError(
-          "invalid_input",
-          "Dependency reference exceeds the page metadata limit",
-        );
-      break;
-    }
+    const content = canonicalJson(page);
+    if (Buffer.byteLength(content) <= contentBytes) return { page, content };
+    entries.pop();
   }
-  return page();
+  throw new DomainError("invalid_input", "Dependency reference exceeds the page metadata limit");
+}
+
+// Keep the first match in the current brief. A cached position cannot
+// establish authority, and serializing every preceding key dominates large lists.
+function findDependency(dependencies: Dependencies, requested: DependencyPreview["ref"]) {
+  for (let i = 0; i < dependencies.length; i++) {
+    const dependency = dependencies[i];
+    const { ref } = dependency;
+    if (
+      ref.assignment === requested.assignment &&
+      ref.worker === requested.worker &&
+      ref.run === requested.run
+    )
+      return dependency;
+  }
 }
 
 export async function readDependency(
   launch: Pick<SessionLaunch, "brief" | "artifacts">,
   input: unknown,
 ): Promise<DependencyPage> {
+  return (await readPage(launch, input)).page;
+}
+
+async function readPage(
+  launch: Pick<SessionLaunch, "brief" | "artifacts">,
+  input: unknown,
+): Promise<EncodedPage> {
   const query = dependencyQuerySchema.parse(input);
-  if (query.kind === "list") return dependencyList(launch.brief.dependencies, query.offset);
-  const requested = assignmentKey(query.ref);
-  const dependency = launch.brief.dependencies.find(({ ref }) => assignmentKey(ref) === requested);
+  if (query.kind === "list") return listPage(launch.brief.dependencies, query.offset);
+  const dependency = findDependency(launch.brief.dependencies, query.ref);
   if (!dependency)
     throw new DomainError(
       "capability_denied",
       "Only this assignment's frozen dependency results are available",
     );
   const { source, key, detach } = await verified.read(launch.artifacts, dependency.artifact);
-  if (key !== requested)
+  if (key !== assignmentKey(query.ref))
     throw new DomainError(
       "context_unavailable",
       "Retained dependency artifact has a different assignment identity",
@@ -156,10 +182,11 @@ export async function readDependency(
       text: text.slice(offset, end),
       ...(start + end < source.length ? { next: start + end } : {}),
     };
-    if (Buffer.byteLength(canonicalJson(page)) <= contentBytes) {
+    const content = canonicalJson(page);
+    if (Buffer.byteLength(content) <= contentBytes) {
       // An uncached malformed input would otherwise stay alive via this slice.
       if (detach) page.text = Buffer.from(page.text).toString("utf8");
-      return page;
+      return { page, content };
     }
     length = Math.floor(length / 2);
     if (length < 4)
@@ -181,8 +208,8 @@ export function dependencyExtension(launch: SessionLaunch): WorkerExtension {
         "List frozen dependency summaries or read one exact assignment's complete retained result in pages. Follow next as offset with the same kind/ref. Execution and reported checks are separate observations.",
       parameters: piParameters(dependencyQuerySchema),
       async execute(_id, input) {
-        const page = await readDependency(launch, input);
-        return { content: [{ type: "text", text: canonicalJson(page) }], details: page };
+        const { page, content } = await readPage(launch, input);
+        return { content: [{ type: "text", text: content }], details: page };
       },
     });
   };

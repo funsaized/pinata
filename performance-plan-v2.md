@@ -9826,3 +9826,116 @@ overlay just the modules under study on `owner-sync`. They
 exercise the storage and query APIs, without running a new
 runtime on the older snapshot module. Run full integration
 on the branch itself.
+
+### Reading the results of a large dependency fan-in
+
+#### Identify work on every tool call
+
+`lab/depends.mjs` publishes 10,000 different result files with
+v0.2.2. One thousand worker IDs, ten assignment numbers each.
+The consumer calls the real registered `pinata_dependency` tool
+directly on a frozen brief shape. No provider or worker processes.
+This measures the read side of fan-in. The scheduler's batch
+release and the cost of building the fixture are separate.
+List every preview, read the last result once, then time the
+requested sequence with byte counts, checks of file identity
+and a hash of each complete result. Check denials and withdrawal
+before dropping the brief. The first run is in `fan-smoke`.
+
+Every later lookup used to encode a JSON tuple for **each**
+preceding reference. Every list operation encoded successively
+larger partial pages, then encoded the final page again. Compare
+direct lookup, an index and measuring the final encoding once.
+Aim for 10× on late references, with the same first match, scope,
+page size, record order and output bytes.
+
+`lab/depends.py`, `lab/depends-two.py`, `fan-compare` and
+`fan-next` have three rotations each. These are screening
+results in ms for 1,024 requests in the last 128 positions
+and a full walk of the list of 10,000 previews.
+
+| Approach | Late reads | List pages |
+| --- | ---: | ---: |
+| Release | 1,339 | 173 |
+| Compare three fields in `find` | 151 | 164 |
+| Index the first position | 69 | 173 |
+| Encode just the full page and trim on overflow | 1,356 | 74 |
+| Count each entry and check near the limit | 1,360 | 61 |
+| Compare worker name before assignment | 214 | 76 |
+| Compare assignment first in a loop | 102 | 76 |
+| Reuse the exact final encoding, use that loop | 97 | 49 |
+
+`fan-more` ran the 10k full read twice. Even with a
+cached position it took 566 ms, versus 656 for the loop
+and 6,726 on release. Reject cached positions. Checking that
+the reference still matches at the cached location misses a
+new earlier match. `lab/fan-cases.mjs` catches the wrong
+result twice per indexed design, once with full results and
+once with previews. This also rules out a cache that only
+checks withdrawal.
+
+Keep a scan of the current brief. Compare three fields without
+allocating a JSON key for each earlier result. Still verify
+the artifact and its embedded key separately. Use the sum of
+run ID and summary lengths to bound the first encoding attempt.
+Each UTF-16 unit requires at least one output byte. Check the
+final canonical bytes including escapes and the exact next
+offset, dropping one entry at a time on overflow. Reuse that
+encoding for the tool text. No change in the eight-entry,
+12,000-unit or 32 KiB limits.
+
+`fan-audit-{22.19.0,24.19.0,26.14.0}` agrees with release
+on 1,458 cases per runtime, 958 successes and 500 errors,
+digest starting `d34244a29ce1`. Includes changing scope
+and precedence, corrupt bytes outside the page, repairs,
+Unicode, invalid inputs and the exact encoded size boundary.
+New deterministic tests check the 9 to 10 offset transition
+and that a denial reads no file. Package, reference, public
+API and 347 focused tests in `logs/p4-reader-*`.
+
+#### Paired reads on the same retained files
+
+`lab/p4-thirty-three.sh` runs seven fresh rotations of
+`fan-match` and seven alternating pairs of `fan-final`.
+Check every returned digest and withdrawal. Node 26.14,
+Btrfs. Retain warm filesystem cache conditions. All 42
+processes agree with release within their workloads.
+
+| `fan-match` span, ms | Release | Current | Paired ratio, range, SD |
+| --- | ---: | ---: | ---: |
+| List 1,000 with full briefs | 26.1 | 10.0 | 2.57×, 2.29–3.00, 0.23 |
+| Read all 1,000 | 134.5 | 71.9 | 1.84×, 1.70–1.97, 0.12 |
+| List 10,000 previews | 171.3 | 48.7 | 3.52×, 3.33–3.66, 0.14 |
+| First result at the end of this list | 2.43 | 0.72 | 3.21×, 2.94–3.57, 0.24 |
+| Read 1,024 near the end | 1,337.8 | 95.1 | 14.18×, 13.21–14.64, 0.52 |
+| Per late read p95 | 1.42 | 0.11 | 13.40×, 11.65–14.39, 0.84 |
+| 32 denied lookups | 42.0 | 2.4 | 17.63×, 16.63–19.90, 1.39 |
+| Full process including both briefs | 1,989 | 474 | 4.15×, 3.75–4.21, 0.16 |
+| CPU through exit | 2,207 | 671 | 3.22×, 2.85–3.35, 0.16 |
+
+The simpler loop without reusing the checked wire text took
+527 ms through exit. Reusing the text with a callback search
+took 549 ms. Late lookup CPU 1,341 → 99 ms and longest
+timer gap 2.26 → 1.60 ms. The 1k read had a 1.41 → 1.72 ms
+gap. Peak RSS 129.5 → 130.5 MiB.
+
+| `fan-final`, 10,000 independent results, ms | Release | Current | Paired ratio, range, SD |
+| --- | ---: | ---: | ---: |
+| Load previews and register | 9.89 | 10.30 | 0.99×, 0.81–1.08, 0.09 |
+| List | 175.83 | 52.44 | 3.36×, 2.79–3.52, 0.26 |
+| Read all results | 6,403 | 645 | 9.93×, 9.45–10.55, 0.34 |
+| Read p95 | 1.10 | 0.08 | 13.36×, 12.36–13.90, 0.63 |
+| Read p99 | 1.15 | 0.10 | 11.35×, 9.68–12.88, 1.07 |
+| Full process | 6,838 | 893 | 7.63×, 7.17–8.04, 0.29 |
+| Total CPU | 7,049 | 1,095 | 6.36×, 5.77–6.80, 0.31 |
+
+About 6.71 MB read in both full walks. Timer p99 during the
+reads fell from 1.77 to 1.32 ms, maximum 2.16 → 2.04 ms.
+The 1,250 back-to-back list calls still produced a 52.82 ms
+gap, down from 176.29. Try giving input a turn during such
+a chain. Peak RSS rose 150.6 → 154.0 MiB in all pairs.
+Collected heap was 23.79 → 23.84 MiB with the list held,
+14.73 → 14.80 after dropping the brief and entries. At most
+21 descriptors and no observed subprocesses. Finding a later
+result still takes linear time. The direct loop reduces its
+cost substantially, without a second source of authority.
