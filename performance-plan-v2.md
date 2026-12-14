@@ -7986,3 +7986,28 @@ silently selected shared checkout. Moving the private file made
 the prototype fail with exit 2. The original still found the
 worktree. Reject the private path and relying on a peer version
 string. See `logs/discovery-shadow` and the captured replies.
+
+### Describe the coordinator tools without a terminal
+
+The CLI loaded the Pi tool renderer to read a list of operations.
+`engine/pi/operations.ts` holds the same operation objects used by
+the Pi adapter, the CLI and the reference generator. Discovery can
+now run without the terminal peer. It never grants the listed tools.
+
+`reply-timing` screened the split. `portable-24.19.0` compared
+the release, 122b7d7 and that tree with just the split
+(`only-operations`) in six rotations. All 35,897 bytes of
+`tools --json` matched. Cold elapsed including exit was 264 →
+214 → 148 ms, warm 223 → 169 → 122 ms. The split alone won
+all pairs, 1.44× (1.41–1.48, SD 0.02) and 1.41× (1.37–1.43,
+SD 0.02). Relative to release that gives 1.76× and 1.82×.
+Cold CPU was 409 → 266 → 188 ms. Single-process peak RSS
+was 118 → 83 MiB vs release. The split alone did little for
+`schema`, 143 → 143 ms for a single cold request.
+
+`logs/tool-schema-*` passed 65 focused tests, the repository
+checks, API and generated reference, and the offline package and
+native Pi tests. The installed CLI gave identical tool output
+before and after linking the peers. A separate import check on
+22.19, 24.19 and 26.14 also exercised live generation through
+`runCli` without resolving a Pi peer.

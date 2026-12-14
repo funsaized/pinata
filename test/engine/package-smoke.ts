@@ -168,6 +168,8 @@ async function main() {
       assert.equal(outcome.status, 0, outcome.stderr || outcome.stdout);
       return outcome.stdout;
     };
+    const toolsWithoutPi = command(["tools", "--json"]);
+    assert.match(toolsWithoutPi, /pinata_message/);
     const { checks } = JSON.parse(command(["doctor", "--json"]));
     for (const name of ["pi-coding-agent", "pi-ai", "pi-tui"]) {
       const check = checks.find((entry: { name: string }) => entry.name === name);
@@ -243,6 +245,7 @@ async function main() {
     assert.match(JSON.stringify(definitions), /"name":"scout"/);
     assert.match(command(["schema", "pinata.command.v1", "--json"]), /requestId/);
     assert.match(command(["tools", "--json"]), /pinata_integrate/);
+    assert.equal(command(["tools", "--json"]), toolsWithoutPi);
     const smoke = await runPiSmoke({ packageRoot: installed, installed: true });
     console.log(
       JSON.stringify({

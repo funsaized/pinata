@@ -55,7 +55,7 @@ test("plain help needs no TypeScript and preserves option validation and safe er
   );
 });
 
-test("public entries defer the optional Pi peers until a host opens", async () => {
+test("public entries and CLI tool discovery leave optional Pi peers unloaded", async () => {
   const probe = `
     import assert from "node:assert/strict";
     import { registerHooks } from "node:module";
@@ -72,6 +72,18 @@ test("public entries defer the optional Pi peers until a host opens", async () =
     assert.equal(api.Runtime, runtime.Runtime);
     assert.equal(api.openHost, host.openHost);
     assert.equal(api.defineAgent, host.defineAgent);
+    assert.deepEqual([...peers], []);
+    const { runCli } = await import("./engine/headless/main.ts");
+    let output = "";
+    assert.equal(await runCli(["tools", "--json"], {
+      out: text => output += text,
+      error: message => assert.fail(message),
+      signal: new AbortController().signal,
+      input: async () => assert.fail("unexpected input"),
+    }), 0);
+    const tools = JSON.parse(output);
+    assert(tools.some(tool => tool.scope === "coordinator" && tool.name === "pinata_run"));
+    assert(tools.some(tool => tool.scope === "worker" && tool.name === "pinata_message"));
     assert.deepEqual([...peers], []);
     hooks.deregister();
   `;
