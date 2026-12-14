@@ -18,6 +18,7 @@ import {
   type CleanupReceipt,
   type PreparedWorkspace,
   type WorkspaceCapture,
+  type WorkspaceEntry,
   type WorkspaceManifest,
   type WorkspacePlan,
   type WorkspacePort,
@@ -40,7 +41,7 @@ import {
   readIncluded,
 } from "./include.ts";
 import { completionCheckpoint, retainWorktreeHead, workspaceRefPrefix } from "./checkpoints.ts";
-import { copyLargeFile, materializationBytes } from "./copy.ts";
+import { CheckoutBuffer, copyLargeFile } from "./copy.ts";
 import { canonicalWorkspace, prepareWorkspaceFiles, workspacePath } from "./paths.ts";
 import { repository } from "./location.ts";
 import { manifestAtTree } from "./tree.ts";
@@ -855,16 +856,17 @@ export class WorkspaceLayer implements WorkspacePort {
     artifacts: ArtifactPort,
     signal: AbortSignal,
   ): Promise<void> {
-    const scratch: { buffer?: Uint8Array } = {};
+    const copies = new CheckoutBuffer();
+    const sizeOf = (entry: WorkspaceEntry) => (entry.mode === "160000" ? 0 : entry.blob.size);
     // Never race link creation against another path's parent checks, even
     // on a filesystem with case or normalization aliases. Drain all writes
     // and syncs before advancing or recovering this phase.
     for (const batch of fileBatches(manifest.entries, {
       maxFiles: 32,
       isolate: (entry) => entry.mode === "120000",
-      sizeOf: (entry) => (entry.mode === "160000" ? 0 : entry.blob.size),
+      sizeOf,
     })) {
-      if (batch.length > 1) scratch.buffer = undefined;
+      copies.beginBatch(batch.reduce((total, entry) => total + sizeOf(entry), 0));
       await prepareWorkspaceFiles(root, batch, signal, async (entry, path) => {
         const checkPath = async () => {
           if ((await workspacePath(root, entry.path)) !== path)
@@ -898,12 +900,11 @@ export class WorkspaceLayer implements WorkspacePort {
           });
         }
         if (!copied) {
-          const bytes = await materializationBytes({
+          const bytes = await copies.snapshot({
             artifacts,
             blob: entry.blob,
             path: entry.path,
             signal,
-            scratch: batch.length === 1 ? scratch : undefined,
           });
           await beforeWrite();
           if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);

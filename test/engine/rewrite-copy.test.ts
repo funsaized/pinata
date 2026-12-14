@@ -15,7 +15,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { artifactReader } from "../../engine/storage/artifact-reader.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
-import { copyLargeFile, materializationBytes } from "../../engine/workspace/copy.ts";
+import { CheckoutBuffer, copyLargeFile } from "../../engine/workspace/copy.ts";
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "pinata-copy-"));
@@ -70,7 +70,11 @@ test("whole large artifact reads check EOF, digest and the original reference", 
 });
 
 test("large checkout snapshots own the exact slice through a yielding digest", async () => {
-  const scratch: { buffer?: Uint8Array } = {};
+  const copies = new CheckoutBuffer();
+  const materializationBytes = (options: Parameters<CheckoutBuffer["snapshot"]>[0]) => {
+    copies.beginBatch(options.blob.size);
+    return copies.snapshot(options);
+  };
   const bytes = Buffer.alloc(9 * 1024 * 1024 + 5, 51);
   const signal = new AbortController().signal;
   for (const size of [bytes.length, bytes.length - 513]) {
@@ -87,7 +91,7 @@ test("large checkout snapshots own the exact slice through a yielding digest", a
         throw new Error("Unexpected publication");
       },
     };
-    const options = { artifacts, blob, signal, path: "large.bin", scratch };
+    const options = { artifacts, blob, signal, path: "large.bin" };
     const snapshot = await materializationBytes(options);
     assert.equal(input[size - 1], 0);
     assert.equal(Buffer.compare(snapshot, expected), 0);
@@ -124,12 +128,53 @@ test("large checkout snapshots own the exact slice through a yielding digest", a
   }
 });
 
+test("checkout batches keep uneven files separate when readers finish out of order", async () => {
+  const copies = new CheckoutBuffer();
+  const signal = new AbortController().signal;
+  const sizes = [2 * 1024 * 1024 + 17, 19, 0, 3 * 1024 * 1024 + 1];
+  for (let round = 1; round <= 2; round++) {
+    const inputs = sizes.map((size, index) => Buffer.alloc(size, round * 10 + index));
+    const expected = inputs.map((bytes) => ({ size: bytes.length, digest: digestBytes(bytes) }));
+    copies.beginBatch(sizes.reduce((sum, size) => sum + size, 0));
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const snapshots = await Promise.all(
+      inputs.map((input, index) =>
+        copies.snapshot({
+          path: "file-" + index,
+          blob: expected[index],
+          signal,
+          artifacts: {
+            async read() {
+              if (index === 0) await ready;
+              if (index === inputs.length - 1) release();
+              return input;
+            },
+            async put(): Promise<never> {
+              throw new Error("Unexpected publication");
+            },
+          },
+        }),
+      ),
+    );
+    for (const bytes of inputs) bytes.fill(0);
+    for (const [index, bytes] of snapshots.entries()) {
+      assert.equal(bytes.length, expected[index].size);
+      assert.equal(digestBytes(bytes), expected[index].digest);
+    }
+    sizes.reverse();
+  }
+});
+
 test("cancelling large checkout buffer preparation leaves the reader untouched", async () => {
   const controller = new AbortController();
   let reads = 0;
-  const pending = materializationBytes({
+  const copies = new CheckoutBuffer();
+  copies.beginBatch(9 * 1024 * 1024);
+  const pending = copies.snapshot({
     path: "large.bin",
-    scratch: {},
     signal: controller.signal,
     blob: { digest: "a".repeat(64), size: 9 * 1024 * 1024 },
     artifacts: {

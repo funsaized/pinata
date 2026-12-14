@@ -15429,6 +15429,80 @@ six per Node line, API, reference, installation and
 docs. The new test mutates the port's bytes after
 publication and checks both Git identities independently.
 
+### Reuse checkout space only after the writes finish
+
+The extra private copy for a custom reader still hurt the
+common case between tiny files and singleton batches. For
+64 files of 4 MiB each, try to recover half the extra CPU
+without delaying input or trusting the returned storage.
+Use the checkout's existing batch boundary. The calls in
+a batch reserve separate ranges before the first await.
+Only a caller using a custom reader allocates storage.
+Each checkout owns its own array, drops oversized arrays
+on small batches and never pools more than 64 MiB. It
+checks the exact length and copies the borrowed bytes
+in one turn. Verification and all destination writes
+finish before the next batch can touch those bytes.
+
+In three rotations of `qa-host`, reusing space reduced
+median copy CPU from 617 to 326 ms. Pre-touching new
+large ranges in slices and using the short digest path
+gave 297. In `qa-small` the corresponding results were
+1,108, 833 and 941. Keep the slices for input latency
+and use the same digest function for every size.
+`qa-pool` stopped before a reader call in `qa-guard`.
+Node Buffer.fill rejects a final offset past the end
+of an uneven range where Uint8Array.fill clamps it.
+Drop that variant. See `lab/qa-copy.py` for the other
+read and allocation experiments, `qa-retry` for the
+reader-only control and `lab/p5-buffer.sh` for the
+checks and matched runs.
+
+Six rotations each, Node 26.14, v0.2.2 / `pz-final` /
+`qb-complete`. The middle column of each triple
+retains all previous protections but only reuses space
+for singletons. Custom readers return either a resident
+array or a file through a wrapper. Sources on Btrfs,
+fresh destinations in shared memory except the last
+two on Btrfs. Times in ms. Input p95 measures independent
+lines emitted every 2 ms during checkout.
+
+| Run and reader | Copy | Copy CPU | Input p95 | Family to exit | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `qb-host`, resident 64 × 4 MiB | 193 / 278 / 223 | 256 / 532 / 296 | 3.70 / 4.08 / 1.85 | 1054 / 1157 / 1161 | 414 / 461 / 460 |
+| `qb-small`, wrapped 64 × 4 MiB | 393 / 488 / 439 | 741 / 1010 / 847 | 5.33 / 2.74 / 1.92 | 1046 / 1133 / 1096 | 188 / 207 / 198 |
+| `qb-tiny`, resident 512 × 64 KiB | 83 / 82 / 74 | 169 / 158 / 144 | 1.68 / 2.00 / 1.69 | 473 / 486 / 476 | 176 / 189 / 181 |
+| `qb-short`, wrapped 512 × 64 KiB | 89 / 89 / 88 | 187 / 182 / 179 | 2.13 / 2.60 / 2.20 | 387 / 397 / 387 | 151 / 164 / 158 |
+| `qb-large`, resident 4 × 64 MiB | 225 / 279 / 279 | 230 / 301 / 298 | 26.68 / 2.53 / 3.46 | 1368 / 1427 / 1480 | 471 / 535 / 535 |
+| `qb-big`, wrapped 4 × 64 MiB | 560 / 498 / 491 | 647 / 663 / 670 | 51.21 / 1.08 / 1.14 | 1415 / 1403 / 1413 | 225 / 279 / 279 |
+| `qb-direct`, built-in 4 × 64 MiB | 571 / 398 / 353 | 660 / 408 / 362 | 51.51 / 0.26 / 0.25 | 1505 / 1368 / 1237 | 216 / 279 / 279 |
+| `qb-disk`, wrapped 64 × 4 MiB | 905 / 886 / 927 | 971 / 1378 / 1132 | 4.37 / 3.77 / 1.96 | 1568 / 1588 / 1601 | 174 / 205 / 188 |
+| `qb-plain`, wrapped 512 × 64 KiB | 235 / 264 / 258 | 334 / 340 / 326 | 2.25 / 2.67 / 2.29 | 589 / 610 / 611 | 150 / 164 / 156 |
+
+For 4 MiB resident / wrapped / wrapped on disk, paired
+CPU ratios against the previous safe copy were 1.77× (1.64–2.68, SD 0.39, six wins),
+1.18× (1.03–1.55, SD 0.18, six) and 1.11× (0.99–1.56,
+SD 0.21, five). The corresponding
+input ratios were 2.14×, 1.45× and 1.65× with six wins
+each. Disk elapsed split three wins each, 0.95×
+(0.72–1.21, SD 0.20). Keep the change. It recovers more
+than half the excess median CPU in all three cases.
+Release still took less CPU and memory. At 64 MiB
+the earlier changes already account for the gain.
+The built-in path bypasses this scratch space entirely.
+Do not attribute either control's speed to reuse.
+
+`lab/py-shm.mjs` and `lab/pm-copy.mjs` check distinct
+inodes, destination bytes and original data after edits.
+All 162 families matched by fixture, none left a child.
+See each `paired` for the timer, tails, process CPU and
+full distributions. `logs/batch-space-*` covers 509
+focused tests, check, reference, API, package, docs and
+nine focused tests per Node. `qb-oracle-*` passed 18
+adverse cases each on 22.19, 24.19 and 26.14. Added
+a reversed-order test with unequal slices, partial
+final chunks and an empty file.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
