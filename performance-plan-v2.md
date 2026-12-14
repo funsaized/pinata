@@ -9546,6 +9546,47 @@ With warmup, checks and shutdown, process time was 56.49 →
 56.26 s, CPU 66.32 → 66.97 s and peak tree RSS 587 → 539 MiB.
 No claim of an end-to-end throughput gain here.
 
+#### What kept the writer busy over those 128 rounds?
+
+`writer-trace`, one more diagnostic per version using
+`lab/history-service.py`, `lab/writer-span.mjs` and
+`lab/writer-stat.py`. Keep the original `historySweep`
+provider and task shape. Attribute elapsed service time
+exclusively, counting overlapping intervals separately.
+The spans cover time waiting for I/O and other JS on the
+same host. `logs/writer-summary` groups turns submitted in
+each window, `logs/writer-spans` gives worker times. Both
+finished with 27,641 frames.
+
+| Per 16 rounds, ms except counts | Release 2–17 | Release 113–128 | `ce019f3` 2–17 | `ce019f3` 113–128 |
+| --- | ---: | ---: | ---: | ---: |
+| Command to provider, p50 | 98 | 138 | 90 | 126 |
+| Command to settlement, p50 | 237 | 358 | 229 | 332 |
+| Window duration | 4,498 | 6,753 | 4,383 | 6,234 |
+| Writer turns | 2,016 | 2,598 | 2,009 | 2,606 |
+| Wait per turn, p50 / p95 | 2.02 / 5.41 | 3.24 / 9.21 | 2.11 / 4.76 | 3.04 / 8.10 |
+| Service per turn, p50 / p95 | 1.92 / 4.46 | 2.05 / 6.75 | 1.98 / 4.32 | 1.95 / 5.97 |
+| Service, sum | 4,387 | 6,451 | 4,285 | 6,056 |
+| Of that, immutable publication | 1,553 | 2,671 | 1,539 | 2,527 |
+| Checking ownership | 903 | 1,426 | 835 | 1,218 |
+| Checking references | 241 | 241 | 153 | 164 |
+| Journal file sync | 997 | 1,150 | 1,034 | 1,128 |
+| Rechecking manifest files on write | 0 | 36 | 0 | 36 |
+
+Once histories spanned several files, the last window had
+384 manifest submissions for 128 assignments, an average
+of three per assignment. Of those 384 submissions,
+256 already had a publication in this store. Even including
+owner checks and the 128 new publications, manifest turns
+took 588 ms on release. Eliminating just the final 36 ms
+of manifest verification would leave virtually all the
+wait intact. The queue grew on both versions as the writer
+handled more requests and spent longer publishing files.
+The first study's repeated owner check and this branch's
+writer overlap and shutdown trials rule out assuming that
+removing one check or moving it earlier would solve that.
+Keep the final session snapshot and every durability step.
+
 #### Why crossing 16 MiB matters to a viewer
 
 `session-cycle` and `session-huge` reproduce `bench/session.ts`
@@ -10397,6 +10438,84 @@ with this regression recorded. The earlier instrumented
 trials put the high point during the benchmark's edit.
 A reduction in peak memory here remains open.
 
+#### Keep reopening and saving on one host
+
+`lab/activity.py`, `lab/activity-log.txt`, `lab/p4-forty.sh`
+and `lab/activity-stat.py`. Add a weak reference on each
+SDK open, record time in the real synchronous loader and
+sample memory after each operation. Use the process port
+and a 100k session, append and save 20 replies. No forced
+GC during the 20 cycles. Three diagnostic rotations.
+`activity-20/summary` gives medians in MiB or ms. Initial
+restore has the first assembly optimization.
+
+| 20 cycles | Release | Initial restore | `ce019f3` |
+| --- | ---: | ---: | ---: |
+| Through exit, s | 20.35 | 11.10 | 11.31 |
+| CPU, s | 31.21 | 19.13 | 18.37 |
+| Peak RSS | 774 | 734 | 817 |
+| Collected heap | 91.76 | 91.49 | 91.58 |
+| Array buffers after collection | 86.35 | 86.29 | 86.35 |
+| RSS after collection | 557 | 546 | 597 |
+| GC events / total time | 304 / 1,093 | 165 / 868 | 154 / 910 |
+| Worst 1 ms timer gap | 301 | 313 | 280 |
+| Open p50 first five / last five | 556 / 537 | 271 / 272 | 281 / 278 |
+| Save p50 first five / last five | 341 / 334 | 144 / 134 | 147 / 132 |
+| Open p95 / save p95 | 597 / 373 | 294 / 166 | 319 / 161 |
+
+On the candidate, heap at saves 1, 5, 10, 15 and 20 was
+175, 223, 223, 158 and 157 MiB. Array buffers were 84,
+158, 157, 98 and 98. All nine processes still held the
+original manager and none of the other 20 after collection.
+No active resources reported at the final sample, at most
+28 descriptors and no observed descendants. No sustained
+growth in those checkpoints. The higher peak and 40 MiB
+more resident at the end are real costs. This diagnostic
+doesn't prove a memory plateau for arbitrary histories.
+
+The SDK took 4.03 s out of 5.82 s of opening time across
+20 cycles. It still took about 204 ms in both windows.
+
+#### How much of that stall is in the Pi loader?
+
+`sdk-timers`, six rotations. Take real 1k / 10k / 100k
+prefixes in `sdk-prepared` and open each once per process.
+Compare Pi 1.5.0's persisted `SessionManager.open` with an
+async read and `parseSessionEntries`, either all at once
+or in about 256 KiB per batch with a yield after 2 ms.
+Use the public in-memory constructor for both alternatives.
+Select the same leaf, check entry and context hashes, then
+check the original file hash. All 18 signatures agreed.
+
+| 100k, ms unless noted | File | Async read | Sliced parse |
+| --- | ---: | ---: | ---: |
+| Open through branch | 225 | 252 | 243 |
+| CPU | 300 | 360 | 366 |
+| Longest gap on a 1 ms timer | 232 | 230 | 33 |
+| First context | 63 | 88 | 43 |
+| All four contexts | 179 | 246 | 143 |
+| Worst gap while building context | 109 | 138 | 78 |
+| Live heap increase, MiB | 53 | 53 | 52 |
+| Through exit, s | 1.32 | 1.39 | 1.31 |
+| CPU through exit, s | 2.19 | 2.29 | 2.08 |
+| Peak RSS, MiB | 366 | 455 | 409 |
+
+Open at 1k was 3.3–3.5 ms and at 10k 23–24 ms. At 100k
+the sliced version shortened the worst open gap 7.23×
+(5.77–8.68, SD 1.07). It took longer in five pairs and
+used more CPU during open in all six. It also loses file
+persistence. Pi's constructor is private. Keep the public
+persisted manager until a compatible load path exists.
+The first callback after an async read starts can arrive
+quickly even if the following parse monopolizes the host.
+
+`sdk-ceiling` used the loop histogram immediately after
+reset and missed the initial stall. `sdk-wall` added a
+separate timer but timed the first context callback from
+the start of open. Use `lab/sdk-timers.mjs` for both gaps
+and callback origins. No descendant processes, at most
+21 descriptors, no observed survivors.
+
 #### When adjacent journal records refer to overlapping histories
 
 `lab/manifest-turns.mjs` exercises `DurableStore` directly
@@ -10814,3 +10933,471 @@ median process peak rose by 13 and 6 MiB. The large ratios
 apply to overlapping calls with the same built-in reader.
 See the sequential, mixed-offset, wrapper and single-page
 cases above for the limits of that comparison.
+
+### Following a live worker through settlement and recovery
+
+`lab/active-query.mjs` uses a scripted backend under the
+real Runtime and DurableStore. Publish a full Pi checkpoint
+to a live worker, read four times, settle, check the saved
+result, walk 100 entries per page and hash every entry.
+Reopen, reject the old cursor, read four more times and
+start eight readers together. Damage the last file in place
+and restore its times. A fresh first page must fail. Repair,
+check, close and inspect the owner. The fixture supplies the
+checkpoint. It does not run a model or create a new Pi session.
+
+`ar-long`, three screening rotations with 10k then 100k.
+At 100k the first live read took 612 ms on release, 622 with
+`pg-all` and 565 with an exact file reader for queries.
+The next three together took 1,785 / 434 / 355 ms. The saved
+walk took 612 / 413 / 367 ms. Through exit 7.44 / 4.28 /
+3.86 s and CPU 9.80 / 6.02 / 5.30 s, but peak RSS increased
+266 / 314 / 304 MiB. Same checks across all nine processes.
+
+`lab/active-choices.py` and `ar-short`, another three
+rotations with six experimental arms. All 18 checks agreed.
+Times in ms for the 100k fixture. The last column covers
+both sizes including setup, publication, repair and exit.
+
+| Change from the exact reader | First live | Next three | First saved | Concurrent | Process |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 610 | 384 | 62 | 64 | 4,290 |
+| Reuse a matching order | 582 | 273 | 42 | 44 | 3,752 |
+| Share verified links between checkpoint and page | 377 | 377 | 65 | 71 | 3,821 |
+| Share links and reuse order | 344 | 259 | 44 | 42 | 3,487 |
+| Only verify once | 303 | 197 | 56 | 58 | 4,134 |
+| Once with matching order | 309 | 128 | 43 | 46 | 3,869 |
+
+Reject both single-pass variants. Each live caller previously
+checked the backend's checkpoint, checked ownership again,
+then entered the page reader. Without its first verification a
+fresh caller could join an earlier in-flight page read even
+after a file had changed. It also moves failure across the
+owner check. The exact reader should be limited to the files
+inside a manifest. Keep previews and top-level reads on the
+store path where their behavior can still be observed.
+
+#### A missing link in an experimental shortcut
+
+Reject all the initial order variants too. A large ID can
+exclude a chunk from the bounded index without excluding
+a later one. `lab/conv-gap.mjs` removes that middle chunk
+in a second manifest with the correct digest. The resulting
+list matches the remaining keys in order but the last entry
+has a missing parent. Release rejected it. The experimental
+`ar-order` incorrectly accepted it in `vr-gap-bad`.
+
+`vr-gap` compares two replacements. `vr-digest` rechecks
+the entire digest and format before accepting unchanged
+links. It catches the omission, but changes the reported
+error for a missing link combined with a stale digest.
+`vr-order` requires the previous index to cover every
+chunk exactly once before reusing the sequence. Recheck
+the keys during each batch and always verify the individual
+and aggregate bytes. All six observations including error
+text agree with release for `vr-order`, `vr-guard` (only
+share checked links, keep checking their order) and
+`sv-ready`. See `lab/active-exact.py`.
+
+#### Does changing verification ownership help repeated commands?
+
+`ar-growing`, one diagnostic per variant at eight workers
+and 128 rounds. No viewer. Each closed with 27,641 frames
+and no observed survivors. With just the exact query reader,
+command to provider p50 went from 84 to 130 ms between
+the early and late windows. Weakly grouping verification by
+checkpoint gave 82 to 129, by worker 94 to 131, and adding
+the rejected order shortcut 88 to 130. Measured workload
+times 45.13 / 44.11 / 45.33 / 44.74 s, CPU 57.33 / 54.97 /
+55.22 / 53.48 s and loop p99 12.90 / 12.81 / 12.62 / 12.59
+ms. No persuasive reason to keep an extra index per worker
+or checkpoint in the command path.
+
+#### Keep one independent proof of order, even when links don't fit
+
+In `lab/p4-forty.sh`, `vr-test` extends the earlier adversarial
+driver to 110 observations, 38 accepted and 72 rejected. The
+digest variant's single difference was the stale digest plus
+absent parent. The release digest starts `893674cc77191e46`.
+
+`vr-scan` uses the full Runtime on 10k then 100k again.
+All 18 checks agreed. First live read at 100k, ms, 618 on
+`ce019f3` (`sv-ready`), 591 with a dedicated chunk reader,
+394 with only shared links, 381 with both, 354 also checking
+for a complete matching order. That last version reduced
+the next three live reads from 423 to 266 ms, the eight
+concurrent queries 79 to 44 ms, process time 4.37 to 3.54 s,
+CPU 6.13 to 5.19 s and peak 313 to 262 MiB. But after the
+index filled at 200k the repeat verification took 193 ms
+versus 184 on the earlier reader (`vr-verify`).
+
+`lab/verify-order.py` tests an independent digest of the
+keys of **all** chunks in their validated order. Include
+each JSON key and a newline. These keys bind the file digest,
+source kind, session header for the first Pi chunk and
+entry count. Check the sequence before using the hint and
+again on the references actually read. Rehash every file and
+the full content. Avoid an unbounded scan before the first
+read. The integrated version checks for matching content
+before scanning up to 4,096 keys and caps the session name
+at 4,096 code units for the optimization.
+
+`vr-mal` in `lab/p4-forty-one.sh` matched release on all
+110 observations for the complete-index rule (`vr-order`),
+the sequence digest (`vr-sequence`) and that digest at 32
+or more chunks (`vr-thirty`). All 16 checks matched in
+`vr-broad`, four rotations of five verification workloads.
+At 100k repeat times 75 / 44 / 42 / 44 ms starting with
+`sv-ready`. At 200k, 185 / 185 / 88 / 85 ms. Early edits
+at 200k were slower with the digest, 172 / 171 / 182 /
+184 ms, reason to skip the lookup when content changes.
+Held heap after collection rose 2.23 MiB from the start of
+that fixture in each variant. Total CPU seconds 4.61 / 4.57 /
+4.59 / 4.51, elapsed 3.20 / 3.19 / 3.07 / 3.06.
+
+`vr-depth`, three rotations of the full Runtime protocol at
+10k, 100k and 200k. Nine processes with matching checks.
+Last three live requests together at 200k, 1,112 / 522 /
+491 ms for `vr-order`, `vr-sequence` and `vr-thirty`.
+The walk took 773 / 835 / 795 ms. Eight concurrent requests
+after reopening took 179 / 83 / 92. Through exit 10.44 /
+8.85 / 8.79 s, CPU 13.99 / 12.53 / 12.33 s, sampled peak
+357 / 349 / 373 MiB. No clear case for a minimum size.
+
+#### Integrated live reader
+
+`lab/p4-forty-two.sh`, `vr-live`, six interleaved rotations
+of the Runtime protocol above. `sv-ready` is the previous
+reader at `ce019f3`, `vr-ready` is `b2abdae`. All 18 page,
+repair and recovery checks matched. Times in ms for 100k
+unless noted. Process rows include 10k first.
+
+| Step | Release | Previous | Integrated |
+| --- | ---: | ---: | ---: |
+| Publish | 750 | 738 | 755 |
+| First live read | 636 | 617 | 360 |
+| CPU for that read | 838 | 788 | 479 |
+| Next three live | 1,814 | 451 | 261 |
+| CPU for those three | 2,368 | 786 | 545 |
+| Worst sampled gap in those three | 5.1 | 4.4 | 4.7 |
+| First result read | 301 | 85 | 40 |
+| Walk | 616 | 409 | 385 |
+| First recovered | 309 | 299 | 292 |
+| Next three recovered | 881 | 245 | 128 |
+| Eight together | 292 | 84 | 43 |
+| Close | 6.89 | 7.47 | 7.14 |
+| Through exit, s | 7.46 | 4.31 | 3.46 |
+| CPU through exit, s | 9.65 | 6.09 | 5.02 |
+| Peak RSS, MiB | 264 | 311 | 255 |
+
+Versus release, first live read 1.79× (1.65–1.98, SD 0.14),
+next three 6.96× (6.66–7.53, SD 0.35), through exit 2.16×
+(1.72–2.65, SD 0.30). Each won all six. Close won three.
+No observed descendants or survivors. At most 29 descriptors.
+
+`vr-more`, six rotations. Compared with `sv-ready`, repeat
+verification at 1k, 10k, 100k and 200k went from 1.02 /
+6.03 / 69.44 / 188.27 to 0.97 / 5.37 / 43.47 / 87.62 ms.
+At 200k the first pass took 573 → 575 ms and the early edit
+178 → 189. The 1k large-record repeat went from 20.76 to
+22.20 ms and CPU from 36.46 to 53.26. Through exit 3.27 →
+3.10 s, CPU 4.66 → 4.63 and peak 222 → 223 MiB. All 18
+checks matched. Keep testing large individual entries.
+
+`vr-bytes-{22.19.0,24.19.0,26.14.0}` each matched all 110
+observations on the release. The 356 focused tests passed,
+including removal of an unindexed chunk and a reference
+changed while reading. See `logs/vr-*` for the focused Node
+checks, format, lint, types, API, reference and package smoke.
+
+### Following a change near the beginning of a saved conversation
+
+On release the viewer could already skip a common prefix
+of complete chunks. After a change in the first chunk it
+followed every page again even if all later chunks matched.
+The first page had already verified every file, the total
+digest and the entire entry chain.
+
+Test whether a second signed cursor can save at least 80%
+of that refresh on 10k and 100k. Require the same rendered
+entries, a normal 100-entry second page, a fresh complete
+verification on every refresh and rejection of stale,
+corrupt and cross-assignment requests. A changed history
+length or different entry positions cannot authorize tail
+reuse. Confirm the signature before changing the screen.
+A missing hint must still work with ordinary pagination.
+
+#### Test the tail separately
+
+`lab/share-tail.py` and `lab/head-follow.mjs` use the
+production router, conversation reader and a process
+artifact port. Drive a full load, repeat, edit the last
+entry, append, branch, edit the first entry, undo that edit
+and redo it. Hash every displayed record after each step,
+including when the router keeps the same page. Direct returns
+the reader result. Surface freezes the result and checks the
+reply schema. Wire adds JSON encoding and decoding in one
+process. None includes network, terminal paint or a provider.
+
+`head-first` exercises both small sizes. `head-small`, four
+screening rotations against `sv-ready`, used the surface path.
+Skipping any common tail dropped a 1k edit from 15.84 to
+4.41 ms and the 19 MB variant from 91.94 to 26.27. Requiring
+1,024 shared entries lost both gains. Keep compatibility
+with the seven-request 650-entry test. Try a size threshold
+as well as an entry threshold.
+
+`head-direct` / `head-wire`, three rotations each. At 100k,
+release / order verification / also skip the tail, ms.
+Direct edit 945 / 419 / 67. Wire edit 1,918 / 1,370 / 66.
+Wire eight-step sum 8,815 / 6,136 / 2,113. All page hashes
+matched within each comparison. `jump-surface` (three
+rotations, 10k) and `jump-direct` (two, 100k) also tested
+the change in `bench/session.ts`. The edit went from about
+131 to 9 ms at 10k and 477 to 87 at 100k against the earlier
+reader. These are screening runs.
+
+#### Six rotations against the release and the same reader without tail reuse
+
+`lab/p4-forty-three.sh`, `tail-data`. Wire protocol.
+Require a shared tail of at least 1,024 entries **or** 1 MiB.
+The viewer follows through the changed range and keeps only
+the remaining positions. The prior and current artifact
+digests and start of reuse determine the digest in a signed
+cursor to the end of this exact snapshot. The source checks
+it as a separate request. An ordinary caller can still use
+the first cursor for the next 100 entries.
+
+| Step, ms except counts | Release | `b2abdae` | `tail-ready` |
+| --- | ---: | ---: | ---: |
+| Edit, 1k | 18.91 | 17.74 | 19.06 |
+| Edit, 1k large | 196 | 135 | 31 |
+| Edit, 10k | 146 | 136 | 10 |
+| Initial load, 100k | 1,937 | 1,680 | 1,682 |
+| Unchanged, 100k | 328 | 42 | 45 |
+| Last record, 100k | 325 | 77 | 76 |
+| Early edit, 100k | 1,918 | 1,407 | 65 |
+| CPU during edit | 2,476 | 1,847 | 89 |
+| Worst 1 ms timer gap during edit | 7.76 | 9.98 | 2.93 |
+| Requests for edit | 1,001 | 1,001 | 3 |
+| Encoded reply bytes for edit | 31,140,472 | 31,140,472 | 61,811 |
+| OS logical bytes read for edit | 99,032,163 | 99,032,995 | 30,768,609 |
+| Eight steps, 100k | 9,081 | 6,194 | 2,125 |
+| Heap after collection holding 100k, MiB | 74.2 | 75.5 | 74.8 |
+| Through exit, all four sizes | 12,770 | 9,505 | 4,736 |
+| CPU through exit | 17,302 | 12,963 | 6,422 |
+| Peak RSS, MiB | 408 | 433 | 367 |
+
+All 18 checks matched, up to 24 descriptors, no observed
+descendants or survivors. Compared with release the edit
+at 100k improved 29.23× (25.57–31.19, SD 1.83), the sum
+4.20× (4.11–4.55, SD 0.18) and through exit 2.65×
+(2.63–2.85, SD 0.09). Reply bytes fell over 500× in
+that step. File reads are still proportional to the entire
+history. Initial load still needs 1,000 pages.
+
+#### Original seven-step workload, including setup and shutdown
+
+Same three variants, six rotations each, unchanged
+`bench/session.ts` oracles. `tail-10` runs 10k on the process
+port with surface replies. `tail-100` runs 100k on the durable
+store with direct replies. Both use the same Btrfs mount. The final column compares
+matched trials against v0.2.2. Times in ms.
+
+| Step | Release | Before skip | Tail | Paired, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| 10k edit refresh | 131 | 126 | 8.75 | 14.70×, 13.84–15.69, 0.88 |
+| 10k query sum | 350 | 347 | 230 | 1.51×, 1.47–1.55, 0.03 |
+| 10k all measured operations | 703 | 691 | 564 | 1.24×, 1.20–1.28, 0.03 |
+| 10k through exit | 1,759 | 1,709 | 1,607 | 1.09×, 1.05–1.12, 0.03 |
+| 100k edit refresh | 881 | 467 | 96 | 9.16×, 7.89–10.53, 0.96 |
+| 100k query sum | 3,257 | 1,594 | 1,212 | 2.68×, 2.61–2.80, 0.06 |
+| 100k all measured operations | 8,417 | 4,490 | 4,099 | 2.04×, 2.00–2.13, 0.05 |
+| 100k through exit | 14,843 | 10,821 | 10,393 | 1.41×, 1.41–1.48, 0.03 |
+| 100k CPU through exit | 21,443 | 17,619 | 17,091 | 1.25×, 1.21–1.31, 0.03 |
+
+Each of these comparisons won six pairs. CPU through exit
+at 10k was 2,421 / 2,365 / 2,212. Peak RSS in MiB was 343 /
+343 / 348 at 10k and 895 / 959 / 963 at 100k. The last
+case still exceeded release in all six trials. Collected heap
+199 / 200 / 200 MiB. At most 29 descriptors, no observed
+descendants or survivors. The lower heap during the specific
+100k edit (304 → 232 MB) does not solve the high peak.
+
+`logs/tail-*` passed format, check, 357 focused tests, package,
+generated reference, API and five selected cases on each
+of Node 22.19, 24.19 and 26.14. The new test changes the
+signed start and recomputes the public digest, damages an
+unrequested file, then exercises normal paging, identity
+and recovery checks. It also changes both ends and the
+length, with no reuse in either case.
+
+`tail-100-adapt` repeats the 100k session with the process
+port and surface replies, six alternating pairs. The edit
+refresh went from 1,688 to 113 ms (14.95×, 14.49–15.77,
+SD 0.53), CPU 1,864 to 307 ms. Queries 1,001 → 3 and
+logical bytes read 97,646,949 → 30,339,737. The sum of
+the seven steps went from 10.18 to 4.96 s (2.06×,
+1.96–2.14, SD 0.07), through exit 16.57 → 11.25 s
+(1.48×, 1.44–1.52, SD 0.03), CPU 24.02 → 18.19 s.
+Here peak RSS fell in four pairs, 1,006 → 968 MiB.
+Collected heap rose in six, 206.0 → 207.1 MiB. No
+descendants, up to 28 descriptors.
+
+#### One edit can leave both ends unchanged
+
+`lab/tail-both.py`, `lab/middle-tasks.py` and
+`lab/p4-forty-four.sh`. Editing entry 129 still cost
+1,000 requests with the first prototype. It could only
+use the tail if the shared prefix fit on one page. Test
+two independent signed continuations in the first cursor.
+Restore the original prefix format and give the tail its
+own field. A viewer that only understands the prefix can
+ignore the new field.
+
+`pair-cases` runs `lab/head-proof.mjs` on six history
+shapes, including a 300 kB single-entry change. Change the
+length and source, shift chunk boundaries, follow two
+separate edits, reject a broken parent, evict entries and
+reuse an old cursor, reject it on a different reader, pause
+and reconnect. All four versions produced the same 97
+observations, digest prefix `581bcffeda90efce`.
+`pair-ordinary` also matched the earlier direct verifier,
+reader and reassembly checks. The local `conv-split`
+harness understands the new private return value of
+`resumeConversation`.
+
+`pair-short` and `pair-long`, three screening rotations
+with matching records in all 21 processes. Load, edit at
+129, halfway, 92%, the head, then two places, the end,
+append, branch, restore the original. All 100k step times
+below include the full verification and JSON round trip
+in the same process. The multi-edit case has to read
+everything between the first and last change.
+
+| Step, ms | Release | Tail when no prefix | Both ends |
+| --- | ---: | ---: | ---: |
+| First load | 1,890 | 1,631 | 1,603 |
+| Entry 129 | 1,854 | 1,394 | 84 |
+| Middle | 1,065 | 717 | 68 |
+| Late | 427 | 190 | 65 |
+| First entry | 1,794 | 63 | 62 |
+| Two changes | 1,816 | 698 | 673 |
+| Sum | 11,503 | 6,244 | 4,019 |
+| Through exit | 12,842 | 7,630 | 5,455 |
+| CPU through exit | 15,463 | 9,744 | 6,708 |
+| Peak RSS, MiB | 535 | 416 | 343 |
+
+Middle requests fell from 502 to four. Keep checking
+the signed end separately even when the first skip succeeds.
+For the integrated version, try reusing eight full pages
+or 1 MiB after the last changed chunk. This should help
+the 1k case observed in `head-small` and preserve ordinary
+paging on short conversations.
+
+#### Check the combined viewer against the release
+
+`lab/p4-forty-five.sh`, `pair-full`, six rotations on
+1,152 entries, 347 long entries, 10k and 100k. Same orders
+of edits and comparisons as in `pair-long`. All 18 checks
+matched. One-process JSON round trip, including the frozen
+response and schema validation. `pair-ready` uses the new
+eight-page or 1 MiB threshold.
+
+| Step, ms except counts | Release | Tail when no prefix | Both ends |
+| --- | ---: | ---: | ---: |
+| Near start, 1,152 | 22.92 | 22.55 | 10.46 |
+| Middle, 347 long | 44.69 | 35.54 | 27.72 |
+| Middle, 10k | 75.31 | 70.86 | 9.76 |
+| Open, 100k | 1,872 | 1,607 | 1,615 |
+| Entry 129, 100k | 1,916 | 1,415 | 82 |
+| Middle, 100k | 1,086 | 740 | 69 |
+| CPU for middle | 1,350 | 1,042 | 143 |
+| Worst 1 ms timer gap for middle | 5.18 | 12.34 | 3.54 |
+| Late | 436 | 187 | 75 |
+| First entry | 1,855 | 69 | 59 |
+| Two changes | 1,871 | 703 | 722 |
+| Last entry | 324 | 62 | 64 |
+| Append | 312 | 56 | 69 |
+| Branch | 302 | 56 | 69 |
+| Restore original | 1,824 | 1,359 | 1,392 |
+| Ten steps, 100k | 11,817 | 6,231 | 4,207 |
+| Heap holding the 100k view after GC, MiB | 74.7 | 76.0 | 76.0 |
+| Through exit, all four | 15,354 | 9,294 | 7,005 |
+| CPU through exit | 19,251 | 11,894 | 9,120 |
+| Peak RSS, MiB | 474 | 410 | 382 |
+
+Paired against release, entry 129 improved 23.48×
+(22.17–26.15, SD 1.61), the middle 15.76× (13.82–16.58,
+SD 1.09), ten steps 2.82× (2.78–2.86, SD 0.03), through
+exit 2.18× (2.14–2.20, SD 0.02). Each won six times.
+The middle edit cut reply bytes 15,636,475 → 93,590 and
+logical read bytes 64,962,728 → 30,808,240. Against the
+tail-only prototype, 10.71× on that edit (9.32–11.41,
+SD 0.87) and 1.33× through exit (1.29–1.34, SD 0.02).
+No observed descendants or survivors, up to 24 descriptors.
+But the append took longer in all six pairs against that
+prototype (0.86×, 0.72–0.92), with the same two queries
+and 41,020 reply bytes. CPU 68 → 178 ms. Check GC and
+earlier allocations separately.
+
+`pair-head`, six pairs of the eight-step case including
+surface validation without the JSON round trip. Release
+versus both ends. The 1k edit went from 15.94 to 4.65 ms
+(3.40×, 3.04–3.54, SD 0.18), 11 → 3 requests. The long
+1k went from 143 to 26 ms, 11 → 2 requests. At 100k
+the early edit went from 1,723 to 61 ms (27.84×,
+22.28–31.91, SD 3.32), worst gap 7.06 → 2.74 ms.
+Append was 314 → 65 ms. Eight steps 8.17 → 1.94 s
+(4.25×, 4.02–4.33, SD 0.11). All four sizes through
+exit 11.47 → 4.38 s, CPU 15.24 → 6.29 s, peak RSS
+438 → 366 MiB. All 12 sets of checks agreed.
+
+`pair-view-{22.19.0,24.19.0,26.14.0}` matched all 97
+release observations on each Node version. Added an
+interruption after the prefix succeeds but before the
+tail response reaches the viewer. The displayed transcript
+stays unchanged. `logs/pair-*` includes 357 focused passes,
+the separate Node selections, package smoke, API, reference,
+format, lint and type checks.
+
+`pair-session` repeats the original 100k process-port
+surface test against `30cd47e`. Six pairs. The early
+edit refresh took 1,653 → 106 ms (15.63×, 15.25–16.71,
+SD 0.51), CPU 1,835 → 290 ms. All loads 4.90 → 1.99 s.
+All measured operations 10.23 → 4.75 s (2.13×, 2.07–2.23,
+SD 0.05), CPU 13.80 → 7.46 s. Through exit 16.58 →
+10.77 s (1.53×, 1.50–1.56, SD 0.02), CPU 24.71 →
+17.11 s. Peak RSS 1,067 → 966 MiB, lower in five pairs.
+Collected heap 206.0 → 207.2 MiB, higher in six. At most
+28 descriptors, no observed descendants in either protocol.
+This process-port result doesn't remove the peak regression
+in the separate durable-store direct test.
+
+#### Is the append slower on its own?
+
+`lab/audit-middle.py`, `lab/view-gc.mjs`,
+`lab/p4-forty-six.sh`. Compare the tail-only prototype
+with the integrated viewer, counting GC events that start
+inside each refresh. In `view-swaps` the three rotations
+reproduced a later append, 58 → 67 ms and CPU 74 → 186 ms.
+During that step the medians went from zero collections
+to two including a major one. Heap growth went from
++18 to −27 MiB. GC events covered 4.37 ms on the main
+thread. That alone cannot attribute the entire CPU change.
+Through exit 9.42 → 7.07 s, CPU 12.25 → 9.13 and peak
+395 → 397 MiB.
+
+In `view-append`, open at 100k and repeat append, branch,
+return four times. Six pairs with matching checks. The
+within-trial mean append took 66.4 → 61.9 ms (1.06×,
+0.96–1.18, SD 0.10, four wins), CPU 136 → 89 ms, GC
+1.19 → 0.11 ms, mean of worst gaps 2.96 → 2.79 ms.
+Through exit 4.12 → 4.09 s, CPU 5.47 → 5.25, but peak
+339 → 356 MiB, worse in five pairs. Up to 24 descriptors
+and no observed descendants. In `view-drain`, two diagnostic
+pairs with forced collection before each step of the mixed
+100k sequence, the append took 77 → 74 ms and 181 → 183
+ms CPU. No consistent extra work on append by itself.
+The slowdown at that point of the original sequence remains
+part of the result.
