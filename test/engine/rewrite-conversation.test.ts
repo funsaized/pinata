@@ -24,6 +24,7 @@ import {
   readPiSession,
   storeConversation,
   verifyConversation,
+  type ConversationManifest,
 } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 
@@ -393,6 +394,63 @@ test("verified chunks recheck identity, counts and links across reordered or dam
   const changed = [...rows];
   changed[127] = changed[127].replace("m127", "x127");
   await assert.rejects(verifyConversation(await store(changed), reader), /broken entry chain/);
+  await verifyConversation(manifest, reader);
+});
+
+test("large conversation pages reuse checked IDs but recheck every file and external parent", async (t) => {
+  const artifacts = artifactPort();
+  const metadata = { kind: "pi" as const, session: "large" };
+  const header = { type: "session", id: metadata.session };
+  const special = ["__proto__", "\0", "\ud800", "🍬"];
+  const id = (i: number) => special[i] ?? "m" + i;
+  const rows = Array.from({ length: 385 }, (_, i) => ({
+    type: "message",
+    id: id(i),
+    parentId: i === 0 ? null : id(i - 1),
+  }));
+  rows[128].parentId = id(2);
+  rows[129].parentId = id(127);
+  const lines = (records: object[]) =>
+    Buffer.from(records.map((record) => JSON.stringify(record) + "\n").join(""));
+  const input = Buffer.concat([
+    lines([header, ...rows.slice(0, 384)]),
+    Buffer.alloc(16 * 1024 * 1024, 32),
+    lines(rows.slice(384)),
+  ]);
+  const artifact = await storeConversation(input, metadata, artifacts);
+  const manifest = parseConversationManifest(await artifacts.read(artifact));
+  assert(manifest && manifest.content.size > 16 * 1024 * 1024);
+  let reads = 0;
+  let damaged = "";
+  const reader = {
+    async read(ref: { digest: string; size: number }) {
+      reads++;
+      return ref.digest === damaged ? Buffer.alloc(ref.size) : artifacts.read(ref);
+    },
+  };
+  await verifyConversation(manifest, reader);
+  await verifyConversation(manifest, reader);
+  assert.equal(reads, 2 * manifest.chunks.length);
+  const parse = t.mock.method(JSON, "parse");
+  const page = await readConversationPage(manifest, reader, 126, 5);
+  assert.equal(parse.mock.callCount(), 5);
+  parse.mock.restore();
+  assert.deepEqual(page, rows.slice(126, 131));
+
+  for (const duplicate of [false, true]) {
+    const prefix = structuredClone(rows.slice(0, 128));
+    if (duplicate) {
+      prefix[126].id = id(130);
+      prefix[127].parentId = id(130);
+    } else prefix[127].id = "x127";
+    const changed: ConversationManifest = structuredClone(manifest);
+    changed.chunks[0].artifact = await artifacts.put(lines([header, ...prefix]));
+    assert.equal(changed.chunks[0].artifact.size, manifest.chunks[0].artifact.size);
+    await assert.rejects(verifyConversation(changed, reader), /broken entry chain/);
+  }
+  damaged = manifest.chunks[2].artifact.digest;
+  await assert.rejects(verifyConversation(manifest, reader), /content changed/);
+  damaged = "";
   await verifyConversation(manifest, reader);
 });
 

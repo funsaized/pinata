@@ -8733,8 +8733,20 @@ and final state. Check that the read left the journal and checkpoint
 intact. In `mutations-{22.19.0,24.19.0,26.14.0}`, all six
 `cases.json` files have the same SHA-256. Each retained the same
 27 projected states and rejected the other 76. They all restored
-the same 10,000-revision state from the journal. This preserves the
-v1 parser's treatment of ignored keys and defaults.
+the same 10,000-revision state from the journal. **All three
+directories ran Node 26.14.0.** The driver reloaded the default
+path. Its saved `env` identifies the actual runtime. Keep these
+as three repeats on that version. The first two labels were
+wrong. The version audit found no further name mismatches among
+the saved `meta` and `env` files in the follow-up study.
+
+In `lab/p4-thirty-one.sh` the revised runner selects an explicit
+binary, checks its version and the child search path, and records
+the version in each `recheck-mutations-{22.19.0,24.19.0,26.14.0}/env`.
+All six new outputs agree byte for byte across those three
+runtimes, with the same 27 accepted projections and 76 rejections.
+The SHA-256 of each `cases.json` is
+`e42b57b36afd14a5b4c680d988b8501c9908c2f531a4c46e8bffe3385f188d0c`.
 
 `logs/p4-seventeenth` and `p4-eighteenth` cover the first version.
 Node 22 did not accept the newer test isolation flag. Both new
@@ -9304,3 +9316,387 @@ shallow copy against building a table in one pass. Keep the
 same keys, order, ordinary object prototypes, synchronous
 subscriptions and immutable facts at every committed revision.
 Require a repeatable gain on many successive updates.
+
+#### Where the next hundred operations spend their time
+
+`lab/p4-twenty-nine.sh` adds phase boundaries in
+`lab/history-stages.mjs`. Measure status separately from a
+successful command and the checks of its receipt. `vnext-short`
+has three rotations on one queue. `vnext-tall` has two on the
+five-round history. These are design screens. The times below
+sum the calls after the first new view. They include real
+admission, with no running provider.
+
+| Variant in `lab/views-next.py` | 127 commands, ms | 127 queries, ms | 95 commands on five rounds, ms | 95 queries on five rounds, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Release | 185 | 125 | 154 | 613 |
+| Before recovered row sharing | 187 | 136 | 147 | 563 |
+| Recovered row sharing | 196 | 113 | 146 | 541 |
+| Assign into an ordinary record, guard inherited keys | 193 | 117 | 132 | 234 |
+| Define every property separately | 189 | 143 | | |
+| Map keys to pairs and use `Object.fromEntries` | 200 | 95 | | |
+| Start with no prototype and restore it before freezing | 195 | 58 | 141 | 227 |
+| Copy the last frozen table and replace changed keys | 190 | 76 | 137 | 352 |
+
+The costly part of the refresh was spreading a large table,
+then walking it again to replace each value. Tracking which
+keys changed still paid for a spread. Try building the ordinary
+public record in one pass, with no inherited setters during
+construction. Also use it on the first recovered view.
+Require stable order and prototypes, including opaque IDs,
+and check the cost of enumerating the result. Retest the
+original fifteen follow-ups. Keep it only with a clear win
+on the larger history and no consistent loss with small teams.
+
+#### Capture and the cost of using the record
+
+`lab/p4-thirty.sh` compares release, `view-binding` and the
+one-pass candidate `view-pass`. Six fresh rotations with each
+driver. Include all admissions and queries in the repeated
+interaction time and check the receipt, old views, new
+checkpoint and journal extension. Retain the same worker
+results and notifications as in the earlier recovery test.
+
+| Measure | `pass-127`, 26,001 revisions | `pass-95`, 134,001 revisions |
+| --- | ---: | ---: |
+| First query, ms | 74.10 → 19.70 | 312.47 → 96.92 |
+| Subsequent admission total, ms | 184.80 → 194.52 | 148.47 → 140.77 |
+| Subsequent query total, ms | 126.70 → 55.43 | 539.71 → 226.88 |
+| Query p50 / p95, ms | 0.94 / 1.23 → 0.43 / 0.56 | 5.43 / 7.12 → 2.29 / 2.95 |
+| Repeated interaction, ms | 313.60 → 250.05 | 689.93 → 366.81 |
+| Paired ratio, range, SD | 1.26×, 0.98–1.34, 0.12 | 1.91×, 1.56–2.26, 0.29 |
+| Interaction CPU, ms | 280 → 210 | 666 → 335 |
+| Worst timer gap in that interval, ms | 2.19 → 1.82 | 9.11 → 4.48 |
+| Close, ms | 122 → 128 | 527 → 525 |
+| Full process elapsed / CPU, s | 3.24 / 4.76 → 2.56 / 3.79 | 14.82 / 22.16 → 10.08 / 15.09 |
+| Peak tree RSS, MiB | 409 → 363 | 1,359 → 864 |
+
+With the last change removed, the first query took 42 and
+108 ms, the next 127 and 95 queries 104 and 530 ms. The command
+time alone improved in just one pair on the shorter history and
+three on the longer one. The query time won all twelve pairs.
+Collected heap while holding the runtime and prior views went
+from 76.2 to 39.2 MiB above startup and 345.2 to 179.7 MiB.
+Dropping them left 2.7–3.8 MiB. Hashes matched in all 36 runs.
+`logs/pass-table-*` includes 267 focused passes, checks, package,
+API and reference validation, and the new own-key test on Node
+22.19, 24.19 and 26.14.
+
+`pass-small` revealed a cost at the point of use. Build teams of
+1, 8, 32 and 64 workers. Admit 128 new steering messages for
+each team, inspecting and enumerating the resulting records
+after each command. Include opaque keys, close and reopen.
+The full process took 1,229 → 1,202 ms. All status and order
+hashes matched across 18 processes. At 64 workers, query time
+fell from 13.34 to 9.03 ms but the checks and enumeration grew
+from 0.79 to 3.51 ms. The latter slowed in all pairs at all
+sizes. Team time at 64 was 185.69 → 190.50 ms, paired 0.97×
+(0.89–1.04). Using a record that starts without a prototype
+changes engine optimization of later iteration. Compare keeping
+ordinary construction for smaller tables and measure a real
+Fleet widget too.
+
+Six new rotations of the original short tail on the long run
+(`pass-15`) gave 136.40 → 74.31 ms, paired 1.86× (1.41–2.12,
+SD 0.24). With row sharing alone the same tail took 121.66 ms
+this time. Removing the second pass cut the 15 views from 95.39
+to 49.88 ms. CPU across the full interaction fell from 145 to
+76 ms versus release. Admission took 29.29 → 25.05 ms, faster
+in five pairs. Process time was 14.17 → 9.79 s, CPU 21.74 →
+14.53 s and peak RSS 1,383 → 1,044 MiB. The journal tails,
+views, checkpoints and receipts matched again.
+
+### Continuing after a saved Pi conversation
+
+#### Separating execution time from queueing
+
+`lab/continue.mjs` calls the existing `historySweep` and
+`runCell` on Node 26.14 and Btrfs, with the in-process
+backend, shared checkout, attached lifetime, no viewer, faux
+provider and 1 ms token delay. Keep the existing serial admission
+order in each round. Establish that each cell completes all 1,024
+assignments and closes cleanly. Compare rounds 2–17, 56–71 and
+113–128 for the same eight workers. The first round includes a
+tool and has a different shape. Use wall spans for the user's
+wait. Don't subtract the scripted token delay from the span
+between the request and settlement.
+
+`rounds-retime` repeats the earlier queue probes using
+`lab/trace-continue.py` on v0.2.2 and `d1ddf30`.
+`logs/rounds-retime-release` and `logs/rounds-retime-branch`
+give the nested spans. The release trace had a noisy first
+window with p95 settlement at 1,169 ms. Between the middle
+and final windows, command to provider grew from 116 to 139 ms
+at p50. The following are means, in ms.
+
+| Release span | Middle | Last |
+| --- | ---: | ---: |
+| Validate saved conversation for the command | 1.18 | 2.05 |
+| Check the continuation before putting the input | 2.33 | 3.59 |
+| Restore through instruction discovery | 8.51 | 11.68 |
+| Of that, materialization | 1.85 | 2.64 |
+| Prompt to provider | 1.54 | 2.23 |
+| Provider request to settlement | 194.54 | 230.88 |
+| Serialized runtime wait / service | 5.16 / 4.69 | 6.04 / 5.54 |
+| Serialized store wait / service | 3.27 / 2.16 | 3.83 / 2.53 |
+
+From the early through final windows the store serviced
+2,017, 2,602 and 2,590 operations. The middle and last windows
+spent 5,610 of 5,794 ms and 6,558 of 6,859 ms in store service.
+On `d1ddf30`, service took 5,785 of 5,929 and 6,405 of
+6,596 ms. These include time waiting on I/O. Store spans nest
+inside runtime operations. GC on release was 131 and 133 ms.
+The cost rises even with almost the same number of operations
+after chunking starts. More work per operation occupies nearly
+all of a shared writer. A small increase compounds as workers
+wait for several turns, including turns to settle earlier work.
+
+`rounds-untraced/window` (`lab/continue-report.py`) shows the
+effect without queue instrumentation. Three diagnostic pairs.
+Each column is the median trial p50 in ms. The last column
+summarizes the changes **within** each trial.
+
+| Span | Early | Middle | Late | Median change, range |
+| --- | ---: | ---: | ---: | ---: |
+| Release admission | 9.6 | 11.7 | 13.8 | +4.25, 4.13–4.27 |
+| After admission to setup | 47.6 | 57.2 | 65.1 | +17.43, 16.23–21.47 |
+| From setup to provider | 42.5 | 49.3 | 57.8 | +15.29, 15.06–19.08 |
+| Command to provider | 102.4 | 118.2 | 137.0 | +37.51, 31.06–46.48 |
+| Request to settlement | 152.4 | 198.6 | 230.9 | +80.07, 77.14–84.88 |
+| Whole assignment | 251.4 | 318.3 | 360.8 | +109.33, 104.87–129.13 |
+| `d1ddf30` command to provider | 86.3 | 113.5 | 129.0 | +41.01, 28.98–50.97 |
+| `d1ddf30` request to settlement | 139.2 | 197.1 | 214.0 | +67.68, 49.45–87.54 |
+
+This accounts for the earlier observation of about 50 ms but
+doesn't support a fixed penalty. Release request p95 changed
+by −80 to +59 ms. Both versions had 27,641 frames, about 1.365
+billion OS read bytes and 249 million retained bytes. Workload
+wall time was 47.26 → 45.24 s and loop p99 13.1 → 12.8 ms.
+With warmup, checks and shutdown, process time was 56.49 →
+56.26 s, CPU 66.32 → 66.97 s and peak tree RSS 587 → 539 MiB.
+No claim of an end-to-end throughput gain here.
+
+#### Why crossing 16 MiB matters to a viewer
+
+`session-cycle` and `session-huge` reproduce `bench/session.ts`
+on the durable port and direct boundary with 10,000 and 100,000 Pi
+entries. Use the existing seven steps, including the edit to the first
+message. Check every page, restored byte, scroll limit and rendered
+screen with the independent oracle. On release the 350 µs CPU profile
+at 100,000 entries (`session-huge/release-1/table`) attributed
+17.5% of samples directly to validation of Pi records, 13.9% to
+parsing storage lines, 8.0% to hash updates, 4.2% to conversation
+verification and 3.3% to walking plain entries. Validation includes
+the benchmark's independent check.
+
+Unchanged verification read **30,226,778 bytes** and took 302 ms.
+Loading the unchanged view still read 30,264,097 bytes and took
+285 ms. The saved manifest lets a viewer skip fetching the
+unchanged body again. But above 16 MiB or 100,000 entries the
+verifier discarded even small entry links and the facts needed
+for cheap reads of an already verified page. A fresh first page
+parsed the full history each time. Plain page reads decoded the
+surrounding records again.
+
+`lab/chunk-choices.py` isolates competing designs in
+`session-screen` (two rotations, 100,000 entries) and
+`session-screen-10` (three at 10,000). These are screening
+observations. All seven steps below include save, verify, load
+and compose. Process time includes the oracle. No change in
+provider speed is involved.
+
+| Design | Unchanged verify, ms | Append query, ms | All seven, s | Process, s | Peak RSS, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Release | 290 | 290 | 8.07 | 14.35 | 870 |
+| Weak link map on large inputs | 294 | 288 | 7.79 | 13.98 | 915 |
+| Move the last ordered ID set and undo its suffix | 62 | 69 | 5.65 | 11.89 | 957 |
+| Store only the exact chunk order and normalization flags | 54 | 286 | 7.30 | 13.56 | 927 |
+| Weak links, more reads at once, specialized Pi link checks | 269 | 255 | 7.37 | 13.52 | 933 |
+| Increase put width from 8 to 24 | 296 | 288 | 8.18 | 14.64 | 884 |
+
+A weak hint often disappeared between operations. The order-only
+proof can't resolve new parent and duplicate checks. Keeping the
+full set cost 6.8 MiB of collected heap here and made an early
+edit more expensive on the 10k session. There, the release already
+took only 7.6 ms to verify unchanged content and 6.7 ms to query
+after an append. This benchmark wraps the file port, so a file-only
+shortcut can't explain the result. Keep the tested limits of four
+simultaneous reads and eight puts.
+
+`lab/conv-seed.mjs` writes new v0.2.2 histories for the next
+screen. Include 1k, 10k, 100k and 200k entries, long IDs and
+19 MB of text with just 1,000 records. Keep all four edits and
+the original. `conv-mini` stopped after calling a newer internal
+Pi loader on release. Repeat using `materializeConversation`
+on both sides. Look for at least 3× faster repeated verification
+and 20% off all seven operations above the cutoff. Compare
+retaining just the IDs of each verified prefix against retaining
+each chunk's IDs and references to earlier chunks. Aim for at
+most 2 MiB extra collected heap per reader on 100,000 ordinary
+entries. Check memory after the reader goes away. Recheck every
+file and the combined hash, regardless of reuse.
+
+#### How much of the chain has to survive?
+
+`lab/p4-thirty.sh`, `lab/chunk-choices.py` and
+`lab/chunk-packed.py` compare 18 designs on the same 100,000
+entries. These are three-rotation screens in `conv-seek`.
+Each fresh process verifies in sequence, changes the tail,
+appends, branches, edits, returns to the original and verifies
+again after forced collection. Times are ms.
+
+| Design | Cold | Repeat | Append | Edit | After GC | Heap held, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Release | 302 | 273 | 281 | 274 | 297 | 11.2 |
+| Before this change | 286 | 268 | 266 | 286 | 298 | 11.3 |
+| Weak links | 314 | 77 | 73 | 78 | 294 | 11.3 |
+| Strong links | 300 | 80 | 71 | 74 | 87 | 18.4 |
+| Transfer a set with the prefix | 311 | 69 | 61 | 314 | 65 | 17.2 |
+| Remember only exact order | 305 | 66 | 274 | 274 | 63 | 11.5 |
+| Serialize the prefix IDs by chunk | 303 | 68 | 83 | 301 | 61 | 12.5 |
+| Serialize complete links | 316 | 101 | 98 | 97 | 101 | 15.2 |
+| Serialize local IDs and external parents | 317 | 94 | 89 | 85 | 87 | 12.5 |
+
+`conv-lost` forces collection between operations. The next
+verification took 294 ms on release, 305 with weak links,
+79 with strong links and 95 with local IDs and external
+parents. `conv-big` walked the remaining 999 pages in 581 →
+382 ms with the last design. On a 19 MB history of just 1,000
+messages, walking the remaining nine pages took 71 → 74 ms.
+Both screens have two rotations. The first wrapped-reader
+job `conv-observe` failed to start during a driver edit. The
+replacement `conv-repeat-wrapped` has two rotations. All
+variants made 784 reads for the appended query and 1,749
+for the rest of the 100k walk. Those times were 280 → 85 and
+579 → 411 ms. Checksums matched across each comparison.
+
+Choose the last representation above the existing 16 MiB
+or 100,000-entry limit. A local parent always precedes its
+child in this exact validated chunk. A parent outside it
+must occur somewhere before the chunk. Rebuild the global
+set on each verification to catch missing parents and
+duplicates even if the order changed. Key by digest, kind,
+expected header and entry count. Recheck the size and
+digest of every artifact and verify the combined content.
+Remember only a successful verification. The last large
+index per owner holds at most 4,096 chunks and 2,097,152
+UTF-16 code units of keys and serialized links. Skip entries
+that don't fit. Reader collection drops the index. There is
+no new on-disk format, permission or cursor.
+
+#### Separate the benefit of the index from file reads
+
+`lab/p4-thirty-one.sh` runs `lab/conv-bench.mjs` on
+`conv-source/100000`, 30,527,959 bytes in 782 chunks.
+`conv-actual` has six rotations. Each process verifies
+eight versions or revisits, walks a real conversation
+through the query API, makes fresh first-page requests
+on edited versions, checks cursors and materializes three
+full sessions. Excludes fixture construction. Includes
+comparisons to v0.2.2 hashes, collection and exit.
+
+| Measure, ms | v0.2.2 | `cv-cache` | Paired ratio, range, SD |
+| --- | ---: | ---: | ---: |
+| Cold verification | 298 | 303 | 0.98×, 0.93–1.07, 0.05 |
+| Verify unchanged | 277 | 91 | 3.08×, 2.80–3.26, 0.20 |
+| Verify append | 278 | 87 | 3.19×, 3.03–3.55, 0.19 |
+| Verify edit | 265 | 77 | 3.43×, 3.29–3.89, 0.26 |
+| Verify again after collection | 302 | 77 | 3.81×, 3.58–3.98, 0.17 |
+| First page with a new owner | 292 | 286 | 1.01×, 0.98–1.04, 0.02 |
+| Remaining 999 pages | 586 | 387 | 1.50×, 1.47–1.60, 0.05 |
+| New first page after append | 276 | 81 | 3.39×, 2.96–4.11, 0.44 |
+| Full process | 5,804 | 2,871 | 2.03×, 2.00–2.04, 0.02 |
+| Full CPU | 7,365 | 4,624 | 1.60×, 1.49–1.62, 0.05 |
+
+Cold verification CPU rose in all six pairs, 363 → 383 ms.
+The maximum timer gap was 6.35 → 6.24 ms cold and 3.40 →
+4.01 ms on append. Peak process RSS was 335 → 334 MiB.
+Collected heap rose 1.2 MiB while holding the verifier and
+1.1 MiB while holding the query object and its answers.
+After dropping the verifier the difference was −0.02 MiB.
+The page walk still kept a complete answer for comparison.
+All 30 processes agreed on record digests.
+
+`conv-scope`, two screening rotations, shows the limit.
+Repeated verification took 1.31 → 1.36 ms at 1k and 8.23 →
+7.84 at 10k. For 19 MB over 1k entries it took 57 → 34 ms.
+For 60k entries with 157-character IDs an append took 225 →
+190 ms because most IDs didn't fit. At 200k, cold cost
+585 → 573 ms and an edit 549 → 215 ms. This still scales
+with the bytes to verify and number of IDs.
+
+`conv-cert` and `conv-cert-{22.19.0,24.19.0}` compare
+104 cases per arm on three Node versions. 35 accepted, 69
+rejected. Same reads, errors and output digest starting
+`2ccd78c036bd`. Includes changed headers, Unicode IDs,
+missing and duplicate parents, reordered chunks, stale
+cursors, eviction, concurrent reads, wrapped ports and
+corruption with restored size and timestamps. In
+`logs/conv-reversal`, removing the change took 257 parses
+to supply five records in the new large-history test.
+`logs/cv-work-focus` passed 288 tests. The first type check
+flagged missing inference for a cloned manifest in that test.
+Give it the manifest type and repeat the checks.
+
+A second change in `conv-actual` looks worthwhile. The
+built-in file reader already returned a private buffer
+verified against this reference. Removing a duplicate copy
+and hash there (`cv-file`) took unchanged verification from
+91 to 68 ms, materialization from 97 to 75 and total time
+from 2,871 to 2,466 ms. Marginal paired 1.17×, 1.06–1.20,
+SD 0.06, CPU 4,624 → 3,726 ms. In contrast, a parallel
+handwritten Pi schema (`cv-inline`) gave 1.03× overall,
+0.90–1.05. Keep schema parsing. Split the reader from
+journal traversal to avoid a module cycle. Require fresh
+hashes and private copies from every other port, including
+wrappers around the built-in reader. Test replacing the
+read method and modifying the reference during an await.
+
+#### Seven real save and query operations
+
+`session-accept` ran `bench/session.ts` unchanged in six fresh
+rotations with 100,000 entries. Node 26.14, durable port and
+direct query boundary. Sum the seven steps from first save
+through unchanged, one-byte change, append, branch, compaction
+and early edit. Include all reader checks and rebuilding the
+screen at both scroll limits in the process total. The driver
+wraps the file port and uses a fresh query owner. It doesn't
+get the proposed file shortcut.
+
+| Measure | v0.2.2 | `owner-sync` | `cv-cache` | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: | ---: |
+| First verify, ms | 295 | 288 | 304 | 0.98×, 0.91–1.00, 0.03 |
+| Unchanged verify, ms | 290 | 294 | 89 | 3.28×, 2.81–3.67, 0.39 |
+| Query after append, ms | 284 | 282 | 85 | 3.35×, 2.78–3.59, 0.29 |
+| Query after edit, ms | 868 | 871 | 475 | 1.81×, 1.77–1.98, 0.08 |
+| Saves, ms | 2,924 | 3,014 | 2,957 | 0.99×, 0.97–1.00, 0.01 |
+| Verifications, ms | 2,063 | 2,058 | 898 | 2.30×, 2.26–2.46, 0.07 |
+| Queries, ms | 3,157 | 3,153 | 1,598 | 1.97×, 1.89–2.01, 0.04 |
+| All steps, ms | 8,171 | 8,231 | 5,469 | 1.50×, 1.45–1.51, 0.02 |
+| Through exit, s | 14.35 | 14.44 | 11.71 | 1.24×, 1.20–1.25, 0.02 |
+| CPU through exit, s | 20.62 | 20.76 | 18.69 | 1.12×, 1.06–1.14, 0.03 |
+| Peak RSS, MiB | 877 | 882 | 949 | 0.92×, 0.86–0.97, 0.04 |
+| Collected heap, MiB | 198.9 | 198.7 | 200.6 | |
+
+All arms issued 14,472 reads and 5,481 puts inside the steps.
+About 558 MB read and 212 MB submitted. Fixture path length
+changes a few bytes in each header. Composition took 20 ms
+total on both sides. Reversing just the index gave a paired
+1.50× on the seven steps (1.48–1.53, SD 0.02). The peak
+increase vs release held in all six pairs. Check where the
+peak occurs and try avoiding duplicate buffers and line arrays.
+
+Below the cutoff `session-10-durable` and
+`session-10-process` have six pairs at 10k. The durable
+steps took 488 → 481 ms, 1.00× (0.98–1.03). Full process
+time regressed in all six pairs, 1,490 → 1,559 ms, 0.96×
+(0.89–0.99, SD 0.04). CPU 2,037 → 2,150 ms, peak 353 →
+348 MiB. On the process port through the surface the steps
+took 675 → 674 ms, full process 1,677 → 1,689 ms, CPU
+2,294 → 2,323 ms, peak 343 → 351 MiB. No improvement there.
+Repeat with a reversal and measure the time outside the steps.
+
+`logs/p4-ready-*` includes the corrected check, 303 focused
+tests, the new cases on all three Node versions, package, API,
+reference and changed prose checks. The file-reader split in
+`lab/reader-files.py` is a separate experiment.

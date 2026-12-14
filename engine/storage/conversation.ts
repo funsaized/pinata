@@ -145,7 +145,7 @@ function chunkEntries(chunk: Chunk, bytes: Buffer) {
 }
 
 type EntryLink = { id: string; parentId: string | null };
-type VerifiedChunk = { links: EntryLink[]; isPlain: boolean };
+type VerifiedChunk = { links: EntryLink[] | string; isPlain: boolean };
 type VerifiedChunks = Map<string, VerifiedChunk>;
 const checked = new WeakMap<object, VerifiedChunks>();
 
@@ -159,6 +159,47 @@ function verifyChunk(chunk: Chunk, bytes: Buffer): VerifiedChunk {
   return { links, isPlain };
 }
 
+function brokenChain(): never {
+  throw new DomainError("context_unavailable", "Saved conversation has a broken entry chain");
+}
+
+function checkLinks(ids: Set<string>, { links }: VerifiedChunk): void {
+  if (typeof links === "string") {
+    // Only compactLinks produces these private strings. Local edges were
+    // checked in order. Every external parent must precede the whole chunk.
+    const [parents, names]: [string[], string[]] = JSON.parse(links);
+    for (const parent of parents) if (!ids.has(parent)) brokenChain();
+    for (const name of names) {
+      if (ids.has(name)) brokenChain();
+      ids.add(name);
+    }
+    return;
+  }
+  for (const { id, parentId } of links) {
+    if (ids.has(id) || (parentId !== null && !ids.has(parentId))) brokenChain();
+    ids.add(id);
+  }
+}
+
+// Large sessions can have very little linkage data. Keep just the IDs
+// needed to check a new chunk order, without retaining parsed entries.
+function compactLinks(chunk: VerifiedChunk, available: number): string | undefined {
+  if (typeof chunk.links === "string") return chunk.links;
+  const names = new Set<string>();
+  const parents: string[] = [];
+  let length = 0;
+  for (const { id, parentId } of chunk.links) {
+    if (parentId !== null && !names.has(parentId)) {
+      parents.push(parentId);
+      length += parentId.length;
+    }
+    length += id.length;
+    if (length > available) return undefined;
+    names.add(id);
+  }
+  return JSON.stringify([parents, [...names]]);
+}
+
 export async function verifyConversation(
   manifest: ConversationManifest,
   artifacts: Reader,
@@ -169,10 +210,9 @@ export async function verifyConversation(
   // Only the last bounded verification can supply links. Rehash every file
   // and check the entire chain in its current order, including reused chunks.
   const previous = checked.get(owner);
-  const next: VerifiedChunks | undefined =
-    manifest.content.size <= 16 * 1024 * 1024 && manifest.entries <= 100_000
-      ? new Map()
-      : undefined;
+  const next: VerifiedChunks = new Map();
+  const compact = manifest.content.size > 16 * 1024 * 1024 || manifest.entries > 100_000;
+  let remainingUnits = 2 * 1024 * 1024;
   let index = 0;
   for (const batch of fileBatches(manifest.chunks, {
     maxFiles: 4,
@@ -187,14 +227,14 @@ export async function verifyConversation(
       hash.update(file.value);
       const chunk = chunks[position];
       const verified = previous?.get(chunk.key) ?? verifyChunk(chunk, file.value);
-      next?.set(chunk.key, verified);
-      for (const { id, parentId } of verified.links) {
-        if (ids.has(id) || (parentId !== null && !ids.has(parentId)))
-          throw new DomainError(
-            "context_unavailable",
-            "Saved conversation has a broken entry chain",
-          );
-        ids.add(id);
+      checkLinks(ids, verified);
+      if (!compact) next.set(chunk.key, verified);
+      else if (next.size < 4096 && chunk.key.length < remainingUnits) {
+        const links = compactLinks(verified, remainingUnits - chunk.key.length);
+        if (links && links.length + chunk.key.length <= remainingUnits) {
+          next.set(chunk.key, { isPlain: verified.isPlain, links });
+          remainingUnits -= links.length + chunk.key.length;
+        }
       }
     }
   }
@@ -203,7 +243,7 @@ export async function verifyConversation(
       "context_unavailable",
       "Conversation chunks do not match the saved content digest",
     );
-  if (next) checked.set(owner, next);
+  if (next.size) checked.set(owner, next);
   else checked.delete(owner);
 }
 
