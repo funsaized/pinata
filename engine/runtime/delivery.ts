@@ -35,6 +35,12 @@ type DeliveryHost = Pick<
   ExecutionHost,
   "transaction" | "recordAll" | "read" | "artifacts" | "assertOwner"
 >;
+type Claim = { notice: NotificationNotice; attemptId: string };
+
+function intent({ notice, attemptId }: Claim): Transition {
+  return { kind: "outbox_state", notificationId: notice.id, attemptId, state: "dispatch_intent" };
+}
+
 type Outbox = CoreState["outbox"];
 
 function deliverable(record: Outbox[string]): boolean {
@@ -79,52 +85,79 @@ export class CompletionDelivery {
     else delete this.outstanding[id];
   }
 
-  async deliver(notificationId?: string): Promise<NotificationDelivery[]> {
-    if (this.controller.signal.aborted)
-      throw new DomainError("conflict", "Notification delivery is closing");
-    const claim = this.host.transaction(async (transaction) => {
+  private notice(state: CoreState, id: string): NotificationNotice | undefined {
+    if (!Object.hasOwn(state.outbox, id))
+      throw new DomainError("invalid_input", "Unknown notification", "notificationId");
+    const record = state.outbox[id];
+    const latest = record.attempts.at(-1);
+    if (!deliverable(record) || (latest && this.inFlight.has(latest.id))) return;
+
+    if ("messageId" in record) {
+      const message = state.messages[record.messageId];
+      if (!message)
+        throw new DomainError("context_unavailable", `Worker message is missing: ${id}`);
+      return {
+        kind: "message",
+        id,
+        ref: record.ref,
+        text: message.text,
+        ...(message.decision ? { decision: message.decision } : {}),
+      };
+    }
+    const result = state.results[assignmentKey(record.ref)];
+    if (!result)
+      throw new DomainError("context_unavailable", `Completion result is missing: ${id}`);
+    return { id, ref: record.ref, result: result.result, artifact: record.result };
+  }
+
+  private async claimAdjacent(id: string): Promise<Claim[]> {
+    // The writer can stage adjacent intents and replay plans after a conflict.
+    // A duplicate sees this attempt only if that intent is in its projection.
+    const attemptId = randomUUID();
+    this.inFlight.add(attemptId);
+    let claim: Claim | undefined;
+    try {
+      await this.host.recordAll((state) => {
+        const notice = this.notice(state, id);
+        claim = notice && { notice, attemptId };
+        return claim ? [intent(claim)] : [];
+      });
+    } catch (error) {
+      this.inFlight.delete(attemptId);
+      throw error;
+    }
+    if (claim) return [claim];
+    this.inFlight.delete(attemptId);
+    return [];
+  }
+
+  private claimBatch(notificationId?: string): Promise<Claim[]> {
+    return this.host.transaction(async (transaction) => {
       const state = transaction.state();
-      const claimed: Array<{ notice: NotificationNotice; attemptId: string }> = [];
-      if (notificationId !== undefined && !Object.hasOwn(state.outbox, notificationId))
-        throw new DomainError("invalid_input", "Unknown notification", "notificationId");
+      const claimed: Claim[] = [];
       const ids = notificationId === undefined ? Object.keys(this.outstanding) : [notificationId];
       for (const id of ids) {
-        const record = state.outbox[id];
-        if (!deliverable(record) || this.inFlight.has(id)) continue;
-        let notice: NotificationNotice;
-        if ("messageId" in record) {
-          const message = state.messages[record.messageId];
-          if (!message)
-            throw new DomainError("context_unavailable", `Worker message is missing: ${id}`);
-          notice = {
-            kind: "message",
-            id,
-            ref: record.ref,
-            text: message.text,
-            ...(message.decision ? { decision: message.decision } : {}),
-          };
-        } else {
-          const result = state.results[assignmentKey(record.ref)];
-          if (!result)
-            throw new DomainError("context_unavailable", `Completion result is missing: ${id}`);
-          notice = { id, ref: record.ref, result: result.result, artifact: record.result };
-        }
-        claimed.push({ notice, attemptId: randomUUID() });
+        const notice = this.notice(state, id);
+        if (notice) claimed.push({ notice, attemptId: randomUUID() });
       }
       // Keep every intent durable before the first send. Bound staged
       // projections when attaching to a long offline run.
-      for (let i = 0; i < claimed.length; i += 32)
-        await transaction.commitAll(
-          claimed.slice(i, i + 32).map(({ notice, attemptId }) => ({
-            kind: "outbox_state",
-            notificationId: notice.id,
-            attemptId,
-            state: "dispatch_intent",
-          })),
-        );
-      for (const { notice } of claimed) this.inFlight.add(notice.id);
+      for (let i = 0; i < claimed.length; i += 128)
+        await transaction.commitAll(claimed.slice(i, i + 128).map(intent));
+      for (const { attemptId } of claimed) this.inFlight.add(attemptId);
       return claimed;
     });
+  }
+
+  async deliver(notificationId?: string): Promise<NotificationDelivery[]> {
+    if (this.controller.signal.aborted)
+      throw new DomainError("conflict", "Notification delivery is closing");
+    // Give the first notice its own turn. Later callbacks can share the
+    // writer's barrier without delaying that first send.
+    const claim =
+      notificationId === undefined || (!this.claims.size && !this.pending.size)
+        ? this.claimBatch(notificationId)
+        : this.claimAdjacent(notificationId);
     this.claims.add(claim);
     let notices;
     try {
@@ -134,7 +167,7 @@ export class CompletionDelivery {
     }
     const deliveries = notices.map(({ notice, attemptId }) => {
       const delivery = this.send(notice, attemptId).finally(() => {
-        this.inFlight.delete(notice.id);
+        this.inFlight.delete(attemptId);
         // Close must still observe failures while it waits for other claims.
         if (!this.controller.signal.aborted) this.pending.delete(delivery);
       });

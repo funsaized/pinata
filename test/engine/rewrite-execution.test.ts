@@ -1709,58 +1709,62 @@ test(
   },
 );
 
-test(
-  "closing during a notification claim drains the intent before releasing the owner",
-  { timeout: 10_000 },
-  async (t) => {
-    const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
+for (const mode of ["full", "targeted"])
+  test(
+    "closing during a " + mode + " notification claim drains the intent before releasing the owner",
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await world(t);
+      accepted(
+        await fixture.runtime.execute(
+          { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
+          caller,
+        ),
+      );
+      await fixture.backend.complete(ref("base"));
+      await fixture.runtime.wait({}, caller);
+      await fixture.runtime.close();
+      const syncing = deferred<void>();
+      const release = deferred<void>();
+      const sent: string[] = [];
+      const notifications: NotificationPort = {
+        deduplicates: true,
+        async deliver(notice) {
+          sent.push(notice.id);
+          return { status: "delivered" };
+        },
+      };
+      // A host can open an existing run just to drain its outbox, without a backend.
+      const runtime = await Runtime.open({
+        directory: fixture.directory,
+        notifications,
+        fault: async (point) => {
+          if (point !== "journal.sync.before") return;
+          syncing.resolve();
+          await release.promise;
+        },
+      });
+      const id = `${caller.run}/base/1/completed`;
+      const delivery = runtime.deliverNotifications(
         caller,
-      ),
-    );
-    await fixture.backend.complete(ref("base"));
-    await fixture.runtime.wait({}, caller);
-    await fixture.runtime.close();
-    const syncing = deferred<void>();
-    const release = deferred<void>();
-    const sent: string[] = [];
-    const notifications: NotificationPort = {
-      deduplicates: true,
-      async deliver(notice) {
-        sent.push(notice.id);
-        return { status: "delivered" };
-      },
-    };
-    // A host can open an existing run just to drain its outbox, without a backend.
-    const runtime = await Runtime.open({
-      directory: fixture.directory,
-      notifications,
-      fault: async (point) => {
-        if (point !== "journal.sync.before") return;
-        syncing.resolve();
-        await release.promise;
-      },
-    });
-    const delivery = runtime.deliverNotifications(caller);
-    await syncing.promise;
-    const closing = runtime.close();
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    release.resolve();
-    const [attempt, shutdown] = await Promise.allSettled([delivery, closing]);
-    const id = `${caller.run}/base/1/completed`;
-    assert.equal(shutdown.status, "fulfilled");
-    assert.deepEqual(sent, []);
-    assert.deepEqual(attempt, { status: "fulfilled", value: [{ id, state: "uncertain" }] });
-    await fixture.reopen({ notifications });
-    assert.equal((await fixture.status()).outbox[id].state, "uncertain");
-    assert.deepEqual(await fixture.runtime.deliverNotifications(caller), [
-      { id, state: "delivered" },
-    ]);
-    assert.deepEqual(sent, [id]);
-  },
-);
+        mode === "full" ? {} : { notificationId: id },
+      );
+      await syncing.promise;
+      const closing = runtime.close();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      const [attempt, shutdown] = await Promise.allSettled([delivery, closing]);
+      assert.equal(shutdown.status, "fulfilled");
+      assert.deepEqual(sent, []);
+      assert.deepEqual(attempt, { status: "fulfilled", value: [{ id, state: "uncertain" }] });
+      await fixture.reopen({ notifications });
+      assert.equal((await fixture.status()).outbox[id].state, "uncertain");
+      assert.deepEqual(await fixture.runtime.deliverNotifications(caller), [
+        { id, state: "delivered" },
+      ]);
+      assert.deepEqual(sent, [id]);
+    },
+  );
 
 test(
   "a lost parent transport receipt retries the same completion ID without claiming consumption",
@@ -3876,6 +3880,324 @@ test(
     assert.equal(fixture.workspace.resources.size, 0);
   },
 );
+
+for (const lost of ["first", "adjacent"])
+  test(
+    "losing the " + lost + " intent barrier fences just-written targeted sends",
+    { timeout: 10000 },
+    async (t) => {
+      let syncs = 0;
+      let checking = false;
+      const sent: string[] = [];
+      const fixture = await world(t, {
+        expectFence: true,
+        notifications: {
+          deduplicates: true,
+          async deliver(notice) {
+            sent.push(notice.id);
+            return { status: "delivered" };
+          },
+        },
+        fault(point) {
+          if (checking && point === "journal.sync.after" && ++syncs === (lost === "first" ? 1 : 2))
+            throw new Error("lost intent sync");
+        },
+      });
+      const workers = ["a", "b", "c"];
+      accepted(
+        await fixture.runtime.execute(
+          {
+            requestId: "create",
+            command: { kind: "create", workers: workers.map((id) => worker(id)) },
+          },
+          caller,
+        ),
+      );
+      for (const id of workers) await fixture.backend.complete(ref(id));
+      await fixture.runtime.wait({}, caller);
+      const before = await fixture.status();
+      const ids = Object.keys(before.outbox);
+      checking = true;
+      await Promise.all(
+        ids.map((notificationId) =>
+          assert.rejects(fixture.runtime.deliverNotifications(caller, { notificationId }), {
+            code: "commit_unknown",
+          }),
+        ),
+      );
+      const after = await fixture.status();
+      assert.equal(after.revision, before.revision + (lost === "first" ? 0 : 1));
+      if (lost === "first") assert.deepEqual(sent, []);
+      else {
+        assert.deepEqual(sent, ids.slice(0, sent.length));
+        assert(sent.length <= 1);
+        assert.equal(after.outbox[ids[0]].state, "dispatch_intent");
+      }
+      for (const id of ids.slice(lost === "first" ? 0 : 1))
+        assert.deepEqual(after.outbox[id], before.outbox[id]);
+      await assert.rejects(fixture.runtime.close(), { code: "commit_unknown" });
+      const inspection = await inspectStore(fixture.directory);
+      assert(inspection.owner);
+      assert.equal(inspection.tail.length, 0);
+      const attempts = inspection.frames
+        .slice(before.revision)
+        .map((frame) => frame.record.transition);
+      assert.equal(attempts.length, lost === "first" ? 1 : ids.length);
+      for (const [i, attempt] of attempts.entries()) {
+        assert(attempt.kind === "outbox_state");
+        assert.equal(attempt.state, "dispatch_intent");
+        assert.equal(attempt.notificationId, ids[i]);
+      }
+    },
+  );
+
+test("reattaching a large outbox never sends a durable prefix on its own", async (t) => {
+  let syncing = false;
+  let syncs = 0;
+  const sent: string[] = [];
+  const fixture = await world(t, {
+    expectFence: true,
+    notifications: {
+      deduplicates: true,
+      async deliver(notice) {
+        sent.push(notice.id);
+        return { status: "delivered" };
+      },
+    },
+    fault(point) {
+      if (syncing && point === "journal.sync.after" && ++syncs === 2)
+        throw new Error("lost final intent sync");
+    },
+  });
+  accepted(await fixture.runtime.execute(createBase, caller));
+  await fixture.backend.waitStarted(ref("base"));
+  const messages = fixture.runtime.bindMessages(ref("base"));
+  for (let index = 0; index < 128; index++)
+    await messages.send({ messageId: "update-" + index, text: "Progress" });
+  await fixture.backend.complete(ref("base"));
+  await fixture.runtime.wait({}, caller);
+  const before = await fixture.status();
+  const ids = Object.keys(before.outbox);
+  assert.equal(ids.length, 129);
+  syncing = true;
+  await assert.rejects(fixture.runtime.deliverNotifications(caller), { code: "commit_unknown" });
+  assert.deepEqual(sent, []);
+  const after = await fixture.status();
+  assert.equal(after.revision, before.revision + 128);
+  assert.deepEqual(after.outbox[ids[128]], before.outbox[ids[128]]);
+  await assert.rejects(fixture.runtime.close(), { code: "commit_unknown" });
+  const inspection = await inspectStore(fixture.directory);
+  assert(inspection.owner);
+  const attempts = inspection.frames.slice(before.revision);
+  assert.deepEqual(
+    attempts.map(({ record: { transition } }) => {
+      assert(transition.kind === "outbox_state");
+      assert.equal(transition.state, "dispatch_intent");
+      return transition.notificationId;
+    }),
+    ids,
+  );
+});
+
+test("an uncertain sync publishes none of the parent receipts and retains every proof", async (t) => {
+  const saved = deferred<ArtifactRef>();
+  let consuming = false;
+  const fixture = await world(t, {
+    expectFence: true,
+    notifications: {
+      deduplicates: true,
+      async deliver(_notice, { artifacts }) {
+        saved.resolve(await artifacts.put(Buffer.from("parent branch")));
+        return { status: "delivered" };
+      },
+    },
+    fault(point) {
+      if (consuming && point === "journal.sync.after") throw new Error("lost receipt sync");
+    },
+  });
+  const workers = ["a", "b", "c"];
+  accepted(
+    await fixture.runtime.execute(
+      {
+        requestId: "create",
+        command: { kind: "create", workers: workers.map((id) => worker(id)) },
+      },
+      caller,
+    ),
+  );
+  for (const id of workers) await fixture.backend.complete(ref(id));
+  await fixture.runtime.wait({}, caller);
+  await fixture.runtime.deliverNotifications(caller);
+  const before = await fixture.status();
+  const checkpoint = await saved.promise;
+  const ids = Object.keys(before.outbox);
+  assert.equal(ids.length, workers.length);
+  consuming = true;
+  await Promise.all(
+    ids.map((id) =>
+      assert.rejects(fixture.runtime.recordNotificationConsumption(id, checkpoint, caller), {
+        code: "commit_unknown",
+      }),
+    ),
+  );
+  assert.deepEqual(await fixture.status(), before);
+  await assert.rejects(fixture.runtime.close(), { code: "commit_unknown" });
+  const inspection = await inspectStore(fixture.directory);
+  assert(inspection.owner);
+  assert.equal(inspection.tail.length, 0);
+  const receipts = inspection.frames.slice(before.revision);
+  assert.equal(receipts.length, ids.length);
+  for (const [i, frame] of receipts.entries()) {
+    const receipt = frame.record.transition;
+    assert(receipt.kind === "outbox_state");
+    assert.equal(receipt.state, "consumed");
+    assert.equal(receipt.notificationId, ids[i]);
+    assert.deepEqual(receipt.checkpoint, checkpoint);
+  }
+});
+
+test("evidence of parent consumption outranks a late targeted transport reply", async (t) => {
+  const sending = deferred<ArtifactRef>();
+  const reply = deferred<void>();
+  const fixture = await world(t, {
+    notifications: {
+      deduplicates: true,
+      async deliver(notice, { artifacts }) {
+        sending.resolve(await artifacts.put(Buffer.from(notice.id)));
+        await reply.promise;
+        return { status: "delivered" };
+      },
+    },
+  });
+  accepted(await fixture.runtime.execute(createBase, caller));
+  await fixture.backend.complete(ref("base"));
+  await fixture.runtime.wait({}, caller);
+  const notificationId = Object.keys((await fixture.status()).outbox)[0];
+  const delivery = fixture.runtime.deliverNotifications(caller, { notificationId });
+  const checkpoint = await sending.promise;
+  try {
+    await fixture.runtime.recordNotificationConsumption(notificationId, checkpoint, caller);
+    assert.deepEqual(await fixture.runtime.deliverNotifications(caller, { notificationId }), []);
+  } finally {
+    reply.resolve();
+  }
+  assert.deepEqual(await delivery, [{ id: notificationId, state: "consumed" }]);
+  assert.deepEqual(
+    (await fixture.status()).outbox[notificationId].attempts.map((a) => a.state),
+    ["dispatch_intent", "consumed"],
+  );
+});
+
+test(
+  "targeted deliveries start with one intent, group the rest and reserve each attempt once",
+  { timeout: 10_000 },
+  async (t) => {
+    const atSync = deferred<void>();
+    const release = deferred<void>();
+    const sent: string[] = [];
+    let checking = false;
+    let writes = 0;
+    const barriers: number[] = [];
+    const fixture = await world(t, {
+      fault: async (point) => {
+        if (!checking) return;
+        if (point === "journal.write.after") writes++;
+        if (point !== "journal.sync.before") return;
+        barriers.push(writes);
+        if (barriers.length === 1) {
+          atSync.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const workers = ["a", "b", "c"];
+    accepted(
+      await fixture.runtime.execute(
+        {
+          requestId: "start",
+          command: { kind: "create", workers: workers.map((id) => worker(id)) },
+        },
+        caller,
+      ),
+    );
+    for (const id of workers) await fixture.backend.complete(ref(id));
+    await fixture.runtime.wait({}, caller);
+    await fixture.reopen({
+      notifications: {
+        deduplicates: true,
+        async deliver(notice) {
+          sent.push(notice.id);
+          return { status: "delivered" };
+        },
+      },
+    });
+    const ids = Object.keys((await fixture.status()).outbox);
+    checking = true;
+    const send = (notificationId: string) =>
+      fixture.runtime.deliverNotifications(caller, { notificationId });
+    const first = ids.map(send);
+    const duplicate = send(ids[0]);
+    const all = fixture.runtime.deliverNotifications(caller);
+    await atSync.promise;
+    try {
+      assert.equal(writes, 1);
+      assert.deepEqual(sent, []);
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(
+      await Promise.all(first),
+      ids.map((id) => [{ id, state: "delivered" }]),
+    );
+    assert.deepEqual(await duplicate, []);
+    assert.deepEqual(await all, []);
+    assert.deepEqual(barriers.slice(0, 2), [1, ids.length]);
+    assert.deepEqual(sent.sort(), ids.toSorted());
+    const state = await fixture.status();
+    for (const id of ids) {
+      const { attempts } = state.outbox[id];
+      assert.deepEqual(
+        attempts.map((a) => a.state),
+        ["dispatch_intent", "delivered"],
+      );
+      assert.equal(attempts[0].id, attempts[1].id);
+    }
+  },
+);
+
+test("an invalid targeted notice cannot skip a valid neighbor or block a retry after a lost reply", async (t) => {
+  let attempts = 0;
+  const fixture = await world(t, {
+    notifications: {
+      deduplicates: true,
+      async deliver() {
+        if (++attempts === 1) throw new Error("lost acknowledgment");
+        return { status: "delivered" };
+      },
+    },
+  });
+  accepted(await fixture.runtime.execute(createBase, caller));
+  await fixture.backend.complete(ref("base"));
+  await fixture.runtime.wait({}, caller);
+  const id = Object.keys((await fixture.status()).outbox)[0];
+  const send = (notificationId: string) =>
+    fixture.runtime.deliverNotifications(caller, { notificationId });
+  const [first, , duplicate] = await Promise.all([
+    send(id),
+    assert.rejects(send("__proto__"), { code: "invalid_input" }),
+    send(id),
+  ]);
+  assert.deepEqual(first, [{ id, state: "uncertain" }]);
+  assert.deepEqual(duplicate, []);
+  assert.deepEqual(await send(id), [{ id, state: "delivered" }]);
+  assert.equal(attempts, 2);
+  const history = (await fixture.status()).outbox[id].attempts;
+  assert.deepEqual(
+    history.map((a) => a.state),
+    ["dispatch_intent", "uncertain", "dispatch_intent", "delivered"],
+  );
+  assert.notEqual(history[0].id, history[2].id);
+});
 
 test(
   "pending notices rebuild in journal order and share sync without early or duplicate delivery",
