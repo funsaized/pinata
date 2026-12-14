@@ -260,6 +260,110 @@ test(
   },
 );
 
+test(
+  "unconfirmed preview cleanup preserves independent files after retention conflicts",
+  { timeout: 30000 },
+  async (t) => {
+    const f = await fixture(t);
+    const previews = previewFor(t, f);
+    const files = Array.from({ length: 65 }, (_, index) => Buffer.from(`evidence ${index}\n`));
+    for (const [index, bytes] of files.entries())
+      await writeFile(join(f.worktree.path, `batch-${String(index).padStart(2, "0")}.txt`), bytes);
+
+    const conflicts = new Set([0, 34]);
+    const other = Buffer.from("existing evidence\n");
+    const close = GitCommands.prototype.close;
+    let directory = "";
+    const hook = t.mock.method(GitCommands.prototype, "close", async function (this: GitCommands) {
+      const receipt = await close.call(this);
+      directory = join(dirname(this.directory), "artifacts");
+      for (const index of conflicts)
+        await writeFile(join(directory, digestBytes(files[index])), other, { flag: "wx" });
+      return { ...receipt, status: "unconfirmed" as const, reasons: ["fixture"] };
+    });
+    await assert.rejects(previews.inspect(ref, new AbortController().signal), {
+      code: "owner_unconfirmed",
+      message: /Retaining preview bytes failed.*Immutable bytes differ/,
+    });
+    hook.mock.restore();
+    assert(directory);
+    for (const [index, bytes] of files.entries()) {
+      const retained = await readFile(join(directory, digestBytes(bytes)));
+      assert.deepEqual(retained, conflicts.has(index) ? other : bytes);
+    }
+  },
+);
+
+test(
+  "previews move one large file only after repeated small spills and recover from a failed move",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await fixture(t);
+    const previews = previewFor(t, f);
+    const signal = new AbortController().signal;
+    const large = Buffer.alloc(16 * 1024 * 1024 - 1024);
+    const bigDigest = digestBytes(large);
+    await writeFile(join(f.worktree.path, "early-media.bin"), large);
+    const small = Array.from({ length: 70 }, (_, index) => {
+      const bytes = Buffer.alloc(2048);
+      bytes[1] = index + 1;
+      return bytes;
+    });
+    const add = async (index: number) => {
+      const name = `tiny-${String(index).padStart(2, "0")}.bin`;
+      await writeFile(join(f.worktree.path, name), small[index]);
+    };
+    await add(0);
+    const close = GitCommands.prototype.close;
+    let files: string[] = [];
+    const observe = t.mock.method(
+      GitCommands.prototype,
+      "close",
+      async function (this: GitCommands) {
+        const receipt = await close.call(this);
+        files = await readdir(join(dirname(this.directory), "artifacts"));
+        return receipt;
+      },
+    );
+    await previews.inspect(ref, signal);
+    assert(!files.includes(bigDigest));
+    assert(files.includes(digestBytes(small[0])));
+
+    for (let index = 1; index < small.length; index++) await add(index);
+    const run = GitCommands.prototype.run;
+    let seeded = false;
+    const conflict = t.mock.method(
+      GitCommands.prototype,
+      "run",
+      async function (this: GitCommands, ...args: Parameters<GitCommands["run"]>) {
+        if (!seeded && args[1].includes("--others")) {
+          const path = join(dirname(this.directory), "artifacts", bigDigest);
+          await writeFile(path, "conflict", { flag: "wx" });
+          seeded = true;
+        }
+        return run.apply(this, args);
+      },
+    );
+    await assert.rejects(previews.inspect(ref, signal), {
+      code: "conflict",
+      message: /Immutable bytes differ/,
+    });
+    conflict.mock.restore();
+    assert(seeded);
+    assert(!(await readdir(f.directory)).some((name) => name.startsWith("patch-preview-")));
+
+    const patch = await previews.inspect(ref, signal);
+    observe.mock.restore();
+    assert(files.includes(bigDigest));
+    assert(files.includes(digestBytes(small[0])));
+    assert(!files.includes(digestBytes(small[69])));
+    assert.match(patch, /early-media.bin/);
+    assert.match(patch, /tiny-69.bin/);
+    assert(!(await readdir(f.directory)).some((name) => name.startsWith("patch-preview-")));
+    assert.deepEqual(await readFile(join(f.worktree.path, "early-media.bin")), large);
+  },
+);
+
 test("worktree application retains the complete delta without copying unrelated files into the checkout journal", async (t) => {
   const f = await fixture(t);
   const current = Buffer.from("hand off\n");

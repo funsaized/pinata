@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { selectWorktree } from "../application/worktree.ts";
+import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { digestBytes } from "../storage/io.ts";
 import { GitCommands } from "../workspace/git.ts";
 import { processArtifacts } from "../backends/process-transport.ts";
@@ -12,6 +13,9 @@ import {
   type ArtifactPort,
 } from "../contracts/index.ts";
 import type { RuntimeSource } from "../sources/runtime.ts";
+
+const maxBufferedBytes = 16 * 1024 * 1024;
+const maxBufferedFiles = 16_384;
 
 // Use the same frozen base, included-file exclusions and repository identity
 // checks as apply. Review compares trees without touching HEAD or the index.
@@ -40,19 +44,53 @@ export function worktreePreviews(source: RuntimeSource, directory: string, nodeC
     const buffered = new Map<string, Buffer>();
     let privateBytes = 0;
     const spilled = new Set<string>();
+    let largest: Buffer | undefined;
+    let smallOverflows = 0;
+    let moving: Promise<void> | undefined;
+
+    // Move at most one large file per preview. It still counts against
+    // both limits until we have an independent copy in scratch storage.
+    async function spillLarge(bytes: Buffer): Promise<void> {
+      const { digest } = await local.put(bytes);
+      buffered.delete(digest);
+      spilled.add(digest);
+      bufferedFiles--;
+      bufferedBytes -= bytes.length;
+      privateBytes -= bytes.length;
+      largest = undefined;
+    }
+
     const artifacts: ArtifactPort = {
       async put(bytes) {
         const digest = digestBytes(bytes);
+        // Wait for a batch's worth of small overflows before displacing a
+        // large file. A single extra edit should only spill its own bytes.
+        if (
+          largest &&
+          bytes.length <= 32 * 1024 &&
+          bufferedBytes + bytes.length > maxBufferedBytes &&
+          bufferedFiles < maxBufferedFiles &&
+          !spilled.has(digest) &&
+          !buffered.has(digest)
+        ) {
+          smallOverflows++;
+          if (smallOverflows >= 32) {
+            moving ??= spillLarge(largest);
+            await moving;
+          }
+        }
         const existing = buffered.get(digest);
         if (existing) {
           if (!existing.equals(bytes))
             throw new DomainError("conflict", "Preview contents differ for the same digest");
         } else if (
           !spilled.has(digest) &&
-          bufferedFiles < 16384 &&
-          bufferedBytes + bytes.length <= 16 * 1024 * 1024
+          bufferedFiles < maxBufferedFiles &&
+          bufferedBytes + bytes.length <= maxBufferedBytes
         ) {
-          buffered.set(digest, Buffer.from(bytes));
+          const copy = Buffer.from(bytes);
+          buffered.set(digest, copy);
+          if (!moving && copy.length > (largest?.length ?? 1024 * 1024)) largest = copy;
           bufferedFiles++;
           bufferedBytes += bytes.length;
           privateBytes += bytes.length;
@@ -78,11 +116,19 @@ export function worktreePreviews(source: RuntimeSource, directory: string, nodeC
         // Retain the same scratch evidence for inspection if a helper could
         // still be active. A failed spill must not obscure the cleanup status.
         let reason = "Patch preview cleanup unconfirmed. Inspect " + git.directory;
-        try {
-          for (const bytes of buffered.values()) await local.put(bytes);
-        } catch (error) {
-          reason += ". Retaining preview bytes failed: " + String(error);
+        let failure: string | undefined;
+        for (const batch of fileBatches(buffered.values(), {
+          maxFiles: 32,
+          sizeOf: (bytes) => bytes.length,
+        })) {
+          try {
+            await mapFileBatch(batch, (bytes) => local.put(bytes));
+          } catch (error) {
+            // Keep trying later files even when one digest is already corrupt.
+            failure ??= String(error);
+          }
         }
+        if (failure !== undefined) reason += ". Retaining preview bytes failed: " + failure;
         throw new DomainError("owner_unconfirmed", reason);
       }
       await rm(scratch, { recursive: true, force: true });

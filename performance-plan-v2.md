@@ -13386,6 +13386,183 @@ is uncertain and one buffered item conflicts during
 retention, the original serial loop exits. Verify that
 the remaining independent items still make it to disk.
 
+#### Preserve unaffected preview files on an uncertain stop
+
+In `lab/pg-handoff.mjs` the real helper stops. The
+caller gets an unconfirmed receipt, so this tests the
+retention path with no stray processes. After close,
+read every scratch copy and verify the index, the
+error and each conflicting byte. A confirmed close
+must still remove scratch.
+
+`pg-early` tests eight outcomes on six builds. With
+96 files and a conflict at the first, both v0.2.2 and
+`490d754` left all 95 later files missing from scratch.
+With conflicts at 4, 48 and 95 (zero based) they retained
+four of 93 good files. Continuing after each error saved
+all 93 with each of four designs. All preserved the
+conflicting bytes. The worker's own files remain in
+its worktree. Cancellation after the stop still left
+all 96 available for inspection.
+
+`pg-live` compares 1,024 untracked files with no
+conflict, two rotations. Time from returning the
+uncertain receipt until reporting the error in ms.
+The last column includes creating the fixture, that
+inspection, a second confirmed one and closing.
+
+| Policy | Retain | Retain CPU | Loop p99 | Worst gap | Through exit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original serial | 2,009 | 785 | 1.69 | 10.52 | 3,521 |
+| Drain batches of 1 | 2,580 | 786 | 1.86 | 11.98 | 4,257 |
+| 8 | 711 | 607 | 1.84 | 10.37 | 2,253 |
+| 32 | 434 | 482 | 1.78 | 11.08 | 1,996 |
+
+Use the existing batch helper for up to 32 independent
+writes and 8 MiB, with larger files alone. Report the
+first failure in order, always including the cleanup
+status. Peak tree 308–311 MiB, up to 107 descriptors.
+No observed survivor. All eight matched. Recheck input
+delay and CPU on a longer run.
+
+#### Wait for small overflows before moving the largest file
+
+`lab/pf-variants.py` compares moving immediately, after
+eight small overflows or after 32, each against `490d754`.
+A move needs a buffered file over 1 MiB. The incoming file
+must need at most 32 KiB, fit the count limit and exceed
+the byte limit. Count only new digests in this preview.
+At 32 such overflows, moving the one file frees at least
+a whole batch's worth of space. Wait for durable private
+storage before adjusting either count. Other viewers can
+still take space, so each pending put checks both again.
+
+Two rotations per shape, each cell gives ms for four
+inspections and process writes in MiB. See `pf-near`,
+`pf-small`, `pf-heavy` and `pf-grain`. The first three
+start 1 KiB under the limit. The last starts at 13 MiB.
+
+| Extra files | Prior | First | 8th | 32nd |
+| --- | --- | --- | --- | --- |
+| 64 text | 2,057 / 76 | 2,138 / 121 | 2,015 / 121 | 1,995 / 76 |
+| 8 × 8 KiB | 1,862 / 121 | 1,950 / 167 | 2,035 / 169 | 1,939 / 122 |
+| 2,048 text | 5,452 / 313 | 2,709 / 124 | 2,825 / 125 | 2,805 / 131 |
+| 768 × 8 KiB | 4,042 / 170 | 2,732 / 121 | 2,707 / 124 | 2,812 / 128 |
+
+Waiting for 32 largely avoids writing an extra 45 MiB
+when just a few files spill. It costs 96 ms at 2,048
+against moving immediately. The two simultaneous
+inspections alone took 2,367 → 986 ms against the
+control. All 32 matched. `pf-guard` passed on the two
+delayed variants and the one combined with the cleanup
+change. All 385 inputs were available in scratch on both
+unconfirmed paths, even with one retained copy removed.
+
+`pg-verify-<version>` and `pf-verify-<version>` run the
+two fault probes on v0.2.2, `a87b021` and this change.
+On Node 22.19, 24.19 and 26.14, all three builds
+agreed on inspection, source loss, conflict detection,
+cancellation, two simultaneous viewers and repeat.
+Both controls left later files out of scratch after a
+conflict. The new code saved every unaffected file in
+all eight cases on each runtime. See `logs/preview-close-*`
+for check, 454 focused tests, five per runtime, API,
+generated reference, package installation with offline
+Pi 1.10 and prose. The new tests inspect a failed move,
+retry in the same viewer and two conflicts in separate
+batches.
+
+#### Two inspections and a stop that needs attention
+
+`pg-proof` rotates three builds six times over 2,048
+files. The first preview requires inspection, the next
+one stops cleanly. Reopen all file evidence and check
+the index. The middle column is `a87b021`. All 18
+matched. At most 112 descriptors, no observed survivors.
+Unless marked, units are ms.
+
+| Timer | Release | Before | After | Release ratio (range, SD) wins | Before ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- | --- |
+| Retention | 3,704 | 3,605 | 626 | 5.64 (5.37–6.58, 0.472) 6 | 5.74 (5.53–6.58, 0.370) 6 |
+| Retention CPU | 1,640 | 1,619 | 953 | 1.66 (1.58–1.87, 0.115) 6 | 1.68 (1.65–1.80, 0.058) 6 |
+| First inspection | 5,383 | 4,430 | 1,404 | 3.81 (3.40–4.28, 0.288) 6 | 3.13 (2.94–3.50, 0.188) 6 |
+| Second | 767 | 629 | 621 | 1.21 (1.14–1.31, 0.057) 6 | 1.02 (0.90–1.09, 0.064) 4 |
+| Through exit | 6,444 | 5,371 | 2,340 | 2.76 (2.48–3.06, 0.196) 6 | 2.29 (2.16–2.47, 0.105) 6 |
+| Tree CPU | 5,781 | 4,153 | 3,511 | 1.63 (1.56–1.71, 0.052) 6 | 1.19 (1.17–1.21, 0.013) 6 |
+| Peak MiB | 322 | 310 | 309 | 1.05 (1.04–1.06, 0.010) 6 | 1.00 (0.99–1.02, 0.008) 4 |
+
+Worst 2 ms timer gaps on the first inspection 29.42 →
+9.78 → 11.35. On the second 22.34 → 4.14 → 4.78,
+a loss in all six pairs against the preceding branch.
+Loop p99 1.75 → 1.75 → 1.67 and 2.24 → 1.87 → 1.78.
+The probe records a `rescueCpu` field on the confirmed
+case from the previous start time. Ignore that field.
+Only the first inspection enters the retention loop.
+The stop fault is artificial. This measures how quickly
+we can report the problem and keep the available evidence.
+It cannot establish that an unconfirmed owner has gone.
+
+#### Inspections under pressure
+
+`lab/pc-live.mjs` rotates the same three builds six times
+per shape, one new checkout per process. It checks the
+complete tree against each expected Git object, checks
+the 32 KiB display limit and verifies HEAD, index, cleanup
+and re-reading a same-size edit. Total inspection time
+covers two serial previews followed by two together.
+CPU through exit includes all descendants. Writes here
+are from the process performing the inspection.
+
+| Case | Release | Before | After | Release ratio (range, SD) wins | Before ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- | --- |
+| 3,072 text, inspections ms | 9,527 | 7,461 | 3,219 | 2.98 (2.68–3.07, 0.143) 6 | 2.34 (2.20–2.37, 0.076) 6 |
+| Writes MiB | 588 | 461 | 137 | 4.29 (3.68–4.62, 0.339) 6 | 3.37 (3.04–3.74, 0.302) 6 |
+| Through exit ms | 9,923 | 7,821 | 3,582 | 2.76 (2.51–2.85, 0.125) 6 | 2.19 (2.09–2.22, 0.060) 6 |
+| CPU ms | 16,138 | 13,453 | 6,140 | 2.62 (2.51–2.81, 0.100) 6 | 2.21 (2.12–2.23, 0.042) 6 |
+| Peak MiB | 619 | 604 | 584 | 1.06 (1.00–1.11, 0.040) 6 | 1.03 (0.98–1.10, 0.040) 5 |
+| 768 binary, inspections ms | 3,453 | 3,210 | 2,545 | 1.38 (1.30–1.40, 0.038) 6 | 1.26 (1.23–1.33, 0.034) 6 |
+| Writes MiB | 192 | 165 | 127 | 1.50 (1.41–1.61, 0.071) 6 | 1.30 (1.24–1.46, 0.084) 6 |
+| Through exit ms | 3,821 | 3,571 | 2,859 | 1.34 (1.27–1.36, 0.036) 6 | 1.23 (1.21–1.29, 0.030) 6 |
+| CPU ms | 5,931 | 5,449 | 4,361 | 1.35 (1.34–1.38, 0.013) 6 | 1.24 (1.21–1.27, 0.025) 6 |
+| Peak MiB | 545 | 539 | 543 | 1.00 (0.95–1.05, 0.032) 4 | 0.99 (0.96–1.00, 0.019) 2 |
+
+In `pf-proof` the large file comes first and is
+1 KiB under the limit. First preview 3,617 → 2,120 →
+1,119 ms. Second 2,166 → 1,956 → 901. Two viewers
+3,663 → 3,300 → 1,178. The worst gap during the four
+previews went from 40.77 to 23.48 to 24.16 ms.
+With two viewers loop p99 rose from 2.78 to 3.47 ms
+against the release and from 1.95 against the previous
+branch.
+
+`pf-wide` starts with 13 MiB and adds 8 KiB binary files.
+First preview 1,365 → 1,126 → 1,007 ms. Second 814 →
+790 → 669. Two viewers 1,289 → 1,266 → 864. Worst gap
+19.75 → 26.80 → 19.58 ms. Two-viewer p99 **3.21 →
+2.26 → 6.88 ms**. Check the cost to a regular input
+stream. Each inspection still reads and hashes the full
+contents twice.
+
+The short cases are controls. `pf-tiny` starts at
+15.5 MiB plus eight small text files. `pf-last` starts
+1 KiB under the limit and adds eight 8 KiB binary
+files. The shared limits still apply to the two
+simultaneous reads.
+
+| Eight files | Release | Before | After | Release ratio (range, SD) wins | Before ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- | --- |
+| Text, through exit ms | 2,127 | 2,128 | 2,155 | 1.00 (0.93–1.02, 0.038) 3 | 1.00 (0.93–1.03, 0.034) 3 |
+| Text, writes MiB | 115 | 115 | 116 | 1.00 (0.99–1.01, 0.007) 3 | 1.00 (0.99–1.00, 0.005) 1 |
+| Binary, through exit ms | 2,173 | 2,170 | 2,176 | 0.99 (0.97–1.03, 0.026) 3 | 0.99 (0.96–1.02, 0.023) 2 |
+| Binary, writes MiB | 120 | 121 | 121 | 0.99 (0.97–1.01, 0.013) 3 | 1.00 (1.00–1.01, 0.004) 4 |
+
+Text CPU 3,087 → 3,127 → 3,109 ms, peak 543 → 549 →
+548 MiB. Binary CPU 3,224 → 3,228 → 3,226 ms, peak
+542 → 535 → 544 MiB. P99 during the pair 12.93 →
+12.80 → 11.87 ms and 8.39 → 9.06 → 7.43 ms. All 72
+processes in the four groups agreed within each shape,
+with at most 197 open descriptors, no observed survivor.
+
 #### Untracked files and the cost of staging
 
 The ordinary dirty fixture already has most objects in Git.
