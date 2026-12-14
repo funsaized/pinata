@@ -35,7 +35,7 @@ import { finishReplay, verifyCheckpoint, type VerifiedCheckpoint } from "./repla
 import { CheckpointEncoder } from "./checkpoint.ts";
 import { digestLargeRecord } from "./large-record.ts";
 import { fileBatches } from "./file-batches.ts";
-import { inspectForOwner, verifyArtifact } from "./journal.ts";
+import { inspectForOwner, verifyArtifact, verifyChunkReferences } from "./journal.ts";
 import { verifyArtifactBytes } from "./artifact-reader.ts";
 import { isConversationManifest, parseConversationManifest } from "./conversation.ts";
 import { assertOwner, claimOwner, releaseOwner, type OwnerClaim } from "./owner.ts";
@@ -390,7 +390,7 @@ export class DurableStore {
     return verifyArtifactBytes(this.directory, artifact);
   }
 
-  private async verifyReference(artifact: ArtifactRef): Promise<void> {
+  private async verifyReference(artifact: ArtifactRef, verified?: Set<string>): Promise<void> {
     const published = this.publishedArtifacts.get(artifact.digest);
     if (published && published.size === BigInt(artifact.size)) {
       // Reuse only this owner's completed publication while its file identity,
@@ -399,12 +399,15 @@ export class DurableStore {
         bigint: true,
       }).catch(() => undefined);
       if (current && sameArtifactVersion(published, current)) {
-        for (const child of this.artifactChildren.get(artifact.digest) ?? [])
-          await this.verifyChunkReference(child);
+        const children = this.artifactChildren.get(artifact.digest);
+        if (children)
+          await verifyChunkReferences(children, verified, (child) =>
+            this.verifyChunkReference(child),
+          );
         return;
       }
     }
-    await verifyArtifact(this.directory, artifact);
+    await verifyArtifact(this.directory, artifact, verified);
   }
 
   private async verifyChunkReference(artifact: ArtifactRef): Promise<void> {
@@ -480,9 +483,10 @@ export class DurableStore {
         results.push(frame);
       }
       if (!staged.size) return structuredClone(results);
-      // Several observations can name the same parent checkpoint. Verify it
-      // once for this write, with no proof carried over to the next group.
-      for (const artifact of references.values()) await this.verifyReference(artifact);
+      // Different checkpoints can share most of their chunks. Share evidence
+      // only inside this group and always verify each manifest as a root.
+      const verified = references.size > 1 ? new Set<string>() : undefined;
+      for (const artifact of references.values()) await this.verifyReference(artifact, verified);
       try {
         await this.assertOwner();
         const before = await stat(join(this.directory, "journal.jsonl"), { bigint: true });

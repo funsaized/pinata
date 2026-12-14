@@ -32,7 +32,11 @@ import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import { initialState } from "../../engine/core/state.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
-import { inspectSavedStore, recheckSavedStore } from "../../engine/storage/journal.ts";
+import {
+  inspectSavedStore,
+  recheckSavedStore,
+  verifyChunkReferences,
+} from "../../engine/storage/journal.ts";
 import { assertNoReconciliation } from "../../engine/storage/owner.ts";
 import { DurableStore, inspectStore, reconcileStore } from "../../engine/storage/index.ts";
 
@@ -1331,6 +1335,78 @@ test("shared artifact verification ends with the journal group and checks each s
   } finally {
     await store.close();
   }
+});
+
+test("journal checks shared chunks by size and drains siblings in failure order", async () => {
+  const first = { digest: digestBytes(Buffer.from("a")), size: 1 };
+  const last = { digest: digestBytes(Buffer.from("b")), size: 1 };
+  const verified = new Set<string>();
+  const calls: string[] = [];
+  const check = async (ref: typeof first) => {
+    calls.push(ref.digest);
+  };
+  await verifyChunkReferences([first, first], verified, check);
+  await verifyChunkReferences([first, last], verified, check);
+  assert.deepEqual(calls, [first.digest, last.digest]);
+  await verifyChunkReferences([{ ...first, size: 2 }], verified, check);
+  assert.equal(calls.length, 3);
+  verified.clear();
+  let drained = false;
+  await assert.rejects(
+    verifyChunkReferences([first, last, { ...last, size: 2 }], verified, async (ref) => {
+      if (ref.size === 2) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        drained = true;
+        return;
+      }
+      if (ref === first) await Promise.resolve();
+      throw new Error(ref.digest);
+    }),
+    { message: first.digest },
+  );
+  assert(drained);
+  assert.equal(verified.size, 0);
+});
+
+test("journal batches recheck shared conversation chunks after publication and repair", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  try {
+    const publish = (length: number) =>
+      storeConversation(
+        Buffer.from(
+          Array.from({ length }, (_, index) => JSON.stringify({ index }) + "\n").join(""),
+        ),
+        { kind: "pi", session: "same" },
+        { put: (bytes) => store.putArtifact(bytes), read: (ref) => store.readArtifact(ref) },
+      );
+    const refs = [await publish(550), await publish(560)];
+    const group = (prefix: string) =>
+      refs.map((ref, index) => ({
+        ...entry(prefix + index),
+        artifacts: [ref],
+      }));
+    await store.appendBatch(group("original"));
+    const saved = parseConversationManifest(await store.readArtifact(refs[0]));
+    assert(saved);
+    const [early, late] = saved.chunks.slice(1, 3).map(({ artifact }) => artifact);
+    const path = (digest: string) => join(directory, "artifacts", digest);
+    const a = await readFile(path(early.digest));
+    const b = await readFile(path(late.digest));
+    await writeFile(path(early.digest), Buffer.alloc(a.length));
+    await truncate(path(late.digest));
+    await assert.rejects(store.appendBatch(group("retry")), new RegExp(early.digest));
+    assert.equal(store.frames.length, 2);
+    await writeFile(path(early.digest), a);
+    await assert.rejects(store.appendBatch(group("retry")), new RegExp(late.digest));
+    assert.equal(store.frames.length, 2);
+    await writeFile(path(late.digest), b);
+    await store.appendBatch(group("retry"));
+    assert.equal(store.frames.length, 4);
+  } finally {
+    await store.close();
+  }
+  assert.equal((await inspectStore(directory)).frames.length, 4);
 });
 
 test("journal replay verifies chunks referenced by conversation manifests", async (t) => {

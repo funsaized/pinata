@@ -41,25 +41,41 @@ export async function verifyArtifact(
   return bytes;
 }
 
-async function verifyChunks(
+function verifyChunks(
   directory: string,
   manifest: ConversationManifest,
   verified: Set<string>,
 ): Promise<void> {
+  return verifyChunkReferences(
+    manifest.chunks.map(({ artifact }) => artifact),
+    verified,
+    (child) => verifyArtifactBytes(directory, child),
+  );
+}
+
+export async function verifyChunkReferences(
+  children: readonly ArtifactRef[],
+  verified: Set<string> | undefined,
+  verify: (child: ArtifactRef) => Promise<unknown>,
+): Promise<void> {
+  if (!verified && children.length <= 2) {
+    for (const child of children) await verify(child);
+    return;
+  }
   const needed = new Map<string, ArtifactRef>();
-  for (const { artifact } of manifest.chunks) {
+  for (const artifact of children) {
     const key = `${artifact.digest}/${artifact.size}`;
-    if (!verified.has(key)) needed.set(key, artifact);
+    if (!verified?.has(key)) needed.set(key, artifact);
   }
   for (const batch of fileBatches(needed.values(), {
     maxFiles: verificationWidth,
     sizeOf: (ref) => ref.size,
   })) {
     await mapFileBatch(batch, async (artifact) => {
-      await verifyArtifactBytes(directory, artifact);
+      await verify(artifact);
     });
   }
-  for (const key of needed.keys()) verified.add(key);
+  if (verified) for (const key of needed.keys()) verified.add(key);
 }
 
 function corruptFrame(start: number, cause: unknown): StorageError {
