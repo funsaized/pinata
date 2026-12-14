@@ -26,6 +26,12 @@ export function executionLabel(assignment: Assignment): string {
   const execution = assignment.execution;
   return execution.phase === "ended" ? execution.reason : execution.phase;
 }
+// The first live turn can arrive before the running revision commits.
+// Keep the recorded phase visible, and stop showing activity on shutdown.
+export function showsProgress(assignment?: Assignment): boolean {
+  const phase = assignment?.execution.phase;
+  return phase === "preparing" || phase === "running";
+}
 export function resultStatus(execution: ExecutionState): string {
   if (execution.phase !== "ended") return execution.phase;
   return execution.outputTruncated

@@ -15185,6 +15185,137 @@ with the reader and the wrapped materialization case
 before deciding. Avoid borrowing mutable buffers
 over an await.
 
+#### What holds up a large copy?
+
+`wt-count/by-layer` has three diagnostic pairs on the 10,000-file
+worktree. Each pass through preparation still did 10,000 file
+syncs and 10,000 directory syncs. Materialization took
+6,214 / 4,390 / 4,959 ms on release, 4,133 / 3,016 / 4,014
+on `p5-master`. On freeze, 319 groups of 10,011 publications
+occupied 3.6–5.6 s on release and 3.6–7.0 s on the branch.
+The calls within each group overlap. A single file sync
+took up to 605 ms on release in preparation. Keep the
+unmodified benchmark above for the comparison.
+
+`lab/pm-copy.mjs` timestamps input in a child every 2 ms
+during materialization. Check every mode and digest, edit
+the destinations and recheck the original files. The
+memory reader loads all sources first. Compare input,
+CPU and full process time as well as the copy interval.
+Four 64 MiB files, wrapped reader, three rotations
+in `pm-move-disk`. Under `pm-low/pm-profile-1` 31% of
+samples landed in hash updates and 16% in Buffer construction.
+
+| Change at c2f5c86 | Copy ms | CPU ms | Worst timer ms | Input p95 / p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Release | 597 | 611 | 60 | 50 / 57 |
+| Verify a private copy | 722 | 789 | 92 | 79 / 87 |
+| Yield once before the copy | 918 | 791 | 90 | 75 / 86 |
+| Slice the second digest only | 865 | 816 | 65 | 53 / 61 |
+| Slice both digests | 723 | 802 | 32 | 22 / 28 |
+| Hash as the file arrives, slice the second digest | 656 | 725 | 31 | 22 / 29 |
+| Read straight into final storage | 692 | 801 | 31 | 22 / 29 |
+| Yield during the copy | 666 | 797 | 6 | 0.38 / 0.60 |
+
+Reject the last row. A reader could reuse the source
+between slices. `pm-guard` also rejected borrowing the
+array without copying. Try preparing private pages before
+reading, then snapshot in one step, then hash in slices.
+In three rotations of `pw-memory` (same four files)
+the worst timer went from 61 ms to 34 with sliced hashing,
+33 with reuse alone and 6 with prepared pages and reuse.
+Peak process RSS sampled before the oracle went from
+468 to 405 MiB. In `pw-small`, input p95 was already
+under 2 ms with sliced hashing on 64 × 4 MiB wrapped
+reads. Preserve batching on these. Time varies with
+filesystem stalls. Repeat after fixing the reader boundary.
+
+#### A byte copy can share storage
+
+`pw-adapter` reproduced a wrong worktree file on v0.2.2
+and the branch. A custom port returned a Uint8Array whose
+`valueOf()` exposed the backing ArrayBuffer. `Buffer.from`
+followed that conversion and verified a view of the
+reader's storage. A write hook then changed the bytes
+before Piñata wrote them. A second case in checkout
+retention needed only an ordinary reused buffer.
+`logs/pw-red-*` reproduced six failures and one passing
+control on each of Node 22.19, 24.19 and 26.14.
+
+`a0f3f64` takes private copies directly from typed
+arrays before verification and before queued publication.
+That also protects restored conversations, the byte
+comparison behind a warm page, setup, skills and
+included files. Only selected Git blobs need to outlive
+the object ID check. The exact built-in file reader
+already owns its result. Wrapped ports still run.
+`logs/own-view-*` has all seven cases passing on
+all three runtimes, 504 focused tests, package,
+type, format, lint, API and reference checks.
+`own-view-guard-*` has 18 probes per runtime.
+`own-view-patch` covers corruption, missing blobs,
+interrupted cleanup, cancellation and another good preview.
+Three rotations of `own-view-compare` gave 1,075 → 1,177 ms
+first preview and 1,117 → 987 ms for two concurrent previews.
+This is a correctness fix.
+
+#### Prepare the destination before calling a custom port
+
+In `px-disk` and `px-memory` I reversed the changes
+individually for the same four 64 MiB files. Three
+rotations per fixture. The first row keeps the
+required ownership fix. Later rows add a pipelined
+file read and sliced hash. The last three vary the
+destination. Peak is process MiB before the oracle.
+`lab/px-build.py` has the variants.
+
+| Variant | Disk CPU ms | Disk worst timer ms | Disk input p95 / p99 ms | Memory CPU ms | Memory peak | Memory worst timer ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pw-good` | 936 | 99 | 79.79 / 95.14 | 410 | 469 | 61 |
+| `px-source`, pipeline only | 837 | 65 | 45.61 / 60.17 | 413 | 469 | 61 |
+| `px-alone`, both hashes sliced | 897 | 40 | 18.01 / 31.49 | 415 | 470 | 33 |
+| `px-area`, reuse only | 677 | 33 | 0.89 / 20.06 | 250 | 404 | 30 |
+| `px-single`, prepare only | 908 | 9 | 1.02 / 3.30 | 383 | 481 | 6 |
+| `px-pages`, prepare and reuse | 751 | 10 | 0.97 / 4.82 | 284 | 405 | 6 |
+
+The first fault into each page accounted for much of
+the remaining pause. Prepare pages in 1 MiB steps
+before asking a wrapper for bytes. Copy once on
+receipt with no intermediate await. Digest the owned
+view in slices. Reuse only across drained single-file
+batches in this materialization. No sharing among
+workers. Cap the eager allocation at 64 MiB. Larger
+custom inputs still require one uninterrupted copy
+and can stall, especially on first touch. A direct
+file reader needs none of this scratch space.
+
+`py-{wrapped,memory,direct,small,short}` use Btrfs
+and six fresh-process rotations of release, `pw-good`
+and `py-share`. These are the pilot results before
+hardening the size check. The release saved CPU
+and memory by leaving the reader in control of bytes
+after verification. Do not use it as the correctness
+oracle on a mutable port.
+
+| Reader and files | Copy ms | CPU ms | Peak MiB | Worst timer ms | Input p95 ms | Input p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wrapped 4 × 64 MiB | 976 / 1,338 / 687 | 599 / 810 / 624 | 152 / 215 / 218 | 60 / 91 / 6 | 46 / 73 / 0.88 | 56 / 86 / 3.64 |
+| Memory 4 × 64 MiB | 582 / 379 / 559 | 212 / 394 / 253 | 340 / 467 / 404 | 32 / 61 / 6 | 23 / 54 / 0.56 | 28 / 59 / 3.39 |
+| Direct 4 × 64 MiB | 658 / 287 / 286 | 604 / 281 / 282 | 151 / 86 / 86 | 60 / 5 / 5 | 50 / 0.27 / 0.29 | 57 / 0.34 / 0.35 |
+| Wrapped 64 × 4 MiB | 1,008 / 866 / 615 | 890 / 993 / 1,041 | 117 / 150 / 155 | 9 / 9 / 6 | 4.01 / 4.93 / 2.40 | 7.24 / 7.67 / 4.09 |
+| Wrapped 512 × 64 KiB | 290 / 226 / 267 | 306 / 306 / 340 | 97 / 108 / 107 | 6 / 6 / 6 | 2.17 / 2.43 / 2.44 | 2.89 / 3.50 / 3.64 |
+
+The 64 MiB wrapped file input p95 ratio to release
+was 48.46× (24.66–56.38, SD 11.99, six wins).
+Through initial loads, checking, user edits and exit,
+1,931 → 1,500 ms (1.21×, 0.97–2.33, SD 0.59,
+five wins). With sources already in memory the
+input ratio was 36.49× (12.26–62.47, SD 17.69,
+six wins), but through exit 1,600 → 1,643 ms,
+0.97× with only two wins. Timing against the
+ownership fix was even less convincing for this
+case. Repeat on tmpfs and recheck small files.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -15676,3 +15807,308 @@ generated reference and an install with scripted
 Pi 1.10. The new assertions count reads of
 unrelated historical rows and require an active
 parent on Finished to update immediately.
+
+### Does the viewer need to redraw sooner?
+
+`lab/ui-display.py` instruments the live procedure
+from `ui-loaded.py`. These are separate experiments
+in the copied trees. For `ut-8-show`, enable
+the live action while the stored phase is still
+Preparing. Both sides showed all eight first turns
+in this pair. Start through update p95 33.89 →
+11.58 ms. Key to output 4.45 → 7.44. Repeat for
+coverage before deciding.
+
+For each other `ut-<team>-*` pilot keep that change
+on both sides. Compare the normal TUI requests to
+these additional calls, coalescing same-turn requests
+and clearing any pending timer on paint or disposal.
+
+- `urgent` calls Pi's renderNow for visible model turns,
+  transitions to Running and settlements.
+- `all` calls it for every Fleet request.
+- `gap` skips the urgent call within 7 ms of a render.
+- `pulse` starts a timer to reach the 7 ms mark instead.
+- `wrap` defers until the next immediate callback
+  and checks whether a render is still needed.
+- `key` requests an immediate render after input only.
+
+One fresh pair each. At 64 streams, 32 arrows 45 ms
+apart. Wall time and loop p99 are for the workload.
+The two key columns start at PTY injection. The last
+two columns start at a progress event in the viewer
+and stop at the matching terminal bytes. Latencies
+are p95 in ms. `lab/ut-summary.py` reads `ui-pairs`
+and `row-pairs`.
+
+| Mode | Wall | Loop | Frames | kB | Request | Output | First turn | Third turn |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Urgent | 3,295 → 3,309 | 23 → 23 | 144 → 168 | 425 → 492 | 16.8 → 20.3 | 17.8 → 23.5 | 13.2 → 3.3 | 7.5 → 2.9 |
+| All | 3,360 → 3,945 | 17 → 32 | 152 → 376 | 453 → 810 | 16.6 → 22.3 | 17.6 → 23.1 | 13.6 → 3.1 | 8.6 → 2.7 |
+| Gap | 3,442 → 3,467 | 22 → 21 | 151 → 177 | 463 → 492 | 13.3 → 18.1 | 14.3 → 18.9 | 13.3 → 8.3 | 11.1 → 3.0 |
+| Pulse | 3,475 → 3,302 | 16 → 20 | 149 → 149 | 448 → 448 | 25.9 → 12.0 | 27.0 → 15.5 | 14.3 → 17.5 | 10.8 → 10.7 |
+| Wrap | 3,347 → 3,301 | 20 → 20 | 147 → 151 | 443 → 465 | 11.8 → 13.7 | 12.8 → 14.7 | 13.2 → 17.9 | 12.7 → 6.8 |
+| Key | 3,307 → 3,281 | 23 → 18 | 143 → 149 | 432 → 453 | 26.0 → 19.0 | 27.1 → 20.1 | 11.2 → 13.2 | 9.2 → 13.1 |
+
+Of the 704 short tool progress events on the urgent
+arm only 14 appeared. Its third-turn total went from
+533 to 508 ms. At eight workers, the same approach
+cut event to output on turn three from 21.42 to
+1.81, but key to output rose from 5.53 to 17.11.
+Calling renderNow for every request took 71 → 135
+frames. Pulse had lower key latency only on the larger
+team. On the keyboard-only arm the 64-worker p95
+was 18.9 ms through the handler entry, 20.1 ms
+through output. Avoid another
+scheduler and keep the ordinary cadence.
+
+### The previous response can hold up the next visible turn
+
+`lab/ui-service.py` records enqueue, entry and return
+for each operation on the existing serial observation
+queue per session. Match every progress ordinal to the
+source event. For each new turn, intersect the wait
+from enqueue until service with the operations ahead,
+the serialized writer turns and durable appends. Keep
+per-worker times in `service-trace.json`. Time in a
+previous operation can also be time in the writer.
+The columns overlap.
+
+`ut-8-show`, stream 1, third turn. 67.58 ms in queue,
+63.32 finishing the previous response, 64.12 in the
+wall interval of eight appends. 0.24 ms to the event
+after service began. On the 64-worker urgent arm
+stream 18 waited 505.66 ms. 24 operations ahead,
+412.31 on prior response endings. 19 appends with
+560 revisions overlapped the wait.
+
+`lab/ui-handoff.py`, `lab/uh-ledger.py` and `uh-*`
+add markers immediately around both syncs. Verify
+three ordered sequences per worker of response start,
+usage, response end, context. Hold render scheduling
+constant. No changes to admission or launch. Normal
+compares release and branch. Pair starts with the
+branch plus live action display. It tries one
+validated, ordered recordAll plan with two revisions,
+usage and response closure, followed by the ordinary
+context call. Triple includes context in that plan.
+Neither variant submits independent writes that could
+accept a close after rejecting usage.
+
+One pair per team and variant, p95 in ms. Third
+turn queue and overlaps cover the whole team. Visible
+latency starts at the original session stamp and
+requires that worker's row and action on screen.
+
+| Team | Test | Appends | Third turn queue | Append overlap | File sync | Directory sync | Second visible | Third visible | Wall |
+| ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 8 | Normal | 65 → 63 | 2.5 → 37.9 | 0.8 → 36.4 | 0.4 → 7.3 | 0.2 → 0.5 | 31.6 → 43.1 | 19.9 → 57.3 | 2,021 → 1,997 |
+| 8 | Pair | 69 → 58 | 63.4 → 72.1 | 59.1 → 69.1 | 10.3 → 8.7 | 4.2 → 0.6 | 64.3 → 75.9 | 75.1 → 90.7 | 2,059 → 2,146 |
+| 8 | Triple | 69 → 55 | 102.6 → 53.7 | 87.4 → 38.9 | 37.4 → 3.9 | 3.0 → 1.1 | 97.2 → 41.8 | 105 → 59 | 2,360 → 2,025 |
+| 64 | Normal | 172 → 174 | 654 → 599 | 595 → 527 | 28.3 → 23.9 | 14.4 → 9.5 | 391 → 344 | 663 → 607 | 3,841 → 3,490 |
+| 64 | Pair | 164 → 153 | 507 → 511 | 458 → 450 | 21.6 → 27.5 | 10.2 → 6.9 | 299 → 333 | 532 → 519 | 3,414 → 3,806 |
+| 64 | Triple | 158 → 142 | 691 → 463 | 612 → 419 | 22.1 → 20.9 | 9.9 → 17.5 | 398 → 312 | 696 → 475 | 3,936 → 4,416 |
+
+At 64 the pair spent less of the third wait on
+prior endings (428 → 377), more on response starts
+(71 → 123). Triple increased key latency 30.5 →
+34.1 and loop p99 28.0 → 47.2. It also sampled
+the mutable session earlier. First recorded context
+went from roughly 4,363 to 3,336 tokens at 64, from
+3,334 to 2,344 at eight. The current call records
+the session at service time. It can already include
+activity from the next turn. See the three values
+per assignment in `ledger.json`. Reject both. Keep
+the separate failure and cancellation boundaries.
+Measure the unaccounted part of the append interval.
+
+#### Behind the append
+
+Three diagnostic passes separate time inside the
+append, time waiting to enter the store and time
+spent ahead of it. These are traced single pairs.
+The hooks overlap and change scheduling. Read the
+clock intervals as attribution clues. Do not add
+p95s or treat process CPU as the cost of a single call.
+
+1. `ui-time-{8,64}`, `logs/ui-ledger` and
+   `logs/ui-portions` record each stage of the
+   append. At 64 the third turn waited 566 → 537 ms
+   at p95. About 512 → 472 overlapped append, of
+   which 334 → 333 was waiting to enter the store.
+   Rechecking ownership took 52 → 59, file sync
+   25 → 20, directory sync 13 → 6. Discard the zero
+   event loop utilization readings under this Pi host.
+2. `ui-wait-{8,64}` and `logs/held` label the
+   operation holding the store. At 64 workers both
+   sides ran 272 publication groups. Those occupied
+   1,850 → 1,627 ms. The 154 → 166 appends held it
+   for 1,272 → 1,195 ms and nine checkpoints for
+   138 → 140. Of 1,493 → 1,322 ms spent waiting
+   across all appends, publication occupied 1,364 →
+   1,198 and checkpoints 123 → 120. On the branch,
+   169 groups with no new file took 357 ms, including
+   257 for ownership and 86 for metadata checks.
+   Batches with multiple files and at least one write
+   took 1,148 including 510 for ownership, 583 for
+   flush and 49 for verification.
+3. The p95 third turn in that pass waited 770 → 709 ms.
+   Executing appends overlapped 275 → 298 and their
+   queue overlapped 444 → 369. Of that queue, publication
+   took 415 → 329. At eight workers the third wait
+   rose 30 → 73, mostly inside the append (28 → 67)
+   with only 0 → 2.5 ms behind publication. In
+   `ui-source-{8,64}` the added stacks and digests
+   put 364 of 577 ms at the 64-worker branch p95
+   (`stream-7`) on publishing instructions,
+   workspace state and intent. See `logs/ui-puts`.
+   This explains some contention during launch.
+   Leave that work within the agreed launch cap.
+
+Through shutdown in the last 64-worker capture, the
+branch put 195 session blobs and 131 assignment blobs.
+130 and 66 respectively repeated a digest. These short
+sessions save at input consumption, outcome and stop,
+with additional viewer reads. A previous save cannot
+vouch for a mutable session at the next boundary or
+for the continued presence of the file. Retain the
+checks and the independent close path. Revisit the
+cost of obtaining and serializing each snapshot
+separately from the queue it waits in.
+
+### Keep drafts and history visible across disconnects
+
+I used scripted Pi sessions in a PTY and the real viewer
+in tmux. `ui-pty-test` checks system Pi, `ui-pty-native`
+the installed SDK's Pi 1.5.0. `ui-network` runs six fresh
+alternating v0.2.2 and `us-new` pairs per profile with
+system Pi 1.10.0, Node 26.14, a foreground worker,
+seven other active streams, queued work and simulated
+network loss. See `lab/ui-pty.sh`, `ui-network/network.py`,
+`table`, `paired`, `checked`, each `stats.json` and
+`terminal.bin`. No observed survivors.
+
+Pool 270 requesting keys per side per mode. Request starts
+at the component input handler. Frame ends at composition.
+Age measures the worker's stamp to receipt of the final
+synchronized PTY update containing its marker during
+the hold. This excludes scrolling and does not measure
+the display panel. All 849 tracked branch ticks arrived.
+Last four columns give session medians.
+
+| Motion and load | Request p95 ms | Frame p95 ms | Age p95 ms | Compose sum ms | Output kB | CPU ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full burst | 3.63 → 3.33 | 8.51 → 7.59 | 5.29 → 5.23 | 105 → 76 | 254 → 238 | 1,331 → 1,192 | 193 → 191 |
+| Reduced steady | 3.35 → 3.36 | 6.41 → 6.53 | 4.11 → 4.45 | 80 → 64 | 188 → 173 | 1,136 → 1,103 | 192 → 191 |
+| Off, background | 3.33 → 3.46 | 7.47 → 7.41 | 4.25 → 4.16 | 53 → 44 | 158 → 151 | 1,034 → 1,036 | 188 → 188 |
+
+The timed holds keep elapsed near 3.6 s. The burst's
+1.35× composition improvement (1.26–1.55, SD 0.091)
+includes the work since release. It does not isolate
+the latest Fleet changes. The deferred grammar cost
+still shows up on first Enter (6.7 → 10.6 ms,
+slower in six pairs). First Fleet fell 11.0 → 5.7.
+No profile had a request above 5 ms on the branch.
+These prerecorded streams are much easier to handle
+than a local coordination burst.
+
+I checked all 216 disconnect and reconnect frames for
+the expected mode at 120, 60 and 30 columns. The branch
+kept the worker, full 12.0% and draft. In `ui-pause`
+I also paged into history. All nine candidate reconnects
+kept the anchor and scroll position
+(`logs/ui-pause-report`). Switching back to following
+showed the live worker again.
+
+I inspected the colored captures in `ui-shots`,
+`ui-tmux-stable` (six PNGs each) and their source rows.
+The 120-column tree shows the selected review and
+its scout dependency. After a stop, the selected link
+leads to the cancelled scout and the right panel
+explains the review failure. The draft “Trace the HTTP”
+survived the resize to 60 then 30. The narrow stop
+confirmation shows the whole scope. The saved run's
+30-column header kept stream-4/1, read-only and 3.0%
+across refresh. Its 95 files stayed unchanged
+(`saved-v2/trace.json`). I kept the failed export
+in `logs/ui-tmux-export`. Plain and color captures
+of the first view straddled the change to Running.
+`demo-steady` waits for that label before capturing.
+The other five exports use the original frames.
+
+A new finding in `ui-shots/sample-4.png` needs work.
+The native custom and error cards keep their dark
+backgrounds and matching ink. On the One Light canvas,
+some Pi syntax colors in the assistant's TypeScript
+block are too pale to read.
+
+### Show observed activity while the phase still says Preparing
+
+The session can report a turn or tool before the
+running revision. Keep the authoritative phase in
+Status and show that action in Activity. Use one
+elapsed timestamp per Fleet frame for the row and
+inspector. Do not let a stale action displace saving,
+stopping or completion. The widget can show the
+action too. An excerpt hidden by the action need
+not trigger its own widget repaint.
+
+Compare against `ug-new` (`b7bd965`), six alternating
+pairs each. Eight workers get 12 arrows at 108 ms,
+64 get 32 at 45 ms. Native Pi under coordination
+load. In each trial `lab/ui-surface.py` matches
+workers in view at the original stamp with an actual
+update containing the action in both arms. The counts
+expose labels that disappear between frames. Other
+rows can appear after scrolling. `in-view` separates
+these from delays for visible workers.
+
+- `ui-turn-{8,64}` put the full timer on the preparing
+  row. At 64, 40 → 198 of 198 first turns appeared,
+  matched p95 119 → 15 ms (7.86×, 5.46–9.55, SD 1.73,
+  six wins). Terminal traffic rose 398 → 449 kB in
+  six pairs. At eight, 40 → 48 of 48, 39 → 13 ms.
+  The Running and Completed labels took longer
+  at eight (15 → 20 and 14 → 15 ms). The timers
+  could even disagree in one frame. See candidate
+  1, frame 44 at 64.
+- `uo-trial-{8,64}` kept the preparing timer in the
+  inspector and used the action name on the row.
+  At 64 in three pairs, 448 → 415 kB and still 99
+  of 99 first turns. Keep the full row timer when
+  Running. Repeat against `ug-new` with the final
+  implementation in `uo-{8,64}` on `uo-final`.
+
+Medians of per-process p95s in ms. Other columns
+give session medians. `ui-pairs`, `row-pairs`
+and `in-view` include paired ratios, ranges, SD
+and wins. Input starts at injection. Visible ends
+at synchronized terminal output.
+
+| Team | Action 1 | Action 2 | Action 3 | Request | Visible | Loop p99 | Terminal kB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 29 → 13 | 65 → 67 | 74 → 64 | 4.44 → 3.31 | 5.60 → 4.57 | 7.34 → 8.19 | 103 → 103 |
+| 64 | 88 → 14 | 291 → 307 | 526 → 529 | 17.18 → 17.40 | 18.24 → 18.42 | 19.91 → 20.82 | 431 → 432 |
+
+The first action appeared for 40 → 48 of 48 and
+69 → 198 of 198. Across matched first turns the
+ratios were 2.11× (1.42–2.78, SD 0.48) and 6.14×
+(5.16–8.38, SD 1.15), six wins each. At 64 the four
+Running delays above 100 ms per side were all off
+screen. Matched Running p95 was 26.0 → 26.4,
+Completed 15.4 → 13.6. Each of the 198 in-view
+second turns on each side still exceeded 100 ms.
+The second got slower in five pairs (0.95×,
+0.90–1.05, SD 0.054), the third in four. Composition
+p95 rose 0.82 → 0.87 in all six. Do not claim
+a later turn, input or throughput win.
+
+At 64 the whole process took 12.08 → 12.13 s,
+CPU 10.36 → 10.39 s, peak 684 → 680 MiB. At eight,
+10.56 → 10.71 s, CPU 5.65 → 5.92 s, peak 608 → 608.
+All injected inputs were accounted for. Retain the
+change for visible progress. It neither changes when
+the worker runs nor makes the durable queue shorter.
+`logs/uo-checked-*` passed 183 focused tests, four
+on each supported Node line, check, API, reference,
+docs and installation. See also `logs/live-turn-*`.

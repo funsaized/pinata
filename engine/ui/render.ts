@@ -21,6 +21,7 @@ import {
   isFinished,
   queueLabel,
   resultStatus,
+  showsProgress,
   composerHint,
   requestedAccess,
 } from "./projection.ts";
@@ -161,10 +162,9 @@ function treeLines(state: CoreState, nodes: TreeNode[], options: TreeOptions): s
       options.completions?.track(state, assignment, track) ??
       workerTrack(state, assignment, track, options.motion ?? "off", now);
     const elapsed = options.elapsed?.(assignment.ref);
-    const action =
-      assignment.execution.phase === "running"
-        ? currentAction(options.progress?.get(key), ascii)
-        : undefined;
+    const action = showsProgress(assignment)
+      ? currentAction(options.progress?.get(key), ascii)
+      : undefined;
     const duration =
       elapsed === undefined || width < 60
         ? ""

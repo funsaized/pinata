@@ -547,6 +547,57 @@ test("background activity repaints the selected transcript only when its excerpt
   assert(paints > before);
 });
 
+test("a live turn appears beside Preparing without advancing the recorded phase", async (t) => {
+  const source = runningSource(1);
+  const [assignment] = Object.values(source.state.assignments);
+  const { ref } = assignment;
+  assignment.execution = { phase: "preparing" };
+  const router = new ScreenRouter(source, { mode: "observe" });
+  t.after(() => router.dispose());
+  await router.start();
+  const frame = () =>
+    stripTerminalSequences(
+      renderScreen(router, { width: 140, height: 30, paint: createPaint("terminal-default") }).join(
+        "\n",
+      ),
+    );
+  assert.doesNotMatch(frame(), /Model turn/);
+  const revision = router.viewState.revision;
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock++);
+  await source.emit({
+    schemaVersion: 1,
+    kind: "progress",
+    ordinal: 1,
+    ownerEpoch: source.epoch,
+    revision,
+    ref,
+    current: { action: { kind: "model", turn: 1 }, startedAt: Date.now(), count: 1 },
+  });
+  assert.match(frame(), /preparing.*Model turn 1/is);
+  let paints = 0;
+  router.onChange(() => paints++);
+  await source.activity(1, 1, "Hidden excerpt");
+  assert.equal(paints, 0);
+  router.navigate("fleet", ref);
+  const fleet = frame();
+  assert.match(fleet, /Preparing +Model turn 1/);
+  assert.equal(fleet.match(/Model turn 1/g)?.length, 2);
+  assert.equal(fleet.match(/Model turn 1 · \d+ms/g)?.length, 1);
+  assert.equal(router.viewState.revision, revision);
+  assert.equal(router.viewState.assignments[assignmentKey(ref)].execution.phase, "preparing");
+  for (const phase of ["running", "finalizing"] as const) {
+    await source.emit(source.commit({ kind: "assignment_state", ref, execution: { phase } }));
+    if (phase === "running") {
+      const running = frame();
+      assert.match(running, /Running +Model turn 1/);
+      const times = running.match(/Model turn 1 · \d+ms/g);
+      assert(times && times.length === 2);
+      assert.equal(times[0], times[1]);
+    } else assert.doesNotMatch(frame(), /Model turn 1/);
+  }
+});
+
 test("the widget reveals the latest excerpt when a visible tool finishes", async (t) => {
   const source = runningSource(8);
   const router = new ScreenRouter(source, { mode: "observe", now: () => 1000 });

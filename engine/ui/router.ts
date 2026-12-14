@@ -44,6 +44,7 @@ import {
   isFinished,
   needsAttention,
   projectDecisions,
+  showsProgress,
   steerTarget,
   type FleetFilter,
 } from "./projection.ts";
@@ -502,10 +503,7 @@ export class ScreenRouter {
     // Keep the text current for the first frame after that action ends.
     return (
       this.completions.mayShow(key) &&
-      !(
-        this.viewState.assignments[key]?.execution.phase === "running" &&
-        this.progress.get(key)?.current
-      )
+      !(this.progress.get(key)?.current && showsProgress(this.viewState.assignments[key]))
     );
   }
 

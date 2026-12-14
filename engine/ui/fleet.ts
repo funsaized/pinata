@@ -16,6 +16,7 @@ import {
   matchesFleetFilter,
   queueLabel,
   modelSelection,
+  showsProgress,
   type FleetFilter,
 } from "./projection.ts";
 import { agentAccent, type Paint } from "./palette.ts";
@@ -54,6 +55,8 @@ type FleetOptions = {
   hitRows?: Map<number, AssignmentRef>;
   fleetRegions?: FleetRegions;
 };
+
+type FleetFrame = FleetOptions & { now: number };
 
 const filterLabels: Record<FleetFilter, string> = {
   unfinished: "Unfinished",
@@ -105,15 +108,21 @@ function actionDuration(ms: number): string {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
-export function currentAction(progress?: WorkerProgress, ascii = asciiMode()): string | undefined {
+function actionName({ action, count }: NonNullable<WorkerProgress["current"]>): string {
+  if (action.kind === "model") return `Model turn ${action.turn}`;
+  if (count > 1) return `Running ${count} tools`;
+  return safePreview(action.name);
+}
+
+export function currentAction(
+  progress?: WorkerProgress,
+  ascii = asciiMode(),
+  now = Date.now(),
+): string | undefined {
   const current = progress?.current;
   if (!current) return;
-  const { action, count, startedAt } = current;
-  let label: string;
-  if (action.kind === "model") label = `Model turn ${action.turn}`;
-  else if (count > 1) label = `Running ${count} tools`;
-  else label = safePreview(action.name);
-  return `${label}${uiText(" · ", ascii)}${actionDuration(Math.max(0, Date.now() - startedAt))}`;
+  const elapsed = actionDuration(Math.max(0, now - current.startedAt));
+  return `${actionName(current)}${uiText(" · ", ascii)}${elapsed}`;
 }
 
 function excerpt(rows: string[], width: number, limit: number, paint: Paint): string[] {
@@ -166,7 +175,7 @@ function decisionRows(
   return rows;
 }
 
-function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): string[] {
+function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): string[] {
   const ref = router.selected;
   if (!ref) return [];
   const assignment = router.viewState.assignments[assignmentKey(ref)];
@@ -284,7 +293,7 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
     if (worker.workspace === "worktree") content.push(paint("accent.cyan", "p inspect changes"));
   }
   for (const row of decisionRows(router, ref, width, options)) content.push(row);
-  const current = assignment.execution.phase === "running" && currentAction(progress, ascii);
+  const current = showsProgress(assignment) && currentAction(progress, ascii, options.now);
   if (current) content.push(...lines(current, width).map((line) => paint("strong", line)));
   if (progress?.last) {
     const { action, durationMs, failed } = progress.last;
@@ -503,6 +512,7 @@ function renderDependencyRow(
 function activityLabel(
   router: ScreenRouter,
   assignment: Assignment,
+  now: number,
   question?: StoredWorkerMessage,
   ascii = false,
 ): string {
@@ -518,14 +528,18 @@ function activityLabel(
       );
     case "queued":
       return queueLabel(router.viewState, assignment, true);
-    case "preparing":
-      return "Preparing workspace";
+    case "preparing": {
+      // The first model turn can precede the running revision. Show
+      // its name now and keep the live timer in the inspector.
+      const current = router.progress.get(key)?.current;
+      return current ? actionName(current) : "Preparing workspace";
+    }
     case "finalizing":
       return "Saving result";
     case "stopping":
       return "Waiting for cleanup";
     case "running":
-      return currentAction(router.progress.get(key), ascii) ?? "In progress";
+      return currentAction(router.progress.get(key), ascii, now) ?? "In progress";
   }
 }
 
@@ -548,7 +562,7 @@ function widestName(nodes: FleetNodes): number {
 function list(
   router: ScreenRouter,
   pane: Pane,
-  options: FleetOptions,
+  options: FleetFrame,
   nodes: FleetNodes,
   dependencies: DependencyRow[],
 ): string[] {
@@ -669,7 +683,7 @@ function list(
       paint("border", compact ? disclosure.trim() || " " : branch + disclosure);
     const nameWidth = Math.max(1, identityWidth - visibleWidth(identity));
     const name = paint(color, workerLabel(assignment.ref, nameWidth, ascii));
-    const context = activityLabel(router, assignment, question, ascii);
+    const context = activityLabel(router, assignment, options.now, question, ascii);
     const rowStatus = question?.decision === "wait" ? "Waiting" : status(assignment);
     const text =
       padded(identity + (selected ? paint("strong", name) : name), identityWidth, router) +
@@ -717,7 +731,8 @@ function list(
   return output.slice(0, height);
 }
 
-export function renderFleet(router: ScreenRouter, options: FleetOptions): string[] {
+export function renderFleet(router: ScreenRouter, settings: FleetOptions): string[] {
+  const options = { ...settings, now: Date.now() };
   const { width, height, paint, ascii } = options;
   if (height < 1) {
     router.completions.clear();
