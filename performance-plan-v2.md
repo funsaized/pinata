@@ -10,6 +10,53 @@ The CI wrapper retains its own batches one directory higher. The original
 evidence remains in `bench/results/perf-20261212/`. All providers in this
 study are scripted or local loopbacks.
 
+## What to review first
+
+The biggest improvement is in cancelling and reopening large queued
+teams. A parent that queued 10,000 children, cancelled them, waited
+for all results and then reopened the saved run went from **86.77
+to 7.48 seconds** through exit. Only the parent ran. This result
+doesn't predict how fast 10,000 active sessions would finish.
+
+The strict launch gate is still red. See [final verification](#final-verification)
+for the controlled retries, the separate direct Pi profile, input
+and cleanup latency, and the remaining work. The branch is ready
+for review. A release decision needs a separate look at the missed
+budgets and regressions.
+
+These are selected comparisons with v0.2.2 at the implementation
+stages named in the linked sections. Times are medians in ms.
+The ratio is the median of matched pairs. Each row uses at least
+five pairs. The rows overlap and their ratios cannot be multiplied.
+
+| Scripted operation | v0.2.2 | Branch | Paired | What the timer covers |
+| --- | ---: | ---: | ---: | --- |
+| [10,000 queued children](#ten-thousand-queued-children-against-v022) | 86,767 | 7,480 | 11.68× | Full process through saved verification and exit |
+| [Same team, cancellation](#ten-thousand-queued-children-against-v022) | 45,217 | 4,956 | 9.13× | Request through all results |
+| [256 simultaneous readers of one 12 MB result](#serial-paging-across-the-cache-boundary) | 6,150 | 57 | 105.89× | Cold first pages in a single burst, 18.45× through exit |
+| [Read an entire 12 MB result](#why-a-small-page-could-keep-megabytes-alive) | 23,755 | 1,394 | 16.49× | Consume each page immediately and verify reassembly |
+| [Switch between two open 100k runs](#switching-and-concurrent-saved-readers) | 4,593 | 173 | 27.23× | Four switches after opening both |
+| [First saved read, mixed 100k](#first-verified-replay) | 1,702 | 1,400 | 1.16× | Empty process cache |
+| [First freeze, 10,000 dirty files](#cost-of-independent-worktrees) | 5,338 | 5,238 | 1.02× | No reliable gain |
+| [Compact widget over 50,000 finished rows](#four-active-rows-on-a-long-run) | 44.23 | 0.17 | 271× | In-memory composition p95, excluding first frame |
+
+The long-session cost has several sources. With eight workers over
+128 rounds the release gained about 46 ms on the way to the provider.
+[The trace](#why-the-eighth-worker-waits-longer-in-a-continuing-session)
+splits that increase between command acceptance, waiting for setup
+and work inside setup. The store was busy 95–97% of the time.
+Restoring longer sessions and rechecking their artifacts holds up
+other workers. Storing a single growing transcript reduced some late
+costs but increased early delays and nearly doubled the bytes retained.
+
+For correctness, start with the [large-record comparisons](#receipt-equality-and-large-records),
+[launch cancellation](#cancellation-between-intent-and-dispatch),
+[saved readers](#switching-and-concurrent-saved-readers),
+[approved searches](#keep-the-result-page-count-the-rest) and
+[workspace copies](#cost-of-independent-worktrees). The investigation
+log includes negative results and trials with diagnostic shortcuts.
+Only changes on the branch are part of the candidate.
+
 ## Questions in priority order
 
 1. **Can a worker start while its peers use tools?** Trace admission,
@@ -5447,3 +5494,714 @@ successful whole search. No mismatches, leaked listeners
 or surviving processes. See `lab2/{search-edge.sh,grep-cancel-final*,grep-abort-inside-check}`
 and `grep-cancel-final-{oracle,cancel}-*/`. The check
 still reports the existing five workspace lint warnings.
+
+### A worker for each open store
+
+The first bridge handed individual filesystem calls to a
+worker and sometimes blocked to wait for them. Now try a
+whole publication group or journal turn in one message.
+Keep the order in the store. Don't poll, block on atomics,
+move Pi into the worker, transfer credentials or import the
+worker's extensions. Start a thread with an empty environment
+when opening the store, and join it before closing the journal.
+Count both warmup and idle workloads. Charge every fault
+hook a round trip back to the host before the next step.
+See `lab2/{turns.py,turn-host.mjs,turn-storage.mjs,turns-report.py}`.
+
+`screen-turn-worker/{gaps,actor}` runs the official launch
+workload at 64 on Pi 1.5, Node 24.19 and tmpfs from `1974615`.
+One trial each. Times in ms. The idle arm starts the thread,
+checks ownership and joins, but never delegates any further
+work. The full version keeps manifests in the existing store.
+
+| Delegated operations | Setup | Command p95 | Gap p95s | First result | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 127 | 857 | 66 / 70 | 1,124 | 1,359 |
+| Idle | 122 | 737 | 73 / 70 | 974 | 1,179 |
+| Verify new files | 130 | 835 | 95 / 84 | 1,071 | 1,299 |
+| Reference metadata | 108 | 730 | 73 / 74 | 994 | 1,196 |
+| Append | 129 | 839 | 78 / 69 | 1,107 | 1,357 |
+| Publish | 92 | 600 | 53 / 55 | 767 | 932 |
+| Publish, reference metadata, append | 89 | 622 | 61 / 56 | 812 | 968 |
+
+The last arm made 8,918 hook round trips on the measured run.
+It took 13 ms to start and 3 to stop. These checks simplify
+error handling, assume local file semantics and compare owner
+bytes exactly. They aren't a portable replacement for the
+storage port. The slow control also suggests a host effect.
+
+`turn-ctl/{actor,gaps,ratios,*.stats}` rotates the most
+promising arms and the idle control eight times. Here
+the apparent gain disappeared.
+
+| Delegated operations | First request | Setup | Command p95 | Gap p95s | First result | Wall | CPU | Loop p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| None | 74 | 84 | 547 | 58 / 60 | 726 | 889 | 1,539 | 10.3 |
+| Idle | 72 | 84 | 539 | 60 / 62 | 715 | 863 | 1,517 | 9.4 |
+| Publish | 89 | 83 | 538 | 65 / 67 | 746 | 920 | 1,614 | 9.4 |
+| Publish, reference metadata, append | 94 | 91 | 596 | 61 / 58 | 778 | 937 | 1,642 | 10.3 |
+
+Publishing alone delayed the first request in seven pairs,
+first result in five and wall in six. The full variant lost
+all eight on first request, setup and CPU. First result had
+a paired ratio of 0.94× (0.88–1.03) with one win. Full
+elapsed went 8.71 → 8.83 s, CPU 6.61 → 6.78 s and sampled
+peak RSS 715 → 721 MiB. The thread started in 12.6 ms and
+joined in 3.3. No subprocesses remained.
+
+#### How much do the callback handoffs explain?
+
+`lab2/{turn-team.sh,team-tail.ts,turn-team-report.py,rotated-arm.py}`
+uses the workload and fixture from `bench/engine.ts` with a
+separate entry point. Warm up, run one 64-worker team, close
+and verify the journal by independent replay. Time the first
+result, close and verification separately. Check all requests,
+notifications, pending leases and errors. In addition to the
+standard observer, test the normal store path with the optional
+fault callback absent. The latter groups writes as in an ordinary
+host. No gate uses these numbers. Elapsed includes verification
+and exit but omits the separate idle workload and baseline
+accounting in the standard benchmark.
+
+Nine fresh rotations in `turn-noprobe/{actor,table,vsprior,vsprior+hooks}`.
+Medians in ms. The timer here reports the p99 interval between
+3 ms callbacks. Readiness, timer and warmup differ from the
+standard benchmark. Compare only like rows.
+
+| Store | Hooks | Setup p50 | Command p95 | Gap p95s | First result | Wall | Timer p99 | CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | Yes | 88 | 552 | 58 / 58 | 752 | 907 | 14 | 1,556 |
+| Full thread | Yes | 93 | 590 | 61 / 59 | 780 | 941 | 15 | 1,614 |
+| Original | No | 82 | 527 | 61 / 63 | 706 | 843 | 17 | 1,473 |
+| Idle thread | No | 80 | 517 | 65 / 63 | 686 | 853 | 17 | 1,490 |
+| Publish only | No | 76 | 534 | 72 / 75 | 724 | 874 | 18 | 1,549 |
+| Full thread | No | 62 | 495 | 106 / 100 | 718 | 851 | 23 | 1,518 |
+
+Without hooks, the full thread spent 76 vs 267 ms
+waiting on append operations. That also includes the
+effect of batching adjacent writes. It improved setup in
+eight pairs, 1.28× (0.99–1.49), while losing **all nine**
+on timer p99 and both gaps. The first request went
+67 → 78 ms. Full elapsed went 1,628 → 1,649 ms, sampled
+tree RSS 328 → 330 MiB and peak descriptor counts 49 → 75.
+Setup remained over 40 and first settlement showed no
+gain. Reject this architecture.
+
+### When a project actually has instructions
+
+The standard shared-checkout fixture has no selected instruction
+files. Use a separate team launch with three files of about 2 KB
+each. The inputs live in the global agent directory, an ancestor
+of the repository and the repository itself. The first check
+replays the journal and compares every saved file to its source.
+Require a single consistent snapshot, 128 references and all
+64 distinct assignments citing it in their settlement records.
+The snapshot records the absolute paths in each trial directory.
+Keep the normal benchmark untouched.
+
+`screen-ctx-real/table` compares the original path in `1974615`
+with three alternatives and combinations. `twin` joins equal
+bytes only in the group still accepting calls. `scan` batches
+pending scans by owner, global directory and cwd inside a single
+shared backend, ending registration before the first stat.
+`turn` waits until the next event loop turn to close that group.
+`proof` uses the corrected post-publication check on the snapshot
+itself. `allFiles` also checks each individual publication. In
+`screen-ctx-wave/table`, `whole` includes the SDK's context
+loader, returning separate copies. `middle` also groups reads
+between discovery and publication. `parallel` publishes selected
+files together, waiting for all of them before the final scan.
+See `lab2/instruction-{rate,wave}.py`.
+
+| 64 workers, one each, ms | Setup p50 | Command p95 | Gap p95s | First result | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control, first screen | 139 | 537 | 58 / 50 | 720 | 875 |
+| Scan, turn and twin | 112 | 467 | 59 / 62 | 668 | 830 |
+| Proof for all files plus scan | 67 | 473 | 74 / 64 | 692 | 828 |
+| Control, second screen | 126 | 514 | 50 / 56 | 722 | 879 |
+| Parallel | 93 | 504 | 64 / 62 | 706 | 847 |
+| Whole, middle, turn, twin and parallel | 87 | 493 | 70 / 63 | 669 | 832 |
+| Whole, middle, turn, twin and proof for all files | 66 | 520 | 67 / 74 | 694 | 840 |
+
+All snapshots matched. The first control in each screen paid a
+cold startup penalty before the measured launch. Later calls
+still slowed as the setup queue shortened. Probe deeper paths
+and check the prompts independently. Keep worktrees separate.
+
+#### Check every provider call against ten files
+
+Add seven ancestor directories, one file each, for ten
+selected files and 70 candidates. In `lab2/checked-depth.py`
+the scripted provider also asserts that every heading is
+present exactly once and in the order Pi loads it. Keep the
+journal, receipt and byte checks. These are separate from
+the official workload. `screen-ctx-deep/table` includes a
+focus on the file versions. Checking every file with the
+combined scan brought setup to 79 ms, but gap p95s to 102
+and 109. Nine rotations without that check follow.
+See `depth-rotation/{table,vsprior}`. Times in ms.
+
+| 64 workers | First | Setup | Command p95 | Gap p95s | First result | Wall | Timer p99 | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prior | 115 | 252 | 618 | 59 / 58 | 823 | 974 | 14.0 | 1,694 |
+| Twin | 106 | 232 | 588 | 70 / 71 | 793 | 938 | 16.4 | 1,659 |
+| Parallel | 71 | 107 | 576 | 64 / 61 | 782 | 942 | 18.5 | 1,647 |
+| Both | 69 | 101 | 575 | 65 / 63 | 777 | 946 | 17.2 | 1,653 |
+| Both and shared scans plus middle reads | 65 | 98 | 570 | 66 / 67 | 764 | 933 | 15.7 | 1,607 |
+| Whole scan, next turn, twin | 101 | 226 | 531 | 66 / 65 | 745 | 902 | 16.8 | 1,542 |
+
+Parallel alone improved setup 2.34× (2.09–2.59) and
+first result 1.04× (1.01–1.11) in all nine pairs. But
+the first gap and timer p99 worsened in eight. The last
+row improved command 1.15× (1.11–1.28) and first result
+1.11× (1.06–1.16), while losing all nine on the first gap.
+For the shared scan plus middle reads and both changes
+the full elapsed went 1,815 → 1,686 ms, CPU 4,086 → 3,723
+and sampled peak 370 → 365 MiB. Timer p99 still lost seven
+pairs. Test smaller groups with separate read and put phases.
+
+`screen-ctx-stage/table` checks every selected file in a group
+before submitting that group's puts together. The script in
+`lab3/context-put.py` keeps the final checks after all puts.
+In one 64-worker trial with ten files each, the control took
+232 ms setup, 64 / 60 ms gaps and 817 to first result.
+Groups of two took 174, 60 / 61 and 820. Four gave 122,
+61 / 58 and 780. Six gave 138, 62 / 63 and 856.
+Putting all ten together gave 101, 68 / 73 and 815.
+Using the loader output if its UTF-8 digest matched
+avoided a second file read, but took 121, 64 / 63 and
+829. That would remove a chance to detect a concurrent
+edit. Keep the check. Repeat the simpler groupings.
+
+`ctx-stage-repeated/{table,vsprior}` has nine fresh
+rotations of the unmodified control and four file
+group sizes with paired speedup ranges in the latter
+file. Times in ms.
+
+| Files at once | Setup | Command p95 | Gap p95s | First result | Wall | Timer p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One at a time | 248 | 601 | 58 / 59 | 817 | 970 | 14.8 |
+| 3 | 162 | 598 | 62 / 60 | 804 | 959 | 14.5 |
+| 4 | 141 | 618 | 61 / 57 | 792 | 954 | 15.6 |
+| 5 | 120 | 592 | 64 / 64 | 791 | 945 | 16.1 |
+| 8 | 125 | 590 | 66 / 62 | 796 | 952 | 17.7 |
+
+Four improved setup in nine pairs (1.84×, 1.56–1.98),
+first result in five (1.03×, 0.94–1.15) and wall in
+five (1.02×, 0.96–1.14). It lost six on timer p99.
+Five and eight each lost seven or more on both gaps.
+All four comparisons verified every instruction file.
+Keep sequential reads and puts. Each change would allow
+another read while the previous file was still being
+published. The lower setup numbers alone aren't worth it.
+
+### Measure the first real tool from the provider
+
+Earlier reattachment probes timed the first callback by reading
+the file's modification time. Two callbacks can update that file
+before the parent notices the first one. The new standalone probe
+records a millisecond timestamp at each provider entry, measured
+from immediately before calling the process backend. The first
+reply requests a file read. The second request must include its
+value. Keep the provider pending after that. Send, retry and
+checkpoint six inputs, handing off to a new owner and recovering
+the supervisor halfway through. Check source ordinals, command
+counts and confirmed cancellation. Use the existing 500 ms pause
+and an 800 ms idle window. Wall includes both windows, fixture
+creation, caller startup and process exit.
+
+`lab3/{process-path.sh,process-path.py,process-evidence.py}`
+uses the existing fixture and `lab/{idle-setup.py,idle-stats.py}`.
+The guardian always runs Node and requires authorization before
+the worker starts. Vary the worker itself. Use a disposable
+checkout with no user files. All providers are scripted.
+`process-boundary/` has one marked pair on Node 24.19. With
+Node, supervisor authorization took 169 ms, imports completed
+at 772, refresh at 827, model choice at 848 and provider call
+at 856. On the second process those points were 127, 682, 740,
+758 and 765. Swapping only the payload executable to Bun 1.4.5
+with installs and env-file loading disabled and an explicit
+empty configuration took 743 and 500 to first call. Cancellation
+went up by 58 and 66 ms. These marks use the runtime's default
+transpiler cache. Isolate it for comparisons.
+
+`process-native-host/` instead starts one offline native Pi
+extension process for the payload with an empty outer Pi home.
+This has no normal extension list, MCP, local skills, session
+persistence, templates, themes or context files of its own.
+The supervised worker inside still uses its manifest and full
+capture. All four handoffs and cancellation checks completed.
+Across the first and second processes, Pi 1.5 took 1,282
+and 1,188 ms to first call. Pi 1.10 took 1,308 and 1,198.
+The corresponding through-exit times were 3.18 and 3.27 s
+and 3.14 and 2.93 s. Idle tree CPU was 23–29 ms against
+14–15 ms on the Node run. One sample per setting, enough
+to stop pursuing this second host.
+
+`proc-runtime-pairs/{table,summary,evidence-*/pairs}` rotates
+v0.2.2, `2deaabb` and that commit with a Bun payload. Nine
+trials each, each with separate empty Node and Bun transpiler
+caches, then a fresh process reusing that pair of caches. The
+OS file cache may be warm. Node 24.19, Btrfs, local checkout
+rather than staged packages.
+
+| Node from source | First | Paired range | Second with proof | Reattach | Cancel | CPU | Through exit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Cold | 869 → 867 | 1.006× (0.96–1.07) | 876 → 873 | 6.4 → 7.1 | 195 → 201 | 1,890 → 1,833 | 2,685 → 2,681 |
+| Warm | 785 → 774 | 1.015× (0.97–1.06) | 791 → 780 | 6.5 → 6.4 | 201 → 205 | 1,530 → 1,479 | 2,505 → 2,500 |
+
+First call standard deviations were 15 and 10 ms cold, 17 and
+13 warm. Median time at idle used 14–15 ms of family CPU,
+three processes and 81 descriptors either way. Warm peak RSS
+was 356 MiB either way. Cold peak was 412 and 414 MiB. Small
+gains at best. The Bun arm reached the first call at 690 and
+507 ms. Confirmed cancellation moved to 259 and 263.
+
+### Count the worker even when the guardian doesn't reap it
+
+The apparent 567 ms warm CPU cost for the Bun arm was
+impossible. Summing sampled thread execution showed more
+than a second of work. `lab3/trace-usage.py` and
+`proc-usage-screen/` compare the samples and test an explicit
+exit after closing the signal poller. That didn't fix it.
+
+Run ten more alternating pairs against `2deaabb`. Have the
+outside observer collect any orphaned payloads after the host
+exits, checking exit status and accounting for their CPU.
+Use Linux subreaper mode in this observer only. No signals,
+timeout or status changes in the guardian or host.
+`lab3/{collect-cpu.py,reap-report.py}` and
+`proc-runtime-accounted/{trace,*-usage/pairs,*.resources.json}`
+record both counts.
+
+| Node → Bun payload | First | With proof | Cancel | CPU including orphans | Through last wait | Paired elapsed |
+|---|---:|---:|---:|---:|---:|---:|
+| Cold | 872 → 702 | 878 → 709 | 202 → 260 | 1,838 → 1,768 | 2,685 → 2,572 | 1.045× |
+| Warm | 786 → 516 | 792 → 524 | 202 → 266 | 1,507 → 1,351 | 2,514 → 2,312 | 1.091× |
+
+Warm CPU ratio was 1.12× (1.06–1.14) with the worker included.
+Peak sampled RSS fell from 357 to 313 MiB. The reply file
+arrived about 27 ms after cancellation on both. From there to
+the armed proof took 133 vs 187 ms. Cleanup added another 27
+vs 35. In all 20 Node runs the guardian reported drained
+output and the observer adopted nobody. In all 20 Bun runs
+the guardian didn't confirm output drain, the observer reaped
+one process killed by signal 9 and cancellation was slower.
+All runs ended with stopped proof and no sampled survivors.
+Reject the additional runtime, despite the lower startup cost.
+
+### Which imports account for half a second?
+
+`lab3/{load-profile.sh,load-trace.mjs,load-groups.py}`
+records a CPU profile, the time spent in the next resolver
+and loader, resolved URLs and their parents. These are
+diagnostics in separate Node processes. The tracing hooks,
+synchronous loader and 200 μs profiler affect the times.
+Counts include builtins. See `load-trace-first/groups`.
+
+| Entry | URLs | Resolve calls | Resolve ms cold | Load ms cold | Total cold | Warm |
+|---|---:|---:|---:|---:|---:|---:|
+| Guardian contracts | 101 | 232 | 15 | 6 | 107 | 58 |
+| Headless main | 178 | 579 | 28 | 6 | 169 | 91 |
+| Root | 214 | 880 | 38 | 7 | 212 | 110 |
+| Pi AI | 76 | 116 | 10 | 8 | 34 | 26 |
+| Pi coding agent | 1,560 | 5,021 | 145 | 48 | 557 | 411 |
+| Worker backend with Pi | 1,714 | 5,556 | 157 | 46 | 667 | 487 |
+
+TypeBox alone used 668 modules, 2,330 resolves and 64 ms
+in the resolver and loader. This excludes linking, compilation
+and evaluation. In the warm Pi run all resolves still took
+135 ms. Almost all guardian modules were from Zod.
+
+`lab3/build-peer.sh` uses Bun's bundler in a disposable tree
+to combine entries into shared chunks for Node. Redirect just
+the corresponding resolved entry URLs. Use the installed
+versions, with a separate build for all nine TypeBox entries,
+the three frequently used entries, Zod, Pi coding agent with
+external peers, and the four Pi roots with dependencies.
+`build-modules/` broke a re-export and `build-modules2/`
+incorrectly expected a default locale export. All five builds
+in `build-modules3/` preserved exported names. The full
+TypeBox set cost 32 ms elapsed, 106 CPU, 81 MiB peak RSS and
+631 kB on disk. The four Pi roots cost 158 ms, 879 CPU, 349
+MiB peak and 12.9 MB. The cost is separate from worker times.
+`process-layout/` has one cold and warm run per combination.
+All ran the read through cleanup. The three TypeBox entries
+alone took 750 and 677 ms to first request vs 876 and 791
+with the installed layout. Combining Zod and the full TypeBox
+set took 785 and 696. The coding agent alone took 796 and 739.
+
+`process-layout-repeat/{table,trace,*-usage/pairs}` has eight
+rotations with the external observer. Same `2deaabb` source on
+both sides. Each cell shows cold then warm. CPU includes all
+children. Elapsed includes the final observer check.
+
+| Arm | First | Paired first | With proof | CPU | Peak MiB | Through exit |
+|---|---:|---:|---:|---:|---:|---:|
+| Installed modules | 873 / 765 | 1 | 880 / 771 | 1,841 / 1,466 | 414 / 356 | 2,687 / 2,501 |
+| Bundle guardian Zod | 858 / 754 | 1.03 / 1.01 | 865 / 761 | 1,815 / 1,458 | 414 / 354 | 2,673 / 2,482 |
+| Bundle TypeBox | 775 / 670 | 1.12 / 1.13 | 780 / 676 | 1,719 / 1,357 | 403 / 345 | 2,590 / 2,402 |
+| Bundle Pi and dependencies | 611 / 441 | 1.44 / 1.74 | 617 / 447 | 1,499 / 1,032 | 408 / 318 | 2,429 / 2,178 |
+
+Warm Pi ratios ranged from 1.51 to 1.81 with a standard
+deviation of 0.09. Warm TypeBox ranged from 1.02 to 1.17.
+One cold TypeBox run took 922 ms. Median warm cancellation
+took 201, 206, 202 and 209 ms. All had 81 descriptors and
+three processes at idle.
+
+`lab3/peer-identity.mjs` and `build-modules3/*.ident`
+show why matching exports and even a complete worker lifecycle
+can mislead. Both Pi bundles report Piñata's version and
+package directory as Pi's. The four-root build also splits
+faux provider, model and event identities from the published
+subpaths. The partial TypeBox build splits the types and
+format registry. Both the compiled validator and value check
+**accept invalid input** for a newly registered format. The
+Zod build has two instances of the same locale. The nine-entry
+TypeBox build passed this probe. It would still need a build
+for the installed peer graph or a new runtime bundler, exact
+invalidation and reliable redirection before extensions load.
+The 4% elapsed gain doesn't justify it. Ship none of these.
+
+### Can the loader reuse the requested URL?
+
+`lab3/import-probe.{mjs,py,sh}` keeps the peers on disk,
+compares exported names and charges startup through exit.
+See `import-basics/table` and the eight rotations in
+`import-sdk-turn/{table,cold/pairs,warm/pairs}`. Cold SDK
+import through exit took 594 ms on Node 24.19. A synchronous
+pass-through hook took 610, requiring the resolved ES module
+first took 603 and a table of normalized source URLs took
+577. Warm times were 403, 418, 399 and 381. That last arm
+skipped 2,582 of 5,021 calls in the resolver. Warm paired
+speedup was 1.08× (1.03–1.15), family CPU fell from 523 to
+497 ms and peak RSS rose from 143 to 144 MiB.
+
+`process-hook-screen/` compared loading the SDK first,
+requiring it first, skipping the host cache flush, overlapping
+runtime creation and loadout, a pass-through hook and the URL
+table. Only the last improved both the cold and warm first call.
+`process-url-pairs/` repeated just that arm eight times against
+`2deaabb`. Cache only identical resolved source URLs for relative
+ES imports and drop the table when the static graph finishes.
+The first request took 920 → 871 ms cold, paired 1.07×
+(1.01–1.12), and 792 → 764 warm, 1.05× (0.84–1.17). The
+median paired gain through exit was 2% cold and 1% warm.
+
+Reject it. A loader can choose different files for the same
+relative import in two files in one directory. In
+`import-config/`, a configured second import silently became
+the default even with the identity check on the first result.
+The compatibility probe in `lab3/module-conditions.mjs` passes
+with standard resolution and fails with the optimization.
+
+### Final source check
+
+The first full run at `2deaabb` failed the import graph test.
+I had imported the structural comparator directly from Node
+in core. `cc0350f` puts receipt equality with the contract.
+The core sees only the receipt comparison and keeps the same
+canonical digest fallback. No test or boundary rule changed.
+
+I edited those files while that first suite was still running.
+A recovery child loaded the old contract and the new consumer
+and failed to start. The stack is in `ship-v2-verify/test.log`.
+The isolated reconciliation test and all 53 contracts and
+lifecycle checks passed on Node 22.19, 24.19 and 26.14 with
+the finished change. See `lab2/{receipt-boundary,storage-fence}-*`.
+Treat only a full repeat on stable source as release evidence.
+
+## Final verification
+
+The coordinator capped the remaining work at about one hour.
+I stopped prototyping and froze the source at `cc0350f` for
+verification. The clean comparison trees are `before/` for
+`d5175bc` and `verify-cc0350f/` for this branch. Both use
+the same locked dependencies. The first study, its original
+archives and the unmerged coordinator branch are unchanged.
+
+### Behavior and recovery
+
+- `ship-v2-main/` passed `npm run check`, the public API and
+  generated reference checks, the CLI smoke and `npm test` on
+  Linux with Node 24.19. The four suites passed 777, 13, 91 and
+  78 tests. Seven Windows cases skipped. The last two suites
+  discovered 89 application and 76 rollback fault boundaries.
+- The local tarball installed and ran 40 commands across five
+  assignments. Native Pi 1.5 completed the scripted smoke and
+  the native backend smoke. The PTY kept the worker and parent
+  drafts through three visits and three disposals. It exercised
+  120, 60 and 30 columns with three palettes. See
+  `ship-v2-main/{package,pi,native-backend,pty}.log` and
+  `ship-v2-verify/{viewer,coordinator-tools,fleet-navigation}.log`.
+- The first attempt to regenerate the original differential
+  fixture from v0.2.2 introduced a duplicate import on **both**
+  sides. See `ship-v2-cross/`. I used the original study's
+  frozen `ship-cross/cross.ts` instead and checked that the
+  comparison program was identical. The 43 paired cases cover
+  graphs, interruption, fan-out, nested and ordered assignments
+  and injected storage failures. All 43 matched. In
+  `many-723-8` the global interleaving differed. The lane
+  checks, selection order and results matched. See
+  `ship-v2-frozen/{cross-frozen.sh,diff.txt,stores.tar.gz}`.
+  These were correctness checks under load. Ignore their timing.
+
+### Unchanged performance gates
+
+`ship-v2-main/` passed `npm run bench` and the advisory
+engine, process and UX wrappers. Its source tree had only
+this study document modified. I repeated all four wrappers
+on a clean checkout. The original batch directories and
+status records start with `../ship-v2-main-` and
+`verify-cc0350f/bench/results/ship-v2-clean-`.
+
+The **strict gate still fails**. Same Node 24.19.0, native
+Pi 1.5.0, SDK, lock, Linux machine and tmpfs as the release
+reproduction. The profile is `default-v1`, with the original
+2× tolerance and up to two retries. Each value is setup p50
+in ms from one attempt, in execution order. The effective
+limit is 40 ms. Do not combine these retries into a speedup.
+
+| Workers | Release before changes | Branch, plan being edited | Branch, clean checkout |
+| ---: | --- | --- | --- |
+| 32 | 58.85, 59.73, 58.42 | 48.43, 78.43, 44.17 | 97.06, 60.32, 90.95 |
+| 64 | 152.00, 137.15, 115.70 | 102.13, 88.72, 98.37 | 103.96, 107.03, 91.31 |
+
+All three batches finished all 12 attempts. The six setup
+medians were the only budget failures in each. On the clean
+repeat, every 32-worker result was slower than the original
+reproduction, including time to the first answer. The 64-worker
+results went the other way. Compare interleaved runs separately.
+
+`lab3/clean-wrappers.sh` and
+`ship-v2-clean/{ci-audit.py,matched.audit.json,verification}`
+check the original and retained reports, unchanged source
+during each run, launcher, lockfile, workload, device, profile
+and limits. The clean advisory engine, process and UX wrappers
+passed 8, 10 and 1 cells respectively. Counting both strict
+batches, the audit covered 43 cells and 986 assignments.
+Every attempt had complete usage, matching completed and
+attempted sync counts, released leases and confirmed closure.
+The audit preserves both nonzero strict exit codes.
+
+### Cancellation and handoff on the final source
+
+`lab3/verify-final.sh abort herdr` repeats every original
+eight-worker cancellation point in `cancel-phases-final/table.txt`
+on both revisions, then starts separate private Herdr servers.
+See `ship-v2-abort/table.txt` and `ship-v2-herdr-*/`.
+
+All 46 cancellation runs passed. Each side recorded 184 results,
+183 cancelled targets and 100 provider calls. The release
+prepared and released 166 workspaces, the candidate 155. The
+difference came from three early cancellations. The other
+preparation attempts never started. Complete usage totals were
+available for 104 vs 120 results. Interrupted attempts can have
+incomplete accounting. The harness checks retries, confirmed
+cleanup, no held tasks or leases, the saved state digest, the
+final revision and no retained owner or journal tail. A single
+run per point checks behavior only.
+
+Native Pi on the inherited Herdr server resolved Node 26.14
+in the pane even when the process worker was on Node 24.19.
+On the three fresh servers, both workers resolved the requested
+22.19, 24.19 or 26.14 runtime. Each produced a completed
+result and confirmed cleanup. The workspace list matched the
+original and all three isolated servers exited with status zero.
+
+### Interleave launches on the controlled machine
+
+`lab3/controlled.sh ship-v2-ctl 6` selects the same two
+fan-outs in the advisory runner. Six fresh pairs in alternating
+order on the same tmpfs, launcher and Node version as the gate.
+Each revision uses an independent compile cache, initially
+empty. There is one successful warm-up per cell. The ordinary
+provider log must show all three calls per worker in order,
+with the first timestamp equal to the recorded provider time.
+These samples are independent of the gate retries.
+`ship-v2-ctl/{pi.table,pi.rounds,recheck.stats}` has the raw
+comparison. The initial postprocessor reused the field name
+`requests` for worker count and stopped. `recheck-stats.py`
+uses a distinct field on the same reports.
+
+| Median of six trials, ms | 32 workers | Paired range | 64 workers | Paired range |
+| --- | ---: | ---: | ---: | ---: |
+| Setup p50 | 76 → 60 | 1.20× (0.74–2.83) | 142 → 97 | 1.39× (1.06–1.61) |
+| Command to first request p95 | 338 → 296 | 1.12× (0.68–1.64) | 921 → 646 | 1.41× (1.11–1.54) |
+| First result | 625 → 477 | 1.31× (0.90–1.75) | 1,210 → 852 | 1.39× (1.12–1.51) |
+| First request gap p95 | 207 → 81 | 2.54× (1.69–3.11) | 177 → 64 | 2.64× (1.89–3.25) |
+| Second gap p95 | 178 → 73 | 2.33× (1.45–3.22) | 172 → 62 | 2.74× (1.97–2.97) |
+| Result p95 | 680 → 522 | 1.31× (0.90–1.71) | 1,369 → 985 | 1.35× (1.09–1.48) |
+| Loop delay p99 | 19.7 → 12.1 | 1.67× (0.71–2.06) | 18.0 → 12.9 | 1.26× (1.03–1.78) |
+| Cleanup p95 | 19.5 → 17.9 | 1.00× (0.83–1.36) | 34.3 → 32.6 | 0.99× (0.80–1.30) |
+| Cell elapsed | 697 → 536 | 1.30× (0.90–1.70) | 1,402 → 1,014 | 1.34× (1.08–1.47) |
+| Cell CPU | 1,194 → 973 | 1.23× (0.92–1.56) | 2,284 → 1,732 | 1.29× (1.08–1.39) |
+
+At 32 workers setup improved in four pairs. Its standard
+deviation was 23 → 19 ms. At 64 setup improved in six pairs,
+SD 21 → 18 ms. Command p95 SD at 64 was 122 → 100 ms. Peak
+cell RSS stayed at 285 MiB. Collected growth fell from 18.6 to
+17.9 MiB. Notification p95 went from 38.3 to 33.5 ms. The
+whole command, which includes starting native Pi twice, went
+from 12.89 to 12.12 s, paired 1.05× (1.00–1.09). Family
+CPU went from 13.40 to 12.05 s. Sampled peak RSS went from
+702 to 707 MiB and peak descriptors from 209 to 195. No
+observed child survived.
+
+### Direct Pi and the 550 ms target
+
+`ship-v2-direct/{pi.table,pi.rounds,pi.stats}` has five
+interleaved pairs from the original eight-scenario Pi profile.
+Node 26.14, installed Pi 1.10.0, SDK 1.5.0, Btrfs device 54.
+Each side had an initially empty compile cache reused across
+the five invocations. The first study used Pi 1.9.1 for its
+4.78 → 1.16 s result. Use the newly measured release controls
+below. All 80 cells passed. Values in ms.
+
+| Workers | First request | Command p95 | Paired p95 range | Setup p50 | First result | Result p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 44 → 43 | 44 → 43 | 1.03× (0.91–1.07) | 13.6 → 13.3 | 167 → 151 | 167 → 151 |
+| 8 | 89 → 85 | 117 → 105 | 1.20× (1.12–1.24) | 50 → 34 | 354 → 324 | 398 → 354 |
+| 32 | 145 → 151 | 504 → 495 | 1.14× (0.82–1.59) | 181 → 167 | 1,038 → 868 | 1,151 → 1,007 |
+| 64 | 164 → 163 | 1,106 → 849 | 1.25× (0.89–1.53) | 211 → 151 | 1,480 → 1,179 | 1,863 → 1,541 |
+
+At 64, the p95 worker reached the provider **299 ms above
+target**. Command p95 and first result improved in four pairs
+each. SD grew from 95 to 178 ms and 123 to 225 respectively.
+The first result ratio was 1.18× (0.85–1.50). The 32-worker
+first request slipped in four pairs.
+
+| Workers | First gap p95 | Second gap p95 | Loop p99 | Cleanup p95 | Cell elapsed | Cell CPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 42 → 33 | 34 → 29 | 4.2 → 2.8 | 3.3 → 3.1 | 187 → 170 | 154 → 138 |
+| 8 | 73 → 53 | 73 → 48 | 17.0 → 5.8 | 17.5 → 17.3 | 433 → 385 | 627 → 543 |
+| 32 | 150 → 83 | 138 → 78 | 16.7 → 13.6 | 34.7 → 33.3 | 1,189 → 1,050 | 1,642 → 1,636 |
+| 64 | 99 → 56 | 98 → 54 | 15.1 → 11.7 | 65.9 → 63.2 | 1,917 → 1,603 | 3,024 → 2,672 |
+
+Both request gaps improved in all five pairs at all four
+sizes. At 64 the paired ratios were 1.90× (1.41–1.96)
+and 1.74× (1.34–2.05). Peak RSS was 311 → 306 MiB and
+settled heap growth 19.2 → 18.4 MiB. Notification p95
+rose from 67.5 to 74.5 ms. The separate ux-8 cell regressed
+from 15.4 to 18.2 ms on notification in all five pairs.
+Its command p95 went from 131 to 161 ms. Chain elapsed
+fell from 553 to 503 ms, builder stayed at 308 and the
+64-worker stress cell went from 1,593 to 1,485.
+
+Across all eight scenarios through exit, 41.02 → 40.98 s
+was inconclusive, paired 0.99× (0.91–1.06). Family CPU
+went from 45.29 to 45.36 s, sampled peak RSS from 613
+to 600 MiB and peak descriptors from 150 to 148. The
+observer saw no survivors. The whole command includes
+harness startup, fixtures, warm-up, evidence and exit.
+
+### Node critical path and provider time
+
+`ship-v2-service/{stats,stats.json,summary.txt,intervals.txt}`
+has five interleaved pairs per size on Node 26.14 and Btrfs.
+The copied sources mark worker phases and provider service.
+For each worker, the first of its three ordinary requests must
+match the benchmark timestamp. Times in ms.
+
+| Workers | First request | Command p95 | Paired p95 range | First result | Next two gaps p95 | Cell wall | Cell CPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 45 → 48 | 45 → 48 | 1.00× (0.86–1.11) | 177 → 165 | 45, 39 → 35, 32 | 194 → 186 | 126 → 110 |
+| 8 | 116 → 111 | 182 → 135 | 1.29× (0.81–1.66) | 503 → 422 | 130, 123 → 66, 70 | 585 → 474 | 544 → 501 |
+| 32 | 200 → 175 | 914 → 494 | 1.77× (1.05–2.18) | 1,442 → 827 | 247, 255 → 82, 65 | 1,589 → 945 | 1,632 → 1,098 |
+| 64 | 183 → 203 | 1,947 → 1,038 | 1.78× (1.59–2.17) | 2,326 → 1,396 | 192, 195 → 78, 69 | 2,656 → 1,728 | 3,112 → 2,016 |
+
+At 64 the first individual request was later by median, but
+the first result improved in every pair, 1.79× (1.60–1.99).
+Command p95 SD fell from 184 to 93 ms and first result SD from
+191 to 156. The median acceptance, acceptance-to-launch,
+launch-to-backend and backend-to-provider intervals went
+from 61, 169, 344 and 345 ms to 70, 151, 170 and 158.
+These medians can come from different workers. Most of the
+improvement came after the worker left the queue.
+
+Time outside the union of provider intervals exceeded 10% at
+every size. At 64 the median fraction was 46% → 53%, with
+1,179 → 796 ms outside. The union itself fell from 1,502
+to 817 ms. Provider timers share the event loop. Do not credit
+that entire change to coordination or predict remote service
+time from it.
+
+At 64, loop p99 fell from 49 to 20 ms and result p95 from
+2,618 to 1,677. Actual stop p95 barely moved, 58.7 → 57.9,
+and its SD rose from 14 to 59. Notification p95 was 59.8 →
+53.9 with SD 8 → 59. Through exit the 64-worker probe fell
+from 6.27 to 5.13 s, paired 1.23× (1.06–1.25). Total CPU
+went from 8.48 to 7.71 s. Cell RSS held at 231 MiB, collected
+growth fell from 7.61 to 7.44 MiB and **sampled peak family
+RSS increased** from 410 to 422 MiB in all five pairs.
+
+### Eight inputs to a team of 64
+
+`ship-v2-{launch,together}/table.txt` repeats the original
+steering probe in seven fresh pairs per schedule on Node
+26.14 and Btrfs. All 28 runs had 72 calls, 7,182 activity
+events and 1,601 revisions. No sampled descendants remained.
+
+| Trial median in ms | During launch | Paired ratio and range | Already streaming | Paired ratio and range |
+| --- | ---: | ---: | ---: | ---: |
+| Acknowledgment p95 | 68 → 65 | 1.08× (0.50–1.17) | 24 → 23 | 0.99× (0.87–1.67) |
+| Transport p95 | 456 → 146 | 2.98× (2.22–3.66) | 48 → 29 | 1.65× (1.24–2.88) |
+| Provider p95 | 474 → 170 | 2.79× (2.13–3.29) | 72 → 51 | 1.42× (1.15–2.31) |
+| Consumption p95 | 1,054 → 245 | 4.42× (3.22–5.35) | 175 → 72 | 2.50× (1.91–3.86) |
+| Release through settlement | 635 → 830 | 0.72× (0.70–0.85) | 607 → 618 | 0.98× (0.91–1.22) |
+| Process through exit | 2,220 → 2,128 | 1.03× (1.00–1.15) | 2,103 → 2,082 | 1.04× (0.98–1.21) |
+
+During launch the provider p95 SD fell from 84 to 59 ms.
+Acknowledgment SD rose from 10 to 46. The probe releases
+the provider after all eight inputs reach the queue. The hold
+fell from 556 to 241 ms. That moved more work into the interval
+after release, which lengthened in every pair. Launch through
+close still fell from 1,459 to 1,321 ms. Family CPU fell
+from 2,786 to 2,637 ms, sampled peak RSS rose from 232
+to 233 MiB. With all peers streaming, provider SD went from
+12 to 8 ms, CPU from 2,635 to 2,555 ms and RSS from
+243 to 236 MiB. Acknowledging, delivering, recording consumption
+and finishing the team remain separate measurements.
+
+### Repeat the direct 64-worker case
+
+The full Pi profile was noisy. `lab3/repeat64.sh` repeats
+only the same 64-worker case in six more alternating pairs.
+Keep these samples separate because the process no longer
+runs seven other scenarios. See
+`ship-v2-repeat64/{pi.rounds,pi.stats,pi.table}`.
+
+Command p95 was 1,161 → 971 ms, paired 1.21× (0.87–1.37),
+SD 112 → 140 ms. First result was 1,515 → 1,275,
+1.21× (0.88–1.36). Both improved in five pairs. The first
+individual request took 155 → 162 ms. Setup p50 was
+222 → 182 ms. Both gaps and loop delay improved in every
+pair, 118 → 58, 111 → 61 and 18.6 → 14.8 ms. **Notification
+and cleanup were slower** in four of six pairs, p95 62 → 72
+and 54 → 59 ms. Result p95 still fell from 1,828 to 1,589.
+
+Cell wall went from 1,884 to 1,645 ms, CPU 3,135 to
+2,717 and peak RSS 308 to 299 MiB. Collected growth fell
+from 19.7 to 18.2 MiB. Through exit the gain shrank to
+10.85 → 10.80 s, paired 1.02× (0.93–1.12). Total family
+CPU was 9.71 → 9.40 s and peak RSS 606 → 593 MiB.
+The isolated case and original profile agree on the
+remaining gap to 550 ms and the shorter inter-request waits.
+Neither shows a reliable gain in total process time.
+
+### Compatibility
+
+`ship-v2-node22/`, `ship-v2-main/` and `ship-v2-node26/`
+record the complete Linux test suite on Node 22.19.0, 24.19.0
+and 26.14.0. Each passed 959 tests and skipped the same seven
+Windows-only cases. The public API and generated reference
+checks, staged tarball install, scripted native Pi and backend
+smokes passed with Pi 1.1.0, 1.5.0 and 1.10.0 respectively.
+The project lockfile and benchmark code have no diff from
+v0.2.2. The five existing lint warnings concern a control
+character check in workspace paths and four finally blocks
+in workspace cleanup. There were no lint errors.
+
+These are Linux results. The Windows Job Object and macOS
+filesystem paths still need their own platform runs. No paid
+provider ran and no package or Git ref was published.
