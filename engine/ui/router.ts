@@ -1504,6 +1504,7 @@ export class ScreenRouter {
       let cursor = more ? view.page?.cursor : undefined;
       let entries = more ? [...(view.page?.entries ?? [])] : [];
       let page: ConversationQueryResult;
+      let resume: ReturnType<typeof resumeConversation>;
       do {
         const reply = await this.source.request({
           method: "query",
@@ -1549,15 +1550,30 @@ export class ScreenRouter {
           return;
         }
         if (!cursor && view.follow && view.page) {
-          const resume = resumeConversation(view.page, page);
-          if (resume) {
-            entries = view.page.entries.slice(0, resume.offset);
-            cursor = resume.cursor;
+          resume = resumeConversation(view.page, page);
+          if (resume?.start) {
+            entries = view.page.entries.slice(0, resume.start.offset);
+            cursor = resume.start.cursor;
             continue;
           }
         }
         for (const entry of page.entries) entries.push(entry);
         cursor = page.cursor;
+        // Read through the changed chunks first. The final request checks
+        // the signed range before replacing anything on screen.
+        if (
+          view.follow &&
+          view.page &&
+          cursor &&
+          !page.complete &&
+          resume?.tail &&
+          entries.length >= resume.tail.from &&
+          entries.length < resume.tail.offset
+        ) {
+          entries = entries.concat(view.page.entries.slice(entries.length, resume.tail.offset));
+          cursor = resume.tail.cursor;
+          resume = undefined;
+        }
       } while (view.follow && !page.complete && cursor);
       view.page = { ...page, entries };
       if (view.follow) view.newOutput = false;

@@ -6,6 +6,11 @@ import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import {
+  cursorPayload,
+  resumeDigest,
+  tailSchema,
+} from "../../engine/contracts/conversation-cursor.ts";
+import {
   canonicalJson,
   definitionSchema,
   DomainError,
@@ -789,6 +794,119 @@ test("following a verified transcript skips only shared chunks with an independe
   rows[257].message.content = "middle";
   snapshot.artifact = await store();
   await refresh(5);
+});
+
+test("following a verified suffix rechecks the complete file chain and signs both boundaries", async (t) => {
+  const { artifacts, values, reads } = conversationArtifacts();
+  const queries = new ConversationQueries(artifacts);
+  const source = new UiSource(uiState(1));
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  const ref = router.selected;
+  assert(ref);
+  const rows = Array.from({ length: 2050 }, (_, i) => ({ id: i, text: "candy " + i }));
+  const store = () =>
+    storeConversation(
+      Buffer.from(rows.map((row) => JSON.stringify(row) + "\n").join("")),
+      { kind: "assignment", ref, session: "one", fromEntry: null, throughEntry: "last" },
+      artifacts,
+    );
+  const snapshot = { source: "assignment" as const, artifact: await store() };
+  const original = snapshot.artifact;
+  let forge = false;
+  let disconnect = false;
+  let first: string | undefined;
+  let resumed: string | undefined;
+  source.respond = async (input) => {
+    const call = surfaceCallSchema.parse(input);
+    assert(call.method === "query");
+    const request = runtimeQuerySchema.parse(call.input);
+    assert(request.kind === "conversation");
+    const result = await queries.query(request, snapshot);
+    if (!request.cursor) {
+      first = result.cursor;
+      if (forge) {
+        assert(first);
+        const [payload, signature] = first.split(".");
+        const decoded = z
+          .looseObject({ tail: tailSchema })
+          .parse(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")));
+        assert.equal(decoded.tail.from, 128);
+        decoded.tail.from = 1;
+        decoded.tail.prefix = resumeDigest(original.digest, snapshot.artifact.digest, 1);
+        result.cursor = cursorPayload(decoded) + "." + signature;
+      }
+    } else {
+      if (disconnect && result.complete)
+        throw new DomainError("context_unavailable", "Viewer disconnected");
+      resumed = request.cursor;
+    }
+    return { status: "ok", response: { method: "query", result: structuredClone(result) } };
+  };
+  async function refresh(calls: number) {
+    source.calls.length = 0;
+    await router.loadConversation();
+    const view = router.conversation();
+    assert(!view.error, view.error);
+    assert(view.page?.complete);
+    assert.deepEqual(view.page.entries, rows);
+    assert.equal(source.calls.length, calls);
+  }
+  await refresh(21);
+  const prior = router.conversation().page;
+  rows[117].text = "changed beyond page one";
+  snapshot.artifact = await store();
+  const manifest = parseConversationManifest(await artifacts.read(snapshot.artifact));
+  assert(manifest);
+  const middle = manifest.chunks[9].artifact;
+  const bytes = values.get(middle.digest);
+  assert(bytes);
+  values.set(middle.digest, Buffer.alloc(bytes.length));
+  await router.loadConversation();
+  assert.match(router.conversation().error ?? "", /cannot be read/);
+  assert.equal(router.conversation().page, prior);
+  values.set(middle.digest, bytes);
+
+  forge = true;
+  await router.loadConversation();
+  assert.match(router.conversation().error ?? "", /invalid for this runtime/);
+  assert.equal(router.conversation().page, prior);
+  forge = false;
+  reads.length = 0;
+  await refresh(3);
+  for (const chunk of manifest.chunks) assert(reads.includes(chunk.artifact.digest));
+  assert(first && resumed && first !== resumed);
+  const page = (cursor: string) => ({ kind: "conversation" as const, ref, cursor });
+  assert.deepEqual((await queries.query(page(first))).entries, rows.slice(100, 200));
+  const end = await queries.query(page(resumed));
+  assert(end.complete);
+  assert.deepEqual(end.entries, []);
+  await assert.rejects(queries.query(page(resumed + "!")), /invalid for this runtime/);
+  await assert.rejects(
+    queries.query({ ...page(resumed), ref: { ...ref, worker: "someone-else" } }),
+    /invalid for this runtime/,
+  );
+  await assert.rejects(
+    new ConversationQueries(artifacts).query(page(resumed)),
+    /invalid for this runtime/,
+  );
+  const displayed = router.conversation().page;
+  rows[531].text = "middle beyond an unchanged prefix";
+  snapshot.artifact = await store();
+  disconnect = true;
+  await router.loadConversation();
+  assert.match(router.conversation().error ?? "", /Viewer disconnected/);
+  assert.equal(router.conversation().page, displayed);
+  disconnect = false;
+  await refresh(4);
+  rows[0].text = "new beginning";
+  rows[2049].text = "new end";
+  snapshot.artifact = await store();
+  await refresh(21);
+  rows[0].text = "another beginning";
+  rows.push({ id: rows.length, text: "longer" });
+  snapshot.artifact = await store();
+  await refresh(21);
 });
 
 test("chunked first pages validate Pi parent links beyond the requested page", async () => {

@@ -17,8 +17,13 @@ import {
   verifyConversation,
   type ConversationManifest,
 } from "../storage/conversation.ts";
-import { digestValue } from "../contracts/digest.ts";
-import { cursorLimit, cursorPayload, resumeSchema } from "../contracts/conversation-cursor.ts";
+import {
+  cursorLimit,
+  cursorPayload,
+  resumeDigest,
+  resumeSchema,
+  tailSchema,
+} from "../contracts/conversation-cursor.ts";
 import { digestBytes } from "../storage/io.ts";
 import {
   conversationQueryResultSchema,
@@ -46,24 +51,52 @@ type ConversationCursor = z.infer<typeof cursorSchema>;
 const signedCursorSchema = cursorSchema.extend({
   prefix: digestSchema.optional(),
   resume: resumeSchema.optional(),
+  tail: tailSchema.optional(),
 });
+const pageSize = 100;
 type CachedConversation = { bytes: number } & (
   | { kind: "entries"; entries: ConversationQueryResult["entries"] }
   | { kind: "chunks"; manifest: ConversationManifest; verified?: { key: string; digest: string } }
 );
+type Chunk = ConversationManifest["chunks"][number];
+
+function sameChunk(chunk: Chunk, old?: Chunk): boolean {
+  return (
+    old?.artifact.digest === chunk.artifact.digest &&
+    old.artifact.size === chunk.artifact.size &&
+    old.firstEntry === chunk.firstEntry &&
+    old.entries === chunk.entries
+  );
+}
+
 function sharedEntries(current: ConversationManifest, prior: ConversationManifest): number {
   let offset = 0;
   for (const [index, chunk] of current.chunks.entries()) {
-    const old = prior.chunks[index];
-    if (
-      old?.artifact.digest !== chunk.artifact.digest ||
-      old.artifact.size !== chunk.artifact.size ||
-      old.entries !== chunk.entries
-    )
-      break;
+    if (!sameChunk(chunk, prior.chunks[index])) break;
     offset += chunk.entries;
   }
   return offset;
+}
+
+// After an early edit, a long unchanged tail can cost thousands of
+// page requests. Only reuse whole chunks at their original positions.
+function sharedTail(
+  current: ConversationManifest,
+  prior: ConversationManifest,
+): number | undefined {
+  const total = current.entries;
+  if (total !== prior.entries) return;
+  let from = total;
+  let bytes = 0;
+  for (let index = 1; index <= current.chunks.length; index++) {
+    const chunk = current.chunks.at(-index);
+    if (!chunk || !sameChunk(chunk, prior.chunks.at(-index))) break;
+    from = chunk.firstEntry;
+    bytes += chunk.artifact.size;
+  }
+  // Leave short conversations on their ordinary pagination path.
+  if (from > 0 && from < total && (total - from >= 8 * pageSize || bytes >= 1024 * 1024))
+    return from;
 }
 
 const cachedSnapshotLimit = 8;
@@ -233,12 +266,12 @@ export class ConversationQueries {
         );
       const entries =
         saved.kind === "entries"
-          ? structuredClone(saved.entries.slice(cursor.offset, cursor.offset + 100))
+          ? structuredClone(saved.entries.slice(cursor.offset, cursor.offset + pageSize))
           : await readConversationPage(
               saved.manifest,
               this.chunks,
               cursor.offset,
-              100,
+              pageSize,
               this.verification,
             );
       const offset = cursor.offset + entries.length;
@@ -382,8 +415,8 @@ export class ConversationQueries {
   }
 
   private encode(cursor: ConversationCursor, first?: CachedConversation): string {
-    // A viewer with the previous complete transcript can request the first
-    // changed chunk directly. Bind both offsets to this exact new snapshot.
+    // A viewer with the previous complete transcript can skip a verified
+    // range. Ordinary callers still get the next page in order.
     if (first?.kind === "chunks" && first.verified) {
       for (const saved of Array.from(this.snapshots.values()).reverse()) {
         if (
@@ -395,10 +428,22 @@ export class ConversationQueries {
         )
           continue;
         const offset = sharedEntries(first.manifest, saved.manifest);
-        if (offset <= cursor.offset || offset >= first.manifest.entries) break;
-        const prefix = digestValue([saved.verified.digest, first.verified.digest]);
-        const signature = this.sign(cursorPayload({ ...cursor, offset, prefix }));
-        const payload = cursorPayload({ ...cursor, resume: { prefix, offset, signature } });
+        const total = first.manifest.entries;
+        if (offset >= total) break;
+        const from = sharedTail(first.manifest, saved.manifest);
+        if (offset <= cursor.offset && from === undefined) break;
+        const prior = saved.verified.digest;
+        const current = first.verified.digest;
+        const signRange = (end: number, start?: number) => {
+          const prefix = resumeDigest(prior, current, start);
+          const signature = this.sign(cursorPayload({ ...cursor, offset: end, prefix }));
+          return { offset: end, prefix, signature };
+        };
+        const payload = cursorPayload({
+          ...cursor,
+          resume: offset > cursor.offset ? signRange(offset) : undefined,
+          tail: from === undefined ? undefined : { from, ...signRange(total, from) },
+        });
         const value = `${payload}.${this.sign(payload)}`;
         if (value.length <= cursorLimit) return value;
         break;
@@ -424,6 +469,7 @@ export class ConversationQueries {
       const {
         prefix: _prefix,
         resume: _resume,
+        tail: _tail,
         ...cursor
       } = signedCursorSchema.parse(JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")));
       if (assignmentKey(cursor.ref) !== assignmentKey(ref))
