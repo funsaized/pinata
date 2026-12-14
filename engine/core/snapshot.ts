@@ -150,7 +150,7 @@ export class StateSnapshots {
         this.rows.set(row, copy);
         const keys = Object.keys(copy);
         if (
-          transition.kind === "accepted" &&
+          (transition.kind === "accepted" || transition.kind === "control_accepted") &&
           copy.receipt === transition.receipt &&
           copy.payloadDigest === transition.payloadDigest &&
           keys.length === 2 &&
@@ -166,8 +166,10 @@ export class StateSnapshots {
     for (const message of transition.messages) this.rows.set(message, "inbox");
   }
 
-  checkpointRow<T extends object>(row: T): T {
-    return this.captureRow(row);
+  validatedReceipt(row: CoreState["receipts"][string]): typeof row | undefined {
+    const copy = this.rows.get(row);
+    // Only published() can mark a detached wrapper with the exact schema.
+    if (typeof copy === "object" && this.validated(copy, "receipts")) return copy as typeof row;
   }
 
   private captureRow<T extends object>(row: T, copies?: WeakMap<object, object>): T {

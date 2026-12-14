@@ -563,8 +563,8 @@ export class DurableStore {
 
   checkpoint(state?: CoreState, snapshots?: StateSnapshots): Promise<void> {
     // The runtime cannot publish another revision until its next append
-    // passes this store turn. Detach the current projection one row at a
-    // time. Raw caller input still needs a synchronous copy and validation.
+    // passes this store turn. Encode the current projection in batches.
+    // Raw caller input still needs a synchronous copy and validation.
     const deferred = state && (snapshots || isFrozenSnapshot(state));
     const captured = state && !deferred ? this.checkpoints.capture(state) : undefined;
     return this.serialize(async () => {
@@ -592,12 +592,15 @@ export class DurableStore {
       };
       // Checkpoints are rebuildable. A failed projection does not invalidate an
       // already-synced lifecycle transition or authorize new work on its own.
-      await replaceProjection(
-        join(this.directory, "checkpoints", "latest.json"),
-        snapshot ? snapshot.encode(checkpoint) : Buffer.from(JSON.stringify(checkpoint)),
-        "checkpoint",
-        this.fault,
-      );
+      const path = join(this.directory, "checkpoints", "latest.json");
+      if (snapshot) await snapshot.publish(checkpoint, path, this.fault);
+      else
+        await replaceProjection(
+          path,
+          Buffer.from(JSON.stringify(checkpoint)),
+          "checkpoint",
+          this.fault,
+        );
     });
   }
 

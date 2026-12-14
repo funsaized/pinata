@@ -9,15 +9,21 @@ import {
   snapshotTables,
   type StateSnapshots,
 } from "../core/snapshot.ts";
-import { StorageError } from "./io.ts";
+import { replaceProjection, StorageError, type FaultHook } from "./io.ts";
 
-type Table = (typeof snapshotTables)[number];
+type Table = (typeof snapshotTables)[number] | "latest";
 type Captured = {
   run: string;
   revision: number;
   encode(header: Checkpoint): Buffer;
+  publish(header: Checkpoint, path: string, fault?: FaultHook): Promise<void>;
 };
-type CachedRow = { table: Table; key: string; bytes: Buffer };
+type Batch = {
+  keys: string[];
+  rows: (object | number)[];
+  offsets: number[];
+  bytes: Buffer;
+};
 const comma = Buffer.from(",");
 const end = Buffer.from("}");
 const emptyTables = Object.fromEntries(snapshotTables.map((name) => [name, {}]));
@@ -92,11 +98,52 @@ export function* matchesCheckpoint(
   return matches("}}") && offset === bytes.length;
 }
 
-// V1 state tables are independent records. Validate all metadata and any
-// rows not already checked by that exact schema. Encoded bytes are reusable
-// only for the same table, key and deeply frozen row in this store.
+// Keep cached blocks private. Callers of encode get their own bytes. The
+// writer can use the vector directly through the same atomic replacement.
+function captured(state: CoreState, blocks: (header: Checkpoint) => Buffer[]): Captured {
+  return {
+    run: state.run,
+    revision: state.revision,
+    encode: (header) => Buffer.concat(blocks(header)),
+    publish: (header, path, fault) => replaceProjection(path, blocks(header), "checkpoint", fault),
+  };
+}
+
+// One validated receipt can contain the entire team twice. Split its
+// arrays without changing field order or the omission of optional values.
+function* encodeReceipt(key: string, row: CoreState["receipts"][string]): Generator<void, Buffer> {
+  const prefix = "," + JSON.stringify(key) + ":";
+  if (row.receipt.resolved.length < 256) return Buffer.from(prefix + JSON.stringify(row));
+  const parts = [
+    Buffer.from(prefix + '{"payloadDigest":' + JSON.stringify(row.payloadDigest) + ',"receipt":{'),
+  ];
+  let separator = "";
+  for (const [field, value] of Object.entries(row.receipt)) {
+    if (value === undefined) continue;
+    const start = separator + JSON.stringify(field) + ":";
+    separator = ",";
+    if (!Array.isArray(value)) {
+      parts.push(Buffer.from(start + JSON.stringify(value)));
+      continue;
+    }
+    parts.push(Buffer.from(start + "["));
+    for (let i = 0; i < value.length; i += 128) {
+      const group = value.slice(i, i + 128);
+      parts.push(Buffer.from((i ? "," : "") + JSON.stringify(group).slice(1, -1)));
+      yield;
+    }
+    parts.push(Buffer.from("]"));
+  }
+  parts.push(Buffer.from("}}"));
+  return Buffer.concat(parts);
+}
+
+// Per owner, retain the last encoding of each table. The reducer replaces a
+// row on every change, including the outer attempt on a response edit.
+// The store checks the publication between slices. Unowned input goes
+// through a full synchronous parse and never enters this cache.
 export class CheckpointEncoder {
-  private readonly rows = new WeakMap<object, CachedRow>();
+  private readonly byOwner = new WeakMap<object, Map<Table, Batch[]>>();
 
   capture(state: CoreState): Captured {
     const steps = this.build(state);
@@ -120,90 +167,114 @@ export class CheckpointEncoder {
   }
 
   private *build(state: CoreState, snapshots?: StateSnapshots): Generator<void, Captured> {
-    if (!snapshots && !isFrozenSnapshot(state)) {
+    if (
+      (!snapshots && !isFrozenSnapshot(state)) ||
+      !state.latest ||
+      typeof state.latest !== "object" ||
+      Array.isArray(state.latest)
+    ) {
       const snapshot = coreStateSchema.parse(state);
-      return {
-        run: snapshot.run,
-        revision: snapshot.revision,
-        encode: (header) => Buffer.from(JSON.stringify({ ...header, snapshot })),
-      };
+      return captured(snapshot, (header) => [Buffer.from(JSON.stringify({ ...header, snapshot }))]);
     }
 
-    const checked = coreStateSchema.parse({ ...state, ...emptyTables });
+    // Immutable views can share the encoder's cache. A private row only
+    // has stable identity within its writer's lifetime.
+    const owner = snapshots ?? this;
+    const cache = this.byOwner.get(owner) ?? new Map<Table, Batch[]>();
+    this.byOwner.set(owner, cache);
+    const checked = coreStateSchema.parse({ ...state, ...emptyTables, latest: {} });
     const parts: Buffer[] = [];
     for (const [field, value] of Object.entries(checked)) {
       if (value === undefined) continue;
       if (parts.length) parts.push(comma);
       const prefix = JSON.stringify(field) + ":";
-      if (!isRowTable(field)) {
+      if (field !== "latest" && !isRowTable(field)) {
         parts.push(Buffer.from(prefix + JSON.stringify(value)));
         continue;
       }
       parts.push(Buffer.from(prefix + "{"));
       const keys = Object.keys(state[field]);
       const first = parts.length;
+      const prior = cache.get(field);
+      const batches: Batch[] = [];
       for (let offset = 0; offset < keys.length; offset += rowsPerBatch) {
-        this.appendRows(parts, field, state[field], keys, offset, snapshots);
+        const batch = yield* this.batch(
+          state,
+          field,
+          keys,
+          offset,
+          prior?.[batches.length],
+          snapshots,
+        );
+        batches.push(batch);
+        if (batch.bytes.length) parts.push(batch.bytes);
         yield;
       }
+      cache.set(field, batches);
       // Each cached entry includes its separator. Drop just the first
       // comma, even when an earlier key was excluded by the schema.
       if (parts.length > first) parts[first] = parts[first].subarray(1);
       parts.push(end);
     }
-    return {
-      run: checked.run,
-      revision: checked.revision,
-      encode(header) {
-        const start = snapshotPrefix(header);
-        return Buffer.concat([start, ...parts, end, end]);
-      },
-    };
+    return captured(checked, (header) => [snapshotPrefix(header), ...parts, end, end]);
   }
 
-  private appendRows(
-    parts: Buffer[],
+  private *batch(
+    state: CoreState,
     name: Table,
-    table: CoreState[Table],
     keys: string[],
     offset: number,
+    prior?: Batch,
     snapshots?: StateSnapshots,
-  ): void {
-    const stop = Math.min(keys.length, offset + rowsPerBatch);
-    const pending: (Buffer | string)[] = [];
-    let changes: Record<string, object> | undefined;
-    for (let index = offset; index < stop; index++) {
-      const key = keys[index];
-      const row = snapshots ? snapshots.checkpointRow(table[key]) : table[key];
-      const saved = this.rows.get(row);
-      let bytes = saved?.table === name && saved.key === key ? saved.bytes : undefined;
-      if (!bytes && key !== "__proto__" && snapshots?.validated(row, name)) {
-        bytes = Buffer.from("," + JSON.stringify(key) + ":" + JSON.stringify(row));
-        this.rows.set(row, { table: name, key, bytes });
-      }
-      if (bytes) {
-        // Append the cached prefix directly. After a miss retain order
-        // until the new rows have been checked together.
-        if (changes) pending.push(bytes);
-        else parts.push(bytes);
+  ): Generator<void, Batch> {
+    const table = state[name];
+    const length = Math.min(rowsPerBatch, keys.length - offset);
+    if (
+      prior?.keys.length === length &&
+      prior.keys.every((key, i) => key === keys[offset + i] && prior.rows[i] === table[key])
+    )
+      return prior;
+
+    const names = keys.slice(offset, offset + length);
+    const rows = names.map((key) => table[key]);
+    const parts: Buffer[] = [];
+    let changes: Record<string, unknown> | undefined;
+    for (const [i, key] of names.entries()) {
+      const row = rows[i];
+      if (prior?.keys[i] === key && prior.rows[i] === row) {
+        parts[i] = prior.bytes.subarray(prior.offsets[i], prior.offsets[i + 1]);
         continue;
       }
-      changes ??= Object.create(null) as Record<string, object>;
+      if (snapshots && key !== "__proto__" && name !== "latest") {
+        const receipt = name === "receipts" && snapshots.validatedReceipt(state.receipts[key]);
+        if (receipt) {
+          parts[i] = yield* encodeReceipt(key, receipt);
+          continue;
+        }
+        if (typeof row === "object" && snapshots.validated(row, name)) {
+          parts[i] = Buffer.from("," + JSON.stringify(key) + ":" + JSON.stringify(row));
+          continue;
+        }
+      }
+      changes ??= Object.create(null) as Record<string, unknown>;
       changes[key] = row;
-      pending.push(key);
     }
-    if (!changes) return;
-    const parsed = coreStateSchema.shape[name].parse(changes);
-    for (const entry of pending) {
-      if (typeof entry !== "string") {
-        parts.push(entry);
-        continue;
+    if (changes) {
+      const parsed = coreStateSchema.shape[name].parse(changes);
+      for (const [i, key] of names.entries()) {
+        if (parts[i]) continue;
+        // Preserve the schema's treatment of excluded keys, including __proto__.
+        parts[i] = Object.hasOwn(parsed, key)
+          ? Buffer.from("," + JSON.stringify(key) + ":" + JSON.stringify(parsed[key]))
+          : Buffer.alloc(0);
       }
-      // Honor keys excluded by the schema, including __proto__.
-      if (!Object.hasOwn(parsed, entry)) continue;
-      const bytes = Buffer.from("," + JSON.stringify(entry) + ":" + JSON.stringify(parsed[entry]));
-      this.rows.set(changes[entry], { table: name, key: entry, bytes });
-      parts.push(bytes);
     }
+
+    // A small long-lived batch must not pin a slab of temporary row bytes.
+    const offsets = [0];
+    for (const part of parts) offsets.push(offsets[offsets.length - 1] + part.length);
+    const bytes = Buffer.alloc(offsets[length]);
+    for (const [i, part] of parts.entries()) bytes.set(part, offsets[i]);
+    return { keys: names, rows, offsets, bytes };
   }
 }

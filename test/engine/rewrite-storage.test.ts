@@ -1831,6 +1831,91 @@ test("sliced checkpoints yield between batches and keep exact v1 bytes after edi
   }
 });
 
+test("a new projection owner cannot inherit proof for a changed row", async () => {
+  const encoder = new CheckpointEncoder();
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  const state = initialState("storage-run");
+  state.effects.shared = { effect: entry().transition.effect, status: "intent" };
+  const first = await encoder.captureForWrite(state, new StateSnapshots(state));
+  const original = first.encode(header);
+
+  state.effects.shared.status = "completed";
+  const next = await encoder.captureForWrite(state, new StateSnapshots(state));
+  assert.deepEqual(next.encode(header), encoder.capture(state).encode(header));
+  assert.notDeepEqual(next.encode(header), original);
+  assert.deepEqual(first.encode(header), original);
+  Object.assign(state.effects.shared, { status: "invalid" });
+  await assert.rejects(encoder.captureForWrite(state, new StateSnapshots(state)), {
+    name: "ZodError",
+  });
+});
+
+test("checkpoint vectors finish short writes and preserve the old file on a failed retry", async (t) => {
+  const directory = await temporaryStore(t);
+  const path = join(directory, "latest.json");
+  const state = initialState("storage-run");
+  for (let i = 0; i < 4100; i++) state.latest[`id-${i}🪅`] = i + 1;
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  const expected = () =>
+    Buffer.from(JSON.stringify({ ...header, snapshot: coreStateSchema.parse(state) }));
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const first = await encoder.captureForWrite(snapshots.capture(state));
+  const original = expected();
+  const handle = await open(path, "w");
+  const prototype: FileHandle = Object.getPrototypeOf(handle);
+  await handle.close();
+  const write = prototype.writev;
+  let fail = false;
+  let calls = 0;
+  t.mock.method(prototype, "writev", async function (this: FileHandle, blocks: Buffer[]) {
+    if (++calls === 1) return { bytesWritten: 0, buffers: blocks };
+    const result = await write.call(this, [blocks[0], blocks[1].subarray(0, 1)]);
+    if (fail) throw Object.assign(new Error("partial checkpoint"), { code: "EIO" });
+    return result;
+  });
+
+  await first.publish(header, path);
+  assert(calls >= 2);
+  assert.deepEqual(await readFile(path), original);
+  state.latest["id-63🪅"]++;
+  state.latest["id-64🪅"]++;
+  state.latest["id-4099🪅"]++;
+  const next = await encoder.captureForWrite(snapshots.capture(state));
+  fail = true;
+  await assert.rejects(next.publish(header, path), /partial checkpoint/);
+  assert.deepEqual(await readFile(path), original);
+  fail = false;
+  await assert.rejects(
+    next.publish(header, path, (point) => {
+      if (point === "checkpoint.sync.before") throw new Error("checkpoint sync");
+    }),
+    /checkpoint sync/,
+  );
+  assert.deepEqual(await readFile(path), original);
+  next.encode(header).fill(0);
+  await next.publish(header, path);
+  assert.deepEqual(await readFile(path), expected());
+  assert.deepEqual(first.encode(header), original);
+  state.latest.invalid = 0;
+  await assert.rejects(encoder.captureForWrite(snapshots.capture(state)), { name: "ZodError" });
+  delete state.latest.invalid;
+  state.latest["2"] = 3;
+  assert.deepEqual(encoder.capture(snapshots.capture(state)).encode(header), expected());
+  Object.assign(state, { latest: [] });
+  assert.throws(() => encoder.capture(snapshots.capture(state)), { name: "ZodError" });
+});
+
 test("a checkpoint cannot mix rows from two publications across a yield", async (t) => {
   const state = initialState("storage-run");
   state.effects.original = { effect: entry().transition.effect, status: "intent" };

@@ -1113,6 +1113,33 @@ test("a live checkpoint matches a full parse at each publication, including stag
     assert.deepEqual(saved.encode(header), expected);
 });
 
+test("large acceptance and control receipts keep schema order across checkpoint slices", async () => {
+  const world = fixture(Array.from({ length: 257 }, (_, i) => ({ id: `worker-${i}` })));
+  world.command("cancel-all", { kind: "cancel", scope: "run" });
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const writer = new ProjectionWriter(initialState("run"), snapshots);
+  const publish = world.history.map((change) => writer.stage(validatedTransition(change)));
+  for (const apply of publish) {
+    const state = apply();
+    const header = {
+      schemaVersion: 1 as const,
+      revision: state.revision,
+      digest: digestValue(state.revision),
+      projection: "core" as const,
+    };
+    const expected = Buffer.from(
+      JSON.stringify({ ...header, snapshot: coreStateSchema.parse(state) }),
+    );
+    const first = await encoder.captureForWrite(state, snapshots);
+    assert.deepEqual(first.encode(header), expected);
+    first.encode(header).fill(0);
+    const again = await encoder.captureForWrite(state, snapshots);
+    assert.deepEqual(again.encode(header), expected);
+  }
+  assert.equal(world.state.receipts["cancel-all"].receipt.resolved.length, 257);
+});
+
 test("checkpoint validation applies only to the exact typed row and receipt", async () => {
   const transition = validatedTransition(fixture([{ id: "example" }]).history[0]);
   assert(transition.kind === "accepted");

@@ -7484,6 +7484,210 @@ smaller contiguous groups, identity checks and tracking
 only edited groups. Protect the first checkpoint and
 small runs. Charge retained memory and cleanup.
 
+#### Stop joining the entire checkpoint
+
+`lab/rr-pack.py` and `lab/rr-dirty.py` build
+alternatives to `qb-complete`. Read the same
+`store-long/store-final-1/runs/retention-1000-5`
+journal sequentially. Check each transition, stage
+it and apply the publication with the existing reducer.
+Write the initial checkpoint and then one every 256
+revisions through the existing synced, atomic file
+replacement. The driver supplies a trusted header
+from the fixture in place of a separate store and
+owner. Exclude replay, independent file checks and
+explicit GCs from checkpoint timings. Include all
+of them through exit. Input is the delay delivering
+lines from an independent Node process at 2 ms
+intervals, restricted by their send time. A slow
+read after a write can still affect this measure.
+
+`rr-proof-large` checks the final file at 134,001
+revisions against the archived checkpoint. `rr-pieces`
+and `rd-prove` compare all written bytes with
+`JSON.stringify` after an independent full schema
+parse. All controls and variants matched. `rr-broad`,
+`rd-test` and `rr-large` check every digest including
+the intermediate files. The last set has CPU profiles.
+These runs also hash a just-written file between each
+measurement. In `lab/rr-phases.mjs` V8 could release
+the writer before the final GC. Discard those heap
+figures. `lab/rr-owned.mjs` keeps both projections,
+the encoder and the snapshot owner live and checks
+their identity or revision after the final collection.
+`rr-owned-{4097,80001,134001}` repeats the controls
+with just the final file check.
+
+`rr-prototypes` uses that method. Six fresh rotations,
+Node 26.14.0 on tmpfs. First write at 100,353.
+24 further writes through 106,497. Every final SHA-256
+matched. Read each column as the median over processes.
+All times in ms, heap and buffers in MiB.
+
+| Design | Cold / input p95 | Later writes / CPU | Later input p95 / p99 | Capture / I/O | Held heap + buffers | Exit / CPU | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.2.2 | 595 / 188 | 1,767 / 3,846 | 30.64 / 41.90 | 797 / 542 | 105 + 43 | 4,815 / 8,781 | 514 |
+| Earlier branch | 477 / 4.1 | 1,472 / 3,429 | 17.3 / 21.2 | 466 / 544 | 104 + 43 | 4,373 / 8,151 | 475 |
+| Send individual row buffers, `rr-raw` | 467 / 3.0 | 1,149 / 1,211 | 1.9 / 3.7 | 436 / 713 | 105 + 43 | 4,004 / 5,448 | 414 |
+| Group 64 and retain row spans, `rr-piece` | 431 / 3.0 | 605 / 664 | 2.2 / 4.1 | 201 / 405 | 100 + 50 | 3,404 / 4,826 | 407 |
+| Omit speculative row copies, `rr-bare` | 315 / 3.1 | 585 / 641 | 2.13 / 3.8 | 185 / 405 | 77 + 50 | 3,228 / 4,532 | 397 |
+| Track every edit, `rd-vector` | 329 / 3.1 | 451 / 473 | 1.40 / 2.58 | 57 / 394 | 79 + 50 | 3,136 / 4,438 | 391 |
+
+In the last arm the 24 writes were 3.93× as fast
+as on release (3.64–4.71, SD 0.38), CPU
+fell by a factor of 8.19 (7.57–9.36, SD 0.64), and
+input wait at p95 by 22.32 (18.15–27.55, SD 3.70).
+The full process improved 1.54× (1.49–1.72, SD 0.08).
+All six pairs won each comparison. Against `rr-bare`,
+tracking edits saved 23% on writes (1.29×, 1.22–1.36,
+SD 0.05) and only 3% through exit (1.03×, 1.01–1.04).
+It needs a positional index, a record of every in-place
+change and an order check for new integer keys. Cold
+CPU rose in five pairs. All peaked at 46 descriptors.
+See `paired` for every direct comparison and both SDs.
+
+In the two `rr-native` rotations on the checkout
+filesystem, 16 writes through 134,001 revisions
+still charged about 733 MiB to each process.
+System CPU rose from 452 ms on the branch to 541
+with individual rows. Grouping brought it down
+to 124 ms and tracking used 137. Total wall for
+those writes was 1,492 → 361 ms from release to
+change tracking, minor faults 198k → 1.2k. Keeping
+the complete v1 projection puts a floor on bytes
+written, even with zero encoding work.
+
+#### Where the extra buffer bytes went
+
+`lab/rs-simpler.py` compares storing whole blocks,
+revalidating an edited group, concatenating text,
+writing each string to a dedicated allocation and
+copying row spans to such an allocation. `rs-check`
+verified all 14 arms against full parsing. In the
+single `rs-cost` trials through 134,001, packing
+64 rows with `Buffer.concat` left 62.61 MiB of
+buffers. The allocation pool could keep temporary
+neighbors alive. Copying to independent backing
+storage reduced that to 46.44 MiB. At revision
+24,577 in `rs-smaller` it was 13.54 → 9.79.
+Revalidating a full group on any edit used
+1,227 CPU ms across 32 writes at the larger size.
+Reusing row spans and copying to an independent
+buffer took 971. See `rs-weak`, `rs-simple`
+and `rs-slow`. No change to the on-disk bytes.
+
+#### A receipt can span an entire team
+
+`rs-prior` links the immutable 10,000-child example
+from `perf-v2-20261213/many-sample-fixture`. Two
+rows take up 9.24 MB of the 37 MB checkpoint. Both
+include a list of targets and their resolved grants.
+The control transition carries the same receipt
+schema and payload digest as the initial acceptance.
+In `rs-children` dropping the copy also lost the
+evidence that the receipt wrapper had been checked.
+First-write p95 input rose from 57 to 90 ms. Reject
+that shortcut. Use only the exact frozen wrapper
+from the matching validated publication, in schema
+order, including the digest. Keep schema validation
+on any miss.
+
+`lab/rt-slice.py` separates those proofs from the
+size of the work between yields. `rt-prior` compared
+ten arms at all five writes against full parsing and
+the archived final file. `rt-children` ran three
+rotations with just the final check. All hashes
+matched. Exploratory medians for the first write at
+5,926 and 16 further writes through 10,022. Times in ms.
+
+| Variant | Cold | Cold input p95 / max | Later writes / CPU | Later input p95 / max |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier branch | 376 | 50.49 / 69.21 | 1,162 / 1,677 | 16.07 / 21.90 |
+| Groups with both receipt proofs | 241 | 28.42 / 40.27 | 567 / 672 | 4.43 / 7.95 |
+| Also yield between receipts | 239 | 15.06 / 21.26 | 551 / 683 | 4.38 / 6.88 |
+| Split receipt arrays | 232 | 2.60 / 9.12 | 553 / 714 | 4.48 / 7.12 |
+| Also split latest assignments, direct strings | 223 | 2.23 / 4.23 | 604 / 688 | 2.35 / 4.17 |
+| Split arrays and track edits | 223 | 2.89 / 11.13 | 439 / 474 | 4.06 / 7.71 |
+| Also split latest assignments | 226 | 2.37 / 5.13 | 473 / 515 | 2.30 / 4.79 |
+
+`lab/rs-family.mjs` reruns the four earlier
+`row-released` cases with the same test, changing
+relative imports to the trial tree. `rs-family-smoke`
+checks the harness. Two `rt-sends` rotations
+put the longest 1 ms timer interval during 256
+messages at 14.25 → 5.32 ms with both splits and
+tracking. Through verification at 10,000 peers,
+1.61 → 1.62 s. The first host checks are in
+`rt-host-small` and `rt-host-one`, one run per arm.
+At 1,000 assignments queue CPU fell 33.56 → 26.98 s
+but wall rose 26.54 → 29.09 s with tracking. Splitting
+without tracking took 26.77 s and 27.45 CPU s. No
+remaining handles after close. Local formatting
+overlapped part of the first two queue trials.
+Use those as diagnostics only. Try the simpler
+grouped writer first, including the latest-assignment
+numbers in the same encoding path as the other tables.
+
+#### Put grouped writes behind the existing owner check
+
+The candidate keeps groups of up to 64, numbered
+by their position within each table. Check the key
+and row at each position before reuse. On an edit,
+reuse encoded spans for the other entries. Keep a
+private buffer per group and pass the vector to
+the same staged write, sync, rename and directory
+sync. Public `encode` returns a fresh buffer. Split
+long validated receipt arrays at 128 items and
+handle latest-assignment numbers just like other
+table rows. Leave the reducer and its hot path
+alone. The writer still visits the keys each time.
+A public frozen snapshot and a writer's current
+publication have different ownership. Raw input
+and invalid table shapes go to the full parser.
+Each private row needs either a matching validation
+proof or a parse by that table's schema. An ordinary
+read can still ask for its own frozen snapshot.
+
+The first implementation reused the previous
+groups across owners. In `logs/ru-owner-red`, the
+same row changed before a second writer received
+it. The encoder returned old bytes. Scope the cache
+by the snapshot owner and keep immutable views
+separate. A weak key allows disposal before store
+shutdown. `logs/ru-owner-after` checks the repair,
+including an invalid edit. `ru-first-*` belongs
+to the discarded implementation. The first attempt
+to report that test on Node 24 only named its file.
+The in-process test reporter shows the actual
+failure.
+
+`lab/p2-scoped.sh` and `logs/ru-scope*` cover
+check, 253 tests on Node 24.19.0 and 93 on each
+of 22.19.0 and 26.14.0. A new test forces a zero
+write and a short write inside a vector, edits
+adjacent groups, fails after a partial write and
+at sync, retries and verifies the complete old
+and new files. Another checks both 257-target
+receipts against a full parse. The existing
+publication-change, owner-loss and recovery tests
+still pass. `ru-scope-{team,gold}` checks independent
+full parsing on the original team and the 1,000
+worker history. Exact bytes at every position.
+
+Six interleaved Node 26.14 rotations ending at
+4,097 on tmpfs (`ru-scope-4097`). First write
+58.88 → 29.81 ms. The eight subsequent writes
+took 61.06 → 28.54 ms, 2.13× (2.04–2.67, SD
+0.24). CPU 81.48 → 35.84 ms, input p95 5.44 →
+1.90 ms. Exit 492 → 416 ms (1.18×, 1.14–1.36,
+SD 0.08), CPU 761 → 652 ms, peak 204 → 195 MiB.
+All six wins. `ru-scope-134001` also showed lower
+elapsed, CPU, peak and input wait in all six,
+as did the medians of `ru-scope-repo` ending at
+80,001 on Btrfs. A separate focused test and a
+disk-usage scan overlapped parts of those longer
+sets. Repeat them in isolation before attribution.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies

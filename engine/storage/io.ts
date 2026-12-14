@@ -86,7 +86,7 @@ export async function syncDirectory(path: string): Promise<void> {
   }
 }
 
-// Avoid copying a long journal into one contiguous buffer on every publication.
+// Avoid copying a long journal or checkpoint into one contiguous buffer.
 // A short vector write can stop inside a block. Resume at the file's current
 // position and let writeFile finish the suffix, even on zero progress.
 async function writeBlocks(file: FileHandle, blocks: Buffer[]): Promise<void> {
@@ -250,7 +250,7 @@ export async function syncExistingProjection(
 
 export async function replaceProjection(
   path: string,
-  bytes: Uint8Array,
+  bytes: Uint8Array | Buffer[],
   phase: string,
   fault?: FaultHook,
 ): Promise<void> {
