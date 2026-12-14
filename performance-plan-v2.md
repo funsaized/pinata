@@ -7752,3 +7752,237 @@ Tests cover a same-size edit, replacement during sync, hard links,
 symlinks, changed permissions, deletion, failure of each sync and
 concurrent inspection and enrollment after a failed publish.
 The existing Windows and macOS publication paths still replace.
+
+### What is on the path to a confirmed stop?
+
+`stop-detail` traced the read and reattach workload for five
+rotations per profile. `lab/stop-variant.py` added local time marks
+and `lab/stop-stats.py` aligned the three processes in `stops.json`.
+Over both profiles the 22120ca median was 203 ms from cancellation
+to retained results. Elapsed intervals in ms, rounded separately,
+include the trace overhead.
+
+| Interval | Median | Includes |
+| --- | ---: | --- |
+| Ask the backend to stop | 30 | 24 in the worker |
+| Request guardian stop | 19 | 11 to observe enrollment |
+| Allow graceful exit | 101 | Existing 100 ms grace |
+| Arm the stop | 15 | Second enrollment observation of 11 |
+| Confirm exit | 18 | 14 in last host observation |
+| Check proof and record receipt | 8 | 2 to check, 6 to save |
+| Import evidence and output | 10 | Roughly 5 each |
+
+The release used five host scans in all ten stops. The branch
+used one in all ten. The earlier scans can overlap grace. Dropping
+them saves CPU but shifts the final check onto the critical path.
+Watching for disconnection during each wait (`wake`) took 205 ms,
+compared with 206 release. Instrumentation changed the ranking.
+Use uninstrumented pairs to judge speed.
+
+`stop-parts/compare` screened ten arms, four rotations per profile,
+same check for surviving children. In ms, cold / warm, release took
+203 / 197 and 22120ca took 201 / 207. Restoring release polling
+took 197 / 199. Advancing the first poll by 6 ms took 195 / 195,
+at the risk of another scan per process during a busy stop. Keep
+the interval tested with larger teams. Concurrent proof import,
+concurrent flush of the three output handles and reusing unchanged
+Linux enrollment at stop each took 199–201 / 202–203. Together
+they took 197 / 199. Also importing all streams in parallel took
+196 / 195, at the cost of concurrent writes to a supplied artifact
+port and the sum of the three buffers in memory. Reject these
+changes. Keep both stop publications, serial writes and the full
+grace period. This leaves the single-worker regression open.
+
+### Keep definition imports independent of host construction
+
+`lab/entry-variant.py` split the public host module from its live
+implementation. A caller using just `defineAgent` and
+`builtinTools` need not load storage replay, Git, supervisors or
+backend adapters. The root still exports the runtime and saved
+sources. `entry-host` tested the split for four rotations. In
+`host-static` five more rotations compared static SDK imports
+inside the split module, the existing dynamic SDK imports and
+starting the SDK import alongside the host module. None of those
+variations cut complete open and close time materially. Keep the
+same SDK imports and bootstrap behavior.
+
+`host-pairs` used eight complete three-way rotations of the
+installed package on Node 24.19. Each timing includes import,
+the named work and exit. The middle arm is 122b7d7. The candidate
+uses the two host files in `trees/host-ready` on that same base
+to isolate the import boundary. This measurement predates the
+Linux enrollment change. All API and revision assertions passed.
+
+| Median ms, cold / warm | d5175bc | Before split | Split | Paired vs release |
+| --- | ---: | ---: | ---: | ---: |
+| Host subpath | 226 / 192 | 160 / 128 | 84 / 64 | 2.72 / 3.01× |
+| Typed agent via host | 233 / 194 | 164 / 129 | 87 / 70 | 2.65 / 2.70× |
+| Root | 229 / 194 | 160 / 130 | 134 / 108 | 1.68 / 1.77× |
+| Root and saved source | 271 / 233 | 210 / 171 | 179 / 146 | 1.51 / 1.65× |
+| Root, open and close | 837 / 608 | 764 / 536 | 764 / 540 | 1.08 / 1.12× |
+
+Typed definition won every pair vs release, 2.51–2.79× cold
+(SD 0.11) and 2.64–2.92× warm (SD 0.12). Against the middle arm
+the split alone saved 1.88× (1.76–1.96, SD 0.06) and 1.79×
+(1.75–1.97, SD 0.08). Cold definition CPU was 373 → 204 → 99 ms,
+peak sampled RSS 117 → 87 → 70 MiB, maximum timer gap 191 →
+121 → 54 ms. The definition itself still takes 3.3 ms.
+
+Opening a host still does the work. Against the middle arm
+the split lost five of eight complete opens in each profile,
+0.99× (0.93–1.02) and 0.98× (0.97–1.02). After root import
+the open and close step itself rose from 524 to 558 ms cold
+and 400 to 421 warm. Cold peak sampled RSS held at 177 MiB.
+Cold CPU went from 892 to 905 ms. The longest cold timer gap
+also rose, from 490 ms on release to 525 on the candidate.
+Check where that pause falls before adopting the change.
+
+Three additional pairs per runtime in `host-compare-22.19.0`
+and `host-compare-26.14.0` confirmed the direction. Cold typed
+definition took 295 → 77 ms on 22.19 and 219 → 84 on 26.14.
+Cold open and close took 935 → 785 and 791 → 738 ms.
+
+`host-gap` moved a real asynchronous boundary between imports.
+A single immediate or a top-level await still left gaps of 515
+and 520 ms. Reading the retained manifest and resolving the workspace
+before loading Pi brought this to 488 ms. A disk usage scan overlapped
+that screen. `host-clearance` and `host-fresh` used eight new
+rotations. All timings below include import and exit. A default-store
+fixture first inherited the enclosing Git directory and collided on
+the second open. Moved the first empty run to
+`host-clearance/defaultHost/failed-store` after checking its manifest
+and empty journal. The replacement creates each Git repo separately
+before starting the clock.
+
+| Workload, median ms cold / warm | d5175bc | 122b7d7 | Split | Check location first |
+| --- | ---: | ---: | ---: | ---: |
+| Reject conflicting run | 821 / 575 | 736 / 517 | 752 / 509 | 178 / 139 |
+| Open and close | 843 / 612 | 774 / 549 | 781 / 542 | 777 / 540 |
+| Same with store discovery | 851 / 619 | 786 / 550 | 774 / 548 | 779 / 550 |
+| Open, close, reopen, close | 851 / 626 | 800 / 563 | 800 / 562 | 801 / 550 |
+| Longest gap on one open | 491 / 363 | 493 / 375 | 525 / 387 | 484 / 359 |
+| CPU on one open | 1,103 / 890 | 900 / 685 | 927 / 691 | 964 / 735 |
+| Peak sampled MiB on one open | 195 / 201 | 177 / 180 | 177 / 185 | 176 / 181 |
+
+Conflict beat release in every pair, 4.68× (4.43–4.80, SD 0.14)
+and 4.16× (3.75–4.37, SD 0.19). It returned the same error
+and left the store untouched. With a missing SDK as well, the
+workspace or manifest error now takes precedence. The live imports
+still precede store creation, bootstrap evaluation and opening a
+writer. On a valid open the ratios were 1.09× (1.06–1.14, SD 0.02)
+and 1.13× (1.10–1.17, SD 0.03) against release. Versus 122b7d7
+the full open took about the same time, 0.99× and 1.03×. The
+CPU increase against that arm occurred in every pair.
+
+`host-routes` compared five alternatives for four rotations.
+Moving validation into the thin entry with a static SDK import
+in the deferred module restored CPU to 899 / 679 ms. The maximum
+gap grew to 515 / 391 ms. Importing all adapters from the root
+just to prepare for a possible open restored both CPU and gap,
+but root import alone went back to 172 / 134 ms. A separate
+module re-exporting SDK services still took 951 / 719 ms of CPU.
+
+`host-execute` added per-thread CPU to four more rotations.
+Against 122b7d7, main-thread CPU before exit was 660 → 667 ms
+cold, 512 → 513 warm. Other threads went from 151 to 213 and
+149 to 212 ms. Changing the order of SDK imports, interleaving
+another tick, starting the manifest read earlier and returning
+through another function all left at least 204 ms on other
+threads. `host-jit` added optimization and garbage collection
+traces. The sum of reported compiler times rose 80 → 93 ms
+cold and 82 → 99 warm. Both profiles had 12 young collections
+and one → two major collections. This helps explain the CPU
+cost. It does not assign every extra millisecond.
+
+`host-loop` repeated the location-first variant with the Linux
+enrollment change for six pairs. Directly opening the host subpath
+and closing it took 861 → 803 ms cold and 624 → 555 warm versus
+the release. This includes import. Starting the clock after import
+would give 534 → 611 and 402 → 469 ms. An application that already
+paid to import sees that delay. Peak RSS went from 193 to 177 MiB
+cold and 201 to 181 warm. Main thread CPU fell from 745 to 677 ms
+cold. Compared with 122b7d7, the whole task took 2 ms longer cold
+and 1 ms less warm.
+
+Then each process imported the root once, opened 16 new stores,
+checked the same grants and closed each one. In order, release,
+122b7d7 and location-first took 1,108 / 1,031 / 1,031 ms cold,
+887 / 796 / 785 warm. First-close CPU accounted for the extra
+work vs the middle arm. The last 15 opens took 246 / 240 / 243 ms
+cold. The worst gap on the candidate shrank to 492 ms, but the
+extra import left a third visible pause. Median p99 was 8 / 7 / 34 ms
+cold and 5 / 7 / 27 warm. Reusing one store for all 16 and charging
+two collections after the last close left 46.7 / 43.1 / 43.1 MiB
+of heap cold and 46.7 / 43.1 / 42.9 warm. All had one active resource
+at the median sample. Keep testing where to load the adapters.
+
+`logs/final-host-*` passed the format and repository checks, public
+API, reference, package installation and native Pi 1.10 scripted
+smoke, 31 focused tests on 24.19 and the new import and conflict
+test on all three Node versions. Vale reported 14 suggestions in
+existing README examples.
+
+`host-links` tried splitting process, workspace or both sets of
+adapters ahead of or behind SDK loading. In four rotations the
+16-store p99 was 12–30 ms cold and 11–22 warm. Loading the platform
+adapters with the root, as before the split, took 6.9 / 6.5 ms
+against 7.6 / 6.2 ms before. Keep that boundary. The smaller
+`pi-pinata/host` still works for definitions. Both entry points
+export the same function. Both validate the retained run and
+workspace before calling Pi.
+
+`coupled-host` compared the resulting installed package with
+d5175bc and 122b7d7 in eight rotations per profile. Each row
+includes a fresh process, import, the work and exit.
+
+| Median ms cold / warm | Release | 122b7d7 | Final | Paired vs release |
+| --- | ---: | ---: | ---: | ---: |
+| Define typed agent | 234 / 200 | 169 / 129 | 88 / 70 | 2.64 / 2.86× |
+| Reject conflicting run | 842 / 602 | 770 / 533 | 177 / 137 | 4.77 / 4.27× |
+| Root alone | 231 / 197 | 167 / 128 | 171 / 133 | 1.37 / 1.49× |
+| Root, open and close | 845 / 616 | 785 / 554 | 779 / 546 | 1.10 / 1.12× |
+
+The definition won all pairs, cold range 2.51–2.79× (SD 0.09)
+and warm 2.65–3.00× (0.12). The split itself saved 1.89× and
+1.88×. Cold CPU fell from 379 to 100 ms, peak sampled RSS from
+117 to 72 MiB and the maximum gap from 192 to 54 ms. Conflict
+also won all pairs, 4.52–4.95× (0.14) and 4.12–4.66× (0.18).
+Root import lost five of eight pairs in each profile against
+122b7d7. The full open used 1,121 → 917 → 908 ms of CPU cold
+and 895 → 688 → 679 warm. Peak sampled RSS fell from 198 to
+177 MiB cold. Maximum gap on that open still exceeded release
+by 6 / 3 ms. There is no further claim of faster SDK startup.
+
+Across 16 new stores the final cold p99 was 7.2 ms vs 5.0 on
+release and 7.9 on 122b7d7. Warm was 5.8 vs 6.1 and 6.0.
+Cold CPU fell from 1,291 to 1,107 ms. Through exit was 1,087 →
+1,018 ms cold (paired 1.06×, 1.04–1.16, SD 0.04) and 868 →
+788 warm (1.09×, 0.92–1.30, SD 0.10). Reopening one store 16
+times and collecting twice took 1,121 → 1,043 ms cold and 873 →
+822 warm, 43.1 MiB of collected heap vs 46.6 / 46.7 on release.
+The handle sample still showed one active resource.
+
+`logs/coupled-host-*` passed the repository checks, 37 focused
+tests, API and reference checks and package install including
+the offline native Pi smoke. The import test passed on 22.19,
+24.19 and 26.14. Keep the subpath split for definition-only
+programs and reject bad destinations before loading Pi. The
+first actual open still pays the remaining platform and SDK cost.
+
+### Why the CLI still asks Pi for the agent directory
+
+`entry-path` linked just the two modules behind Pi's public
+exports in a throwaway build. It cut cold config from 687 to
+151 ms, doctor from 705 to 145, listing agents from 694 to 174
+and validating them from 700 to 182. The three rotation pairs
+matched byte for byte with Pi 1.5. The default agent directory
+also affects personal settings and grants. A fast wrong answer
+can change what a worker may do.
+
+`lab/discovery-custom.py` installed a local peer with the same
+version, a public directory choice and a different internal helper.
+The public call found the configured worktree. The prototype
+silently selected shared checkout. Moving the private file made
+the prototype fail with exit 2. The original still found the
+worktree. Reject the private path and relying on a peer version
+string. See `logs/discovery-shadow` and the captured replies.

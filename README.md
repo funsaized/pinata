@@ -1275,8 +1275,8 @@ Public types: `AgentDefinitionInput`, `DefinedAgent`, `Host`, `HostOptions`,
 
 | Entry                 | Boundary/exports                                                                                                                             |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pi-pinata`           | Full root host API; loads Pi SDK.                                                                                                            |
-| `pi-pinata/host`      | `openHost`, `defineAgent`, `builtinTools` and host types.                                                                                    |
+| `pi-pinata`           | Full public API. Opening a host loads the Pi SDK.                                                                                            |
+| `pi-pinata/host`      | `openHost`, `defineAgent`, `builtinTools` and host types. Defining an agent leaves the runtime and backends unloaded.                        |
 | `pi-pinata/runtime`   | Pi-independent `Runtime` and port/options types.                                                                                             |
 | `pi-pinata/contracts` | Schemas/types, `versions`, `assignmentKey`, `canonicalJson`, `digestValue`, `DomainError`, `exportSchemas`, `parseSchema`, `schemaRegistry`. |
 | `pi-pinata/sources`   | `RuntimeSource`, `bindRuntime`, `callRuntime`, `surfaceError`, `SurfaceFailure`, `ToolPages`, `toolContentBytes`.                            |
