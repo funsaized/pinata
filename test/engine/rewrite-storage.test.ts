@@ -854,6 +854,38 @@ test("rewrite store: retrying existing artifact bytes resyncs their file and dir
   }
 });
 
+test("a closed store serves verified history but never publishes again", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const bytes = Buffer.from("recorded bytes");
+  const artifact = await store.putArtifact(bytes);
+  const request = entry();
+  const frame = await store.append({ ...request, artifacts: [artifact] });
+  const identity = store.requestIdentity(request.requestId);
+  assert(identity);
+  const checkpoint = store.checkpoint();
+  const closing = store.close();
+  const late = store.checkpoint();
+  await Promise.all([
+    checkpoint,
+    closing,
+    assert.rejects(late, { code: "owner_unconfirmed" }),
+    assert.rejects(store.putArtifact(bytes), { code: "owner_unconfirmed" }),
+  ]);
+  assert.deepEqual(store.framesSince(0), [frame]);
+  assert.deepEqual(store.requestIdentity(request.requestId), identity);
+  assert.deepEqual(await store.readArtifact(artifact), bytes);
+  const reader = await DurableStore.open({ directory });
+  try {
+    assert.deepEqual(reader.frames, [frame]);
+    assert.deepEqual(reader.replayWarnings, []);
+  } finally {
+    await reader.close();
+  }
+  await writeFile(join(directory, "artifacts", artifact.digest), Buffer.alloc(bytes.length));
+  await assert.rejects(store.readArtifact(artifact), { code: "conflict" });
+});
+
 test("rewrite store: repeated bytes reuse only this owner's completed durable publication", async (t) => {
   const directory = await temporaryStore(t);
   const phases: string[] = [];

@@ -89,7 +89,7 @@ export class DurableStore {
   private readonly journal: FileHandle;
   private journalVersion: ArtifactVersion;
   private readonly requests: Map<string, JournalFrame>;
-  private readonly checkpoints = new CheckpointEncoder();
+  private checkpoints = new CheckpointEncoder();
   private readonly artifactChildren = new Map<string, ArtifactRef[]>();
   private readonly publishedArtifacts = new Map<string, ArtifactVersion>();
   private readonly fault?: FaultHook;
@@ -316,7 +316,10 @@ export class DurableStore {
       const after = await file.stat({ bigint: true });
       if (!sameArtifactVersion(before, after) || !bytes.equals(expected))
         throw new StorageError("conflict", `Published artifact changed: ${artifact.digest}`);
-      return after;
+      // Keep only the fields used in comparisons. A run can publish
+      // thousands of artifacts before its writer closes.
+      const { dev, ino, size, mtimeNs, ctimeNs } = after;
+      return { dev, ino, size, mtimeNs, ctimeNs };
     } finally {
       await file.close();
     }
@@ -522,6 +525,7 @@ export class DurableStore {
     const deferred = state && (snapshots || isFrozenSnapshot(state));
     const captured = state && !deferred ? this.checkpoints.capture(state) : undefined;
     return this.serialize(async () => {
+      if (this.closed) throw new StorageError("owner_unconfirmed", "Store is closed");
       const snapshot = deferred
         ? await this.checkpoints.captureForWrite(state, snapshots)
         : captured;
@@ -559,6 +563,11 @@ export class DurableStore {
       if (this.closed) return;
       await this.journal.close();
       this.closed = true;
+      // Closed readers still need the journal and projection. Only this
+      // writer can reuse its checkpoint bytes and publication proofs.
+      this.checkpoints = new CheckpointEncoder();
+      this.artifactChildren.clear();
+      this.publishedArtifacts.clear();
       if (this.uncertain) {
         throw new StorageError(
           "commit_unknown",

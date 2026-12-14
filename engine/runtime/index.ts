@@ -1392,6 +1392,7 @@ export class Runtime {
         for (const cancel of this.waitCancellations) cancel();
         for (const subscriber of this.subscribers) unsubscribe(subscriber);
         await this.checkpointPending;
+        this.writer = undefined;
         if (!confirmed || !applicationConfirmed) {
           await this.store.close({ retainOwner: true });
           return {

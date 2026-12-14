@@ -6725,3 +6725,195 @@ observer errors, in the new 150-failure test. The release retained
 measurements above precede this last correction. See
 `logs/sub-errors-old` and `logs/sub-edited.{check,focus}`.
 All 135 focused cases passed after the correction.
+
+### Can the coordinator inspect progress while the shell cleans up?
+
+`pi-stop-intervals` repeats the real Pi SDK sessions with scripted
+responses in six alternating pairs, d5175bc against `shell-main`.
+`lab/pi-shell-gaps.mjs` records successive 1 ms timer callbacks
+and requests status 5, 15, 30, 50, 70, 90, 110 and 130 ms into each
+stop. All 192 requests finished before cleanup ended. The last one
+still had at least 64 ms to spare. Each run verified the stopped
+identities, three proofs per command, terminal result, release and
+saved state.
+
+| Median across trials, ms | 16 commands, release | 16 commands, candidate | Cancel after 8, release | Cancel after 8, candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Command through close | 5537 | 2876 | 2560 | 1473 |
+| Stop | 2859 | 342 | 1338 | 207 |
+| Whole test loop p99 | 2.53 | 3.78 | 2.23 | 2.76 |
+| Stop timer gap p99 | 1.99 | 3.35 | 2.00 | 1.86 |
+| Timer gap p99, first 150 ms of stop | 3.12 | 2.31 | 2.05 | 1.66 |
+| Longest timer gap during stop | 3.83 | 4.40 | 2.63 | 2.19 |
+| Longest status request from invocation | 1.03 | 1.61 | 0.40 | 0.47 |
+| Longest delay from scheduled input through reply | 1.15 | 1.52 | 0.86 | 0.98 |
+
+The whole-test loop p99 worsened in all six pairs in both cases.
+Removing seconds of mostly idle polling changes the distribution.
+The first 150 ms comparison improved in all six 16-command trials.
+A busy coordinator still paid a fraction of a millisecond more for
+its slowest query in five of six pairs. We did not measure a
+terminal frame here. See `pi-stop-intervals/paired` and the
+individual `gaps-*.json` time series.
+
+### What a closed run needs to keep
+
+`closed-probe` ran 32 workers for three rounds. Then `closed-queues`
+ran one 1,000-assignment queue per tree. The script kept the entire
+runtime alive, including a queryable final status. After each pair
+of collections it removed one reference in a disposable process.
+It verified the status and last three events by digest before
+discarding history. It also reopened the durable store after dropping
+the host. All results and the last three revisions remained available.
+
+| Heap plus array buffers, MiB | Release | cc0350f |
+| --- | ---: | ---: |
+| After close and final status | 138.38 | 128.75 |
+| Drop the staging writer | 137.92 | 128.28 |
+| Also drop 8,007 artifact versions and references to chunks | 133.18 | 123.54 |
+| Also drop the checkpoint encoder | 109.14 | 98.37 |
+| Also drop the table cache and public view | 102.66 | 91.87 |
+| Request the same public view again | 110.36 | 99.56 |
+| Drop the request index and in-memory journal | 96.08 | 85.29 |
+| Keep the private projection without the public view | 88.35 | 77.56 |
+| Release the host | 53.38 | 53.24 |
+
+The rows for the request index and journal are attribution only.
+Readers can still query closed hosts. A public view made on demand
+costs roughly as much as the first one and must remain immutable.
+In contrast, a closed owner can never write its cached checkpoint
+rows or reuse its artifact publication proofs. Try releasing only
+the latter caches and writer, and retaining only the five fields
+that participate in each active file comparison. Keep every byte
+check and identity comparison. Reject if late puts, queries,
+ownership uncertainty or reopened history differ.
+
+### A parent receives many completions at once
+
+Pi subscribes to completed assignments and coordinator messages. Each
+callback requests one notification. On reattach, one call requests
+the entire outstanding outbox. Those paths have different bottlenecks.
+
+`lab/make-notices.mjs` generated release stores with complete results
+and uncertain deliveries, one per hundred revisions.
+`lab/notices.mjs` uses a real SDK SessionManager on disk. Its small
+test transport appends custom entries or holds them until the parent
+finishes a turn. The direct cases omit the runtime. Runtime cases
+time the call through synced delivery receipts. Each also reports
+the cost of copying and opening the store, preparing a parent, checking
+every ID, retrying against a reopened conversation, closing the runtime
+and verifying the saved state. The parent's prior entries contain 192
+characters of text each. A separate test exercises Pi's actual send API.
+
+Before timing an implementation against the release, compare surgical
+and structural changes against cc0350f. Two rotations per screen.
+Here are elapsed medians in ms for a parent with 1,024 prior entries.
+
+| Change | 64 direct calls together | 64 in sequence | Reattach with 128 |
+| --- | ---: | ---: | ---: |
+| Prior branch | 156 | 215 | 399 |
+| Collect IDs while validating each file | 122 | 162 | 273 |
+| Hash and reuse a verified prefix | 34 | 107 | 129 |
+| Share the synced file only within the current turn | 10 | 226 | 49 |
+| Share the memory check too | 7 | 222 | 38 |
+| Share both and parse once | 6 | 180 | 38 |
+| Share both with prefix reuse | 7 | 109 | 41 |
+
+See `notice-port`, `notice-delivery`, `port-designs2` and
+`delivery-designs`. The first variant generator in `port-designs`
+used a stale source offset. Exclude that failure. The prefix
+experiment retains historical IDs across calls. It helps the
+sequential case but adds invalidation and retention costs.
+
+For individually addressed sends, the original outbox serialized
+each intent in a separate transaction. A hundred and twenty-eight
+concurrent callbacks therefore reached the parent one at a time.
+`claim-designs` measured 580 ms for that path. Putting adjacent
+intents through the existing ordered writer took 407 ms. Journal
+syncs fell from 132 to 8, but now the parent scanned and parsed the
+same conversation many times in one turn. The longest timer gap
+rose from 5.7 to 79.8 ms. Sharing the file check too took 72 ms.
+Sharing the memory check and validating the file just once per
+group took 53 ms with a 4.8 ms gap. Read volume fell from 50.0
+to 1.65 MiB. The first send slipped from 2.6 to 8.4 ms.
+
+`claim-wide` includes 512 completions and a 10,000-entry parent.
+These are single diagnostic runs. Next isolate the first-send
+delay, test shorter groups and verify the actual SDK behavior.
+Require durable intent before transport, a new check after a group
+starts reading, rejection of changed parents and malformed records,
+stable IDs under concurrent retries, and no new work after shutdown.
+An intent whose sync fails must retain the owner and send nothing.
+
+### Repeat the five queues without a heap census
+
+`lab/held-low.mjs` retains weak references to the five sources,
+the unsubscribed functions and the GC timing samples. It skips
+the V8 object census. In `stale-handle-light/results` the same
+release process retained all five sources. The candidate retained
+zero after every round. Each row below comes from one long process
+per version. The five queues are successive observations, not
+independent paired trials.
+
+| Measurement | 1 | 2 | 3 | 4 | 5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Release collected heap, MiB | 116.44 | 178.21 | 236.50 | 294.49 | 348.42 |
+| Candidate collected heap, MiB | 53.25 | 54.02 | 54.29 | 54.50 | 54.64 |
+| Release buffers, MiB | 22.38 | 44.37 | 65.67 | 87.84 | 109.39 |
+| Candidate buffers, MiB | 0.33 | 0.33 | 0.33 | 0.33 | 0.33 |
+| Release queue wall, s | 27.26 | 29.52 | 28.74 | 29.93 | 29.52 |
+| Candidate queue wall, s | 27.71 | 28.84 | 28.09 | 25.79 | 28.35 |
+| Release loop p99, ms | 14.7 | 17.5 | 20.8 | 26.9 | 46.5 |
+| Candidate loop p99, ms | 13.1 | 13.2 | 12.8 | 13.1 | 13.1 |
+| Release reference reducer after settlement, s | 4.84 | 26.98 | 65.04 | 65.42 | 108.40 |
+| Candidate reference reducer, s | 4.95 | 4.80 | 4.77 | 4.81 | 4.87 |
+
+The release process used 835 s of CPU in 455 s of elapsed time.
+Peak sampled RSS reached 2,625 MiB. The candidate used 237 s
+of CPU in 200 s with a 539 MiB peak. The benchmark replays each
+frame with the standalone immutable reducer after stopping the
+clock for the workload. That step accounts for much of the large
+difference in elapsed time. Production readers use a different
+replay path. Accumulated GC duration across the whole fifth test
+was 40.72 s on the release and 0.85 s on the candidate. Releasing
+the five handles after idle dropped the release heap from 348.39
+to 59.06 MiB and its buffers from 109.39 to 0.33 MiB. RSS stayed
+above 2.3 GiB. Candidate heap remained 54.22 MiB. Both had 22
+descriptors, 21 listeners and no active resources at idle.
+
+The 350 ms CPU sample directly after a forced collection included
+background work. `idle-windows` repeated the observation on three
+closed 100k mixed runs in one host per version. With all unsubscribed
+handles held, 42.72 → 1.32 ms of process CPU, 0.20 → 0.17 ms on
+the main thread. After another 350 ms, a full idle second used
+0.11 → 0.10 ms. Keeping the hosts themselves deliberately retained
+all three in both versions. After collection that cost 41.15 →
+52.19 ms of process CPU but the later idle second again used under
+0.1 ms. There was no continuing polling cost in these samples.
+
+### Discard the writer's caches when the journal closes
+
+`store-stop-probe` isolates the changes on the code at 636451d.
+After a 256-item queue, compact file metadata saved 0.72 MiB of
+collected heap at the wait. Clearing only the artifact and encoder
+caches at close took total heap plus buffers from 69.32 to 62.24
+MiB. Combining both and dropping the stage writer gave 62.18 MiB.
+
+`store-depth` compared cc0350f with all three changes. One
+256-worker queue and three follow-ups per worker in each process.
+Before shutdown, collected heap plus buffers grew from 69.70 to
+121.24 MiB over four rounds on the earlier branch, 69.24 to
+118.83 MiB on the candidate. At 27,393 revisions, closing took
+15.70 → 15.85 ms. After closing, memory fell to 120.77 → 91.52
+MiB. Both retained their results, reproduced the same status and
+tail on a second query and passed the independent saved reader.
+An open history still grows. These samples isolate where and
+when memory becomes reclaimable.
+
+Keep the five file identity fields, the change-time check and the
+Windows fallback. Drop the encoder and file maps only after closing
+the journal. A checkpoint queued behind close now fails before it
+can rebuild them. `logs/notices-and-store.{check,focus,additional}`
+records the Node 24.19 checks and 268 focused passes, including late
+operations, edits after close, failed publication and interrupted
+journal writes.
