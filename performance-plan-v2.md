@@ -11661,6 +11661,95 @@ chunk alone. It also risks a single long synchronous rebuild
 with many new parents. Try comparing the verified links for
 every chunk, with bounded reconstruction on divergence.
 
+#### What changed at the memory peak?
+
+`peak-log`, `lab/peak-session.py` and `lab/peak-read.py`
+put memory marks inside the seven-step 100k direct durable
+session and its independent assertions. Two trials each of
+release, `e517a92` and the next link prototype. In all six,
+the largest sampled RSS was just after the benchmark read,
+edited and rewrote the source file, before calling save.
+From the previous comparison and render through that mark,
+RSS went up 139–165 MiB on release and 108–167 on the branch.
+In one branch sample with no major GC in that interval, heap
+used rose 260 → 424 MiB, array buffers 115 → 144 MiB and
+RSS 822 → 989 MiB. Peaks varied even between the two release
+runs, 849 and 1,000 MiB. Heap after collection was 199
+on release, 200 on both alternatives. This explains where
+memory overlapped. It does not establish how much memory
+the application could have released earlier. Keep the higher
+through-exit peak from `hash-durable` in the comparison.
+
+#### Recheck parent links after either a text edit or an append
+
+`lab/keep-links.py` tries two alternatives to looking up
+changes only in the last chunk. For a large Pi checkpoint we
+already keep a compact record per chunk. Reuse the same
+strings in order only after verifying a whole sequence within
+the existing 4,096-chunk and 2 Mi code unit bounds. Rehash
+every file and check each changed chunk as before. Reject a
+local duplicate before adding its name to the set. This is
+essential because two occurrences would otherwise have the
+same record as one.
+
+Equal records prove the same ordered names and external
+parents. Any parent internal to a chunk must precede its child.
+The first divergence determines where we need an ID set.
+`s-full` reconstructs all preceding names in batches, yielding
+between chunks after 2 ms. `s-tail` uses the same fallback.
+If the last record changes, the previous local names were
+absent from the unchanged prefix and the previous external
+parents were present. For up to four remaining unknown IDs,
+skip records without the quoted string. Parse every possible
+match and use only decoded names. A reader must not append
+more chunks after this sparse lookup. Fail if it tries.
+Partial indexes do not certify a chain.
+
+- `links-ident` has 97 changes including a local repeat
+  with the same unique IDs, new external parents, forward
+  edges, reordered and removed groups, unusual IDs, corrupt
+  bytes and collection between reads. `links-omit` repeats
+  110 cases with and without full coverage. Outputs matched
+  v0.2.2, including errors, on both prototypes.
+- `links-trial`, three rotations, 100k entries. Verify an
+  append 68 / 64 / 44 ms on `e517a92`, full and tail, an edit
+  65 / 44 / 43. At 200k, append 172 / 178 / 184 ms. No win
+  beyond this fixture's index limit. `links-editor` and
+  `links-append` had matching results over three rotations
+  each. Rebuilding everything on any ID change still costs
+  too much for a short append.
+- `links-many` alternates six pairs of 13 wire loads with
+  four append, branch and return cycles. As in `prefix-many`,
+  use the mean of each trial's four calls per kind. Append
+  67.58 → 44.85 ms, paired 1.51× (1.25–1.58, SD 0.12),
+  branch 64.14 → 43.66, 1.49× (1.35–1.62, SD 0.11), return
+  61.80 → 42.74, 1.49× (1.32–1.67, SD 0.15). All won six
+  pairs. Mean maximum timer gaps 3.28 → 2.50, 3.81 → 2.30
+  and 2.83 → 2.36 ms. Through exit 4,136 → 3,875 ms, 1.07×
+  (1.03–1.08, SD 0.03), CPU 5,843 → 5,107 ms, 1.15×
+  (1.01–1.25, SD 0.10), both six wins. RSS 344 → 344 MiB,
+  held heap 74.84 → 74.91 MiB.
+- `links-mixed`, six pairs. A middle refresh took 71 → 51 ms,
+  1.38× (1.20–1.48, SD 0.12), six wins, though CPU rose
+  132 → 148 ms, three wins. First open 1,614 → 1,610 ms.
+  Through exit 5,461 → 5,308 ms, 1.03× (1.01–1.06,
+  SD 0.02), CPU 6,912 → 6,969 ms, paired 1.02× (0.92–1.06,
+  SD 0.05). RSS 370 → 340 MiB, held heap 76.02 → 76.04.
+- `links-real` runs the unchanged durable direct benchmark,
+  six pairs, 100k entries. Full append step 327 → 274 ms,
+  1.20× (1.12–1.30, SD 0.08), branch 329 → 277 ms, 1.19×
+  (1.10–1.27, SD 0.06), edit 567 → 512 ms, 1.11×
+  (1.11–1.35, SD 0.10), all six wins. Seven steps 3,940 →
+  3,678 ms, 1.07× (0.98–1.13, SD 0.05), five wins. Through
+  exit 10.17 → 10.01 s, paired 1.03×, CPU 16.33 → 16.01 s,
+  RSS 1,005 → 990 MiB, heap after GC 199.76 → 199.79.
+  No observed survivors across these three comparisons,
+  up to 29 descriptors.
+
+Keep the bounded lookup with the general verified prefix.
+This helps repeated interactions within the size limit.
+The full workflow gain over the preceding commit is small.
+
 #### Recheck 128 rounds on eight live sessions
 
 `rounds-integrated` compares `e517a92` with v0.2.2. Six pairs
@@ -11712,3 +11801,279 @@ tree 598 → 551 MiB. Each completed with 27,641 frames, about
 1.365 billion OS read bytes and 249 million retained bytes.
 Up to 107 descriptors, no observed survivors. Repeat in
 reverse order because of early variance.
+
+##### Twelve paired trials, both starting orders
+
+`rounds-reverse`, `rounds-combined`, `lab/combine.py`,
+`logs/rounds-window` and `logs/rounds-slow` include the
+six more pairs. Source checksums, runtime, provider and
+measurement code matched. Results below include the first
+six. Time in ms. Ratios are paired release / `e517a92`.
+
+| Time to | Release | Branch | Ratio | Range | SD | Wins |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Early request p95 | 118 | 110 | 1.10 | 0.33–2.49 | 0.70 | 8 |
+| Early settlement p95 | 261 | 367 | 1.06 | 0.38–5.95 | 1.49 | 7 |
+| Late request p95 | 173 | 154 | 1.14 | 1.06–1.23 | 0.05 | 12 |
+| Late settlement p95 | 411 | 373 | 1.10 | 0.83–1.23 | 0.11 | 10 |
+| All requests p95 | 163 | 147 | 1.11 | 0.99–1.25 | 0.07 | 11 |
+| All settlements p95 | 394 | 358 | 1.09 | 1.00–1.17 | 0.05 | 12 |
+| Workload end | 48,362 | 44,729 | 1.08 | 0.99–1.11 | 0.04 | 11 |
+| Process exit | 57,611 | 53,550 | 1.08 | 0.97–1.14 | 0.05 | 10 |
+| CPU through exit | 65,770 | 65,088 | 1.01 | 0.98–1.10 | 0.04 | 8 |
+
+Late minus early p50 time to request was +42.81 vs +37.62
+ms, including +4.21 vs +3.51 to admission, +21.68 vs +19.53
+until setup and +17.81 vs +16.88 until the provider. Time
+from request to settlement added +79.68 vs +64.57. The
+history penalty remains. Workload loop p99 13.22 → 12.66 ms,
+settled heap delta 22.58 → 20.08 MiB, peak tree RSS 597 →
+549 MiB. Up to 107 descriptors and no observed survivors.
+
+`lab/round-slow.py` looks at the early round containing each
+trial's p95 settlement. Release trial nine reached 1,453 ms
+there. It had a 901 ms gap between recorded lifecycle
+events, a maximum artifact sync of 887 ms in that process
+and 261 ms of host I/O pressure in the overlapping sample
+window. Four branch trials had 158–170 ms gaps near
+admission, preparation, setup and settlement. The counters
+are host-wide, and the sync maxima cover the full trial.
+They cannot attribute every gap to a particular file.
+Across the 1,536 early observations on each side, 86 vs 68
+settlements exceeded 400 ms. Pooling would give p95 415 →
+391 ms, hiding the unfavorable median of the trial p95s.
+Keep both. No claim of a predictable early tail.
+
+`f9edb2d` implements the bounded link comparison. See
+`logs/chain-*` for the checked source. Node 24.19 passed
+`npm run check`, 359 focused cases, public API and reference
+checks and package installation including five scripted
+assignments and 40 commands on native Pi 1.10.0. Six
+targeted cases passed on each of Node 22.19, 24.19 and
+26.14. The new regression includes a quoted separator,
+a duplicate whose compact representation would match,
+a missing old parent and a reader adding another group
+at an async boundary.
+
+The formatted implementation also matched the release
+digests in `changed-ids` (97 cases) and `changed-omit`
+(110 cases).
+
+### Large checkouts from capture through patch handoff
+
+Return to the 10,000-file case. Use v0.2.2 as control,
+`e517a92` as the starting branch. The earlier descriptor
+and large-copy results already belong to the branch. Check
+the actual checkout, one worktree worker and an explicit
+handoff. Keep the shared checkout as the default.
+
+1. Locate the long waits separately in freeze, repeat
+   capture, preparation, setup, preview and handoff. Time
+   a cold in-process and a supervised worker too. Keep
+   the retained worktree after release, as production does.
+2. Compare surgical changes to metadata and serialization
+   with a different way of reading, publishing and writing
+   many independent files. Aim to halve cold preparation
+   while keeping CPU and interaction costs down. Check
+   twice-read content, path and file identity, ordinary
+   Git object semantics, authority, cancellation and sync
+   barriers. Never expose a mutable link to the source.
+3. Test a second pressure point. At 16,384 files or
+   16 MiB of buffered data across simultaneous patch
+   previews, new blobs start spilling to private storage.
+   Try a large early asset and enough medium files to
+   trigger spill without changing the original fixture.
+   Look for at least 2× on large previews without a
+   bigger buffer or missing evidence after failed cleanup.
+4. For a broader change set, check the cost of verifying
+   the repository before each mutation. Compare the
+   existing supervised commands with a consolidated
+   observation. Keep every conflict and recovery check,
+   including those during retry and rollback.
+
+`lab/workspace.sh`, `lab/extract-workspace.py` and
+`lab/measure.py` record the unchanged `bench/workspace.ts`
+results and the full process family through exit. Git 2.56.1,
+Linux Btrfs, Node 26.14 unless specified. Alternating fresh
+processes with one compile cache per arm per experiment.
+Each real repository starts empty. The OS cache is left
+alone, so cold refers to the operation and its artifact
+store. The scripts check selected and excluded
+data, unchanged source HEAD and indexes, a same-timestamp
+edit, independent destinations, retry and rollback.
+`ws-check` passed both 256-file cases before the large runs.
+
+Diagnostic copies under `trees/w-old` and `trees/w-control`
+add phase markers (`lab/work-fixture.py`), supplemental file
+shapes (`lab/work-edits.py`) and a separate worker protocol
+(`lab/live-fixture.py`, `lab/live-foot.ts`). The worker script
+uses the real runtime, Pi SDK and scripted provider. It
+starts from the benchmark's fixture and workload functions,
+uses a builder with permission to run setup, one write,
+a read, search and list, then a submitted result. The tool
+calls, worker and patch checks are separate from the original
+no-worker benchmark. The helper close and application close
+remain charged in both.
+
+#### The unchanged 10,000-file benchmark
+
+`ws-base` has six alternating pairs, dirty, setup, durable.
+Times are trial medians in ms, ratios are paired
+release / branch, SD across those six ratios.
+
+| Phase | v0.2.2 | Before these experiments | Ratio | Range | SD | Wins |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Freeze | 5,219 | 5,173 | 1.03 | 0.98–1.08 | 0.04 | 4 |
+| Repeat freeze | 1,679 | 1,525 | 1.13 | 1.02–1.17 | 0.07 | 6 |
+| Prepare, setup included | 4,515 | 4,602 | 1.04 | 0.75–1.23 | 0.18 | 4 |
+| Release | 2.0 | 2.0 | 0.97 | 0.87–1.29 | 0.15 | 2 |
+| Resume | 325 | 317 | 1.00 | 0.91–1.14 | 0.09 | 3 |
+| Both inspections | 3,210 | 2,720 | 1.17 | 1.08–1.21 | 0.05 | 6 |
+| Apply | 2,363 | 2,144 | 1.14 | 0.99–1.23 | 0.09 | 5 |
+| Retry | 302 | 312 | 1.00 | 0.89–1.10 | 0.07 | 3 |
+| Roll back | 393 | 381 | 1.03 | 0.92–1.20 | 0.10 | 5 |
+| Through exit | 19,284 | 17,979 | 1.08 | 0.96–1.13 | 0.06 | 5 |
+| CPU through exit | 29,765 | 28,549 | 1.04 | 1.01–1.09 | 0.03 | 6 |
+
+Peak process tree 437 → 442 MiB. Up to 108 descriptors, no
+observed survivors. The branch already helps repeated capture
+and inspection. First freeze and preparation are unresolved.
+The larger wins over `4f0109f` predate v0.2.2.
+
+#### Where the time goes
+
+`ws-profile` and `ws-profile-old` add a CPU profile and
+logical call intervals. Use `lab/ws-report.py` to see the
+count, sum and wall time covered by at least one in-flight
+operation. This includes queueing. Overlaps across labels
+and between JS and I/O rule out adding these times together.
+In one branch run, in ms,
+
+- 5,503 to freeze. Publication in 319 groups occupied
+  3,542. Stage file syncs covered 1,752, blob directory
+  syncs 752 and publication verification 486. Each had
+  10,011 calls. Both scans also opened 20k source files,
+  ran 40k fstats and over 40k lstats.
+- 4,698 to prepare. Materialization took 2,916. Independent
+  file syncs covered 1,709 and directory syncs 316.
+  Resolving worktree paths 20k times covered 216. Git
+  command intervals summed to 932 and four closes to 321.
+- A 1 ms event loop monitor showed p99 near 2–3 ms. A
+  separate timer saw single gaps of 100, 80, 48, 95, 98
+  and 89 in capture, repeat capture, preparation, both
+  inspections and application. The CPU profile includes
+  `readEntry`, `canonicalJson` and `validateManifest`.
+  Addressing only file syncs would leave those gaps.
+- `w-many-first` changes 96 files in a 256-file checkout.
+  On the branch, 202 supervised rev-parses during application,
+  195 during rollback, with separate branch lookups. Git
+  calls summed to 4.41 of 5.32 s and 4.58 of 5.34 s. Retry
+  used one rev-parse. Every changed path was checked.
+
+`ws-micro` rotates isolated methods inside five fresh
+processes. Compare exact historical SHA-256 and canonical
+bytes, including symlinks, submodules, optional object IDs,
+quotes, Unicode and newlines. For 100k entries, the original
+fingerprint took 156 ms wall, 283 CPU. Projecting the typed
+keys in canonical order took 53 ms. With 256 entries per
+hash update it took 26 ms wall, 27 CPU. Checking elapsed
+time between blocks and yielding after 2 ms brought the
+largest timer gap from 156 to 4.2 ms. At 10k it was 12.8 →
+3.8 ms. Full validation still took 39 ms for 10k and 367 ms
+for 100k, before changing the implementation. Explore
+fingerprinting alone, incremental validation and avoiding
+a second validation of a private snapshot. Reject a faster
+encoder that changes one byte, skips a malformed object or
+opens a window for caller mutations.
+
+#### Actual workers and setup
+
+The first `worker-check` and `worker-local` drivers granted
+setup tools without installing the in-process supervisor.
+The runtime refused before a provider call. `worker-process`
+used the process backend and passed. Preserve those trials
+and receipts. `lab/live-host.py` and `lab/live-host.ts` install
+the same supervisor as the host. Require a completed worker
+with confirmed cleanup, three scripted requests, successful
+write, read, grep, ls and submit_result in its saved session,
+a matching diff and exact contents after application and
+rollback. Check ignored and untracked files, the symlink,
+a separate inode, the unrelated edit, HEAD and both indexes.
+
+`wh-check`, `wh-local` and `wh-process` passed on 256 files on
+both trees. `wh-local` uses the shared checkout and no setup.
+`slow-worker` and `slow-process` cover the dirty 10k worktree.
+One diagnostic trial per arm, in ms, with 1 ms scripted token
+delay. Compare only within a backend. The process case uses
+a loopback server. In-process uses the SDK's faux provider.
+Preparation includes materialization and the setup program.
+The two request gaps include tools and provider work.
+
+| Stage | In-process v0.2.2 | In-process branch | Process v0.2.2 | Process branch |
+| --- | ---: | ---: | ---: | ---: |
+| Freeze | 5,637 | 5,723 | 5,737 | 6,038 |
+| Prepare | 4,416 | 4,685 | 4,488 | 4,358 |
+| Materialize | 2,835 | 3,088 | 2,918 | 2,780 |
+| Setup intent to outcome | 309 | 304 | 308 | 298 |
+| Command to first request | 10,138 | 10,485 | 11,171 | 11,321 |
+| First gap | 26 | 29 | 41 | 41 |
+| Second gap | 54 | 41 | 72 | 62 |
+| First request to outcome | 117 | 107 | 165 | 156 |
+| Cleanup | 4 | 4 | 189 | 194 |
+| Outcome to settlement | 19 | 19 | 208 | 215 |
+| Command to settlement | 10,273 | 10,611 | 11,543 | 11,692 |
+| Settlement to notice | 2.4 | 2.7 | 2.6 | 3.1 |
+| Inspection | 1,526 | 1,487 | 1,551 | 1,422 |
+| Application | 4,376 | 4,238 | 2,678 | 4,322 |
+| Rollback | 416 | 378 | 416 | 421 |
+| Through exit | 18,652 | 18,703 | 18,234 | 19,843 |
+| Family CPU | 26,545 | 25,571 | 27,471 | 27,137 |
+| Peak RSS in MiB | 518 | 510 | 560 | 558 |
+
+The longest waits precede any worker request. The actual
+setup command checks access to an included file. Do not
+extrapolate that cost to installing dependencies. Up to 109
+descriptors, no observed survivors.
+
+#### How low can the write cost go?
+
+`lab/ws-atoms.mjs` separates the work to make independent
+files from the cost to prove the experiment correct. Each
+successful method passed readback, content, mode and inode
+checks and edits to three destinations left the sources
+unchanged. These flat, private files omit the worktree,
+path checks and supervisor. For methods reading and hashing
+the original bytes, charge through file and directory sync.
+For OS copies, charge destination readback, digest and sync
+too. A bulk copy alone would leave work uncharged.
+
+Median work in ms. Three rotations of 2,000 small files on
+Btrfs, two each of 1,024 files with 4 KiB padding and 2,000
+small files on tmpfs. See `atom-btrfs`, `atom-4k` and
+`atom-tmpfs`. The order rotates by four methods per trial.
+These are screens only.
+
+| Method | Small | Padded | tmpfs |
+| --- | ---: | ---: | ---: |
+| File and directory sync per file | 424 | 630 | 70 |
+| Directory sync per 32 | 427 | 286 | 46 |
+| Directory sync per 64 | 407 | 276 | 50 |
+| Barrier between each operation, 32 files | 439 | 296 | 45 |
+| Already in memory, still hash | 417 | 279 | 58 |
+| Node forced clone | 483 | 363 | Unsupported |
+| Ordinary copyFile | 508 | 356 | 64 |
+| Recursive cp, auto | 651 | 373 | 89 |
+| Recursive cp, forced clone | 496 | 363 | Unsupported |
+
+The 630 ms point averages 976 and 284 ms. Grouping directory
+syncs saved CPU on the small case (509 → 429 ms) without
+a clear wall win. With barriers every 32 small files, groups
+spent 311 ms syncing files and 50 syncing directories, 13
+reading, 38 opening, 15 writing and 12 closing. Per-group
+times summed before taking medians. At this rate 10k file
+syncs alone would cost about 1.56 s. On tmpfs the same 2,000
+file syncs took 7 ms. These timings depend on the storage
+and execution model. The forced copy succeeded on
+Btrfs. No claim about how many physical extents were shared.
+Do not replace the portable small-file path with shell copies
+or change the large-file threshold on these results.
