@@ -104,7 +104,7 @@ async function readBytes(
   if (slot && input instanceof Uint8Array && input.length === slot.length) {
     slot.set(input);
     bytes = slot;
-  } else bytes = Buffer.from(input);
+  } else bytes = Buffer.copyBytesFrom(input);
   if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
     throw new DomainError("context_unavailable", "Conversation artifact content changed");
   return bytes;
@@ -485,7 +485,7 @@ export async function storeConversation(
   metadata: ConversationManifest["metadata"],
   artifacts: ArtifactPort,
 ): Promise<ArtifactRef> {
-  return publishConversation(Buffer.from(bytes), metadata, artifacts);
+  return publishConversation(Buffer.copyBytesFrom(bytes), metadata, artifacts);
 }
 
 // Takes ownership of a private snapshot. A session file just read for

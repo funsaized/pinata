@@ -339,7 +339,7 @@ export class DurableStore {
   }
 
   async putArtifact(bytes: Uint8Array): Promise<ArtifactRef> {
-    const snapshot = Buffer.from(bytes);
+    const snapshot = Buffer.copyBytesFrom(bytes);
     const digest = digestBytes(snapshot);
     // A manifest can depend on an earlier chunk. Keep it, repeated paths,
     // journal appends and close ordered with respect to all preceding puts.

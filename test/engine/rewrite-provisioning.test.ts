@@ -1065,39 +1065,43 @@ test(
   },
 );
 
-test(
-  "worktree preparation owns the verified bytes across a delayed write",
-  { timeout: 30_000 },
-  async (t) => {
-    const returned = Buffer.from("base\n");
-    let provided = false;
-    const world = await fixture(t, {
-      fault(point) {
-        if (point === "workspace.file.file.txt.before") {
-          assert(provided);
-          returned.fill(0);
-        }
-      },
-    });
-    const request = await world.request("reader-reuse", "worktree");
-    const artifacts: ArtifactPort = {
-      put: world.artifacts.put.bind(world.artifacts),
-      async read(ref) {
-        const bytes = await world.artifacts.read(ref);
-        if (!returned.equals(bytes)) return bytes;
-        provided = true;
-        return returned;
-      },
-    };
-    const prepared = await world.layer.prepare(
-      { ...request, artifacts },
-      new AbortController().signal,
-    );
-    await world.layer.release({ ref: request.ref, prepared, cleanup: world.cleanup, artifacts });
-    assert.deepEqual(returned, Buffer.alloc(5));
-    assert.equal(await readFile(join(prepared.cwd, "file.txt"), "utf8"), "base\n");
-  },
-);
+for (const conversion of [false, true]) {
+  test(
+    "worktree preparation owns the verified bytes across a delayed write" +
+      (conversion ? " with a custom valueOf" : ""),
+    { timeout: 30_000 },
+    async (t) => {
+      const returned = conversion ? Buffer.alloc(5, "base\n") : Buffer.from("base\n");
+      if (conversion) Object.defineProperty(returned, "valueOf", { value: () => returned.buffer });
+      let provided = false;
+      const world = await fixture(t, {
+        fault(point) {
+          if (point === "workspace.file.file.txt.before") {
+            assert(provided);
+            returned.fill(0);
+          }
+        },
+      });
+      const request = await world.request("reader-reuse", "worktree");
+      const artifacts: ArtifactPort = {
+        put: world.artifacts.put.bind(world.artifacts),
+        async read(ref) {
+          const bytes = await world.artifacts.read(ref);
+          if (!returned.equals(bytes)) return bytes;
+          provided = true;
+          return returned;
+        },
+      };
+      const prepared = await world.layer.prepare(
+        { ...request, artifacts },
+        new AbortController().signal,
+      );
+      await world.layer.release({ ref: request.ref, prepared, cleanup: world.cleanup, artifacts });
+      assert.deepEqual(returned, Buffer.alloc(5));
+      assert.equal(await readFile(join(prepared.cwd, "file.txt"), "utf8"), "base\n");
+    },
+  );
+}
 
 test(
   "worktree preparation verifies large files and respects a wrapped reader",

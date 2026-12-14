@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { DomainError } from "../contracts/common.ts";
 import type { RepositoryObservation, WorkspaceEntry } from "../contracts/workspace.ts";
+import { fileVerifier } from "../storage/artifact-reader.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { digestBytes, publishImmutable } from "../storage/io.ts";
 import { GitCommands } from "./git.ts";
@@ -128,13 +129,11 @@ export async function writeTreeBlobs(options: {
   for (const batch of fileBatches(files, { maxFiles: 32, sizeOf: (entry) => entry.blob.size })) {
     const blobs = await mapFileBatch(batch, async (entry) => {
       signal?.throwIfAborted();
-      const source = await artifacts.read({ ...entry.blob });
+      const read = artifacts.read;
+      const source = await read.call(artifacts, { ...entry.blob });
       const selected = entry.objectId && missing.get(entry.objectId) === entry;
-      const packed =
-        selected && canImport && source.byteLength <= smallBlobBytes
-          ? Buffer.from(source)
-          : undefined;
-      const bytes = packed ?? source;
+      // Only missing blobs live beyond this synchronous check.
+      const bytes = selected && !fileVerifier(read) ? Buffer.copyBytesFrom(source) : source;
       const objectId = createHash(objectFormat)
         .update(`blob ${bytes.length}\0`)
         .update(bytes)
@@ -142,7 +141,8 @@ export async function writeTreeBlobs(options: {
       if (entry.objectId !== objectId || bytes.length !== entry.blob.size)
         throw new DomainError("conflict", `Git blob does not match its manifest: ${entry.path}`);
       if (!selected) return;
-      if (packed) return { id: objectId, bytes: packed };
+      if (canImport && bytes.byteLength <= smallBlobBytes && Buffer.isBuffer(bytes))
+        return { id: objectId, bytes };
       await publishImmutable(join(directory, entry.blob.digest), bytes, "tree-blob");
     });
     for (const blob of blobs) {

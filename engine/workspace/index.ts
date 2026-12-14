@@ -102,7 +102,7 @@ async function materializationBytes(
   // Built-in readers already return a private verified buffer. A custom
   // reader can reuse its storage while a hook or path check is pending.
   if (fileVerifier(read)) return read({ ...blob });
-  const bytes = Buffer.from(await read.call(artifacts, { ...blob }));
+  const bytes = Buffer.copyBytesFrom(await read.call(artifacts, { ...blob }));
   if (bytes.length !== blob.size || digestBytes(bytes) !== blob.digest)
     throw new DomainError("conflict", `Captured file bytes do not match ${path}`);
   return bytes;

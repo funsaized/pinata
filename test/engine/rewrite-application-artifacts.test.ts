@@ -58,6 +58,36 @@ test("snapshot copies stay private when a serial source reuses its buffer", asyn
   assert.equal(calls, refs.length);
 });
 
+test("typed array conversion cannot keep a pending checkout copy in the reader's storage", async (t) => {
+  const shared = new Uint8Array(16);
+  Object.defineProperty(shared, "valueOf", { value: () => shared.buffer });
+  let reads = 0;
+  const { artifacts } = await checkout(t, async () => shared.fill(++reads));
+  await artifacts.retainAll([reference(1), reference(2)]);
+  shared.fill(0);
+  assert.deepEqual(await artifacts.read(reference(1)), Buffer.alloc(16, 1));
+  assert.deepEqual(await artifacts.read(reference(2)), Buffer.alloc(16, 2));
+  assert.equal(reads, 2);
+});
+
+test("a selected change keeps its verified bytes while the checkout write is pending", async (t) => {
+  const shared = Buffer.alloc(16, 1);
+  const { artifacts } = await checkout(
+    t,
+    async () => shared,
+    (point) => {
+      if (point === "application.artifact.write.before") shared.fill(0);
+    },
+  );
+  await artifacts
+    .selection()
+    .retainChanges([
+      { path: "changed", before: null, after: { mode: "100644", blob: reference(1) } },
+    ]);
+  assert.deepEqual(shared, Buffer.alloc(16));
+  assert.deepEqual(await artifacts.read(reference(1)), Buffer.alloc(16, 1));
+});
+
 test("retention checks the original identity and finishes the verified prefix on failure", async (t) => {
   const refs = [reference(1), reference(2), reference(3)];
   let calls = 0;

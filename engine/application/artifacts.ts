@@ -10,7 +10,7 @@ import {
   type FaultHook,
 } from "../storage/io.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { verifiedArtifact } from "./files.ts";
+import { fileVerifier } from "../storage/artifact-reader.ts";
 
 type Selection = ArtifactPort & {
   retainChanges(changes: ApplicationChange[], signal?: AbortSignal): Promise<void>;
@@ -48,6 +48,19 @@ export function applicationArtifacts(
       throw new DomainError("conflict", "Run artifact publication returned a different identity");
     return digest;
   };
+  // A custom reader can reuse its storage before a checkout write starts.
+  async function readRunArtifact(reference: ArtifactRef): Promise<Buffer> {
+    const read = source.read;
+    const input = await read.call(source, { ...reference });
+    if (fileVerifier(read) && Buffer.isBuffer(input)) return input;
+    const bytes = Buffer.copyBytesFrom(input);
+    if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
+      throw new DomainError(
+        "conflict",
+        `Application artifact does not match its immutable reference: ${reference.digest}`,
+      );
+    return bytes;
+  }
   async function readArtifact(input: ArtifactRef, pending?: Map<string, Buffer>) {
     const reference = artifactRefSchema.parse(input);
     const retained =
@@ -60,13 +73,7 @@ export function applicationArtifacts(
     }
     let bytes: Buffer;
     try {
-      // A custom reader can reuse its buffer on the next call.
-      bytes = Buffer.from(await source.read({ ...reference }));
-      if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
-        throw new DomainError(
-          "conflict",
-          `Application artifact does not match its immutable reference: ${reference.digest}`,
-        );
+      bytes = await readRunArtifact(reference);
     } catch (cause) {
       throw new StorageError(
         "conflict",
@@ -126,7 +133,7 @@ export function applicationArtifacts(
           return ref;
         },
         read(ref) {
-          return captured.has(ref.digest) ? verifiedArtifact(source, ref) : journal.read(ref);
+          return captured.has(ref.digest) ? readRunArtifact(ref) : journal.read(ref);
         },
         async retainChanges(changes, signal) {
           const refs = new Map<string, ArtifactRef>();
@@ -138,7 +145,7 @@ export function applicationArtifacts(
           })) {
             signal?.throwIfAborted();
             await mapFileBatch(batch, async (ref) =>
-              retain(await verifiedArtifact(source, ref), ref.digest),
+              retain(await readRunArtifact(ref), ref.digest),
             );
           }
         },

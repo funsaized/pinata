@@ -58,6 +58,20 @@ test("cold pages isolate sizes, replaced ports and custom reads", async (t) => {
   }
 });
 
+test("a typed array conversion cannot change a cached page between reads", async (t) => {
+  const { port, pages, decode } = await fixture(t);
+  const view = new Uint8Array(16 * 1024).fill(65);
+  const ref = await port.put(view);
+  Object.defineProperty(view, "valueOf", { value: () => view.buffer });
+  port.read = async () => view;
+  assert.equal(await pages.read(port, ref), "A".repeat(view.length));
+  view[0] = 66;
+  await assert.rejects(pages.read(port, ref), { code: "context_unavailable" });
+  view[0] = 65;
+  assert.equal(await pages.read(port, ref), "A".repeat(view.length));
+  assert.equal(decode.mock.callCount(), 1);
+});
+
 test("a failed cold read rejects the group and never masks a repair or a later edit", async (t) => {
   const { directory, port, pages, ref, decode } = await fixture(t);
   const path = join(directory, "artifacts", ref.digest);

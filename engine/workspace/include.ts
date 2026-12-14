@@ -174,10 +174,10 @@ export async function freezeIncluded(
 }
 
 async function readArtifact(reference: ArtifactRef, artifacts: ArtifactPort): Promise<Buffer> {
-  const bytes = await artifacts.read(reference);
+  const bytes = Buffer.copyBytesFrom(await artifacts.read({ ...reference }));
   if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
     throw new DomainError("conflict", "Included-file evidence integrity failure");
-  return Buffer.from(bytes);
+  return bytes;
 }
 
 export async function readIncluded(

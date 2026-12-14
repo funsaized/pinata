@@ -236,10 +236,10 @@ export class SetupJournal {
     return join(this.directory, "outcomes", `${String(assignment).padStart(12, "0")}.json`);
   }
   private async readArtifact(reference: ArtifactRef): Promise<Buffer> {
-    const bytes = await this.artifacts.read(reference);
+    const bytes = Buffer.copyBytesFrom(await this.artifacts.read({ ...reference }));
     if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
       throw new DomainError("conflict", "Setup artifact integrity failure");
-    return Buffer.from(bytes);
+    return bytes;
   }
   private async validateOutcome(intent: SetupIntent, outcome: SetupOutcome): Promise<void> {
     if (

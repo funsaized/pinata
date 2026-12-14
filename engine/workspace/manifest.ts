@@ -148,7 +148,7 @@ export async function readManifest(
   ref: ArtifactRef,
   artifacts: ArtifactPort,
 ): Promise<WorkspaceManifest> {
-  const bytes = Buffer.from(await artifacts.read(ref));
+  const bytes = Buffer.copyBytesFrom(await artifacts.read({ ...ref }));
   const manifest = await finishReplay(decodeManifest(bytes), sliceMs);
   return finishReplay(verify(manifest), sliceMs);
 }

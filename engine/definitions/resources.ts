@@ -181,7 +181,7 @@ export async function readLoadout(
   ref: ArtifactRef,
   artifacts: ArtifactPort,
 ): Promise<FrozenLoadout> {
-  const bytes = Buffer.from(await artifacts.read(ref));
+  const bytes = Buffer.copyBytesFrom(await artifacts.read({ ...ref }));
   if (digestBytes(bytes) !== ref.digest || bytes.length !== ref.size)
     throw new DomainError(
       "context_unavailable",
@@ -214,7 +214,7 @@ export async function materializeSkills(
         await directory(parent);
       }
       const path = join(parent, parts.at(-1) ?? "");
-      const bytes = Buffer.from(await artifacts.read(file.artifact));
+      const bytes = Buffer.copyBytesFrom(await artifacts.read({ ...file.artifact }));
       if (digestBytes(bytes) !== file.artifact.digest || bytes.length !== file.artifact.size)
         throw new DomainError("context_unavailable", `Frozen skill artifact changed: ${file.path}`);
       try {

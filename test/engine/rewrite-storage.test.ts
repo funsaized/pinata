@@ -933,6 +933,20 @@ test("a closed store serves verified history but never publishes again", async (
   await assert.rejects(store.readArtifact(artifact), { code: "conflict" });
 });
 
+test("queued publication owns the caller's typed array before returning", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  try {
+    const view = new Uint8Array([1, 2, 3]);
+    Object.defineProperty(view, "valueOf", { value: () => view.buffer });
+    const published = store.putArtifact(view);
+    view.fill(0);
+    assert.deepEqual(await store.readArtifact(await published), Buffer.from([1, 2, 3]));
+  } finally {
+    await store.close();
+  }
+});
+
 test("rewrite store: repeated bytes reuse only this owner's completed durable publication", async (t) => {
   const directory = await temporaryStore(t);
   const phases: string[] = [];

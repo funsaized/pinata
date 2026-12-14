@@ -567,6 +567,16 @@ test("conversation reads trust only private bytes for the requested file and ref
   assert.deepEqual(copy, original);
   await assert.rejects(materializeConversation(first, reader), /content changed/);
 
+  const view = new Uint8Array(original);
+  Object.defineProperty(view, "valueOf", { value: () => view.buffer });
+  const restored = await materializeConversation(first, {
+    async read() {
+      return view;
+    },
+  });
+  view.fill(0);
+  assert.deepEqual(restored, original);
+
   const port = { ...files };
   port.read = async (ref) => {
     port.read = files.read;

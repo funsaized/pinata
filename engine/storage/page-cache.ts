@@ -118,7 +118,8 @@ export class VerifiedPages<T> {
       return cached.value;
     }
 
-    const bytes = fromFile && Buffer.isBuffer(input) ? input : Buffer.from(input);
+    // Buffer.from can follow a view’s valueOf to its mutable backing store.
+    const bytes = fromFile && Buffer.isBuffer(input) ? input : Buffer.copyBytesFrom(input);
     if (bytes.length !== size || digestBytes(bytes) !== digest) {
       if (fromFile) throw new StorageError("conflict", `Referenced artifact is corrupt: ${digest}`);
       throw new DomainError("context_unavailable", "Retained artifact integrity failure");
