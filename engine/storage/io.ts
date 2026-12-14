@@ -1,6 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { stat, type Stats } from "node:fs";
-import { link, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { constants, stat, type Stats } from "node:fs";
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+  type FileHandle,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -123,6 +132,81 @@ export async function publishImmutable(
   await syncDirectory(directory);
   await fault?.(`${phase}.directory-sync.after`);
   await unlink(staged);
+}
+
+type ProjectionContent = Buffer | { size: number; digest: string };
+
+async function matchesFile(file: FileHandle, expected: ProjectionContent): Promise<boolean> {
+  if (Buffer.isBuffer(expected)) {
+    const actual = Buffer.alloc(expected.length);
+    const { bytesRead } = await file.read(actual, 0, actual.length, 0);
+    return bytesRead === expected.length && actual.equals(expected);
+  }
+
+  const block = Buffer.allocUnsafe(Math.min(1024 * 1024, expected.size));
+  const hash = createHash("sha256");
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await file.read(block, 0, block.length, offset);
+    if (!bytesRead) return offset === expected.size && hash.digest("hex") === expected.digest;
+    if (offset + bytesRead > expected.size) return false;
+    hash.update(block.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+}
+
+// An exact private file still needs both flushes. On Linux we can check
+// the whole file without following links or updating its access time.
+// A different name binding or any change during the flush needs replacement.
+export async function syncExistingProjection(
+  path: string,
+  expected: ProjectionContent,
+  phase: string,
+  fault?: FaultHook,
+): Promise<boolean> {
+  if (process.platform !== "linux") return false;
+  const before = await lstat(path, { bigint: true }).catch(() => undefined);
+  if (
+    !before?.isFile() ||
+    before.nlink !== 1n ||
+    (before.mode & 0o7777n) !== 0o600n ||
+    Number(before.uid) !== process.geteuid?.() ||
+    before.size !== BigInt(Buffer.isBuffer(expected) ? expected.length : expected.size)
+  )
+    return false;
+
+  const flags =
+    constants.O_RDONLY |
+    constants.O_NOATIME |
+    constants.O_NOFOLLOW |
+    constants.O_NONBLOCK |
+    constants.O_NOCTTY;
+  const file = await open(path, flags).catch(() => undefined);
+  if (!file) return false;
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (opened.dev !== before.dev || opened.ino !== before.ino || !opened.isFile()) return false;
+    if (!(await matchesFile(file, expected))) return false;
+    await fault?.(`${phase}.sync.before`);
+    await file.sync();
+    await fault?.(`${phase}.sync.after`);
+    await fault?.(`${phase}.directory-sync.before`);
+    await syncDirectory(dirname(path));
+    await fault?.(`${phase}.directory-sync.after`);
+    const after = await lstat(path, { bigint: true }).catch(() => undefined);
+    return (
+      after?.dev === before.dev &&
+      after.ino === before.ino &&
+      after.mode === before.mode &&
+      after.uid === before.uid &&
+      after.nlink === before.nlink &&
+      after.size === before.size &&
+      after.ctimeNs === before.ctimeNs &&
+      after.mtimeNs === before.mtimeNs
+    );
+  } finally {
+    await file.close();
+  }
 }
 
 export async function replaceProjection(

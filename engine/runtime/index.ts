@@ -867,6 +867,7 @@ export class Runtime {
     const once = force && !this.checkpointAttemptRevision;
     this.checkpointAttemptRevision = this.state.revision;
     try {
+      if (force && (await this.store.confirmCheckpoint(this.state.revision))) return;
       // A small run closing before its first periodic checkpoint has no
       // later use for cached rows. Larger receipts need a sliced write.
       if (once && this.state.nextSequence <= 32) await this.store.checkpoint(this.state);

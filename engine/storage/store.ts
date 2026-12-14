@@ -28,9 +28,10 @@ import {
   replaceProjection,
   StorageError,
   syncDirectory,
+  syncExistingProjection,
   type FaultHook,
 } from "./io.ts";
-import { finishReplay, verifyCheckpoint } from "./replay.ts";
+import { finishReplay, verifyCheckpoint, type VerifiedCheckpoint } from "./replay.ts";
 import { CheckpointEncoder } from "./checkpoint.ts";
 import { digestLargeRecord } from "./large-record.ts";
 import { fileBatches } from "./file-batches.ts";
@@ -87,6 +88,7 @@ export class DurableStore {
   readonly owner: OwnerClaim;
   readonly replayWarnings: readonly string[];
   private projection?: CoreState;
+  private readonly restoredFile?: VerifiedCheckpoint["file"];
   private committed: JournalFrame[];
   private readonly journal: FileHandle;
   private journalVersion: ArtifactVersion;
@@ -110,7 +112,7 @@ export class DurableStore {
     journalVersion: ArtifactVersion;
     fault?: FaultHook;
     replayWarnings: string[];
-    projection?: CoreState;
+    projection?: VerifiedCheckpoint;
   }) {
     this.directory = options.directory;
     this.manifest = Object.freeze(options.manifest);
@@ -121,7 +123,8 @@ export class DurableStore {
     this.requests = options.requests;
     this.fault = options.fault;
     this.replayWarnings = Object.freeze(options.replayWarnings);
-    this.projection = options.projection;
+    this.projection = options.projection?.state;
+    this.restoredFile = options.projection?.file;
   }
 
   static async open(options: OpenStoreOptions): Promise<DurableStore> {
@@ -160,7 +163,7 @@ export class DurableStore {
         "Incomplete journal tail requires explicit isolation before reopening",
       );
     const replayWarnings: string[] = [];
-    let projection: CoreState | undefined;
+    let projection: VerifiedCheckpoint | undefined;
     const checkpointBytes = await readOptional(join(directory, "checkpoints", "latest.json"));
     if (checkpointBytes) {
       try {
@@ -533,6 +536,23 @@ export class DurableStore {
       return share
         ? results.map((frame) => ({ ...frame, record: detachEnvelope(frame.record) }))
         : structuredClone(results);
+    });
+  }
+
+  // Only an unchanged owner can reuse its last verified checkpoint.
+  // Never apply this shortcut to caller-provided projections.
+  async confirmCheckpoint(revision: number): Promise<boolean> {
+    const expected = this.restoredFile;
+    if (expected?.revision !== revision) return false;
+    return this.serialize(async () => {
+      if (revision !== this.committed.length) return false;
+      await this.assertOwner();
+      return syncExistingProjection(
+        join(this.directory, "checkpoints", "latest.json"),
+        expected,
+        "checkpoint",
+        this.fault,
+      );
     });
   }
 

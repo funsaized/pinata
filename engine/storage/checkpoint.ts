@@ -1,3 +1,4 @@
+import type { Hash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { coreStateSchema, type CoreState } from "../contracts/lifecycle.ts";
@@ -50,13 +51,17 @@ export function* matchesCheckpoint(
   bytes: Buffer,
   cursor: Cursor,
   state: CoreState,
+  fingerprint?: Hash,
 ): Generator<void, boolean> {
   let offset = cursor.offset;
+  fingerprint?.update(bytes.subarray(0, offset));
   function matches(text: string): boolean {
     const part = Buffer.from(text);
     const start = offset;
     offset += part.length;
-    return bytes.subarray(start, offset).equals(part);
+    if (!bytes.subarray(start, offset).equals(part)) return false;
+    fingerprint?.update(part);
+    return true;
   }
 
   const metadata = { ...state, ...emptyTables };

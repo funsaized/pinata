@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  link,
+  lstat,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -1062,6 +1072,132 @@ test("recovery checks every group of a large checkpoint before using it with a t
   assert.equal(latest.state.latest.later, 1);
   assert.equal(Object.hasOwn(original.state.latest, "later"), false);
 });
+
+test("closing a recovered owner rechecks the last checkpoint through EOF and repairs stale bytes", async (t) => {
+  const world = await fixture(t);
+  const workerRequest = { ...worker("large"), task: "start " + "x".repeat(1024 * 1024) + " end" };
+  const request = { requestId: "first", command: { kind: "create", workers: [workerRequest] } };
+  const receipt = await world.runtime.execute(request, caller);
+  accepted(receipt);
+  await world.runtime.close();
+  const path = join(world.directory, "checkpoints", "latest.json");
+  const before = await readFile(path, "utf8");
+  const changed = before.replace(" end", " bad");
+  assert(before.indexOf(" end") > 1024 * 1024);
+  assert.equal(Buffer.byteLength(before), Buffer.byteLength(changed));
+  const phases: string[] = [];
+  const reopen = async () => {
+    phases.length = 0;
+    await world.reopen({
+      fault: (point) => {
+        if (point.startsWith("checkpoint.")) phases.push(point);
+      },
+    });
+  };
+  const close = async () => {
+    assert.equal((await world.runtime.close()).status, "closed");
+    assert.deepEqual(world.runtime.diagnostics(), []);
+    assert.equal(await readOwner(world.directory), undefined);
+  };
+
+  await reopen();
+  assert.deepEqual(await world.runtime.execute(request, caller), receipt);
+  await close();
+  if (process.platform === "linux") {
+    assert.deepEqual(phases, [
+      "checkpoint.sync.before",
+      "checkpoint.sync.after",
+      "checkpoint.directory-sync.before",
+      "checkpoint.directory-sync.after",
+    ]);
+  } else assert(phases.includes("checkpoint.publish.after"));
+  assert.equal(await readFile(path, "utf8"), before);
+
+  for (const replace of [
+    () => writeFile(path, changed),
+    () => writeFile(path, before + "x"),
+    () => unlink(path),
+  ]) {
+    await reopen();
+    await replace();
+    await close();
+    assert(phases.includes("checkpoint.publish.after"));
+    assert.equal(await readFile(path, "utf8"), before);
+  }
+  await reopen();
+  accepted(
+    await world.runtime.execute(
+      { requestId: "next", command: { kind: "capacity", maxConcurrent: 3 } },
+      caller,
+    ),
+  );
+  await close();
+  assert(phases.includes("checkpoint.publish.after"));
+  const updated = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(updated.revision, receipt.revision + 1);
+  assert.equal(updated.snapshot.maxConcurrent, 3);
+});
+
+test(
+  "an unchanged Linux checkpoint must stay private and pass both flushes",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const world = await fixture(t);
+    const workers = [{ ...worker("large"), task: "x".repeat(300 * 1024) }];
+    accepted(
+      await world.runtime.execute(
+        { requestId: "team", command: { kind: "create", workers } },
+        caller,
+      ),
+    );
+    await world.runtime.close();
+    const path = join(world.directory, "checkpoints", "latest.json");
+    const other = join(world.directory, "other");
+    const original = await readFile(path);
+    await world.reopen();
+    await link(path, other);
+    await world.runtime.close();
+    assert.equal((await lstat(path)).nlink, 1);
+    assert.deepEqual(await readFile(other), original);
+
+    const phases: string[] = [];
+    await world.reopen({
+      fault: async (point) => {
+        if (!point.startsWith("checkpoint.")) return;
+        phases.push(point);
+        if (point === "checkpoint.sync.after" && !phases.includes("checkpoint.write.before")) {
+          await writeFile(other, "unverified");
+          await rename(other, path);
+        }
+      },
+    });
+    await world.runtime.close();
+    assert(phases.includes("checkpoint.publish.after"));
+    assert.deepEqual(await readFile(path), original);
+
+    for (const failed of ["checkpoint.sync.before", "checkpoint.directory-sync.before"]) {
+      await world.reopen({
+        fault: (point) => {
+          if (point === failed) throw new Error("injected failure at " + point);
+        },
+      });
+      // The projection is rebuildable. The confirmed close must still
+      // report a failed checkpoint and leave the durable journal readable.
+      assert.equal((await world.runtime.close()).status, "closed");
+      assert(
+        world.runtime
+          .diagnostics()
+          .some((entry) => entry.message.includes("injected failure at " + failed)),
+      );
+      assert.deepEqual(await readFile(path), original);
+      assert.equal(await readOwner(world.directory), undefined);
+    }
+    await world.reopen();
+    const status = await world.runtime.query({ kind: "status" }, caller);
+    assert(status.kind === "status");
+    assert.equal(status.state.latest.large, 1);
+  },
+);
 
 for (const fail of [false, true]) {
   test(

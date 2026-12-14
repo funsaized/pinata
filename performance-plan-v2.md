@@ -8754,3 +8754,193 @@ same-length edits at the end of a group, compare a reordered file
 and a trailing newline, restore a tail, retry the original receipt
 and accept a new dependent worker. The old snapshot remains
 unchanged. The first status cost still needs attention.
+
+#### Can the process still handle input?
+
+`recovered-pipe` rotated v0.2.2, 3605609 and cb459cc six times.
+Each run uses a fresh process per history. The independent sender,
+2 ms interval and checks are the same as in `pipe-owner`. The
+first three columns show time to the handler at p99. Each row
+uses medians of process percentiles and the paired ratio against
+the release. The last column is open elapsed time with input.
+All times in ms.
+
+| Shape | v0.2.2 | Scan only | With recovery | Paired p99 (range, SD) | Owner open |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100k mixed | 741 | 551 | 31.1 | 23.72× (22.38–26.59, 1.49) | 1,881 → 1,130 |
+| One queue | 730 | 733 | 41.1 | 18.33× (15.95–19.29, 1.16) | 1,462 → 1,002 |
+| Five rounds | 3,952 | 3,955 | 22.6 | 178.61× (165.94–187.75, 7.63) | 7,233 → 4,223 |
+
+For the five rounds the improvement in input p99 over 3605609
+alone was 174.90× (169.80–187.09, SD 6.76). Time to the handler
+at p50 / p95 went from 442 / 3,664 to 0.8 / 2.8 ms against
+v0.2.2. Write to reply at p99 fell 3,953 → 22.6 ms. The median
+of the longest waits went from 4,023 to 47.5 ms. The single
+worst wait in six runs was 4,187 → 50.8 ms. Of all 21,097 lines
+sent during release opens, 12,569 waited over 100 ms. None of
+12,376 did after this change. The work that still blocks input
+clusters around reading and applying the 1,000-worker acceptance.
+More lines fall into these pauses in a short run as a share of all
+writes, which explains why p99 is higher with just one queue.
+
+The five-round owner open improved 1.71× (1.64–1.76, SD 0.046).
+CPU 9,975 → 5,807 ms, reader peak 1,257 → 522 MiB. With checks
+and close that child took 9,147 → 6,146 ms. Across all three
+histories and the sender, elapsed 13,549 → 9,350 ms (1.44×,
+1.41–1.46, SD 0.022), CPU 18,487 → 13,009 ms, peak 1,500 →
+853 MiB. About 47–49 descriptors and no observed children left.
+This tests responsiveness during open. The engine still needs
+to finish recovery before it can execute commands for that run.
+
+#### Restore a queue with no synthetic input
+
+`recovered-normal` and `recovered-timing` ran six more rotations
+per release queue. Same versions as `recovered-pipe`, fresh
+process per queue, `EVENT_ONLY_OPEN=1` with explicit GC between
+stages. Check status, every result and delivered count, then close
+and drop the runtime variable. There is no event query here.
+The caller can still hold status data during collection. A final
+measurement in this stack is not a test that every reference died.
+
+| Measure | One queue | Five rounds |
+| --- | ---: | ---: |
+| Open elapsed ms | 1,439 → 978 | 7,139 → 4,072 |
+| Open CPU ms | 2,007 → 1,481 | 9,853 → 5,626 |
+| Worst open timer gap ms | 739 → 47 | 4,066 → 47 |
+| Peak at open MiB | 355 → 228 | 1,426 → 521 |
+| Collected growth after open MiB | 66.9 → 36.7 | 306.4 → 170.4 |
+| Close elapsed ms | 117 → 123 | 497 → 516 |
+| Close CPU ms | 148 → 222 | 744 → 749 |
+| Collected growth after close MiB | 76.6 → 44.6 | 349.6 → 204.6 |
+| After clearing the runtime variable MiB | 20.0 → 18.2 | 76.3 → 70.1 |
+| Whole elapsed ms | 2,163 → 1,675 | 10,453 → 6,724 |
+| Whole CPU ms | 3,500 → 2,812 | 16,732 → 10,995 |
+| Whole peak MiB | 360 → 278 | 1,425 → 712 |
+
+Open improved 1.47× on one queue (1.42–1.52, SD 0.034) and
+1.76× on five rounds (1.68–1.77, SD 0.034). Through exit 1.29×
+(1.26–1.34, SD 0.026) and 1.55× (1.48–1.59, SD 0.036). Five
+rounds compared to 3605609 took 6,838 → 4,072 ms to open
+(1.68×, 1.61–1.72, SD 0.043) and 10,078 → 6,724 ms through
+exit (1.51×, 1.42–1.53, SD 0.038). Sampled descriptor peaks
+were 22 → 22 and 22 → 23.5 against release. No active resources
+after collecting the closed runtimes. On the smaller queue
+close lost all six pairs both in elapsed and CPU time.
+
+### Closing an unchanged recovered run
+
+A valid checkpoint already covers every committed revision on
+these runs. The 10,465,960- and 48,427,872-byte files come from
+the original release queues. `lab/close-history.py` generated
+isolated prototypes. `close-hist-screen` and `close-hist-long`
+tried three and two rotations respectively. All medians in ms.
+The no-write control deliberately omits a flush and serves only
+as a lower bound.
+
+| Diagnostic | One queue close | Five rounds close | Five rounds worst close gap | Five rounds through exit |
+| --- | ---: | ---: | ---: | ---: |
+| Rebuild and replace | 125 | 541 | 24 | 6,771 |
+| Omit the checkpoint altogether | 2 | 2 | 2 | 6,304 |
+| Synchronous encode | 132 | 557 | 537 | 6,966 |
+| Weakly hold the original buffer | 120 | 525 | 25 | 6,937 |
+| Keep the buffer and replace | 9 | 23 | 2 | 6,353 |
+| Read back and hash in one call | 17 | 89 | 21 | 6,267 |
+| Read back and hash with Web Crypto | 23 | 102 | 22 | 6,461 |
+| Hash incrementally and replace | 18 | 93 | 7 | 6,321 |
+| Hash while reading and replace | 16 | 83 | 4 | 6,328 |
+| Verify and flush the existing file | 9 | 28 | 2 | 6,268 |
+
+Holding the file used another 10.0 or 46.2 MiB after GC, and a
+weak reference lost it precisely when memory was scarce. The last
+design needed one scratch block. Its larger run took 4,104 ms to
+open vs 4,029 ms for the first design. Charge this extra hashing
+to recovery. Test for a 10× close improvement without increasing
+elapsed through exit. Repeat after real edits and a failed sync.
+
+#### Flush a verified file in place
+
+Keep one SHA-256 digest only for an exact, current-format checkpoint
+at the last committed revision, at least 256 KiB, on Linux. Compute
+it while comparing every encoded row against semantic replay. The
+digest is good for the current owner only. It never permits a future
+open to skip replay, a schema check or a corruption check.
+
+On forced close, recheck ownership and revision in the store queue.
+Open a regular, single-link, mode-0600 file owned by the effective
+user without following a link or updating access time. Check the
+device and inode, read again through EOF in blocks up to 1 MiB,
+compare size and digest, flush the file and directory, then recheck
+the name and metadata. The small enrollment record and the large
+checkpoint now share that protocol. Keep the usual atomic replacement
+on a miss, after a new revision and on other operating systems. A
+failed flush still reports a diagnostic. The journal remains authoritative.
+
+`lab/p4-twenty-four.sh` uses Node 26.14.0, Btrfs and the same
+release fixtures for all arms. `history-io.mjs` checks the manifest
+and journal hashes before and after, identical checkpoint SHA-256
+and mode, status digest and repeated snapshot identity. It samples
+Linux process I/O at each boundary. Include file checks, collections,
+one status and its repeat in elapsed through exit. The middle arm is
+`cb459cc`. Medians in ms unless labeled. The last column compares
+each pair to v0.2.2.
+
+| Measurement | v0.2.2 | Before flush change | With flush change | Median ratio |
+| --- | ---: | ---: | ---: | ---: |
+| `io-idle`, eight, one queue open | 1,446 | 981 | 995 | 1.47× |
+| First status | 75.9 | 84.9 | 83.3 | 0.91× |
+| Close | 112.4 | 112.7 | 9.53 | 12.01× |
+| Close CPU | 143.6 | 146.1 | 8.3 | 17.35× |
+| Worst close timer gap | 7.61 | 5.85 | 1.58 | 4.78× |
+| Through exit | 2,265 | 1,768 | 1,674 | 1.38× |
+| CPU through exit | 3,728 | 2,948 | 2,781 | 1.36× |
+| Sampled peak RSS, MiB | 353 | 284 | 281 | 1.26× |
+| `io-5-rounds`, six, five rounds open | 7,228 | 4,070 | 4,103 | 1.78× |
+| First status | 295 | 385 | 374 | 0.78× |
+| Close | 503 | 513 | 28.45 | 17.71× |
+| Close CPU | 746 | 745 | 26.89 | 27.36× |
+| Worst close timer gap | 25.68 | 24.13 | 1.56 | 16.48× |
+| Through exit | 11,074 | 6,982 | 6,517 | 1.71× |
+| CPU through exit | 18,296 | 12,262 | 11,252 | 1.63× |
+| Sampled peak RSS, MiB | 1,453 | 705 | 686 | 2.12× |
+
+Close won every pair, 7.88–12.81× (sample SD 1.59) and
+15.78–19.32× (1.14). Against just the previous commit the medians
+were 11.86× and 17.83×. Through exit improved 1.06× and 1.07×
+against that control in every trial. Opening took slightly longer
+by median, with four and two wins. Status still lost all 14 pairs
+to the release. Fix that separately.
+
+In the larger case, close read 48,429,294 bytes instead of 5,578
+and sent 536 instead of 48,433,452 bytes to write calls. Process
+`write_bytes` fell from 48,783,360 to 114,688, a paired 425×
+(range 330–747, SD 152). The smaller case went from 10,682,368
+to 114,688 bytes. These counters include ownership cleanup. They
+do not measure device traffic or predict the cost of a cold disk
+read. All 14 unchanged files retained their inode only in this arm.
+Collected heap over baseline with the larger owner still held after
+close was 350, 205 and 204 MiB.
+
+`logs/p4-sync-check` records formatting, `npm run check`, 280
+passing tests and six focused cases on each of Node 22.19, 24.19
+and 26.14. Tests cover a same-size change beyond 1 MiB, extra
+bytes, unlink, a new revision, a hard link, replacement during
+flush, both sync failures, owner removal and reopening.
+
+For a 100,000-revision mixed history without requesting status,
+`io-mixed` (six triples) took 1,864 / 1,101 / 1,092 ms to open
+and 127 / 137 / 6.33 ms to close. The paired close improvement
+was 19.77× (19.11–21.41, SD 0.98), or 22.16× against the middle
+arm. Elapsed through exit was 2,450 / 1,660 / 1,527 ms. All six
+finished faster with the flush change. Rebuilding the checkpoint
+would have required the owner to prepare a full snapshot as well.
+
+`io-typical` (six triples, four runs per process) shows why file
+size matters. At 10,000 mixed revisions the 553,447-byte file can
+stay in place. Close took 16.64 / 15.95 / 3.28 ms (5.15× vs
+release, 4.82–5.89, SD 0.41). At 1,000 mixed, 10,000 long and
+100,000 fixed revisions the files were 55,302, 123,904 and 6,164
+bytes. All three still used replacement. Close took 7.19, 8.03
+and 4.64 ms vs 7.08, 7.32 and 4.63 in the release. The long
+history lost all six pairs on close, with no clear change against
+the middle arm. Through exit across all four runs took 2,289 /
+1,647 / 1,632 ms. Do not project the larger gains onto small runs.

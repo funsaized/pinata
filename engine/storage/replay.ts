@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { digestValue } from "../contracts/digest.ts";
@@ -24,12 +25,17 @@ function compareSnapshot(saved: unknown, expected: unknown): void {
     throw new Error("Checkpoint state does not match journal");
 }
 
+export type VerifiedCheckpoint = {
+  state: CoreState;
+  file?: { revision: number; size: number; digest: string };
+};
+
 export async function verifyCheckpoint(
   directory: string,
   run: string,
   frames: readonly JournalFrame[],
   bytes: Buffer,
-): Promise<CoreState | undefined> {
+): Promise<VerifiedCheckpoint | undefined> {
   // Always replay the authoritative journal. For large current-format
   // projections, prove an exact match without allocating a second state.
   let expected: CoreState | undefined;
@@ -37,7 +43,20 @@ export async function verifyCheckpoint(
   if (cursor) {
     try {
       expected = await finishReplay(replayForOwner(run, frames, { through: cursor.revision }));
-      if (await finishReplay(matchesCheckpoint(bytes, cursor, expected))) return expected;
+      // Remember only the digest of a complete match at the tip. It can
+      // save encoding the same file on close if the owner never wrote.
+      const fingerprint =
+        process.platform === "linux" && cursor.revision === frames.length
+          ? createHash("sha256")
+          : undefined;
+      if (await finishReplay(matchesCheckpoint(bytes, cursor, expected, fingerprint))) {
+        const file = fingerprint && {
+          revision: cursor.revision,
+          size: bytes.length,
+          digest: fingerprint.digest("hex"),
+        };
+        return { state: expected, file };
+      }
     } catch {
       // Let the full decoder distinguish a bad projection from a bad
       // journal and report the same failure as for other v1 encodings.
@@ -51,7 +70,7 @@ export async function verifyCheckpoint(
     if (expected?.revision !== checkpoint.revision)
       expected = await finishReplay(replayForOwner(run, frames, { through: checkpoint.revision }));
     compareSnapshot(checkpoint.snapshot, expected);
-    return expected;
+    return { state: expected };
   }
   if (checkpoint.state) {
     const snapshot = await verifyArtifact(directory, checkpoint.state);
