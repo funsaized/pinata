@@ -13,7 +13,12 @@ import { reduceApplication } from "./application.ts";
 import { validateAcceptance } from "./invariants.ts";
 import { reduceLifecycle, type UpdateEntry } from "./lifecycle.ts";
 import { validateExecutionTransition, validateSettlement } from "./execution.ts";
-import { isLargeAcceptance, isValidatedTransition, type StateSnapshots } from "./snapshot.ts";
+import {
+  freezeOwned,
+  isLargeAcceptance,
+  isValidatedTransition,
+  type StateSnapshots,
+} from "./snapshot.ts";
 import { childCompletionId, indexPublished, indexSnapshot, indexTransition } from "./indexes.ts";
 
 export type { CoreState, EffectState } from "../contracts/index.ts";
@@ -68,12 +73,14 @@ const setOwned: UpdateEntry = (record, key, value) => {
 };
 
 type ReplayFrame = { record: { revision: number; transition: Transition } };
+type ReplayRange = { through?: number; from?: CoreState };
+type ReplayInput = "copy" | "consume" | "share";
 
 function replayRecord(
   state: CoreState,
   { transition, revision }: ReplayFrame["record"],
   update: UpdateEntry,
-  input: "copy" | "consume",
+  input: ReplayInput,
 ): CoreState {
   // Only a full replay owns every table. These events retain scalar
   // values and leave every scheduling index and table identity intact.
@@ -84,9 +91,28 @@ function replayRecord(
       (transition.kind === "response_observed" && typeof transition.status === "string"))
   )
     return reduceTransition(state, transition, revision, update, "in-place");
+  // A recovering owner retains both the journal and its projection. They
+  // can share a row only after all nested values have become immutable.
+  if (input === "share") freezeOwned(transition);
   return indexTransition(state, transition, () =>
-    reduceTransition(state, transition, revision, update, input),
+    reduceTransition(state, transition, revision, update, input === "copy" ? "copy" : "consume"),
   );
+}
+
+function replayLimit(
+  run: string,
+  state: CoreState,
+  frames: readonly ReplayFrame[],
+  through = frames.length,
+): number {
+  if (
+    state.run !== run ||
+    !Number.isSafeInteger(through) ||
+    through < state.revision ||
+    through > frames.length
+  )
+    throw new DomainError("conflict", "Replay cursor does not belong to this journal");
+  return through;
 }
 
 // No intermediate revision escapes. The ordinary reducer still detaches
@@ -96,20 +122,30 @@ export function replayTransitions(
   run: string,
   frames: readonly ReplayFrame[],
   // A starting projection must come from earlier semantic replay.
-  options: { through?: number; from?: CoreState } = {},
+  options: ReplayRange = {},
 ): CoreState {
   let state = indexSnapshot(options.from ? structuredClone(options.from) : initialState(run));
-  const through = options.through ?? frames.length;
-  if (
-    state.run !== run ||
-    !Number.isSafeInteger(through) ||
-    through < state.revision ||
-    through > frames.length
-  )
-    throw new DomainError("conflict", "Replay cursor does not belong to this journal");
+  const through = replayLimit(run, state, frames, options.through);
   for (let index = state.revision; index < through; index++)
     state = replayRecord(state, frames[index].record, setOwned, "copy");
   return state;
+}
+
+// Transfer the private checkpoint into the owner's projection. No caller
+// may observe or reuse its mutable tables after this point.
+export function replayForOwner(
+  run: string,
+  frames: readonly ReplayFrame[],
+  options: ReplayRange = {},
+): Generator<void, CoreState> {
+  const state = options.from ?? indexSnapshot(initialState(run));
+  const through = replayLimit(run, state, frames, options.through);
+  return replayPrivate(state, frames, {
+    start: state.revision,
+    through,
+    update: setOwned,
+    input: "share",
+  });
 }
 
 // The starting projection may still have readers. Copy each table only
@@ -138,14 +174,33 @@ export function* replaySaved(
   frames: readonly ReplayFrame[],
   previous?: CoreState,
 ): Generator<void, CoreState> {
-  const update = previous ? tailUpdates() : setOwned;
-  let state = previous ?? indexSnapshot(initialState(run));
+  const state = previous ?? indexSnapshot(initialState(run));
   if (state.run !== run) throw new DomainError("conflict", "Replay belongs to another run");
-  for (let i = 0; i < frames.length; i++) {
+  return yield* replayPrivate(state, frames, {
+    start: 0,
+    through: frames.length,
+    input: "consume",
+    update: previous ? tailUpdates() : setOwned,
+  });
+}
+
+type PrivateReplay = {
+  start: number;
+  through: number;
+  input: "consume" | "share";
+  update: UpdateEntry;
+};
+
+function* replayPrivate(
+  state: CoreState,
+  frames: readonly ReplayFrame[],
+  { start, through, update, input }: PrivateReplay,
+): Generator<void, CoreState> {
+  for (let i = start; i < through; i++) {
     const { record } = frames[i];
     const large = isLargeAcceptance(record.transition);
     if (large) yield;
-    state = replayRecord(state, record, update, "consume");
+    state = replayRecord(state, record, update, input);
     if (large || (i + 1) % 64 === 0) yield;
   }
   return state;

@@ -1,0 +1,62 @@
+import { setImmediate } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import { digestValue } from "../contracts/digest.ts";
+import type { CoreState } from "../contracts/lifecycle.ts";
+import { checkpointSchema, journalFrameSchema, type JournalFrame } from "../contracts/storage.ts";
+import { replayForOwner } from "../core/state.ts";
+import { checkpointCursor, matchesCheckpoint } from "./checkpoint.ts";
+import { verifyArtifact } from "./journal.ts";
+
+// A partially replayed state belongs to this reader until the last step.
+export async function finishReplay<T>(steps: Generator<void, T>): Promise<T> {
+  for (;;) {
+    const until = performance.now() + 2;
+    do {
+      const next = steps.next();
+      if (next.done) return next.value;
+    } while (performance.now() < until);
+    await setImmediate();
+  }
+}
+
+function compareSnapshot(saved: unknown, expected: unknown): void {
+  if (!isDeepStrictEqual(saved, expected) && digestValue(saved) !== digestValue(expected))
+    throw new Error("Checkpoint state does not match journal");
+}
+
+export async function verifyCheckpoint(
+  directory: string,
+  run: string,
+  frames: readonly JournalFrame[],
+  bytes: Buffer,
+): Promise<CoreState | undefined> {
+  // Always replay the authoritative journal. For large current-format
+  // projections, prove an exact match without allocating a second state.
+  let expected: CoreState | undefined;
+  const cursor = checkpointCursor(bytes, frames);
+  if (cursor) {
+    try {
+      expected = await finishReplay(replayForOwner(run, frames, { through: cursor.revision }));
+      if (await finishReplay(matchesCheckpoint(bytes, cursor, expected))) return expected;
+    } catch {
+      // Let the full decoder distinguish a bad projection from a bad
+      // journal and report the same failure as for other v1 encodings.
+    }
+  }
+  const checkpoint = checkpointSchema.parse(JSON.parse(bytes.toString("utf8")));
+  const digest = checkpoint.revision ? frames[checkpoint.revision - 1]?.digest : "";
+  if (checkpoint.digest !== digest) throw new Error("Checkpoint does not match the journal chain");
+  if (checkpoint.projection === "core") {
+    if (!checkpoint.snapshot) throw new Error("Checkpoint projection is missing its snapshot");
+    if (expected?.revision !== checkpoint.revision)
+      expected = await finishReplay(replayForOwner(run, frames, { through: checkpoint.revision }));
+    compareSnapshot(checkpoint.snapshot, expected);
+    return expected;
+  }
+  if (checkpoint.state) {
+    const snapshot = await verifyArtifact(directory, checkpoint.state);
+    const saved = journalFrameSchema.array().parse(JSON.parse(snapshot.toString("utf8")));
+    compareSnapshot(saved, frames.slice(0, checkpoint.revision));
+  }
+  return undefined;
+}

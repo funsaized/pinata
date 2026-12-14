@@ -1,5 +1,4 @@
 import { resolve } from "node:path";
-import { setImmediate } from "node:timers/promises";
 import {
   assignmentKey,
   configSchema,
@@ -25,6 +24,7 @@ import {
   type SavedCheck,
 } from "../storage/journal.ts";
 import { StorageError } from "../storage/io.ts";
+import { finishReplay } from "../storage/replay.ts";
 import { freezeOwned } from "../runtime/immutable.ts";
 import { ConversationQueries, savedConversation } from "../runtime/queries.ts";
 import { readChanges } from "../runtime/changes.ts";
@@ -106,21 +106,9 @@ async function readView(directory: string): Promise<Inspection> {
     remember(prior, suffix.check);
     return { view: prior, owner: suffix.owner };
   }
-  const replay = replaySaved(
-    inspected.manifest.run,
-    inspected.frames,
-    suffix ? prior?.state : undefined,
+  const state = await finishReplay(
+    replaySaved(inspected.manifest.run, inspected.frames, suffix ? prior?.state : undefined),
   );
-  let until = performance.now() + 2;
-  let step = replay.next();
-  while (!step.done) {
-    if (performance.now() >= until) {
-      await setImmediate();
-      until = performance.now() + 2;
-    }
-    step = replay.next();
-  }
-  const state = step.value;
   const history = inspected.frames.map(({ digest, record }) => ({
     digest,
     transition: record.transition,

@@ -247,14 +247,17 @@ export class Runtime {
   private readonly decisionWaiters = new Set<() => void>();
   private readonly waitCancellations = new Set<() => void>();
 
-  private constructor(store: DurableStore, options: RuntimeOptions) {
+  private constructor(
+    store: DurableStore,
+    options: RuntimeOptions,
+    { state, checkpointRevision }: ReturnType<DurableStore["restore"]>,
+  ) {
     this.store = store;
     this.options = options;
     this.diagnostic = diagnosticSink(this.failures, options.onDiagnostic);
     this.children = new ChildBindings(this, (select) =>
       this.serialize(async () => select(this.state)),
     );
-    const { state, checkpointRevision } = store.restore();
     this.checkpointAttemptRevision = checkpointRevision;
     this.state = state;
     const transaction = <T>(
@@ -318,7 +321,7 @@ export class Runtime {
   static async open(options: RuntimeOptions): Promise<Runtime> {
     const store = await DurableStore.open(options);
     try {
-      const runtime = new Runtime(store, options);
+      const runtime = new Runtime(store, options, await store.resume());
       runtime.execution?.wake();
       return runtime;
     } catch (error) {

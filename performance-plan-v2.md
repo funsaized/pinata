@@ -8593,3 +8593,164 @@ A validly rehashed duplicate in frame 257 still fails at the
 exact offset. The test also retries the first, middle and last
 requests out of order, including a literal `__proto__` ID.
 `logs/p4-fifteenth` and `p4-sixteenth` cover the pipe runs.
+
+### Recovery without three copies of the run
+
+`lab/owner-vary.py` separated the costs at 100k mixed. In four
+rotations on the version before the event changes (`owner-screen`),
+inspection took 745 ms, parsing the checkpoint 19, checking its
+schema 56, applying the journal 291, comparing two canonical
+digests 217 and copying the resulting state again 46. This
+work is on the owner path even when no worker needs to restart.
+
+| Experiment | Open ms | Longest pause ms |
+| --- | ---: | ---: |
+| Instrumented control | 1,389 | 576 |
+| Compare the two JSON strings first | 1,420 | 616 |
+| Compare the two objects first | 1,239 | 403 |
+| Transfer the private state only | 1,358 | 578 |
+| Pause during detached replay | 1,444 | 215 |
+| Also compare objects and transfer the state | 1,217 | 127 |
+| Also share mutable input | 1,118 | 118 |
+| Freeze those inputs first | 1,133 | 118 |
+| Skip freezing scalar-only updates | 1,146 | 119 |
+| Check tables in groups of 64 | 1,134 | 39 |
+| Combine with the bounded journal scan | 1,125 | 39 |
+
+Keeping a mutable event and its row in two places is unsafe.
+The recovering owner can freeze the parsed transition before
+retaining any rows from it. Scalar capacity and response updates
+store no part of the object. A saved reader has private ownership
+until publication. It can keep freezing on demand as before. The
+ordinary detached store reader must still copy mutable inputs.
+Three rotations in `owner-input` isolated the second index on
+the 1M control. The full combination reduced the longest pause
+from 120 to 20 ms, while opening took 4,906 → 4,706 ms.
+
+#### What happens to a 48,427,872-byte checkpoint?
+
+The one-round and five-round queues reveal a different limit.
+See `lab/equal-rows.py`, `lab/encoder-proof.py`, `owner-real`,
+`owner-shapes`, `owner-large`, `proof-normal`, `proof-mixed`
+and `proof-big`. These are instrumented design screens of two
+or three rotations each. On the longer history, the control
+spent 2,333 ms on inspection, 223 parsing, 283 on schema checks,
+2,114 in replay, 1,436 comparing digests and 453 in the final
+clone. The overlapping allocation peaks are costly too.
+
+| Design screen on 134,001 revisions | Open ms | Worst gap ms | Peak RSS MiB | Collected growth MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Instrumented control | 6,910 | 4,059 | 1,439 | 303 |
+| First try object equality | 5,636 | 2,736 | 1,095 | 303 |
+| Sliced replay, shared rows and batched checks | 4,516 | 206 | 833 | 168 |
+| Compare in groups after parsing all JSON | 4,257 | 220 | 640 | 170 |
+| Rebuild the entire file with the existing encoder | 4,131 | 47 | 574 | 169 |
+| Validate and compare a group at a time | 4,017 | 48 | 522 | 169 |
+
+The last two avoid a single 47 MiB parse. The existing encoder
+keeps bytes to write later. Here we can drop each group immediately.
+Serializing raw replay rows lost on valid attempt records because
+their key order differs from the schema output. That attempt used
+the fallback and took 1,313 ms with a 410 ms pause on 26,001
+records. Checking and then encoding the schema output there took
+971 ms with a 49 ms pause.
+
+#### Recovery rules to verify
+
+- A prefix can suggest which revision to replay. Require the
+  emitted header for that revision and its verified journal link.
+  Always run the semantic reducer. Never load a table from the
+  checkpoint into the owner.
+- On a large v1 core projection, validate metadata and each table
+  group from replay. Require unchanged values under the schema,
+  the emitted field and row order, all separators and exact EOF.
+  Small inputs under 256 KiB use the normal parser directly.
+- On any mismatch, including formatting, optional fields or
+  older layouts, use the normal decoder and comparison. Compare
+  decoded objects before the existing canonical digest. Preserve
+  legacy artifact verification and the same warnings on corruption.
+- Restore the owner by transferring the private tables once and
+  applying any tail to them. Confirm ownership again if work
+  continues after the store opens. Do not change detached reads,
+  request retry authority or scheduling indexes.
+
+The first two comparisons with 3605609 in `recover-preview`
+and `recover-stalls` passed the input target. At 100k mixed,
+p99 to the handler was 566 → 30 ms and at 134,001 revisions
+3,935 → 22 ms. But the initial 100k close CPU rose 115 → 208 ms
+and the larger close used 745 → 826 ms. On both runs the files
+being replaced were still the exact values just verified. Test
+whether close can republish the same bytes, keeping replacement,
+sync and failure behavior, without pinning those files in memory.
+
+#### History benchmark before optimizing close
+
+Six rotations of release, 3605609 and the first implementation
+in `recover-first`, `recover-first-saved` and `recover-1m`.
+Node 26.14 and Btrfs with the 1 ms monitor. Times in ms. The
+saved control uses the same loop for scheduling private replay.
+It still never opens a checkpoint.
+
+| Shape | Owner open | First saved | Owner process through exit |
+| --- | ---: | ---: | ---: |
+| 1k fixed | 53 → 48 → 47 | — | 173 → 169 → 168 |
+| 1k long | 60 → 51 → 51 | — | 189 → 178 → 176 |
+| 1k mixed | 67 → 62 → 57 | 58 → 47 → 48 | 193 → 183 → 180 |
+| 10k fixed | 154 → 104 → 104 | — | 276 → 230 → 225 |
+| 10k long | 186 → 130 → 125 | 181 → 108 → 111 | 316 → 278 → 255 |
+| 10k mixed | 266 → 211 → 191 | — | 423 → 385 → 350 |
+| 100k fixed | 1,015 → 585 → 582 | 951 → 534 → 540 | 1,184 → 757 → 729 |
+| 100k mixed | 1,881 → 1,433 → 1,107 | 1,559 → 1,005 → 1,001 | 2,271 → 1,836 → 1,505 |
+| 1M fixed | 9,020 → 4,763 → 4,702 | — | 9,208 → 4,982 → 4,895 |
+
+At 100k mixed the paired open ratio against v0.2.2 was 1.69×
+(1.64–1.73, SD 0.041). The longest loop gap fell 773 → 41 ms,
+18.75× (17.76–20.19, SD 0.89). Through exit 1.50× (1.47–1.55,
+SD 0.031), CPU 2,927 → 2,162 ms and peak RSS 385 → 297 MiB.
+Versus 3605609, open improved 1.27× and the worst gap 14.17×.
+The first status query regressed from 51 → 52 → 57 ms, losing all
+six pairs to 3605609. Close took 80 → 78 → 70 ms here, with
+different collection timing from the earlier forced-GC screen.
+
+At 1M, open improved 1.92× versus release (1.85–1.95, SD 0.037),
+but just 1.01× versus 3605609 (0.98–1.03, SD 0.018). The worst
+gap was 1,706 → 57 → 22 ms, p99 45 → 6.2 → 6.4 ms. Still need to
+check every frame in this 423 MB journal. Through exit 1.89×
+against release (1.82–1.91, SD 0.032), CPU 10,804 → 6,714 ms
+and peak 937 → 882 MiB. The tiny projection here takes under
+1 ms to read after open.
+
+#### Compatibility and interrupted reads
+
+`lab/recovery-mutations.mjs` copies the 10k mixed fixture to
+two separate locations. It checks 103 encodings against the
+actual release and the final recovery implementation, including
+duplicate members, unusual number encodings, escaped keys, row
+substitution, hostile keys, an invalid UTF-8 sequence, truncation,
+a later revision, legacy defaults and unknown fields. On each
+open compare the verified projection, accepted revision, warnings
+and final state. Check that the read left the journal and checkpoint
+intact. In `mutations-{22.19.0,24.19.0,26.14.0}`, all six
+`cases.json` files have the same SHA-256. Each retained the same
+27 projected states and rejected the other 76. They all restored
+the same 10,000-revision state from the journal. This preserves the
+v1 parser's treatment of ignored keys and defaults.
+
+`logs/p4-seventeenth` and `p4-eighteenth` cover the first version.
+Node 22 did not accept the newer test isolation flag. Both new
+tests passed with its experimental spelling in
+`logs/recover-bounds-actual-22`. The final version keeps ordinary
+synchronous detached reads separate from private cooperative
+replay. `logs/p4-twenty-two` covers the repository checks, 244
+focused tests including nested models, the new cases on all three
+runtimes with default isolation, API and reference checks, the
+installed package and native Pi 1.10 with a scripted provider.
+`recovered-exact` checked every committed event against the journal
+on 1k mixed, 10k long, 100k mixed and both actual scripted queues.
+
+The regression cases replace the owner claim across a forced
+yield, check that an invalid large checkpoint stays on disk, make
+same-length edits at the end of a group, compare a reordered file
+and a trailing newline, restore a tail, retry the original receipt
+and accept a new dependent worker. The old snapshot remains
+unchanged. The first status cost still needs attention.

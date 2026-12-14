@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -1760,6 +1761,38 @@ test("a checkpoint cannot mix rows from two publications across a yield", async 
     assert.deepEqual(saved.encode(header), encoder.capture(later).encode(header));
   } finally {
     now.mock.restore();
+  }
+});
+
+test("recovery checks the owner's claim after yielding during tail replay", async (t) => {
+  const directory = await temporaryStore(t);
+  const writer = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const requests = Array.from({ length: 129 }, (_, i) => {
+    const transition = { kind: "capacity_changed" as const, maxConcurrent: i + 1 };
+    return { requestId: "change-" + i, payloadDigest: digestValue(transition), transition };
+  });
+  await writer.appendBatch(requests);
+  await writer.close();
+  const store = await DurableStore.open({ directory });
+  const path = join(directory, "owner", "claim.json");
+  const original = await readFile(path);
+  const claim = await retainedOwner(directory);
+  const replacement = JSON.stringify({ ...claim, token: randomUUID() });
+  let clock = 0;
+  const now = t.mock.method(performance, "now", () => (clock += 10));
+  const turn = setImmediate(() => writeFileSync(path, replacement));
+  try {
+    await assert.rejects(store.resume(), { code: "owner_unconfirmed" });
+    assert.equal(await readFile(path, "utf8"), replacement);
+    assert.deepEqual(
+      store.frames.map((frame) => frame.record.requestId),
+      requests.map((r) => r.requestId),
+    );
+  } finally {
+    clearImmediate(turn);
+    now.mock.restore();
+    await writeFile(path, original);
+    await store.close();
   }
 });
 

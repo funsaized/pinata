@@ -1,6 +1,7 @@
 import { setImmediate } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { coreStateSchema, type CoreState } from "../contracts/lifecycle.ts";
-import type { Checkpoint } from "../contracts/storage.ts";
+import type { Checkpoint, JournalFrame } from "../contracts/storage.ts";
 import {
   isFrozenSnapshot,
   isRowTable,
@@ -20,6 +21,71 @@ const comma = Buffer.from(",");
 const end = Buffer.from("}");
 const emptyTables = Object.fromEntries(snapshotTables.map((name) => [name, {}]));
 const rowsPerBatch = 64;
+
+function snapshotPrefix(header: Checkpoint): Buffer {
+  return Buffer.from(JSON.stringify(header).slice(0, -1) + ',"snapshot":{');
+}
+
+type Cursor = { revision: number; offset: number };
+
+// This prefix is just a hint for the encoder below. Small, reordered
+// and legacy files go straight to the regular checkpoint parser.
+export function checkpointCursor(
+  bytes: Buffer,
+  frames: readonly JournalFrame[],
+): Cursor | undefined {
+  if (bytes.length < 256 * 1024) return;
+  const match = /^\{"schemaVersion":1,"revision":(\d+),/.exec(bytes.toString("utf8", 0, 64));
+  if (!match) return;
+  const revision = Number(match[1]);
+  if (revision > frames.length) return;
+  const digest = revision ? frames[revision - 1].digest : "";
+  const prefix = snapshotPrefix({ schemaVersion: 1, revision, digest, projection: "core" });
+  if (bytes.subarray(0, prefix.length).equals(prefix)) return { revision, offset: prefix.length };
+}
+
+// Encode from semantic replay, checking that schema validation neither
+// drops nor changes any row. The file must match every byte including EOF.
+export function* matchesCheckpoint(
+  bytes: Buffer,
+  cursor: Cursor,
+  state: CoreState,
+): Generator<void, boolean> {
+  let offset = cursor.offset;
+  function matches(text: string): boolean {
+    const part = Buffer.from(text);
+    const start = offset;
+    offset += part.length;
+    return bytes.subarray(start, offset).equals(part);
+  }
+
+  const metadata = { ...state, ...emptyTables };
+  const checked = coreStateSchema.parse(metadata);
+  if (checked.revision !== cursor.revision || !isDeepStrictEqual(checked, metadata)) return false;
+  let separator = "";
+  for (const [field, value] of Object.entries(checked)) {
+    if (value === undefined) continue;
+    if (!matches(separator + JSON.stringify(field) + ":")) return false;
+    separator = ",";
+    if (!isRowTable(field)) {
+      if (!matches(JSON.stringify(value))) return false;
+      continue;
+    }
+    if (!matches("{")) return false;
+    const table = state[field];
+    const keys = Object.keys(table);
+    for (let i = 0; i < keys.length; i += rowsPerBatch) {
+      const batch = keys.slice(i, i + rowsPerBatch);
+      const rows = Object.fromEntries(batch.map((key) => [key, table[key]]));
+      const parsed = coreStateSchema.shape[field].parse(rows);
+      if (!isDeepStrictEqual(parsed, rows)) return false;
+      if (!matches((i ? "," : "") + JSON.stringify(parsed).slice(1, -1))) return false;
+      yield;
+    }
+    if (!matches("}")) return false;
+  }
+  return matches("}}") && offset === bytes.length;
+}
 
 // V1 state tables are independent records. Validate all metadata and any
 // rows not already checked by that exact schema. Encoded bytes are reusable
@@ -84,7 +150,7 @@ export class CheckpointEncoder {
       run: checked.run,
       revision: checked.revision,
       encode(header) {
-        const start = Buffer.from(JSON.stringify(header).slice(0, -1) + ',"snapshot":{');
+        const start = snapshotPrefix(header);
         return Buffer.concat([start, ...parts, end, end]);
       },
     };

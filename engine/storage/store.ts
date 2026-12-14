@@ -3,10 +3,8 @@ import { mkdir, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import {
-  checkpointSchema,
   type CoreState,
   type Checkpoint,
-  journalFrameSchema,
   journalRecordSchema,
   manifestSchema,
   type ArtifactRef,
@@ -14,7 +12,7 @@ import {
   type Manifest,
   type Transition,
 } from "../contracts/index.ts";
-import { replayTransitions } from "../core/state.ts";
+import { replayForOwner, replayTransitions } from "../core/state.ts";
 import {
   freezeOwned,
   isFrozenSnapshot,
@@ -32,6 +30,7 @@ import {
   syncDirectory,
   type FaultHook,
 } from "./io.ts";
+import { finishReplay, verifyCheckpoint } from "./replay.ts";
 import { CheckpointEncoder } from "./checkpoint.ts";
 import { digestLargeRecord } from "./large-record.ts";
 import { fileBatches } from "./file-batches.ts";
@@ -64,6 +63,8 @@ function detachEnvelope<T extends AppendRequest>(request: T): T {
   return { ...request, transition, artifacts: structuredClone(request.artifacts) };
 }
 
+type Restored = { state: CoreState; checkpointRevision: number };
+
 type ArtifactVersion = Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;
 
 function sameArtifactVersion(left: ArtifactVersion, right: ArtifactVersion): boolean {
@@ -85,7 +86,7 @@ export class DurableStore {
   readonly manifest: Manifest;
   readonly owner: OwnerClaim;
   readonly replayWarnings: readonly string[];
-  private readonly projection?: CoreState;
+  private projection?: CoreState;
   private committed: JournalFrame[];
   private readonly journal: FileHandle;
   private journalVersion: ArtifactVersion;
@@ -163,29 +164,12 @@ export class DurableStore {
     const checkpointBytes = await readOptional(join(directory, "checkpoints", "latest.json"));
     if (checkpointBytes) {
       try {
-        const checkpoint = checkpointSchema.parse(JSON.parse(checkpointBytes.toString("utf8")));
-        const expectedDigest = checkpoint.revision
-          ? inspection.frames[checkpoint.revision - 1]?.digest
-          : "";
-        if (checkpoint.digest !== expectedDigest)
-          throw new Error("Checkpoint does not match the journal chain");
-        if (checkpoint.projection === "core") {
-          const saved = checkpoint.snapshot;
-          if (!saved) throw new Error("Checkpoint projection is missing its snapshot");
-          // A checksum binds bytes to a revision, not their meaning. Preserve
-          // semantic corruption detection before using a rebuildable projection.
-          const expected = replayTransitions(manifest.run, inspection.frames, {
-            through: checkpoint.revision,
-          });
-          if (digestValue(saved) !== digestValue(expected))
-            throw new Error("Checkpoint state does not match journal");
-          projection = expected;
-        } else if (checkpoint.state) {
-          const snapshot = await verifyArtifact(directory, checkpoint.state);
-          const frames = journalFrameSchema.array().parse(JSON.parse(snapshot.toString("utf8")));
-          if (digestValue(frames) !== digestValue(inspection.frames.slice(0, checkpoint.revision)))
-            throw new Error("Checkpoint state does not match journal");
-        }
+        projection = await verifyCheckpoint(
+          directory,
+          manifest.run,
+          inspection.frames,
+          checkpointBytes,
+        );
       } catch (cause) {
         replayWarnings.push(
           `Ignored invalid checkpoint; replayed the authoritative journal: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -227,11 +211,24 @@ export class DurableStore {
 
   // Resume from the verified projection in this store. No journal frame
   // or mutable checkpoint table is exposed to the runtime.
-  restore(): { state: CoreState; checkpointRevision: number } {
+  restore(): Restored {
     return {
       state: replayTransitions(this.manifest.run, this.committed, { from: this.projection }),
       checkpointRevision: this.projection?.revision ?? 0,
     };
+  }
+
+  // Only the new runtime takes ownership of a freshly opened store.
+  // Hand it the private replay tables once. Later reads still rebuild
+  // detached projections from the authoritative frames.
+  async resume(): Promise<Restored> {
+    const from = this.projection;
+    this.projection = undefined;
+    const checkpointRevision = from?.revision ?? 0;
+    if (from?.revision === this.committed.length) return { state: from, checkpointRevision };
+    const state = await finishReplay(replayForOwner(this.manifest.run, this.committed, { from }));
+    if (state.revision > checkpointRevision) await this.assertOwner();
+    return { state, checkpointRevision };
   }
 
   // The durable writer already indexes every committed request. Compare

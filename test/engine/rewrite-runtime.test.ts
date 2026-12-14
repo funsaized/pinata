@@ -20,7 +20,9 @@ import { dependencyResults, initialState, reduce } from "../../engine/core/state
 import { assignmentUsage } from "../../engine/core/usage.ts";
 import { Runtime, type RuntimeOptions, type WorkerResolver } from "../../engine/runtime/index.ts";
 import { openSavedSource } from "../../engine/sources/saved.ts";
+import { checkpointCursor, matchesCheckpoint } from "../../engine/storage/checkpoint.ts";
 import { DurableStore, readOwner, reconcileStore } from "../../engine/storage/index.ts";
+import { finishReplay } from "../../engine/storage/replay.ts";
 
 const executeFile = promisify(execFile);
 const runtimeUrl = new URL("../../engine/runtime/index.ts", import.meta.url).href;
@@ -960,6 +962,105 @@ test("reduced state checkpoints preserve replayed tails, exact receipts and sema
   await store.close();
   await world.reopen();
   assert.deepEqual(await world.runtime.query({ kind: "status" }, caller), expected);
+});
+
+test("recovery checks every group of a large checkpoint before using it with a tail", async (t) => {
+  const world = await fixture(t);
+  const directory = world.directory;
+  const workers = Array.from({ length: 129 }, (_, i) => ({
+    ...worker("worker-" + i),
+    task: "Task " + i + " " + '🪅"\n'.repeat(300),
+  }));
+  const request = { requestId: "team", command: { kind: "create", workers } };
+  const receipt = await world.runtime.execute(request, caller);
+  accepted(receipt);
+  const original = await world.runtime.query({ kind: "status" }, caller);
+  assert(original.kind === "status");
+  await world.runtime.close();
+
+  const path = join(directory, "checkpoints", "latest.json");
+  const bytes = await readFile(path);
+  const store = await DurableStore.open({ directory });
+  try {
+    assert.deepEqual(store.replayWarnings, []);
+    const saved = store.replayState;
+    assert(saved);
+    assert.deepEqual(saved, original.state);
+    const cursor = checkpointCursor(bytes, store.frames);
+    assert(cursor);
+    let clock = 0;
+    const now = t.mock.method(performance, "now", () => (clock += 10));
+    let yielded = false;
+    const turn = setImmediate(() => {
+      yielded = true;
+    });
+    try {
+      assert(await finishReplay(matchesCheckpoint(bytes, cursor, saved)));
+      assert(yielded);
+    } finally {
+      clearImmediate(turn);
+      now.mock.restore();
+    }
+    saved.workers["worker-128"].tools.push("forged");
+    assert.equal(await finishReplay(matchesCheckpoint(bytes, cursor, saved)), false);
+    assert.deepEqual(store.restore().state, original.state);
+    const transition = { kind: "capacity_changed" as const, maxConcurrent: 7 };
+    await store.append({ requestId: "tail", transition, payloadDigest: digestValue(transition) });
+  } finally {
+    await store.close();
+  }
+
+  const journal = await readFile(join(directory, "journal.jsonl"));
+  const text = bytes.toString("utf8");
+  const changed = text.replace("Task 128 ", "Fake 128 ");
+  assert.notEqual(changed, text);
+  assert.equal(Buffer.byteLength(changed), bytes.length);
+  const reordered = canonicalJson(JSON.parse(text));
+  assert.notEqual(reordered, text);
+  const damaged = [
+    changed,
+    text.replace(/"digest":"[0-9a-f]{64}"/, '"digest":""'),
+    text.slice(0, -1),
+    text + "x",
+    text.slice(0, -1) + ',"unexpected":true}',
+  ];
+  for (const encoding of [text, reordered, text + "\n", ...damaged]) {
+    await writeFile(path, encoding);
+    const reader = await DurableStore.open({ directory });
+    try {
+      const invalid = damaged.includes(encoding);
+      assert.equal(reader.replayWarnings.length, invalid ? 1 : 0);
+      assert.deepEqual(reader.replayState, invalid ? undefined : original.state);
+      const detached = reader.restore();
+      const resumed = await reader.resume();
+      assert.deepEqual(resumed, detached);
+      assert.equal(resumed.checkpointRevision, invalid ? 0 : receipt.revision);
+      assert.equal(resumed.state.maxConcurrent, 7);
+      assert.equal(resumed.state.revision, receipt.revision + 1);
+      assert.equal(reader.replayState, undefined);
+      detached.state.workers["worker-128"].tools.push("edited");
+      assert.throws(() => resumed.state.workers["worker-128"].tools.push("edited"), TypeError);
+      assert.deepEqual(reader.restore().state, resumed.state);
+    } finally {
+      await reader.close();
+    }
+    assert.equal(await readFile(path, "utf8"), encoding);
+    assert.deepEqual(await readFile(join(directory, "journal.jsonl")), journal);
+  }
+  await writeFile(path, bytes);
+  await world.reopen();
+  assert.deepEqual(await world.runtime.execute(request, caller), receipt);
+  accepted(
+    await world.runtime.execute(
+      { requestId: "extra", command: { kind: "add", workers: [worker("later", ["worker-128"])] } },
+      caller,
+    ),
+  );
+  const latest = await world.runtime.query({ kind: "status" }, caller);
+  assert(latest.kind === "status");
+  assert.equal(latest.state.maxConcurrent, 7);
+  assert.equal(latest.state.latest.later, 1);
+  assert.equal(Object.hasOwn(original.state.latest, "later"), false);
 });
 
 for (const fail of [false, true]) {
