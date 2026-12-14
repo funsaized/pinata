@@ -27,6 +27,7 @@ import {
   type ConversationManifest,
 } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { processArtifacts } from "../../engine/backends/process-transport.ts";
 
 function artifactPort(): ArtifactPort {
   const bytesByDigest = new Map<string, Buffer>();
@@ -395,6 +396,48 @@ test("verified chunks recheck identity, counts and links across reordered or dam
   changed[127] = changed[127].replace("m127", "x127");
   await assert.rejects(verifyConversation(await store(changed), reader), /broken entry chain/);
   await verifyConversation(manifest, reader);
+});
+
+test("conversation reads trust only private bytes for the requested file and reference", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-conversation-reader-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const files = processArtifacts(directory);
+  const original = Buffer.from('{"type":"session","id":"one"}\n');
+  const other = Buffer.from('{"type":"session","id":"two"}\n');
+  const first = await files.put(original);
+  const second = await files.put(other);
+
+  const target = { ...first };
+  const pending = materializeConversation(target, files);
+  target.digest = second.digest;
+  await assert.rejects(pending, /content changed/);
+  const result = await materializeConversation(first, files);
+  result.fill(0);
+  assert.deepEqual(await materializeConversation(first, files), original);
+
+  const shared = await files.read(first);
+  const reader = {
+    shared,
+    async read(ref: typeof first) {
+      assert.deepEqual(ref, first);
+      return this.shared;
+    },
+  };
+  const copy = await materializeConversation(first, reader);
+  shared.set(other);
+  assert.deepEqual(copy, original);
+  await assert.rejects(materializeConversation(first, reader), /content changed/);
+
+  const port = { ...files };
+  port.read = async (ref) => {
+    port.read = files.read;
+    ref.digest = second.digest;
+    return files.read(ref);
+  };
+  await assert.rejects(materializeConversation(first, port), /content changed/);
+  assert.deepEqual(await materializeConversation(first, port), original);
+  await writeFile(join(directory, "artifacts", first.digest), other);
+  await assert.rejects(materializeConversation(first, port), /corrupt/);
 });
 
 test("large conversation pages reuse checked IDs but recheck every file and external parent", async (t) => {

@@ -60,7 +60,7 @@ import {
   snapshotProjection,
 } from "../core/indexes.ts";
 import { initialState, ProjectionWriter } from "../core/state.ts";
-import { artifactReader } from "../storage/journal.ts";
+import { artifactReader } from "../storage/artifact-reader.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
 import { finishReplay } from "../storage/replay.ts";

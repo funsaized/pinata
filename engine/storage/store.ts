@@ -35,7 +35,8 @@ import { finishReplay, verifyCheckpoint, type VerifiedCheckpoint } from "./repla
 import { CheckpointEncoder } from "./checkpoint.ts";
 import { digestLargeRecord } from "./large-record.ts";
 import { fileBatches } from "./file-batches.ts";
-import { inspectForOwner, verifyArtifact, verifyArtifactBytes } from "./journal.ts";
+import { inspectForOwner, verifyArtifact } from "./journal.ts";
+import { verifyArtifactBytes } from "./artifact-reader.ts";
 import { isConversationManifest, parseConversationManifest } from "./conversation.ts";
 import { assertOwner, claimOwner, releaseOwner, type OwnerClaim } from "./owner.ts";
 

@@ -18,7 +18,7 @@ import {
   type CleanupReceipt,
   type WorkspaceRequest,
 } from "../../engine/contracts/index.ts";
-import { artifactReader } from "../../engine/storage/journal.ts";
+import { artifactReader } from "../../engine/storage/artifact-reader.ts";
 import { type FaultHook } from "../../engine/storage/io.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { readManifest } from "../../engine/workspace/capture.ts";

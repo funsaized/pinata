@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { artifactReader } from "../../engine/storage/journal.ts";
+import { artifactReader } from "../../engine/storage/artifact-reader.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 import { copyLargeFile } from "../../engine/workspace/copy.ts";
 

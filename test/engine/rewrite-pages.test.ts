@@ -25,7 +25,7 @@ import {
   type ArtifactRef,
 } from "../../engine/contracts/index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
-import { FileComparison } from "../../engine/storage/journal.ts";
+import { FileComparison } from "../../engine/storage/artifact-reader.ts";
 import { ToolPages, toolContentBytes } from "../../engine/sources/pages.ts";
 
 function artifacts() {

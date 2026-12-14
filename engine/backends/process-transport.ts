@@ -23,7 +23,7 @@ import {
   type ArtifactPort,
 } from "../contracts/index.ts";
 import { digestBytes, isMissing, publishImmutable, syncDirectory } from "../storage/io.ts";
-import { artifactReader } from "../storage/journal.ts";
+import { artifactReader } from "../storage/artifact-reader.ts";
 import { supervisorIdentitySchema } from "./supervision/contracts.ts";
 
 export const processOptionsSchema = z.strictObject({

@@ -11,6 +11,7 @@ import type { ArtifactPort } from "../contracts/backend.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { fileBatches, mapFileBatch } from "./file-batches.ts";
 import { digestBytes } from "./io.ts";
+import { fileVerifier } from "./artifact-reader.ts";
 
 // A byte prefix distinguishes storage manifests from arbitrary user JSON and Pi
 // JSONL. Chunk references are flat; chunks are always raw bytes, never manifests.
@@ -80,7 +81,19 @@ export function parseConversationManifest(input: Uint8Array): ConversationManife
 }
 
 async function readBytes(reference: ArtifactRef, artifacts: Reader): Promise<Buffer> {
-  const bytes = Buffer.from(await artifacts.read({ ...reference }));
+  const read = artifacts.read;
+  const expected = { ...reference };
+  const input = await Reflect.apply(read, artifacts, [expected]);
+  // Only the exact built-in file reader returns a private buffer already
+  // verified against this reference. Wrappers can share or change the bytes.
+  if (
+    fileVerifier(read) &&
+    Buffer.isBuffer(input) &&
+    reference.digest === expected.digest &&
+    reference.size === expected.size
+  )
+    return input;
+  const bytes = Buffer.from(input);
   if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
     throw new DomainError("context_unavailable", "Conversation artifact content changed");
   return bytes;

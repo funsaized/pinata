@@ -11,7 +11,7 @@ import {
   type CommandReceipt,
 } from "../../engine/contracts/index.ts";
 import { ConversationQueries } from "../../engine/runtime/queries.ts";
-import { verifyArtifactBytes } from "../../engine/storage/journal.ts";
+import { verifyArtifactBytes } from "../../engine/storage/artifact-reader.ts";
 import { verifyArtifact } from "../../engine/storage/index.ts";
 import { piFixture } from "./rewrite-pi-fixture.ts";
 

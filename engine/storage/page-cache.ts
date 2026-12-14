@@ -1,6 +1,6 @@
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef } from "../contracts/common.ts";
-import { FileComparison, fileVerifier, type FileVerifier } from "./journal.ts";
+import { FileComparison, fileVerifier, type FileVerifier } from "./artifact-reader.ts";
 import { digestBytes, StorageError } from "./io.ts";
 
 type Reopen<T> = (bytes: Buffer) => T;

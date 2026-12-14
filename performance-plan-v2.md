@@ -9770,3 +9770,59 @@ Repeat with a reversal and measure the time outside the steps.
 tests, the new cases on all three Node versions, package, API,
 reference and changed prose checks. The file-reader split in
 `lab/reader-files.py` is a separate experiment.
+
+#### Use the exact file reader's verified result
+
+`lab/p4-thirty-two.sh` tests the separate file reader built
+by `lab/reader-files.py`. Move the existing registry,
+comparison buffer, path lookup and file verifier into
+`engine/storage/artifact-reader.ts`. Only an exact registered
+read can return its own buffer directly. Snapshot the method
+and reference before awaiting it, preserve the receiver and
+compare the reference on return. An unregistered method,
+including any wrapper, keeps the copy and digest check.
+Keep custom and runtime-store reads observable. Use the file
+reader on saved sources and the existing process and execution
+paths. No directory, caller or worker identity is a cache key
+for this decision.
+
+`reader-probe`, six rotations of `lab/conv-bench.mjs` with
+the same 100,000 entries. Each file still opens for each
+read. Times in ms.
+
+| Operation | Release | With compact links and file reader | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: |
+| Verify cold | 296 | 286 | 1.04×, 0.97–1.14, 0.06 |
+| Verify unchanged | 270 | 69 | 3.98×, 3.65–4.47, 0.32 |
+| Verify append | 263 | 65 | 4.11×, 3.69–4.61, 0.36 |
+| Verify early edit | 275 | 57 | 4.77×, 4.14–5.50, 0.52 |
+| Query on append | 274 | 66 | 4.19×, 3.71–4.62, 0.30 |
+| Remaining 999 pages | 580 | 343 | 1.68×, 1.59–1.83, 0.09 |
+| Materialize original session | 100 | 78 | 1.33×, 1.21–1.49, 0.10 |
+| Full reader exercise and exit | 5,784 | 2,439 | 2.38×, 2.33–2.42, 0.04 |
+| Total CPU | 7,353 | 3,755 | 1.97×, 1.87–2.07, 0.08 |
+| Peak RSS, MiB | 327 | 304 | 1.07×, 1.05–1.09, 0.02 |
+
+Removing only the file change took 2,833 ms, 4,537 ms CPU
+and 331 MiB peak. File change alone 1.175× (1.12–1.20,
+SD 0.03), about 15% lower elapsed. `reader-audit` matched
+all 104 cases across the three arms. No active resources
+reported after dropping the reader. Heap growth while holding
+the index was 1.22 MiB relative to release and 0.02 MiB after
+dropping it. Maximum timer gaps at cold verify were 6.23 →
+6.31 ms, after edit 2.98 → 2.26, on the new query after
+append 2.94 → 3.50 and while materializing 25.67 → 24.78.
+Check the final concatenation and hashing burst next.
+
+`lab/p4-thirty-three.sh` and `logs/p4-reader-*` cover
+the integrated change. 347 focused passes, including workspace
+copy and recovery, plus checks of types, public API, reference
+and actual package install. The package smoke exercised 40
+commands, five scripted assignments and Pi 1.10.0.
+`reader-real-{22.19.0,24.19.0,26.14.0}` matched all
+104 cases on all six arms per runtime, including the proposed
+buffer and indexing experiments. Those experimental trees
+overlay just the modules under study on `owner-sync`. They
+exercise the storage and query APIs, without running a new
+runtime on the older snapshot module. Run full integration
+on the branch itself.

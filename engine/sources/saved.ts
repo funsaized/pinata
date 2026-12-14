@@ -19,13 +19,9 @@ import {
 import { replaySaved } from "../core/state.ts";
 import { snapshotProjection } from "../core/indexes.ts";
 import { MessageQueries } from "../core/messages.ts";
-import {
-  inspectSavedStore,
-  recheckSavedStore,
-  verifyArtifactBytes,
-  type SavedCheck,
-} from "../storage/journal.ts";
+import { inspectSavedStore, recheckSavedStore, type SavedCheck } from "../storage/journal.ts";
 import { StorageError } from "../storage/io.ts";
+import { artifactReader, verifyArtifactBytes } from "../storage/artifact-reader.ts";
 import { finishReplay } from "../storage/replay.ts";
 import { freezeOwned } from "../runtime/immutable.ts";
 import { ConversationQueries, savedConversation } from "../runtime/queries.ts";
@@ -178,9 +174,7 @@ function savedSource(directory: string, { view, owner }: Inspection): RuntimeSou
       }),
     );
   }
-  const conversations = new ConversationQueries({
-    read: (ref) => verifyArtifactBytes(directory, ref),
-  });
+  const conversations = new ConversationQueries({ read: artifactReader(directory) });
   const source: RuntimeSource = {
     run: state.run,
     location: { workspace: view.manifest.workspace, directory },

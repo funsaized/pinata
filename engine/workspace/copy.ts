@@ -13,7 +13,7 @@ import {
 import { dirname, join } from "node:path";
 import type { ArtifactPort, ArtifactRef } from "../contracts/index.ts";
 import { StorageError } from "../storage/io.ts";
-import { artifactFile } from "../storage/journal.ts";
+import { artifactFile } from "../storage/artifact-reader.ts";
 import { sameFileState } from "./paths.ts";
 
 function unsupported(error: unknown): boolean {
