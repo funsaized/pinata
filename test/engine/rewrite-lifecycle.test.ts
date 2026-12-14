@@ -1059,6 +1059,18 @@ test("rebuilt evidence keeps record and attempt order through the next edit", ()
   assert.equal(readinessFor(before, key), "effect_unconfirmed");
   assert.equal(readinessFor(after, key), "ready");
   assert.equal(before.effects["__proto__"].status, "uncertain");
+  const recovered = indexSnapshot(structuredClone(before));
+  for (const view of [
+    new StateSnapshots(recovered).capture(recovered),
+    new StateSnapshots().capture(before),
+  ]) {
+    assert.equal(Object.getPrototypeOf(view.effects), Object.prototype);
+    assert(Object.isFrozen(view.effects));
+    assert.deepEqual(Object.keys(view.effects), Object.keys(before.effects));
+    assert.deepEqual(view.effects, before.effects);
+    assert(Object.hasOwn(view.effects, "__proto__"));
+    assert(Object.isFrozen(view.effects["__proto__"].effect));
+  }
   for (const snapshot of [before, after, indexSnapshot(structuredClone(after))]) {
     assert.deepEqual(
       assignmentAttempts(snapshot, key).map(({ attempt }) => attempt.ordinal),
@@ -1431,6 +1443,39 @@ test("suspending, abandoning or rejecting a saved suffix leaves earlier attempts
   assert.throws(() => Array.from(replaySaved("run", [...tail, tail[0]], prefix)), /not contiguous/);
   assert.throws(() => replaySaved("another", tail, prefix).next(), /another run/);
   assert.deepEqual(prefix, original);
+});
+
+test("initial and updated snapshots keep opaque IDs as own keys in ordinary frozen records", () => {
+  const world = fixture([{ id: "listener" }]);
+  const ids = ["4294967295", "__proto__", "constructor", "0", "003", "toString", "1"];
+  for (const id of ids)
+    world.command(id, { kind: "steer", worker: "listener", messageId: id, text: "next" });
+  const before = world.state;
+  const saved = indexSnapshot(structuredClone(before));
+  const snapshots = new StateSnapshots(saved);
+  const first = snapshots.capture(saved);
+  const writer = new ProjectionWriter(saved, snapshots);
+  const extra = "hasOwnProperty";
+  world.command(extra, { kind: "steer", worker: "listener", messageId: extra, text: "last" });
+  const updated = snapshots.capture(writer.stage(world.history[before.revision])());
+  for (const [view, original] of [
+    [first, before],
+    [updated, world.state],
+  ]) {
+    for (const name of ["receipts", "inbox"] as const) {
+      const table = view[name];
+      assert.equal(Object.getPrototypeOf(table), Object.prototype);
+      assert(Object.isFrozen(table));
+      assert.deepEqual(Object.keys(table), Object.keys(original[name]));
+      for (const key of ids) {
+        assert(Object.hasOwn(table, key));
+        assert(Object.isFrozen(table[key]));
+        assert.deepEqual(table[key], original[name][key]);
+      }
+    }
+  }
+  assert(!Object.hasOwn(first.inbox, extra));
+  assert(Object.hasOwn(updated.inbox, extra));
 });
 
 test("a synchronous snapshot finishes a pending recovery slice without exposing a staged edit", () => {

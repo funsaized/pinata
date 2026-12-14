@@ -9406,6 +9406,76 @@ in five pairs. Process time was 14.17 → 9.79 s, CPU 21.74 →
 14.53 s and peak RSS 1,383 → 1,044 MiB. The journal tails,
 views, checkpoints and receipts matched again.
 
+#### Keep normal iteration on the small repeated views
+
+`lab/view-choice.py` and `lab/p4-thirty-one.sh` extend the
+screen in `table-little`, `table-ui` and `table-many`.
+After each of 128 steers on 64 workers, the all-dictionary
+version took 8.81 ms total for the queries and 3.42 ms for
+the checks. Copying small tables with spread took 14.92
+and 0.80 ms. Building small ones with `Object.fromEntries`
+took 9.18 and 0.84 ms. Four rotations. On 134,001 revisions,
+always building pairs raised the 47-query total to 212 ms,
+versus 126 with pairs only below 1,024 keys. Two rotations.
+On 26,001 revisions the same choice took 33 ms for 63 queries
+and 6.93 for enumeration. The one-pass dictionary took 26
+and 9.25 ms. Three rotations.
+
+Keep the pair version on a changed table with fewer than
+1,024 keys. On the first recovered read and larger changes,
+fill the table without inherited setters and give it the
+usual prototype before freezing it. Test own keys and exact
+key order on both sides of the threshold, including an
+effect named `__proto__` among 4,100 effects.
+
+`lab/p4-thirty-two.sh` has six rotations of v0.2.2,
+`view-binding` and `view-final`. All 54 processes agreed
+on order and checksums within their workloads. The new tests
+pass under all three runtimes in `logs/p4-ready-test-*`.
+
+| `table-final-small`, 128 cycles on each team | 1 | 8 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: |
+| Sum of queries, ms | 11.91 → 8.03 | 11.73 → 8.06 | 12.94 → 10.18 | 14.65 → 9.83 |
+| Checks including iteration, ms | 1.71 → 1.07 | 0.97 → 0.90 | 0.85 → 0.88 | 0.86 → 0.88 |
+| Paired whole interaction | 1.06× | 1.11× | 1.01× | 1.00× |
+| Range | 0.89–1.41 | 0.93–1.40 | 0.83–1.47 | 0.92–1.26 |
+
+No reliable gain on the entire small interaction. The full
+process took 1,431 → 1,415 ms with 1,436 → 1,403 ms CPU.
+The remaining table compares `table-final-one` and
+`table-final-many`. `lab/history-render.mjs` admits each
+follow-up, queries status, enumerates receipts and inbox,
+and calls the real 120-column Fleet widget with motion off.
+This times building the widget, without any terminal output.
+
+| Measure | 26,001 revisions, next 127 | 134,001 revisions, next 95 |
+| --- | ---: | ---: |
+| First query after open, ms | 74.52 → 20.18 | 307.07 → 99.65 |
+| Sum of admissions, ms | 189.14 → 184.95 | 160.29 → 145.15 |
+| Sum of status queries, ms | 127.16 → 58.47 | 575.26 → 256.18 |
+| Query p95, ms | 1.22 → 0.76 | 7.49 → 3.94 |
+| Enumeration, ms | 13.62 → 16.07 | 151.05 → 168.30 |
+| Widget, ms | 46.12 → 3.92 | 255.60 → 3.36 |
+| Whole repeated interaction, ms | 378.26 → 263.78 | 1,151.68 → 568.73 |
+| Paired ratio, range, SD | 1.44×, 1.10–1.62, 0.18 | 1.99×, 1.71–2.24, 0.22 |
+| Interaction p95, ms | 3.54 → 2.59 | 14.45 → 7.55 |
+| Interaction CPU, ms | 352 → 226 | 1,121 → 543 |
+| Close, ms | 121 → 127 | 547 → 540 |
+| Close CPU, ms | 168 → 256 | 1,093 → 1,107 |
+| Full elapsed / CPU, s | 3.34 / 4.98 → 2.66 / 3.96 | 15.08 / 22.52 → 10.45 / 15.54 |
+| Peak tree RSS, MiB | 416 → 365 | 1,405 → 958 |
+
+Reversing only the table change raised the repeated totals
+to 301 and 855 ms. Keeping it gave 1.14× (0.90–1.26,
+SD 0.12) and 1.50× (1.20–1.98, SD 0.25). It reduced the
+longest timer gap in the long interaction from 10.72 to
+7.93 ms. Without it, enumeration took 13.79 and 161.97 ms,
+the widget 3.75 and 3.22 ms. The widget gain comes from
+earlier branch work. Enumeration got slower with the new
+representation and the smaller close already cost 256 ms
+CPU before this change. The full requested interaction wins
+in every pair versus release, including iteration and edits.
+
 ### Continuing after a saved Pi conversation
 
 #### Separating execution time from queueing

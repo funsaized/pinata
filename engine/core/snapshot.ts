@@ -73,6 +73,13 @@ function copyFrozen(value: object, copies: WeakMap<object, object>): object {
   return Object.freeze(copy);
 }
 
+// Fill each table once without inherited setters for opaque IDs like
+// "__proto__". Readers still see ordinary frozen records.
+function freezeTable(table: Record<string, object>): object {
+  Object.setPrototypeOf(table, Object.prototype);
+  return Object.freeze(table);
+}
+
 export class StateSnapshots {
   // A table name means the key itself was parsed by that table's row
   // schema and frozen. Other keys map to their detached snapshot copies.
@@ -100,9 +107,10 @@ export class StateSnapshots {
   private *retainRows(state: CoreState): Generator<void, void> {
     let count = 0;
     for (const name of snapshotTables) {
-      const table: Record<string, object> = { ...state[name] };
-      for (const key of Object.keys(table)) {
-        const row = table[key];
+      const source = state[name];
+      const table: Record<string, object> = Object.create(null);
+      for (const key of Object.keys(source)) {
+        const row = source[key];
         if (this.rows.has(row)) table[key] = this.captureRow(row);
         else {
           const attempt = name === "attempts" ? state.attempts[key] : undefined;
@@ -112,7 +120,7 @@ export class StateSnapshots {
         }
         if (++count % 64 === 0) yield;
       }
-      this.tableCopies.set(state[name], Object.freeze(table));
+      this.tableCopies.set(source, freezeTable(table));
     }
     this.needsInitialView = false;
     this.preparing = undefined;
@@ -194,9 +202,20 @@ export class StateSnapshots {
       let captured = reusable?.get(value);
       if (!captured) {
         if (isRowTable(name)) {
-          const table: Record<string, object> = { ...state[name] };
-          for (const key of Object.keys(table)) table[key] = this.captureRow(table[key], copies);
-          captured = Object.freeze(table);
+          const source = state[name];
+          const keys = Object.keys(source);
+          // Readers frequently enumerate small tables. Building them from
+          // pairs keeps iteration cheap, but large histories pay for every
+          // temporary pair on each new revision.
+          if (keys.length < 1024) {
+            captured = Object.freeze(
+              Object.fromEntries(keys.map((key) => [key, this.captureRow(source[key], copies)])),
+            );
+          } else {
+            const table: Record<string, object> = Object.create(null);
+            for (const key of keys) table[key] = this.captureRow(source[key], copies);
+            captured = freezeTable(table);
+          }
         } else captured = copyFrozen(value, copies);
         reusable?.set(value, captured);
       }
