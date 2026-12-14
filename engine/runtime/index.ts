@@ -63,6 +63,7 @@ import { initialState, ProjectionWriter } from "../core/state.ts";
 import { artifactReader } from "../storage/journal.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
+import { finishReplay } from "../storage/replay.ts";
 import { RuntimeApplications, type RuntimeApplicationPort } from "./application.ts";
 import { readChanges } from "./changes.ts";
 import { ChildBindings } from "./delegation.ts";
@@ -225,7 +226,7 @@ export class Runtime {
   private readonly options: RuntimeOptions;
   private state: ReturnType<typeof initialState>;
   private publicState?: ReturnType<typeof initialState>;
-  private readonly snapshots = new StateSnapshots();
+  private readonly snapshots: StateSnapshots;
   private readonly messages = new MessageQueries();
   private writer?: ProjectionWriter;
   private pending: Promise<void> = Promise.resolve();
@@ -260,6 +261,7 @@ export class Runtime {
     );
     this.checkpointAttemptRevision = checkpointRevision;
     this.state = state;
+    this.snapshots = new StateSnapshots(state);
     const transaction = <T>(
       operation: (transaction: ExecutionTransaction) => Promise<T>,
     ): Promise<T> =>
@@ -941,8 +943,11 @@ export class Runtime {
     return this.serialize(async () => {
       this.authorize(caller, false);
       switch (request.kind) {
-        case "status":
+        case "status": {
+          const steps = this.snapshots.prepareRecovered(this.state);
+          if (steps) await finishReplay(steps);
           return Object.freeze({ kind: "status", state: this.snapshot() });
+        }
         case "messages":
           return immutable(this.messages.query(this.state, request));
         case "application":

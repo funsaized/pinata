@@ -229,6 +229,10 @@ test("an exact retry shares only the authorized immutable receipt of its run", a
   assert.deepEqual(replay.receipt, receipt);
   assert.notEqual(replay.receipt, receipt);
   assert.equal(await world.runtime.execute(create, caller), replay.receipt);
+  const recovered = await world.runtime.query({ kind: "status" }, caller);
+  assert(recovered.kind === "status");
+  assert.equal(recovered.state.receipts.create.receipt, replay.receipt);
+  assert.equal(await world.runtime.execute(create, caller), replay.receipt);
 });
 
 test("lost acceptance replies and concurrent exact retries preserve one receipt and inbox message", async (t) => {
@@ -1301,6 +1305,57 @@ for (const fail of [false, true]) {
       }
     },
   );
+}
+
+for (const timing of ["before", "during"] as const) {
+  test(`the first restored snapshot stays immutable ${timing} the first new write`, async (t) => {
+    const world = await fixture(t);
+    accepted(await world.runtime.execute(create, caller));
+    const views: ReturnType<typeof initialState>[] = [];
+    const capture = () => {
+      const stop = world.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "snapshot") views.push(event.snapshot);
+      });
+      stop();
+    };
+    const runtime = await world.reopen({
+      fault(point) {
+        if (point === "journal.sync.before") capture();
+      },
+    });
+    if (timing === "before") capture();
+    for (const id of ["a", "b"]) {
+      const request = {
+        requestId: id,
+        command: { kind: "follow_up", worker: "base", messageId: id, text: "Continue" },
+      };
+      const receipt = await runtime.execute(request, caller);
+      accepted(receipt);
+      assert.equal(await runtime.execute(request, caller), receipt);
+    }
+    if (timing === "before") {
+      assert.equal(views[0], views[1]);
+      views.shift();
+    }
+    const status = await runtime.query({ kind: "status" }, caller);
+    assert(status.kind === "status");
+    assert.deepEqual(
+      views.map((view) => view.revision),
+      [1, 2],
+    );
+    const [prior, middle] = views;
+    assert.equal(prior.workers, status.state.workers);
+    assert.throws(() => prior.workers.base.tools.push("extra"), TypeError);
+    assert.equal(prior.latest.base, 1);
+    assert.equal(middle.latest.base, 2);
+    assert.equal(status.state.latest.base, 3);
+    assert(!Object.hasOwn(prior.inbox, "a"));
+    assert(Object.hasOwn(middle.inbox, "a"));
+    assert(!Object.hasOwn(middle.inbox, "b"));
+    assert(Object.hasOwn(status.state.inbox, "b"));
+    const reopened = await world.reopen();
+    assert.deepEqual(await reopened.query({ kind: "status" }, caller), status);
+  });
 }
 
 test("readers share immutable snapshots until the next published revision", async (t) => {

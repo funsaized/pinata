@@ -1433,6 +1433,80 @@ test("suspending, abandoning or rejecting a saved suffix leaves earlier attempts
   assert.deepEqual(prefix, original);
 });
 
+test("a synchronous snapshot finishes a pending recovery slice without exposing a staged edit", () => {
+  const world = fixture(Array.from({ length: 130 }, (_, index) => ({ id: "peer-" + index })));
+  const before = world.state;
+  const state = indexSnapshot(structuredClone(before));
+  const snapshots = new StateSnapshots(state);
+  world.command("later", { kind: "steer", worker: "peer-0", messageId: "later", text: "Wait" });
+  const writer = new ProjectionWriter(state, snapshots);
+  const publish = writer.stage(world.history[before.revision]);
+  const pending = snapshots.prepareRecovered(state);
+  assert(pending);
+  assert.equal(pending.next().done, false);
+  const receipt = snapshots.receipt(state.receipts.create);
+  const original = snapshots.capture(state);
+  assert(pending.next().done);
+  assert.equal(snapshots.prepareRecovered(state), undefined);
+  assert.equal(original.receipts.create.receipt, receipt);
+  assert.equal(Object.keys(original.workers).length, 130);
+  for (const worker of Object.values(original.workers))
+    assert(Object.isFrozen(worker.grants.tools));
+  const next = snapshots.capture(publish());
+  assert.deepEqual(next, world.state);
+  assert.equal(next.workers, original.workers);
+  assert.notEqual(next.inbox, original.inbox);
+  assert.deepEqual(original, before);
+});
+
+test("a recovered snapshot keeps its tables and nested responses across staged edits", () => {
+  const world = fixture([{ id: "one" }, { id: "two", after: ["one"] }]);
+  const first = ref("one");
+  const attemptId = world.start(first);
+  const response = { kind: "response_observed" as const, attemptId, responseId: "__proto__" };
+  world.commit({ ...response, status: "started" });
+  const before = world.state;
+  const state = indexSnapshot(structuredClone(before));
+  Object.freeze(state.attempts[attemptId]);
+  const snapshots = new StateSnapshots(state);
+  const original = snapshots.capture(state);
+  assert.notEqual(original.workers, state.workers);
+  assert.equal(original.workers.one, state.workers.one);
+  assert.notEqual(original.attempts, state.attempts);
+  assert.notEqual(original.attempts[attemptId].responses, state.attempts[attemptId].responses);
+  assert(!Object.isFrozen(state.attempts[attemptId].responses));
+  assert(Object.isFrozen(original.attempts[attemptId].responses));
+  assert(Object.isFrozen(original.workers.one.grants.tools));
+  assert(!snapshots.validated(original.workers.one, "workers"));
+  world.commit({ ...response, status: "completed" });
+  world.outcome(first);
+  world.cleanup(first);
+  world.settle(first);
+  const writer = new ProjectionWriter(state, snapshots);
+  const tail = world.history.slice(before.revision);
+  const staged = tail.map((change) => writer.stage(change));
+  assert.deepEqual(original, before);
+  const retained = [];
+  let expected = before;
+  for (const [index, publish] of staged.entries()) {
+    expected = reduce(expected, tail[index], expected.revision + 1);
+    const current = publish();
+    assert.deepEqual(current, expected);
+    assert.deepEqual(readiness(current), readiness(expected));
+    retained.push({ snapshot: snapshots.capture(current), expected });
+  }
+  for (const entry of retained) {
+    assert.deepEqual(entry.snapshot, entry.expected);
+    assert.equal(entry.snapshot.workers, original.workers);
+    assert.notEqual(
+      entry.snapshot.attempts[attemptId].responses,
+      original.attempts[attemptId].responses,
+    );
+  }
+  assert.deepEqual(original, before);
+  assert.deepEqual(writer.current, world.state);
+});
+
 test("private replay isolates caller records and previous checkpoints through errors", () => {
   const world = fixture([{ id: "one" }, { id: "two", after: ["one"] }]);
   const first = ref("one");

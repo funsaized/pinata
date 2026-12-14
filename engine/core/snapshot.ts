@@ -79,6 +79,44 @@ export class StateSnapshots {
   private readonly rows = new WeakMap<object, object | (typeof snapshotTables)[number]>();
   private readonly tableCopies = new WeakMap<object, object>();
   private publication?: CoreState;
+  private needsInitialView: boolean;
+  private preparing?: Generator<void, void>;
+
+  constructor(owned?: CoreState) {
+    this.publication = owned;
+    this.needsInitialView = Boolean(owned?.revision);
+  }
+
+  // Only the first public view of a recovered runtime has a backlog of
+  // private rows. The runtime holds the same revision until capture ends.
+  prepareRecovered(state: CoreState): Generator<void, void> | undefined {
+    if (this.needsInitialView && state === this.publication)
+      return (this.preparing ??= this.retainRows(state));
+  }
+
+  // The writer may already have staged changes to any table, including
+  // the responses inside an attempt. Detach those maps. The other rows
+  // are replaced on every edit and can go straight to readers once frozen.
+  private *retainRows(state: CoreState): Generator<void, void> {
+    let count = 0;
+    for (const name of snapshotTables) {
+      const table: Record<string, object> = { ...state[name] };
+      for (const key of Object.keys(table)) {
+        const row = table[key];
+        if (this.rows.has(row)) table[key] = this.captureRow(row);
+        else {
+          const attempt = name === "attempts" ? state.attempts[key] : undefined;
+          const value = attempt ? { ...attempt, responses: { ...attempt.responses } } : row;
+          table[key] = freezeOwned(value);
+          this.rows.set(row, table[key]);
+        }
+        if (++count % 64 === 0) yield;
+      }
+      this.tableCopies.set(state[name], Object.freeze(table));
+    }
+    this.needsInitialView = false;
+    this.preparing = undefined;
+  }
 
   changed(table: object): void {
     this.tableCopies.delete(table);
@@ -140,6 +178,13 @@ export class StateSnapshots {
   }
 
   capture(state: CoreState): CoreState {
+    // A synchronous subscription can arrive between two query slices.
+    // Finish the same capture before exposing any of it.
+    const steps = this.prepareRecovered(state);
+    if (steps) {
+      let next = steps.next();
+      while (!next.done) next = steps.next();
+    }
     // Only this writer's current projection reports every in-place edit.
     const reusable = state === this.publication ? this.tableCopies : undefined;
     const copies = new WeakMap<object, object>();

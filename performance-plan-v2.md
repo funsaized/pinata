@@ -9073,3 +9073,234 @@ took 780 / 186 / 185 ms. The first list of a single run took
 3.36 / 3.65 / 3.51 ms. Elapsed through exit took 2,952 / 1,064 /
 1,075 ms (2.76× vs release, 1.00× vs previous). The grouping
 change still accounts for the speedup.
+
+### When does a recovered owner need a public snapshot?
+
+The caller may subscribe immediately, ask for an old receipt
+first, or issue a follow-up and only then request status. Between
+staging and journal sync, a synchronous subscriber still needs the
+previous committed state. A recovered owner can transfer private
+data to a reader only if later edits cannot reach it.
+
+The target here is 3× faster first status on the queue, with a
+faster first status **plus** first follow-up **plus** second status,
+no lost receipts and no later delay at close. Check the reverse
+order too. Treat the timer gap of a synchronous subscription and
+the responsiveness of an asynchronous query separately.
+
+#### First attempts
+
+`lab/recover-snapshot.py` and `lab/owner-read.py` start at
+`cb459cc`. `lab/history-live.mjs` restores the same release
+files in an independent directory before each process. Keep the
+first view, continue 16 different workers in sequence and read
+status after each command. Reissue the first request, check
+immutable prior views, original journal prefix and owner removal,
+decode the final checkpoint and save the new journal tail. Verify
+the input fixture hashes again. Elapsed through exit includes
+these checks and forced collections. No model runs.
+
+`adopt-mixed` and `adopt-real` ran three rotations,
+`adopt-big` two. Each cell gives the medians for first status,
+first follow-up and next status in ms.
+
+| Treatment | 100k mixed | One finished queue | Five finished rounds |
+| --- | --- | --- | --- |
+| Control | 49 / 5.6 / 5.2 | 78 / 5.7 / 6.1 | 385 / 10.4 / 32.1 |
+| Freeze like a saved run | 9 / 6.4 / 53.0 | 15 / 6.4 / 95.9 | 79 / 14.7 / 370 |
+| Remember whole tables | 10 / 6.7 / 13.5 | 14 / 6.3 / 12.6 | 83 / 14.7 / 72.8 |
+| Remember each frozen row | 12 / 6.4 / 5.1 | 15 / 6.3 / 1.0 | 90 / 14.3 / 8.2 |
+| Detach attempt rows and copy tables | 25 / 6.1 / 5.1 | 36 / 5.7 / 1.0 | 164 / 10.5 / 7.7 |
+
+A cheap first read can move the copy into the next one. Remembering
+only whole tables also raised close on the largest case from 539
+to 705 ms. Preparing everything during open reduced the first query
+on one queue to 0.7 ms but charged about 16 ms up front. Skipping
+already frozen objects took only 8 ms on the same case. A shallow
+freeze says nothing about a nested array or response map. Reject
+that shortcut. All 64 runs across these three screens produced
+identical first and final state digests, receipts, tail and closing
+checkpoint within each workload.
+
+#### A writer starts before publication
+
+`lab/p4-twenty-five.sh` tested the row approach with an extra
+check for a prior detached receipt. The first prototype
+(`owner-view`) stopped transferring tables before the first
+append. Its new test for a first subscriber **during** sync failed
+on Node 22, 24 and 26. That reader saw the correct old revision but
+a subsequent publication discarded the identity of an unchanged
+worker table. See `logs/adopt-final-focus` and
+`logs/adopt-final-test-*`. Disqualify this build. The other checks
+including the package, public API and generated reference passed.
+
+The diagnostic comparisons below each give release /
+`d1ddf30` / disqualified prototype medians in ms. Same digests in
+all 81 runs. The identity failure shows why those are insufficient.
+
+| Workload | First status | First write | Next status | Later 15 writes and reads |
+| --- | --- | --- | --- | --- |
+| `status-follow`, one queue, nine | 78 / 86 / 16 | 6.3 / 5.8 / 6.2 | 6.4 / 6.5 / 1.0 | 45 / 43 / 38 |
+| `status-mix`, 100k mixed, six | 39 / 53 / 11 | 6.1 / 5.7 / 6.4 | 5.0 / 5.4 / 4.9 | 44 / 44 / 40 |
+| `status-5-full`, five rounds, six | 308 / 372 / 95 | 11.3 / 11.7 / 14.5 | 28 / 32 / 8 | 119 / 131 / 124 |
+| `status-hidden`, one queue, six | No query | 6.1 / 5.5 / 5.5 | 76 / 82 / 83 | 48 / 48 / 48 |
+
+The larger case spent another 3.2 ms on its first write in all
+six pairs vs release. Its first read still blocked for about
+95 ms. The last case lost the entire benefit. Test three changes
+individually. Start tracking reusable tables at writer construction.
+Offer asynchronous readers bounded steps, preserving synchronous
+subscriptions. Compare copying just the editable tables and nested
+response maps with freezing all tables and forking on first edit.
+
+#### Yielding during a status query
+
+`lab/p4-twenty-six.sh` starts with `owner-recheck`. Give the
+snapshot cache the initial private projection when the writer
+starts. The first subscriber during an append now keeps its copy
+of unchanged tables across publication. All 247 focused tests,
+the version checks on 22.19, 24.19 and 26.14, `npm run check`,
+package smoke, public API and generated reference passed. See
+`logs/owner-view-fixed-*`.
+
+`lab/status-input.mjs` starts the 2 ms numbered pipe after
+opening and samples lines sent during the first query. Check
+every reply, the full status digest, source files, release of
+ownership, ten recent events and identity across a query and
+subscription. In this test the input handler can run independently
+of the serialized query. A later write still waits its turn.
+
+`slice-status` tried three rotations on the five-round queue.
+Uninterrupted capture took 87 ms. The within-trial p99 time to
+process input was 85.5 ms. Slicing after groups of 1,024 rows
+took 93 ms with 7.2 ms p99. Groups of 64 took 92 ms with 4.0 ms
+p99. Preparing at open left a 1 ms query with too few input
+samples to compare and charged the work even to callers that
+never asked for a view. In `slice-round`, asking for status
+only after the first write still took about 90 ms on one queue
+unless the owner prepared it in advance.
+
+`lab/row-share.py` changes what the reader owns. Copy each
+mutable table and detach the nested response map from each
+attempt. Deep-freeze the other row data in place. Reuse a
+previously returned receipt and never infer row validation from
+a freeze. Keep the writer's normal publication logic. Apply the
+optimization to the first view of a recovered runtime whether
+or not it has written.
+
+Two rotations of `row-seek` on one queue, before and after a
+write in the same process, gave 21 and 20 ms with sliced row
+sharing vs 17 and 90 ms with whole-table freezing. Deep copying
+entire attempts took 36 and 33 ms. Always trying to freeze private
+rows took 20 and 22 ms. No reason to extend this special handling
+to ordinary live writes. In `row-lag`, two rotations on five
+rounds, sharing rows took 107 ms with 106 ms p99 handler wait.
+Slicing took 110 ms with 7.5 ms p99. The writable tables cost
+time when status comes first. Recheck both orders independently.
+
+#### One immutable view of the committed revision
+
+`lab/p4-twenty-eight.sh` and `lab/history-live.mjs` compare
+release, `owner-sync` (the sources in `d1ddf30`) and
+`view-binding` (only the snapshot and runtime change on that
+tree). Each directory below has six rotations on Node 26.14
+and Btrfs. Open the same recovered history. Ask for status,
+admit one follow-up, ask for status again, repeat the command
+to retrieve its receipt, then admit fifteen more with a query
+after each. Keep old snapshots for comparison through close.
+`view-hidden` skips the initial status. This measures admission
+and inspection, with no providers or workers executing the new
+tasks. Include fixture checks, hashes, forced collections and
+exit in process time.
+
+| Case | First public view, ms | Paired ratio, range, SD | Longest timer gap during view, ms | Next 15 commands and views, ms | Process, s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `view-held`, 26,001 revisions | 77.68 → 42.77 | 1.81×, 1.66–1.92, 0.09 | 78.91 → 4.07 | 58.07 → 46.89 | 3.04 → 2.39 |
+| `view-hidden`, same queue | 74.54 → 43.51 | 1.67×, 1.50–1.94, 0.15 | 75.79 → 4.04 | 56.62 → 50.89 | 2.78 → 2.18 |
+| `view-mixed`, 100,000 revisions | 38.74 → 25.32 | 1.50×, 1.34–1.62, 0.12 | 39.96 → 4.05 | 40.66 → 37.20 | 3.20 → 2.37 |
+
+Before the snapshot change alone, first views took 85, 82 and
+50 ms. The first command with a view already present took 6.22 →
+6.95 ms on the queue, faster in three pairs, and 5.68 → 5.89
+on mixed history, faster in two. Its updated status took 5.95 →
+0.97 and 4.72 → 0.94 ms. Collected heap above startup with the
+queue and its views held fell from 76.3 to 39.8 MiB, including
+6.4 MiB from this last change. CPU fell from 4.50 to 3.56 s and
+peak tree RSS from 415 to 358 MiB on that run. With the first
+view delayed, CPU fell from 4.17 to 3.26 s and peak from 410 to
+340 MiB. On mixed history they fell from 4.85 to 3.91 s and
+434 to 372 MiB. Dropping references left 1.9–2.4 MiB over
+startup in these comparisons.
+
+On five rounds (`view-large`, 134,001 revisions), the first
+view took 312.6 → 106.3 ms. The paired median was 2.91×
+(2.65–3.09, SD 0.15), down from 383.3 ms before this change.
+The worst timer gap during the query fell from 314 to 7.2 ms.
+The first command took 12.9 → 10.8 ms, the next view 28.0 →
+7.8 ms. The remaining fifteen commands and views **slowed**
+from 120.3 to 131.6 ms, 0.95× (0.79–1.22), winning one pair.
+Before this change they took 134.5 ms. Closing a changed run
+still took about half a second. There is no unchanged checkpoint
+to reuse here.
+
+With the views held, collected growth was 344.9 → 179.3 MiB
+(208.9 before this change), after close 354.1 → 179.0, after
+release 3.45 → 3.52. Process time was 14.16 → 9.92 s, paired
+1.41× (1.35–1.45, SD 0.04). CPU was 21.57 → 14.56 s and peak
+RSS 1,386 → 1,045 MiB. In all four workloads the hashes of
+receipts, first updated view, final view, journal extension and
+closing checkpoint matched across all 18 processes per history.
+Every command returned an acceptance at the expected revision
+and each run relinquished its owner claim.
+
+The runtime owns the recovered projection. It now lets readers
+keep rows that the reducer replaces wholesale. A writer still
+owns every editable table, including nested response maps.
+Reusing an immutable receipt preserves its identity. A frozen
+row alone cannot stand in for a schema check. The asynchronous
+status query gets the same 2 ms steps as replay, checking the
+clock every 64 rows. A synchronous subscriber can finish the
+same traversal. The next writer still waits for the query.
+
+`logs/cat-bound-*` covers the combined changes, including
+277 focused tests, type and style checks, public API, generated
+reference and installation. `logs/retained-steps-*` covers the
+selected cases on Node 22.19, 24.19 and 26.14. Cases include
+an in-flight staged change, subscribing before and during a
+journal sync, an attempt already frozen at the top level,
+response ID `__proto__`, edits after publication and another
+reopen. `view-sanity` checks a synchronous subscriber arriving
+while a status request is outstanding.
+
+`view-input` repeats six rotations with a separate process
+writing numbered lines every 2 ms during that first status
+query on five rounds. Within-trial p50 time to the input handler
+was 153.51 → 1.22 ms and p95 was 293.40 → 3.84. At p99 it
+was 305.33 → 5.90 ms, paired 51.91× (37.33–53.67, SD 6.56).
+The previous branch took 368 ms at p99. The p99 echo took
+305.37 → 5.95. Of lines sent during the query, 864/908 on
+release and 0/320 on the candidate waited over 16 ms. Each new
+query spans only about 53 samples, so p99 is close to the worst
+case. This tests dispatch to a handler. Commands that require
+the writer still queue, and the test doesn't render a terminal.
+
+The query itself took 308 → 110 ms and 410 → 116 ms CPU. Open
+plus query took 7.36 → 4.23 s. Through ownership release,
+checks and exit, elapsed time fell from 9.03 to 5.39 s, CPU
+from 12.34 to 7.05 s, peak tree RSS from 1,484 to 779 MiB.
+
+`view-normal` keeps the existing synchronous subscription
+contract. On one round, first subscription took 94.75 →
+43.79 ms, 2.18× (2.03–2.40, SD 0.14). The handler still
+waited 43.13 ms at p99, down from 93.69. Of 128 lines,
+81 waited over 16 ms, none over 50. Opening and subscribing
+took 1.55 → 1.04 s. The process took 2.08 → 1.46 s, CPU
+2.76 → 2.01 s and peak tree RSS 490 → 357 MiB. This API
+can't yield partway through delivering its first snapshot.
+
+Next, separate command service and view capture in the long
+tail on five rounds. Compare updating the changed keys of a
+shallow copy against building a table in one pass. Keep the
+same keys, order, ordinary object prototypes, synchronous
+subscriptions and immutable facts at every committed revision.
+Require a repeatable gain on many successive updates.
