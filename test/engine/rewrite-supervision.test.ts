@@ -29,6 +29,7 @@ import {
   type SupervisorIdentity,
 } from "../../engine/backends/supervision/index.ts";
 import { supervisorIdentitySchema } from "../../engine/backends/supervision/contracts.ts";
+import { writeEnrollment } from "../../engine/backends/supervision/evidence.ts";
 import {
   observeProcesses,
   observeScope,
@@ -136,6 +137,141 @@ function output(events: SupervisorEvent[], stream: "stdout" | "stderr" = "stdout
     )
     .join("");
 }
+
+test(
+  "inspections recheck bytes and repair replaced enrollment files",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const path = join(directory, "enrollment.json");
+    const other = join(directory, "other");
+    const value = { supervisor: randomUUID(), enrolled: [] };
+    const expected = JSON.stringify(value);
+    const inspect = () => writeEnrollment(directory, value, true);
+    const metadata = () => fs.promises.lstat(path, { bigint: true });
+    await writeEnrollment(directory, value, false);
+    const original = await metadata();
+    await inspect();
+    assert.equal((await metadata()).ino, original.ino);
+    await writeFile(path, expected.replace("enrolled", "overrode"));
+    await inspect();
+    assert.equal(await readFile(path, "utf8"), expected);
+    assert.notEqual((await metadata()).ino, original.ino);
+    await fs.promises.link(path, other);
+    await inspect();
+    assert.equal((await metadata()).nlink, 1n);
+    await fs.promises.unlink(path);
+    await fs.promises.symlink(other, path);
+    await inspect();
+    assert((await metadata()).isFile());
+    await fs.promises.chmod(path, 0o644);
+    await inspect();
+    assert.equal((await metadata()).mode & 0o777n, 0o600n);
+    await fs.promises.unlink(path);
+    await inspect();
+    assert.equal(await readFile(path, "utf8"), expected);
+    assert.equal(await readFile(other, "utf8"), expected);
+  },
+);
+
+test(
+  "an unchanged enrollment still needs both successful syncs",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const path = join(directory, "enrollment.json");
+    const value = { supervisor: randomUUID(), enrolled: [] };
+    await writeEnrollment(directory, value, false);
+    const open = fs.promises.open;
+    for (const failed of [path, directory]) {
+      const failure = new Error("Lost enrollment sync");
+      const mock = t.mock.method(
+        fs.promises,
+        "open",
+        async (target: string, flags: string | number) => {
+          const file = await open(target, flags);
+          if (target === failed)
+            t.mock.method(file, "sync", async () => {
+              throw failure;
+            });
+          return file;
+        },
+      );
+      try {
+        syncBuiltinESMExports();
+        await assert.rejects(writeEnrollment(directory, value, true), (error) => error === failure);
+      } finally {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      await writeEnrollment(directory, value, true);
+    }
+  },
+);
+
+test(
+  "a replacement during enrollment sync cannot satisfy the inspection",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const path = join(directory, "enrollment.json");
+    const value = { supervisor: randomUUID(), enrolled: [] };
+    await writeEnrollment(directory, value, false);
+    const original = await readFile(path, "utf8");
+    const replacement = join(directory, "replacement");
+    await writeFile(replacement, original.replace("enrolled", "overrode"), { mode: 0o600 });
+    const open = fs.promises.open;
+    const mock = t.mock.method(
+      fs.promises,
+      "open",
+      async (target: string, flags: string | number, mode?: number) => {
+        const file = await open(target, flags, mode);
+        if (target === path) {
+          const sync = file.sync.bind(file);
+          t.mock.method(file, "sync", async () => {
+            await sync();
+            await fs.promises.rename(replacement, path);
+          });
+        }
+        return file;
+      },
+    );
+    try {
+      syncBuiltinESMExports();
+      await writeEnrollment(directory, value, true);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    await assert.rejects(fs.promises.stat(replacement), { code: "ENOENT" });
+    assert.equal(await readFile(path, "utf8"), original);
+  },
+);
+
+test(
+  "a guardian serializes inspect and fresh enrollment, including after an unsuccessful write",
+  { skip: !posix, timeout: 20_000 },
+  async (t) => {
+    const { handle, events } = await launch(t, "hold");
+    await until(() => output(events).endsWith("\n"), "payload ready");
+    const path = join(handle.identity.directory, "enrollment.json");
+    await fs.promises.unlink(path);
+    await fs.promises.mkdir(path);
+    await assert.rejects(handle.inspect());
+    await fs.promises.rmdir(path);
+    const pid = JSON.parse(output(events)).payload;
+    await Promise.all([handle.inspect(), handle.enroll(pid), handle.inspect()]);
+    const record = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(record.supervisor, handle.identity.id);
+    assert(record.enrolled.some((entry: { pid: number }) => entry.pid === pid));
+    const receipt = await handle.stop({
+      reason: "Checked enrollment",
+      graceMs: 10,
+      confirmationMs: 2000,
+    });
+    assert.equal(receipt.status, "stopped");
+  },
+);
 
 test(
   "a session stops independent shell guardians together and drains failed evidence imports",

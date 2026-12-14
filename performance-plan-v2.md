@@ -7642,3 +7642,113 @@ reader as well. Compare isolating the host implementation, pulling
 saved-run code off other CLI paths, precomputing the schema output
 and selecting just the SDK functions used. Test an edited SDK
 before deciding whether any shortcut is safe.
+
+### Screening smaller supervisors
+
+`guardian-build` failed at the first JIT-less TypeScript guardian.
+Node reported that WebAssembly was unavailable for loading TypeScript.
+Keep the failed startup log. `guardian-build2` repeated the experiment
+in four rotations with the JIT-less flag confined to the JavaScript
+build. All payloads ran on stock Node 24.19. The guardian build step
+used Bun in a disposable checkout. Bundling eight local modules
+cost about 7 ms and produced 45,453 bytes. Bundling the guardian
+and Zod combined 103 modules into about 233 kB. Build times, source,
+command and patches are beside `compare` and `component`.
+
+| Median | First tool proof, cold / warm ms | Guardian idle RSS, MiB | Warm stop, ms | Through exit, cold / warm ms |
+| --- | ---: | ---: | ---: | ---: |
+| 122b7d7 | 863 / 797 | 106 / 84 | 203 | 2,652 / 2,512 |
+| Local JS bundle | 857 / 779 | 84 / 84 | 199 | 2,656 / 2,492 |
+| Include Zod | 821 / 742 | 74 / 73 | 200 | 2,625 / 2,462 |
+| Include Zod and disable JIT | 831 / 756 | 62 / 61 | 211 | 2,647 / 2,493 |
+| Defer Windows modules | 877 / 791 | 102 / 84 | 205 | 2,675 / 2,512 |
+| Optimize for size | 920 / 786 | 98 / 73 | 200 | 2,728 / 2,499 |
+
+Full bundling cut cold enrollment from 159 to 108 ms, cold
+family CPU from 1,811 to 1,725 ms. It saved less than 2% elapsed
+including exit. There is no extension loading in this process,
+which avoids the shared format registry problem in the earlier
+payload experiment. The extra build tool, need for regeneration
+on edits and separate Windows launcher still cost more than this
+saving warrants. JIT-less startup also raised warm guardian idle
+CPU from 13.2 to 18.9 ms. Keep the usual module layout and flags.
+
+### Keep the process observations, reduce idle writes
+
+`idle-cost` extended each idle period to 4.2 seconds for three
+rotations. These figures are for the guardian, from the inner
+samples of each cold process. See `component` for warm runs too.
+Linux charged 480 KiB of writes for four refreshes on 122b7d7.
+A scratch buffer and simpler split cut read calls from 5,031 to
+2,546 and CPU from 46 to 44 ms with the same writes. Dropping
+the projection write on inspect left 45 ms CPU, dropping the
+whole observation left 0.93 ms. Both cost bounds miss evidence.
+Keeping only a version stamp dropped writes to zero but doesn't
+establish that the bytes are still exact and durable. Reading
+the whole record, comparing bytes and flushing both the file and
+directory cut writes to 48 KiB, with 43 ms CPU. That experiment
+opened the existing file read/write. Test a read-only descriptor
+with access time updates disabled next.
+
+#### A fresh check of the enrollment file
+
+An inspection can reuse a regular Linux file only if it has one
+link, private permissions, the guardian's effective UID and the
+expected size. Open without following a symlink, taking a controlling
+terminal, blocking on a pipe or updating the access time. Recheck
+the opened identity. Read at most the expected byte count and
+compare every byte. Flush both the file and parent directory and
+check that the same version remains at the named path. If reuse
+is unavailable, publish the usual atomic replacement. Ordinary
+startup, enroll and stop always replace. Keep failures of either
+sync visible. Serialize publications in observation order so an
+older concurrent write cannot invalidate a successful check.
+Membership, payload observation and output remain independent.
+
+`idle-checked` rotated the release, 122b7d7 and the patch in
+`guardian-proof-src` eight times. All 48 trials completed every
+handoff, control and confirmed stop. See `compare`, `component`
+and the `*.resource-pairs` tables from `lab/procpairs.py`. The
+idle window is 4.2 seconds. Medians in this table compare the
+release with the patch.
+
+| Measure | Cold | Warm |
+| --- | ---: | ---: |
+| Guardian write calls, bytes requested | 3,964 → 2,524 | 3,948 → 2,516 |
+| Guardian Linux write_bytes in KiB | 472 → 32 | 480 → 48 |
+| Paired reduction (range, SD) | 10.33× (7.67–34, 11.82) | 10.00× (7.67–34, 9.28) |
+| Guardian CPU in ms | 48.61 → 45.27 | 48.01 → 44.68 |
+| Idle family RSS in MiB | 406 → 408 | 356 → 356 |
+| First tool proof in ms | 882 → 880 | 789 → 786 |
+| Reattach in ms | 6.72 → 6.27 | 6.20 → 6.36 |
+| Cancel in ms | 196 → 201 | 198 → 203 |
+| CPU through exit in ms | 1,926 → 1,867 | 1,561 → 1,532 |
+| Through exit in ms | 6,094 → 6,092 | 5,894 → 5,911 |
+
+All 16 paired windows wrote fewer bytes. The paired factor vs
+122b7d7 alone was 10× in both profiles. The magnitude varies
+with the filesystem. The change addresses writes. It does little
+for throughput, elapsed time or the warm cancellation regression.
+All three versions used 81 idle descriptors. Additional checks
+on the final stat explicitly compare permissions, UID and link
+count even if a coarse filesystem repeats a timestamp.
+
+`guard-final-pairs` reran d5175bc against `guard-final-src`, with
+those final checks, for six fresh pairs per profile and a shorter
+3.2 s idle window. The direction of disk savings held in all 12
+pairs. Median Linux writes were 340 → 48 KiB cold (7.58×,
+4.58–11.88, SD 2.73), 348 → 48 warm (7.25×, 7.25–22.75,
+SD 6.26). Guardian idle CPU was 36.64 → 34.80 and 36.30 →
+35.11 ms. Cold tool proof was slower in five pairs, 864 →
+884 ms. Warm proof took 768 → 771 ms. Cold cancellation took
+194 → 200 ms and lost all six pairs. Warm took 198 → 200.
+Through exit was 5,062 → 5,092 and 4,885 → 4,888 ms.
+Keep investigating stop latency independently of idle storage.
+
+`logs/guard-final-{check,focus}` passed on 24.19 with five
+existing workspace lint warnings, 54 tests and seven Windows
+skips. Seven focused checks each passed on 22.19 and 26.14.
+Tests cover a same-size edit, replacement during sync, hard links,
+symlinks, changed permissions, deletion, failure of each sync and
+concurrent inspection and enrollment after a failed publish.
+The existing Windows and macOS publication paths still replace.
