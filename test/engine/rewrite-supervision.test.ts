@@ -12,11 +12,14 @@ import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { supervisedSessionProcesses } from "../../engine/agent/processes.ts";
+import { digestBytes } from "../../engine/storage/io.ts";
 import { cleanupReceiptSchema } from "../../engine/contracts/backend.ts";
 import {
   attachSupervisor,
   launchSupervised,
   observeProcess,
+  publicSupervisorId,
   reconcileSupervisor,
   stopSupervisor,
   SupervisorLaunchError,
@@ -133,6 +136,111 @@ function output(events: SupervisorEvent[], stream: "stdout" | "stderr" = "stdout
     )
     .join("");
 }
+
+test(
+  "a session stops independent shell guardians together and drains failed evidence imports",
+  { skip: !posix, timeout: 30_000 },
+  async (t) => {
+    const storeDirectory = await temporaryDirectory(t);
+    const owners: SupervisorIdentity[] = [];
+    const imports = new Set<string>();
+    let resume = () => {};
+    const held = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let missing: string | undefined;
+    let waiting = 0;
+    const scope = supervisedSessionProcesses({
+      attemptId: "session",
+      ownerEpoch: randomUUID(),
+      storeDirectory,
+      artifacts: {
+        async put(bytes) {
+          const digest = digestBytes(bytes);
+          const record = JSON.parse(Buffer.from(bytes).toString("utf8"));
+          if (record.identity) owners.push(supervisorIdentitySchema.parse(record.identity));
+          else {
+            imports.add(record.supervisor);
+            if (!missing && record.supervisor === owners.at(-1)?.id) {
+              missing = digest;
+              throw new Error("Failed to save one shell observation");
+            }
+            waiting++;
+            await held;
+            waiting--;
+          }
+          return { digest, size: bytes.length };
+        },
+        async read() {
+          throw new Error("Unexpected artifact read");
+        },
+      },
+    });
+    try {
+      for (let i = 0; i < 2; i++) {
+        const outcome = await scope.bash.exec("true", storeDirectory, { onData() {} });
+        assert.equal(outcome.exitCode, 0);
+      }
+      const stopping = scope.stop();
+      assert.equal(scope.stop(), stopping);
+      await until(() => imports.size === 2 && waiting === 5, "both sets of shell evidence");
+      assert.equal(await Promise.race([stopping, setImmediate("waiting")]), "waiting");
+      resume();
+      const receipt = cleanupReceiptSchema.parse(await stopping);
+      assert.equal(waiting, 0);
+      assert.equal(receipt.status, "unconfirmed");
+      assert.deepEqual(receipt.reasons, ["Failed to save one shell observation"]);
+      assert.deepEqual(receipt.identities, owners.map(publicSupervisorId));
+      const saved = await Promise.all(
+        owners.map(async ({ directory }) => {
+          const file = await readFile(join(directory, "cleanup.json"), "utf8");
+          return cleanupReceiptSchema.parse(JSON.parse(file).receipt);
+        }),
+      );
+      assert.deepEqual(
+        receipt.evidence,
+        saved.flatMap((record) => record.evidence).filter((ref) => ref.digest !== missing),
+      );
+      await assert.rejects(scope.bash.exec("true", storeDirectory, { onData() {} }), /stopping/);
+    } finally {
+      resume();
+      await scope.stop();
+    }
+  },
+);
+
+test(
+  "failure to import a partial shell launch cannot confirm cleanup",
+  { skip: !posix, timeout: 30_000 },
+  async (t) => {
+    const storeDirectory = await temporaryDirectory(t);
+    const scope = supervisedSessionProcesses({
+      attemptId: "partial",
+      ownerEpoch: randomUUID(),
+      storeDirectory,
+      artifacts: {
+        async put() {
+          throw new Error("Artifact store unavailable");
+        },
+        async read() {
+          throw new Error("Unexpected artifact read");
+        },
+      },
+    });
+    try {
+      await assert.rejects(
+        scope.bash.exec("true", storeDirectory, { onData() {} }),
+        /Artifact store unavailable/,
+      );
+    } finally {
+      const receipt = cleanupReceiptSchema.parse(await scope.stop());
+      assert.equal(receipt.status, "unconfirmed");
+      assert.equal(receipt.identities.length, 1);
+      assert.match(receipt.identities[0], /^guardian:/);
+      assert(receipt.reasons.includes("Artifact store unavailable"));
+    }
+  },
+);
 
 test(
   "control file changes wake a reader without relay traffic and missing directories still allow relay",

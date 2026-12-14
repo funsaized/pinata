@@ -6497,3 +6497,147 @@ See `settlement-reproduction/{big.stats,big.detail.json,big.table,load}`,
 the cell files and `lab/scale-load.py`. The load report gives minimum,
 median, maximum and sample SD. Its half-second system samples bracket
 the command and last settlement, so they include other processes.
+
+### Where a worker spends its last turn
+
+`lab/endings.mjs` instrumented the original 1,000-item queue on d5175bc
+and cc0350f. Both runs committed 26,001 revisions. A separate process
+per revision of the software recorded V8 samples every 500 µs. See
+`settlement-trace/details` and `settlement-cpu/summary`. These
+diagnostic runs add work, especially to retained heap.
+
+The runtime writer was busy 27.82 of 29.02 s on the release, 31.80
+of 32.90 s on cc0350f. The nested storage queue was busy 27.21 and
+31.61 s. In the release trace, its 6,185 artifact groups averaged
+2.43 puts and took 13.50 s to serve. The 5,708 journal groups
+averaged 4.56 revisions and took 12.19 s to serve. Other operations,
+including checkpoints, took 1.52 s. Before service an artifact group
+waited a median 2.72 ms and an append 0.86 ms, p95 8.00 and 6.75 ms.
+Waits from multiple callers overlap. The equivalent cc0350f service
+times were 16.27, 13.41 and 1.93 s, median waits 3.23 and 2.14 ms.
+
+| Interval in the release trace | Median ms | p95 ms |
+| --- | ---: | ---: |
+| Provider entry to start of finalization | 58.16 | 85.12 |
+| Start of finalization to committed outcome | 12.34 | 21.51 |
+| Outcome to stop request | 11.68 | 28.30 |
+| Entire stop including intent and observation | 26.57 | 47.98 |
+| Backend portion of stop | 12.92 | 24.22 |
+| Publish result bytes | 4.99 | 10.34 |
+| Commit result | 7.32 | 16.98 |
+| Settlement to end of notice delivery | 19.27 | 39.13 |
+
+The provider interval includes several tool rounds. The stop includes
+a nested backend wait. Neither is a measure of provider cost alone.
+The main thread was idle in 52% and 54% of samples. GC took 5.4%
+in both. The highest sampled individual JavaScript function on
+cc0350f was canonical JSON at 2.1%. Reducing just that CPU cost
+cannot halve end-to-end time. Investigate the number of separate
+durable operations and what each one protects.
+
+### Stop the shell processes owned by one worker
+
+Each command has its own guardian. A shell can start a background
+process that needs to live beyond its return. Keep the guardian until
+the worker stops. In `shell-serial/` the release spent 2.06 s running
+16 sequential commands, then 2.46 s stopping their guardians. Each
+guardian needed about 150 ms. Its last evidence import took about 5 ms.
+
+I tried starting every stop together, importing the evidence in
+series or together, and starting each import as soon as its own
+guardian finished. I also tried two sizes of fixed batches and two
+sliding windows. See `lab/shell-variants.py` and the two rotations
+in `shell-designs/paired`. Against the previous branch's 3,050 ms
+for 16 commands, concurrent stops followed by serial imports took
+389 ms. Waiting for all stops before concurrent imports took 333 ms.
+Concurrent stop and import took 309 ms. Batches of eight and 16
+took 469 and 319 ms. Sliding windows took 461 and 316 ms.
+
+With 32 commands, stopping all at once finished in 535 ms but used
+10.13 s of family CPU vs 9.19 s on cc0350f. Two batches of 16 took
+748 ms and 9.58 s of CPU (`shell-32/paired`). Keep batches of 16.
+They bound the number of concurrent file operations per session and
+avoid a second scheduler. Every guardian still takes its own fresh
+observations and the same grace period. The host waits for all starts,
+drains the imports in a batch, returns proofs in the existing order
+and drops the handles. The change affects shutdown only.
+
+#### Direct shell scope
+
+`shell-main/paired` compares the release to cc0350f plus the change
+to `engine/agent/processes.ts`. Eight alternating fresh process pairs
+ran on Node 26.14 on Linux and Btrfs, with separate initially empty
+compile caches. Each process ran all four sizes in order. The driver
+runs `printf` sequentially through the actual supervised Bash adapter
+and writes to a fresh durable store per size. It checks output, exit,
+two calls to stop, the owner epoch, ordered identities, matching saved
+cleanup and the digest of all three evidence records per guardian.
+See `lab/{shell-process.mjs,paired.py,run.sh,measure.py}`.
+
+| Commands | Stop medians in ms | Stop SD in ms | Paired median (range) | Open to close in ms | Paired full ratio | Loop p99 in ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 167 → 170 | 8 → 7 | 0.99× (0.92–1.05) | 329 → 350 | 0.99× | 3.37 → 3.72 |
+| 8 | 1,279 → 206 | 93 → 17 | 6.17× (5.46–6.79) | 2,329 → 1,273 | 1.79× | 1.86 → 1.88 |
+| 16 | 2,581 → 248 | 181 → 53 | 10.60× (6.35–11.47) | 4,700 → 2,351 | 2.00× | 1.83 → 1.93 |
+| 32 | 5,061 → 481 | 451 → 49 | 10.24× (9.38–12.98) | 9,177 → 4,602 | 1.99× | 1.84 → 1.91 |
+
+The tenfold result covers **stop through receipt import**. Each
+open-to-close cell includes two forced collections. The process totals
+also include imports, independent verification, reporting and exit.
+All four sizes together took 16.62 → 8.75 s (paired 1.91×, range
+1.82–2.12) and 15.45 → 13.61 s of family CPU. The highest individual
+RSS fell 108 → 94 MiB, but summed peak RSS rose 2,803 → 2,847 MiB and
+descriptors went 983 → 993. Summing RSS counts shared pages once per
+process. No observed child survived. All 16 processes and all 64 cells
+completed. I edited the outer shell list while it was running. Bash
+reported a syntax error after its final completion line in
+`logs/p2-more`. The inner runner and every measured process had already
+exited successfully. The list now passes `bash -n`.
+
+#### Evidence failures
+
+A failed proof import previously threw before sibling imports finished.
+On a failed launch it could skip the entire cleanup entry. A fault on
+enrollment and import made the release report **stopped**. Now every
+failed import contributes a reason, the identity remains and successful
+proofs stay available. The caller gets **unconfirmed**. The other test
+holds five imports open across two guardians and fails the sixth. Both
+new tests failed on d5175bc and passed with the change. See
+`logs/differential-shell-{old,main}`. The first transplant also
+imported a class absent from the release. The repeat used the original
+release tests with just the two additions and their imports.
+
+#### Complete Pi tool turns and cancellation
+
+Seven more alternating process pairs used the SDK session fixture,
+an in-process worker, a scripted provider and real supervised Bash.
+The provider issued one command per turn. The driver verified the
+last turn's outputs, the complete saved result, every cleanup digest,
+workspace release and closure. It kept the stores. Each process ran
+one command, 16 commands, then eight commands ending in cancellation
+during the next provider call. See `pi-shell-pairs/{paired,series.json}`
+and `lab/pi-shell.mjs`. Cell wall spans the command through runtime
+close. Family totals include setup, checks, collections and process exit.
+
+| Boundary | Medians in ms | SD in ms | Paired median (range) |
+| --- | ---: | ---: | ---: |
+| One command, wall | 479 → 451 | 77 → 95 | 1.05× (0.77–1.53) |
+| 16 commands, to final provider call | 2,477 → 2,396 | 95 → 148 | 1.02× (0.95–1.14) |
+| 16 commands, shell stop | 2,771 → 250 | 152 → 60 | 10.99× (6.77–11.77) |
+| 16 commands, final call through settlement | 2,811 → 292 | 163 → 63 | 9.59× (6.22–10.22) |
+| 16 commands, wall | 5,293 → 2,701 | 246 → 158 | 1.92× (1.86–2.16) |
+| Cancel after eight, acknowledgment | 4.41 → 3.54 | 2.71 → 0.44 | 1.20× (0.97–3.19) |
+| Acknowledgment to settled | 1,444 → 246 | 175 → 21 | 5.88× (5.60–6.29) |
+| All three through exit | 9,286 → 5,313 | 645 → 267 | 1.72× (1.65–1.82) |
+
+Family CPU went 9.80 → 7.88 s. Summed peak RSS rose 1,538 →
+1,606 MiB and descriptors 508 → 514. On the 16-command case
+loop p99 rose in all seven pairs, 2.17 → 3.40 ms, and the median
+maximum rose 15.8 → 18.6 ms. The shorter test also has fewer idle
+samples. Measure the stop interval separately. The one-command case
+remains noisy. No observed descendant survived.
+
+Node 24.19 passed `npm run check` with the existing workspace warnings.
+The supervision, backend, process and Windows test files passed
+62 cases and skipped seven on Linux. After simplifying one assertion,
+all 32 supervision cases passed again (`logs/shell-{v1,edited}.*`).
