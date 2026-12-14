@@ -12282,6 +12282,28 @@ the expected metadata and reconcile. Check malformed replies,
 reftable, symbolic chains, an older Git option echo and a
 shadowed unborn branch too.
 
+`git-compact`, six new pairs of the same 96-file changes
+against `ef2552a`. The comparison uses the compact guard,
+including the simpler fallback. Times in ms.
+
+| Stage | v0.2.2 | Branch | Paired | Range | SD | Wins |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Apply | 4,519 | 2,876 | 1.57 | 1.53–1.83 | 0.11 | 6 |
+| Retry | 326 | 316 | 1.05 | 0.95–1.16 | 0.08 | 4 |
+| Roll back | 4,109 | 2,452 | 1.68 | 1.61–2.11 | 0.19 | 6 |
+| Three stages | 8,985 | 5,710 | 1.59 | 1.55–1.75 | 0.09 | 6 |
+| Their CPU | 2,188 | 1,703 | 1.28 | 1.24–1.31 | 0.03 | 6 |
+| Through exit | 13,005 | 9,729 | 1.35 | 1.30–1.44 | 0.05 | 6 |
+| CPU through exit | 12,463 | 9,864 | 1.26 | 1.24–1.29 | 0.02 | 6 |
+
+Apply loop p99 1.66 → 1.69, retry 1.90 → 1.77 and rollback
+1.70 → 1.68 ms. Longest timer gaps 4.72 → 4.80, 3.37 →
+3.64 and 3.61 → 3.73 ms. Three of six had a smaller maximum
+during apply. The larger gaps in the first guard trial did
+not reproduce consistently. Peak RSS 330 → 321 MiB, up to
+108 descriptors, no observed survivors. No change to how
+many times the operation checks its lease and destination.
+
 ##### Applying saved snapshots and preparing explicit inputs
 
 `lab/work-snapshot.py` adds capture of the edited worktree,
@@ -12345,6 +12367,46 @@ Keep the smaller groups and test failures within them.
 Inspect historical journals separately. The retained state
 checks can dominate a later application even with one file
 in the next change.
+
+##### Fewer changes to retain a snapshot
+
+`lab/app-simple.py` varies which operations overlap.
+`snap-slim` runs two rotations on 2,000 dirty files. Times
+in ms. Compare the first row with `sn-group` within the
+fixture size of each trial.
+
+| Variant | Prepare with input | Apply | Retry | Through exit | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordered copies, group both passes | 3,496 | 1,299 | 444 | 12,646 | 16,633 |
+| Just group independent writes | 3,376 | 1,294 | 574 | 13,199 | 16,268 |
+| Also overlap checkout reads | 3,540 | 1,472 | 517 | 13,209 | 16,293 |
+| Start writes as soon as possible | 4,349 | 1,811 | 558 | 14,864 | 17,140 |
+| Parallel local reads and tree pass | 4,434 | 1,525 | 487 | 14,193 | 16,393 |
+
+Keep only grouped writes. Read the source serially and
+copy before checking the digest and size. Validate every
+occurrence, including a repeated digest with a different
+declared size. Finish writes for the verified prefix after
+a failed read. Group at most 32 files or 8 MiB and let a
+single oversized file proceed alone. Recheck tree contents
+independently at the later boundary. Follow up on retry.
+
+`journal-adv`, `sr-adv` and `lab/app-adv.mjs` run 14 cases
+including mutable references, a shared buffer, existing
+corruption, absence, a conflicting publisher, bad sizes and
+sync and link failures. The candidate never had two source
+reads running. It had up to 32 writes, two for 3 MiB files.
+An abort on read four stopped before read five and kept
+all four files. No late callbacks observed. A failed sync
+in the first group still left 31 complete files and staged
+evidence, without requesting the next group.
+
+`logs/retain-app-*` passed `npm run check`, 252 focused
+cases, public API and reference checks and an installed
+package with scripted native Pi. The five new tests also
+passed individually on Node 22.19, 24.19 and 26.14. They
+include a blocked sibling during a failed sync and recovery
+and rollback after deleting the original run artifacts.
 
 ##### Preview under buffer pressure
 

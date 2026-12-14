@@ -15,7 +15,10 @@ import { verifiedArtifact } from "./files.ts";
 type Selection = ArtifactPort & {
   retainChanges(changes: ApplicationChange[], signal?: AbortSignal): Promise<void>;
 };
-export type ApplicationArtifacts = ArtifactPort & { selection(): Selection };
+export type ApplicationArtifacts = ArtifactPort & {
+  retainAll(refs: ArtifactRef[], signal?: AbortSignal): Promise<void>;
+  selection(): Selection;
+};
 
 // The checkout journal outlives any one run. Keep its content and helper evidence
 // beside it, while preserving run-local references returned to workspace callers.
@@ -45,31 +48,60 @@ export function applicationArtifacts(
       throw new DomainError("conflict", "Run artifact publication returned a different identity");
     return digest;
   };
+  async function readArtifact(input: ArtifactRef, pending?: Map<string, Buffer>) {
+    const reference = artifactRefSchema.parse(input);
+    const retained =
+      pending?.get(reference.digest) ??
+      (await readOptional(join(directory, "artifacts", reference.digest)));
+    if (retained) {
+      if (retained.length !== reference.size || digestBytes(retained) !== reference.digest)
+        throw new DomainError("conflict", `Application artifact is corrupt: ${reference.digest}`);
+      return retained;
+    }
+    let bytes: Buffer;
+    try {
+      // A custom reader can reuse its buffer on the next call.
+      bytes = Buffer.from(await source.read({ ...reference }));
+      if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
+        throw new DomainError(
+          "conflict",
+          `Application artifact does not match its immutable reference: ${reference.digest}`,
+        );
+    } catch (cause) {
+      throw new StorageError(
+        "conflict",
+        `Application artifact is unavailable in this checkout and run: ${reference.digest}. Reopen the originating run to retain legacy application evidence before using another run.`,
+        { cause },
+      );
+    }
+    if (pending) pending.set(reference.digest, bytes);
+    else await retain(bytes, reference.digest);
+    return bytes;
+  }
+
   const journal: ApplicationArtifacts = {
     async put(bytes) {
       const digest = await publish(bytes);
       return retain(bytes, digest);
     },
-    async read(input) {
-      const reference = artifactRefSchema.parse(input);
-      const retained = await readOptional(join(directory, "artifacts", reference.digest));
-      if (retained) {
-        if (retained.length !== reference.size || digestBytes(retained) !== reference.digest)
-          throw new DomainError("conflict", `Application artifact is corrupt: ${reference.digest}`);
-        return retained;
+    read(input) {
+      return readArtifact(input);
+    },
+    async retainAll(refs, signal) {
+      // Read in manifest order. Only the durable writes of distinct private
+      // copies overlap. Finish the verified prefix even if the next read fails.
+      for (const batch of fileBatches(refs, { maxFiles: 32, sizeOf: (ref) => ref.size })) {
+        const pending = new Map<string, Buffer>();
+        try {
+          for (const ref of batch) {
+            signal?.throwIfAborted();
+            await readArtifact(ref, pending);
+          }
+        } finally {
+          await mapFileBatch([...pending], ([digest, bytes]) => retain(bytes, digest));
+        }
       }
-      let bytes: Uint8Array;
-      try {
-        bytes = await verifiedArtifact(source, reference);
-      } catch (cause) {
-        throw new StorageError(
-          "conflict",
-          `Application artifact is unavailable in this checkout and run: ${reference.digest}. Reopen the originating run to retain legacy application evidence before using another run.`,
-          { cause },
-        );
-      }
-      await retain(bytes);
-      return bytes;
+      signal?.throwIfAborted();
     },
     // Selection needs both complete trees. Only the delta belongs to the
     // checkout journal. Keep the run's own immutable files and verify any

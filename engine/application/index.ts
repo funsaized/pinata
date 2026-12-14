@@ -282,13 +282,15 @@ export class ApplicationStore {
     );
   }
 
-  private async manifest(ref: ArtifactRef): Promise<WorkspaceManifest> {
+  private async manifest(ref: ArtifactRef, signal?: AbortSignal): Promise<WorkspaceManifest> {
+    signal?.throwIfAborted();
     const manifest = workspaceManifestSchema.parse(
       JSON.parse(Buffer.from(await verifiedArtifact(this.artifacts, ref)).toString("utf8")),
     );
     if (manifest.observation.status !== "stable")
       throw new DomainError("conflict", "Application requires a stable saved workspace snapshot");
     const paths = new Set<string>();
+    const blobs: ArtifactRef[] = [];
     for (const entry of manifest.entries) {
       // Unchanged symlinks, submodules and secret files can exist in a checkout;
       // only the selected delta receives application path and mode restrictions.
@@ -303,8 +305,9 @@ export class ApplicationStore {
       if (paths.has(normalized))
         throw new DomainError("conflict", "Snapshot contains duplicate or aliased paths");
       paths.add(normalized);
-      if (entry.mode !== "160000") await verifiedArtifact(this.artifacts, entry.blob);
+      if (entry.mode !== "160000") blobs.push(entry.blob);
     }
+    await this.artifacts.retainAll(blobs, signal);
     return manifest;
   }
 
@@ -371,8 +374,8 @@ export class ApplicationStore {
         "unsupported",
         "Application requires an isolated snapshot with retained base and result Git trees",
       );
-    const base = await this.manifest(snapshot.base);
-    const current = await this.manifest(snapshot.manifest);
+    const base = await this.manifest(snapshot.base, signal);
+    const current = await this.manifest(snapshot.manifest, signal);
     const repo = base.repository;
     if (!repo) throw new DomainError("conflict", "Snapshot base lacks its source Git repository");
     let destinationRepository = repo;
