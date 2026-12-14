@@ -15316,6 +15316,55 @@ six wins), but through exit 1,600 → 1,643 ms,
 ownership fix was even less convincing for this
 case. Repeat on tmpfs and recheck small files.
 
+#### Check every byte even when a view lies about its length
+
+I kept the stale suffix test in
+`test/engine/rewrite-copy.test.ts`. After a successful copy a
+port returns one byte less and shadows `byteLength` with
+the expected size. The last byte left over from the prior
+file completes the digest. `logs/py-red-*` reproduced
+the erroneous success on 22.19, 24.19 and 26.14.
+`py-fit` checks the intrinsic typed array length before
+copying. It releases large scratch when a multi-file
+batch starts. A whole file at least 2 MiB uses the same
+streaming verifier as a window, including EOF and the
+final reference check. No new cache or disk format.
+
+`logs/copy-hardened-*` passed check, 507 focused
+cases, eight targeted on each Node line, API, reference,
+installation and docs. `py-accepted-*` reran the
+18 fault and ownership cases. `py-shm-*` use the same
+Btrfs sources and a fresh tmpfs destination per process
+(`lab/py-shm.mjs`). Six rotations, same three columns
+as above, with `py-fit` last. All 180 Btrfs and tmpfs
+samples agreed within each fixture on every digest
+and passed inode, mode, independent edit and source
+checks. No observed survivors.
+
+| Reader and files | Copy ms | CPU ms | Peak MiB | Input p95 / p99 ms on release | Input p95 / p99 ms on branch | Full elapsed ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wrapped 4 × 64 MiB | 598 / 691 / 491 | 705 / 862 / 662 | 152 / 216 / 218 | 52.16 / 57.64 | 1.03 / 3.99 | 1,546 / 1,648 / 1,380 |
+| Memory 4 × 64 MiB | 236 / 367 / 298 | 239 / 460 / 320 | 339 / 467 / 404 | 27.59 / 29.44 | 3.65 / 6.82 | 1,400 / 1,498 / 1,523 |
+| Direct 4 × 64 MiB | 555 / 352 / 354 | 639 / 360 / 362 | 151 / 86 / 86 | 51.62 / 56.61 | 0.26 / 0.31 | 1,435 / 1,221 / 1,260 |
+| Wrapped 64 × 4 MiB | 403 / 478 / 484 | 750 / 890 / 965 | 133 / 165 / 152 | 5.67 / 8.09 | 3.12 / 4.59 | 1,040 / 1,110 / 1,105 |
+| Wrapped 512 × 64 KiB | 92 / 94 / 98 | 194 / 188 / 210 | 97 / 109 / 109 | 2.44 / 2.72 | 2.96 / 3.83 | 405 / 416 / 431 |
+
+For 64 MiB wrapped files input p95 improved 50.11×
+(38.56–56.05, SD 6.78), copy 1.17× (1.13–1.37,
+SD 0.09), full elapsed 1.06× (1.04–1.26, SD 0.09).
+All six improved. Worst timer 61 → 6 ms. The 203×
+input change on direct reads (167–217, SD 17) was
+already present before this particular change. After
+the oracle, whole family peaks were higher even there,
+215 → 279 MiB. The memory reader paid 26% more copy
+time than release, lost all six on full elapsed
+(0.91×, 0.85–0.97, SD 0.04), but beat the ownership
+fix in all six copy intervals (1.28×, 1.18–1.42,
+SD 0.10). The 4 MiB case also lost all six on CPU
+and copy time to release. Even the smallest case had
+higher input p95 on six pairs. Check whether the extra
+private copy can cost less across many files.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived

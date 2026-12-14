@@ -25,15 +25,8 @@ import {
   type Worktree,
 } from "../contracts/index.ts";
 import { ApplicationStore } from "../application/index.ts";
-import {
-  digestBytes,
-  isMissing,
-  replaceProjection,
-  syncDirectory,
-  type FaultHook,
-} from "../storage/io.ts";
+import { isMissing, replaceProjection, syncDirectory, type FaultHook } from "../storage/io.ts";
 import { fileBatches } from "../storage/file-batches.ts";
-import { fileVerifier } from "../storage/artifact-reader.ts";
 import { manifestBytes, readManifest } from "./manifest.ts";
 import { captureManifest, writeTree } from "./capture.ts";
 import { GitCommands, gitLine } from "./git.ts";
@@ -47,7 +40,7 @@ import {
   readIncluded,
 } from "./include.ts";
 import { completionCheckpoint, retainWorktreeHead, workspaceRefPrefix } from "./checkpoints.ts";
-import { copyLargeFile } from "./copy.ts";
+import { copyLargeFile, materializationBytes } from "./copy.ts";
 import { canonicalWorkspace, prepareWorkspaceFiles, workspacePath } from "./paths.ts";
 import { repository } from "./location.ts";
 import { manifestAtTree } from "./tree.ts";
@@ -91,21 +84,6 @@ async function saveManifest(
   const bytes = await manifestBytes(manifest);
   signal?.throwIfAborted();
   return artifacts.put(bytes);
-}
-
-async function materializationBytes(
-  artifacts: ArtifactPort,
-  blob: ArtifactRef,
-  path: string,
-): Promise<Uint8Array> {
-  const read = artifacts.read;
-  // Built-in readers already return a private verified buffer. A custom
-  // reader can reuse its storage while a hook or path check is pending.
-  if (fileVerifier(read)) return read({ ...blob });
-  const bytes = Buffer.copyBytesFrom(await read.call(artifacts, { ...blob }));
-  if (bytes.length !== blob.size || digestBytes(bytes) !== blob.digest)
-    throw new DomainError("conflict", `Captured file bytes do not match ${path}`);
-  return bytes;
 }
 
 function emptyManifest(current: WorkspaceManifest): WorkspaceManifest {
@@ -877,6 +855,7 @@ export class WorkspaceLayer implements WorkspacePort {
     artifacts: ArtifactPort,
     signal: AbortSignal,
   ): Promise<void> {
+    const scratch: { buffer?: Uint8Array } = {};
     // Never race link creation against another path's parent checks, even
     // on a filesystem with case or normalization aliases. Drain all writes
     // and syncs before advancing or recovering this phase.
@@ -885,6 +864,7 @@ export class WorkspaceLayer implements WorkspacePort {
       isolate: (entry) => entry.mode === "120000",
       sizeOf: (entry) => (entry.mode === "160000" ? 0 : entry.blob.size),
     })) {
+      if (batch.length > 1) scratch.buffer = undefined;
       await prepareWorkspaceFiles(root, batch, signal, async (entry, path) => {
         const checkPath = async () => {
           if ((await workspacePath(root, entry.path)) !== path)
@@ -918,7 +898,13 @@ export class WorkspaceLayer implements WorkspacePort {
           });
         }
         if (!copied) {
-          const bytes = await materializationBytes(artifacts, entry.blob, entry.path);
+          const bytes = await materializationBytes({
+            artifacts,
+            blob: entry.blob,
+            path: entry.path,
+            signal,
+            scratch: batch.length === 1 ? scratch : undefined,
+          });
           await beforeWrite();
           if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
           else {

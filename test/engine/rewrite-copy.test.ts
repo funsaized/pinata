@@ -15,7 +15,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { artifactReader } from "../../engine/storage/artifact-reader.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
-import { copyLargeFile } from "../../engine/workspace/copy.ts";
+import { copyLargeFile, materializationBytes } from "../../engine/workspace/copy.ts";
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "pinata-copy-"));
@@ -45,6 +45,106 @@ test("a wrapped artifact reader cannot supply a file path for native copying", a
   const { options, root } = await fixture(t);
   assert.equal(await copyLargeFile({ ...options, read: (ref) => options.read(ref) }), false);
   assert.deepEqual(await readdir(root), ["artifacts"]);
+});
+
+test("whole large artifact reads check EOF, digest and the original reference", async (t) => {
+  const {
+    bytes,
+    source,
+    options: { blob, read },
+  } = await fixture(t);
+  assert.deepEqual(await read(blob), bytes);
+  const changed = { ...blob };
+  const pending = read(changed);
+  changed.digest = "0".repeat(64);
+  await assert.rejects(pending, { code: "conflict" });
+  for (const edit of [
+    bytes.subarray(1),
+    Buffer.concat([bytes, Buffer.from("!")]),
+    Buffer.from(bytes),
+  ]) {
+    edit[edit.length - 1] ^= 1;
+    await writeFile(source, edit);
+    await assert.rejects(read(blob), { code: "conflict" });
+  }
+});
+
+test("large checkout snapshots own the exact slice through a yielding digest", async () => {
+  const scratch: { buffer?: Uint8Array } = {};
+  const bytes = Buffer.alloc(9 * 1024 * 1024 + 5, 51);
+  const signal = new AbortController().signal;
+  for (const size of [bytes.length, bytes.length - 513]) {
+    const input = new Uint8Array(size + 7).subarray(3, 3 + size);
+    const expected = bytes.subarray(0, size);
+    input.set(expected);
+    const blob = { digest: digestBytes(expected), size };
+    const artifacts = {
+      async read() {
+        setImmediate(() => input.fill(0));
+        return input;
+      },
+      async put(): Promise<never> {
+        throw new Error("Unexpected publication");
+      },
+    };
+    const options = { artifacts, blob, signal, path: "large.bin", scratch };
+    const snapshot = await materializationBytes(options);
+    assert.equal(input[size - 1], 0);
+    assert.equal(Buffer.compare(snapshot, expected), 0);
+    // A short read must not get credit for the last byte of the previous file.
+    const short = expected.subarray(0, size - 1);
+    Object.defineProperty(short, "byteLength", { value: size });
+    await assert.rejects(
+      materializationBytes({
+        ...options,
+        artifacts: {
+          ...artifacts,
+          async read() {
+            return short;
+          },
+        },
+      }),
+      { code: "conflict" },
+    );
+    input.set(expected);
+    input[size - 1] ^= 1;
+    await assert.rejects(materializationBytes(options), { code: "conflict" });
+    await assert.rejects(
+      materializationBytes({
+        ...options,
+        artifacts: {
+          ...artifacts,
+          async read() {
+            return input.subarray(1);
+          },
+        },
+      }),
+      { code: "conflict" },
+    );
+  }
+});
+
+test("cancelling large checkout buffer preparation leaves the reader untouched", async () => {
+  const controller = new AbortController();
+  let reads = 0;
+  const pending = materializationBytes({
+    path: "large.bin",
+    scratch: {},
+    signal: controller.signal,
+    blob: { digest: "a".repeat(64), size: 9 * 1024 * 1024 },
+    artifacts: {
+      async read() {
+        reads++;
+        return Buffer.alloc(0);
+      },
+      async put(): Promise<never> {
+        throw new Error("Unexpected publication");
+      },
+    },
+  });
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(reads, 0);
 });
 
 const linux = { skip: process.platform !== "linux" };

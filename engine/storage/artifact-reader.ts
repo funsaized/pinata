@@ -151,6 +151,15 @@ export async function verifyArtifactBytes(
   directory: string,
   artifact: ArtifactRef,
 ): Promise<Buffer> {
+  // Also use the pipelined verifier when a caller needs the whole
+  // large file. Retain the final reference check across the read.
+  if (artifact.size >= 2 * 1024 * 1024) {
+    const { digest, size } = artifact;
+    const bytes = await readWindow(directory, { digest, size });
+    if (artifact.digest !== digest || artifact.size !== size)
+      throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);
+    return bytes;
+  }
   const bytes = await readBytes(directory, artifact);
   if (bytes.length !== artifact.size || digestBytes(bytes) !== artifact.digest) {
     throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);

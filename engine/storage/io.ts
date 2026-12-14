@@ -11,7 +11,7 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileBatches } from "./file-batches.ts";
 
 export type FaultHook = (point: string) => void | Promise<void>;
@@ -28,6 +28,21 @@ export class StorageError extends Error {
 
 export function digestBytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+// The caller must own these bytes for the entire digest. Incremental
+// updates let other work run during a large file or Git blob hash.
+export async function digestFileBytes(
+  bytes: Uint8Array,
+  hash = createHash("sha256"),
+): Promise<string> {
+  const step = 1024 * 1024;
+  if (bytes.length < 2 * step) return hash.update(bytes).digest("hex");
+  for (let offset = 0; offset < bytes.length; offset += step) {
+    if (offset) await setImmediate();
+    hash.update(bytes.subarray(offset, offset + step));
+  }
+  return hash.digest("hex");
 }
 
 export function isMissing(error: unknown): boolean {
