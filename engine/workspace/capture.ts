@@ -8,6 +8,7 @@ import {
   artifactRefSchema,
   DomainError,
   type ArtifactPort,
+  type ArtifactRef,
   type RepositoryObservation,
   type WorkspaceEntry,
   type WorkspaceManifest,
@@ -97,6 +98,26 @@ async function readEntry(
   } finally {
     await closeFile(fd);
   }
+}
+
+type PublishBlob = (bytes: Buffer, objectId?: string) => Promise<ArtifactRef>;
+
+// Only the published bytes are shared. Paths and modes stay independent,
+// and the next batch or capture always consults its own artifact port.
+function batchPublisher(artifacts: ArtifactPort, signal?: AbortSignal): PublishBlob {
+  const pending = new Map<string, { bytes: Buffer; write: Promise<ArtifactRef> }>();
+  return (bytes, objectId) => {
+    const key = objectId ?? digestBytes(bytes);
+    const prior = pending.get(key);
+    if (prior?.bytes.equals(bytes)) return prior.write;
+    // Compare the whole batch before a custom port can touch its buffers.
+    const write = Promise.resolve().then(() => {
+      signal?.throwIfAborted();
+      return artifacts.put(bytes);
+    });
+    pending.set(key, { bytes, write });
+    return write;
+  };
 }
 
 async function scan(
@@ -201,13 +222,10 @@ async function scan(
     if (content.changed) return { changed: true };
     return { path, before, bytes: content.bytes };
   };
-  const publish = async (file: ReadFile | Observation): Promise<Observation> => {
+  const publish = async (file: ReadFile | Observation, put?: PublishBlob): Promise<Observation> => {
     if (!("bytes" in file)) return file;
     options.signal?.throwIfAborted();
     const { path, before, bytes } = file;
-    const blob = artifacts
-      ? artifactRefSchema.parse(await artifacts.put(bytes))
-      : { digest: digestBytes(bytes), size: bytes.length };
     const mode = before.isSymbolicLink()
       ? "120000"
       : (before.mode & 0o111n) !== 0n
@@ -216,6 +234,9 @@ async function scan(
     const objectId = repo
       ? createHash(repo.objectFormat).update(`blob ${bytes.length}\0`).update(bytes).digest("hex")
       : undefined;
+    const blob = put
+      ? artifactRefSchema.parse(await put(bytes, objectId))
+      : { digest: digestBytes(bytes), size: bytes.length };
     return { entry: { path, mode, blob, ...(objectId ? { objectId } : {}) } };
   };
   const entries: WorkspaceEntry[] = [];
@@ -246,7 +267,8 @@ async function scan(
       // Submit the bounded set together so the durable owner can publish
       // independent blobs concurrently, even if their reads finished apart.
       const captured = await mapFileBatch(batch, read);
-      for (const observation of await mapFileBatch(captured, publish)) {
+      const put = artifacts ? batchPublisher(artifacts, options.signal) : undefined;
+      for (const observation of await mapFileBatch(captured, (file) => publish(file, put))) {
         if ("entry" in observation) entries.push(observation.entry);
         else if (observation.changed) changed = true;
       }

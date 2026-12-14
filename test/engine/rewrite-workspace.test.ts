@@ -25,6 +25,7 @@ import {
   type WorkspaceManifest,
   workspacePlanSchema,
   type ArtifactPort,
+  type ArtifactRef,
 } from "../../engine/contracts/index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 import { SupervisedProcess } from "../../engine/backends/supervision/index.ts";
@@ -540,6 +541,98 @@ test(
       "C:/x",
     ])
       assert(validateManifestPath(path), path);
+  },
+);
+
+test(
+  "capture publishes identical contents once per batch with independent modes and refs",
+  { timeout: 30000 },
+  async (t) => {
+    const { root, git, artifacts } = await fixture(t);
+    const value = Buffer.from("shared bytes\n");
+    const paths = Array.from({ length: 65 }, (_, i) => "copy-" + String(i).padStart(2, "0"));
+    for (const path of paths) await writeFile(join(root, path), value);
+    if (posix) {
+      await chmod(join(root, paths[0]), 0o755);
+      await symlink(value.toString(), join(root, "copy-link"));
+    }
+    let calls = 0,
+      observations = 0;
+    const port: ArtifactPort = {
+      ...artifacts,
+      async put(bytes) {
+        if (!value.equals(bytes)) return artifacts.put(bytes);
+        calls++;
+        const result = await artifacts.put(bytes);
+        bytes.fill(0);
+        return result;
+      },
+    };
+    const capture = () =>
+      captureManifest(root, git, port, {
+        beforeRead: async (path) => {
+          if (path.startsWith("copy-")) observations++;
+        },
+      });
+    for (let round = 1; round <= 2; round++) {
+      const manifest = await capture();
+      assert.equal(manifest.observation.status, "stable");
+      const copies = manifest.entries.filter((e) => e.path.startsWith("copy-"));
+      assert.equal(copies.length, paths.length + Number(posix));
+      assert.equal(observations, round * 2 * copies.length);
+      assert.equal(calls, round * 3);
+      const refs = new Set<ArtifactRef>();
+      for (const entry of copies) {
+        assert(entry.mode !== "160000");
+        assert.equal(entry.blob.digest, digestBytes(value));
+        refs.add(entry.blob);
+      }
+      assert.equal(refs.size, copies.length);
+      if (posix) {
+        assert.equal(copies[0].mode, "100755");
+        assert.equal(copies[1].mode, "100644");
+        assert.equal(copies.at(-1)?.mode, "120000");
+      }
+      const tree = await writeTree(root, manifest, git, artifacts);
+      assert.equal(
+        (await git.run(root, ["show", tree + ":" + paths[0]])).stdout.toString(),
+        value.toString(),
+      );
+    }
+  },
+);
+
+test(
+  "a duplicate publication failure drains distinct content and prevents later batches",
+  { timeout: 30000 },
+  async (t) => {
+    const { root, git, artifacts } = await fixture(t, false);
+    for (let i = 0; i < 33; i++) {
+      const path = "file-" + String(i).padStart(2, "0");
+      const content = i % 2 ? "other" : "same";
+      await writeFile(join(root, path), i === 32 ? "later" : content);
+    }
+    const calls: string[] = [];
+    let complete = false;
+    await assert.rejects(
+      captureManifest(root, git, {
+        ...artifacts,
+        async put(bytes) {
+          const key = Buffer.from(bytes).toString();
+          calls.push(key);
+          if (key === "same") throw new Error("batch failure");
+          const result = await artifacts.put(bytes);
+          complete = true;
+          return result;
+        },
+      }),
+      /batch failure/,
+    );
+    assert.deepEqual(calls, ["same", "other"]);
+    assert(complete);
+    const next = await captureManifest(root, git, artifacts);
+    assert.equal(next.observation.status, "stable");
+    assert.equal(next.entries.length, 33);
   },
 );
 

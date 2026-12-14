@@ -13848,3 +13848,160 @@ Through exit 4,401 → 2,690 ms, CPU 5,508 → 3,638,
 peak 390 → 357 MiB. At most 131 descriptors, no observed
 survivors. All 40 runs in these two repeats agreed with
 the matching release checks.
+
+#### Repeated file content
+
+`lab/d-generate.py` tries sharing a publication for
+identical bytes at the durable writer. Each logical
+call still needs a result. A repeated digest currently
+ends the group, so alternating a common line with a new
+file can leave only two independent writes per barrier.
+`ds-publications` runs two rotations of
+`lab/d-apportion.mjs`, 2,048 puts in groups of 32,
+then the same again. Reopen and check each result.
+Node 26.14, Btrfs, ms.
+
+| Design | One value, repeat | Four, repeat | Half unique, cold | Half unique, repeat | Unique, cold | Unique, repeat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.2.2 | 116 | 51 | 2,157 | 80 | 734 | 22 |
+| Earlier branch | 116 | 49 | 2,217 | 85 | 684 | 21 |
+| Combine only if one distinct value | 8 | 50 | 2,015 | 80 | 705 | 21 |
+| Close after repeats | 8 | 11 | 1,760 | 56 | 863 | 22 |
+| Share within 32 calls and 8 MiB | 8 | 11 | 542 | 19 | 860 | 22 |
+| Ignore group limits for repeats | 9 | 12 | 562 | 17 | 812 | 23 |
+| Skip version check, unsafe | 76 | 39 | 3,512 | 77 | 829 | 10 |
+
+`ds-files` and `ds-mix` used 2,048 actual files, setup
+and a durable owner. One run each. For mostly empty
+files, bounded sharing moved freeze from 1,095 to 904
+ms and time through exit from 7,713 to 7,752. For mixed
+files those moved from 2,808 to 1,657 and 9,539 to 8,657.
+Closing on the next distinct value took 3,455 ms for
+the latter freeze.
+
+`ds-recover` and `ds-crash` got the recovery procedure
+wrong. Uncertain close returned `commit_unknown`, and
+the owner claim remained after the child exited. The
+next open failed with `owner_unconfirmed`. Preserve the
+stores. `lab/ds-reconcile.mjs` waits for exit, inspects
+and explicitly reconciles the recorded token. Check
+every acknowledged value on reopen, then retry all of
+them.
+
+`ds-reconcile` runs 18 cases on each of six trees.
+In the A, A, B sequence, fail B before sync, after
+publication or after directory sync. In all three,
+the release and control acknowledged just the first A.
+Closing a group after the repeated value acknowledged
+both copies. The other three prototypes acknowledged
+neither. Reject all four, even though retries worked.
+Changing the writer changes the recovery boundary for
+independent callers.
+
+##### Combine identical files within one capture
+
+One capture already drains the whole batch and fails
+as a unit. `lab/dc-gen.py` keeps all reads, paths,
+permissions, links, Git IDs and the second scan.
+Combine only byte-identical publications within that
+batch. Compare three ways to find matches. Times to
+freeze in ms, 3,072 paths. `dc-mix` rotates twice,
+`dc-empty` and `dc-unique` once each. Each fixture keeps
+two different source files for patching.
+
+| Method | Alternating duplicate | CPU | Second freeze | Empty | Unique |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 4,293 | 2,665 | 901 | 1,316 | 2,201 |
+| SHA-256 | 1,529 | 1,859 | 742 | 1,009 | 1,937 |
+| Existing Git ID where available | 1,859 | 1,859 | 817 | 979 | 2,276 |
+| Compare list of equal sizes | 2,017 | 1,952 | 776 | 922 | 2,304 |
+
+`dc-fault` tested all four and the release. On each,
+33 checks covering SHA-1, SHA-256 and no Git exercised
+errors, interruption, changing files between scans,
+permission differences, symlinks and same-length edits
+with the original mtime. With 96 equal entries all 192
+observations still ran. Publications fell from 96 to
+three. The control had fresh roots so compare entry
+digests separately from root-dependent observations.
+
+`lab/dd-publish.py` defers the physical puts to a
+microtask. All comparisons finish before a custom port
+can change a buffer. Compute the Git object ID before
+publishing and reuse it to find candidates. Outside Git
+use SHA-256. Compare the full bytes, create independent
+validated references and drop the lookup table before
+moving to the next batch. No change to durable storage.
+
+`dd-vectors-<version>` matched digests over all 96
+entries or the error for each of the 33 cases on
+Node 22.19, 24.19 and 26.14. `dd-select-<version>`
+also passed nine selected checks on those prototypes.
+The first filter missed the new success case. Include
+that name explicitly on the production source.
+
+`dd-trial` and `dd-plain` run two preliminary rotations
+with 3,072 files, setup and durable storage. Use release,
+`ng-good` and `dd-test`. In ms.
+
+| Fixture | First freeze | Second | Prepare | Through exit | CPU through exit |
+| --- | --- | --- | --- | --- | --- |
+| Mixed | 4,259 → 4,676 → 1,778 | 938 → 825 → 769 | 2,273 → 2,222 → 2,460 | 11,819 → 11,670 → 8,921 | 13,293 → 12,620 → 11,970 |
+| Unique | 2,547 → 2,016 → 2,166 | 941 → 778 → 832 | 2,859 → 2,182 → 2,710 | 11,118 → 9,084 → 10,007 | 13,793 → 13,070 → 13,221 |
+
+The unique fixture got slower compared to the preceding
+branch. Most of the difference came later in preparation.
+Repeat on fresh trees.
+
+##### Recheck equal contents on fresh repositories
+
+`dd-repeated` and `dd-unique` rotate v0.2.2, the
+preceding branch (`e484040`) and the change (`dd-good`)
+six times each. The first has 3,072 files alternating
+a repeated line with a fresh one. The second has 1,536
+unique files. Keep the setup, dirty source and durable
+owner. Times are medians in ms. Ratios, ranges and SD
+compare each matched control to the change.
+
+| Mixed files | Release | Before | After | Release ratio (range, SD) wins | Before ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- | --- |
+| Freeze | 3,845 | 3,816 | 1,484 | 2.58 (2.43–2.77, 0.122) 6 | 2.55 (2.44–2.67, 0.088) 6 |
+| Second | 923 | 870 | 730 | 1.26 (1.11–1.35, 0.081) 6 | 1.17 (1.07–1.23, 0.058) 6 |
+| Prepare | 2,188 | 2,213 | 2,285 | 0.95 (0.92–1.02, 0.035) 1 | 0.96 (0.95–1.03, 0.029) 1 |
+| Through exit | 11,176 | 10,796 | 8,354 | 1.33 (1.27–1.37, 0.036) 6 | 1.28 (1.23–1.32, 0.035) 6 |
+| CPU through exit | 13,040 | 12,527 | 11,702 | 1.11 (1.10–1.13, 0.010) 6 | 1.07 (1.05–1.08, 0.013) 6 |
+| Peak tree MiB | 386 | 365 | 374 | 1.03 (0.98–1.09, 0.050) 3 | 0.99 (0.95–1.03, 0.025) 1 |
+
+Mixed freeze loop p99 rose from 1.73 on both controls
+to 1.89. Worst gaps 35.9 → 4.1 → 4.7. Preparation runs
+after capture and got slower in five pairs against
+each control. Check it separately in the parent lookup
+experiment.
+
+With unique files, freeze went 1,228 → 1,177 → 1,166,
+1.08× (1.00–1.12, SD 0.048) against v0.2.2 and 1.01×
+(0.99–1.07, 0.030) against the preceding branch.
+Preparation took 1,791 → 1,769 → 1,791 and exit
+7,189 → 6,960 → 7,003. The latter ratios were 1.04×
+(1.02–1.09, 0.025), 0.99× (0.98–1.04, 0.023).
+CPU through exit 9,629 → 9,391 → 9,418. Peak tree
+363 → 346 → 347 MiB. Freeze p99 1.94 → 1.98 → 1.94,
+worst gaps 21.0 → 4.1 → 4.5. No clear advantage for
+unique files over the preceding branch.
+
+`dd-empty` has 2,048 mostly empty paths. Six release
+pairs. Freeze 877 → 688, 1.23× (1.15–1.35, SD 0.066),
+repeat 828 → 674, 1.26× (1.05–1.32, 0.099).
+Through exit 7,338 → 6,851, 1.07× (1.03–1.11, 0.030).
+CPU through exit 10,031 → 9,466, peak 371 → 366 MiB.
+Freeze p99 2.31 → 2.38, worst gap 24.8 → 4.5. All
+48 runs in the three comparisons passed the workspace
+checks. Up to 115 descriptors. No observed survivors.
+
+`dd-exact-<version>` repeated all 33 cases against
+the release on each runtime. All matched. The ten
+selected tests per version also passed. See
+`logs/batch-content-*` for those, 448 focused tests,
+format, check, API, reference, prose and installation
+with scripted Pi 1.10 on Node 24.19. Keep sharing
+identical bytes within a capture batch only.
