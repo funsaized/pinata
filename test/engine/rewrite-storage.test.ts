@@ -437,6 +437,48 @@ test("full and incremental journal verification reject malformed links and extra
   assert.equal(await recheckSavedStore({ ...check, previousDigest: "?" }), undefined);
 });
 
+test("owner recovery checks request uniqueness across the full journal before serving retries", async (t) => {
+  const directory = await temporaryStore(t);
+  const path = join(directory, "journal.jsonl");
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const requests = Array.from({ length: 257 }, (_, index) => {
+    const requestId = index === 0 ? "__proto__" : "set-" + index;
+    const transition = { kind: "capacity_changed" as const, maxConcurrent: index + 1 };
+    return { requestId, payloadDigest: digestValue(transition), transition };
+  });
+  const frames = await store.appendBatch(requests);
+  await store.close();
+  const original = await readFile(path);
+  const reopened = await DurableStore.open({ directory });
+  try {
+    const order = [256, 128, 0, 127, 1, 256];
+    const retried = await reopened.appendBatch(order.map((i) => requests[i]));
+    assert.deepEqual(
+      retried,
+      order.map((i) => frames[i]),
+    );
+    assert.equal(reopened.restore().state.revision, requests.length);
+  } finally {
+    await reopened.close();
+  }
+  assert.deepEqual(await readFile(path), original);
+
+  // The last frame still has a valid revision, link, content and digest.
+  const last = frames[frames.length - 1];
+  last.record.requestId = frames[0].record.requestId;
+  last.digest = digestValue(last.record);
+  const offset = original.lastIndexOf(10, original.length - 2) + 1;
+  const damaged = Buffer.concat([
+    original.subarray(0, offset),
+    Buffer.from(JSON.stringify(last) + "\n"),
+  ]);
+  await writeFile(path, damaged);
+  const error = { code: "conflict", message: new RegExp("frame at byte " + offset + ";") };
+  await assert.rejects(inspectSavedStore(directory), error);
+  await assert.rejects(DurableStore.open({ directory }), error);
+  assert.deepEqual(await readFile(path), damaged);
+});
+
 test("rewrite store: incomplete tails remain evidence and committed corruption is never skipped", async (t) => {
   const directory = await temporaryStore(t);
   const store = await DurableStore.open({ directory, manifest: manifest(directory) });

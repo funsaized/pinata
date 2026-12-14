@@ -1,6 +1,7 @@
 import { createHash, hash, type Hash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { z } from "zod";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { digestValue } from "../contracts/digest.ts";
@@ -71,6 +72,7 @@ function corruptFrame(start: number, cause: unknown): StorageError {
 
 type Reference = { artifact: ArtifactRef; start: number };
 type JournalRead = { hash: Hash; requests: Set<string>; size: number; references: Reference[] };
+type OwnerIndex = { requests: Map<string, JournalFrame> };
 
 async function verifyReferences(
   directory: string,
@@ -277,21 +279,23 @@ function recordDigest(record: JournalFrame["record"]): string {
 
 async function scanJournal(
   directory: string,
-  capture?: JournalRead,
+  reader?: JournalRead | OwnerIndex,
   prefix?: { check: SavedCheck; verified: Set<string>; blocks: AsyncIterable<Buffer> },
 ): Promise<{ frames: JournalFrame[]; tail: Buffer }> {
+  const capture = reader && "hash" in reader ? reader : undefined;
   const pieces: Buffer[] = [];
   const frames: JournalFrame[] = [];
   let start = prefix?.check.size ?? 0;
   let previousDigest = prefix?.check.previousDigest ?? "";
   const priorRevisions = prefix?.check.requests.size ?? 0;
-  const requests = capture?.requests ?? new Set<string>();
+  const requests = reader?.requests ?? new Set<string>();
   const verified = prefix?.verified ?? new Set<string>();
   const referenced = new Set<string>();
   if (prefix)
     for (const { artifact } of prefix.check.references)
       referenced.add(`${artifact.digest}/${artifact.size}`);
   const pending: Reference[] = [];
+  let until = performance.now() + 2;
   for await (const bytes of prefix?.blocks ?? journalBlocks(join(directory, "journal.jsonl"))) {
     if (capture) {
       capture.hash.update(bytes);
@@ -342,10 +346,17 @@ async function scanJournal(
         }
       }
       frames.push(frame);
-      requests.add(frame.record.requestId);
+      if (requests instanceof Map) requests.set(frame.record.requestId, frame);
+      else requests.add(frame.record.requestId);
       previousDigest = frame.digest;
       start += line.length + 1;
       offset = newline + 1;
+      // A single block can hold thousands of short records. Let other
+      // readers and input handlers run without shrinking the IO blocks.
+      if (frames.length % 128 === 0 && performance.now() >= until) {
+        await setImmediate();
+        until = performance.now() + 2;
+      }
     }
   }
   if (pending.length) await verifyReferences(directory, pending, verified);
@@ -373,9 +384,20 @@ export function inspectStore(directory: string): Promise<StoreInspection> {
   return inspect(directory);
 }
 
-async function inspect(directory: string, capture?: JournalRead): Promise<StoreInspection> {
+// The owner needs the same uniqueness check as every reader, plus a lookup
+// by request ID. Build that lookup once, private until verification succeeds.
+export async function inspectForOwner(directory: string): Promise<StoreInspection & OwnerIndex> {
+  const requests = new Map<string, JournalFrame>();
+  const inspection = await inspect(directory, { requests });
+  return { ...inspection, requests };
+}
+
+async function inspect(
+  directory: string,
+  reader?: JournalRead | OwnerIndex,
+): Promise<StoreInspection> {
   const manifest = await readManifest(directory);
-  const journal = await scanJournal(directory, capture);
+  const journal = await scanJournal(directory, reader);
   const owner = await readOwner(directory);
   return { manifest, ...journal, ...(owner ? { owner } : {}) };
 }

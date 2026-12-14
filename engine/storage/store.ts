@@ -35,7 +35,7 @@ import {
 import { CheckpointEncoder } from "./checkpoint.ts";
 import { digestLargeRecord } from "./large-record.ts";
 import { fileBatches } from "./file-batches.ts";
-import { inspectStore, verifyArtifact, verifyArtifactBytes } from "./journal.ts";
+import { inspectForOwner, verifyArtifact, verifyArtifactBytes } from "./journal.ts";
 import { isConversationManifest, parseConversationManifest } from "./conversation.ts";
 import { assertOwner, claimOwner, releaseOwner, type OwnerClaim } from "./owner.ts";
 
@@ -104,6 +104,7 @@ export class DurableStore {
     manifest: Manifest;
     owner: OwnerClaim;
     frames: JournalFrame[];
+    requests: Map<string, JournalFrame>;
     journal: FileHandle;
     journalVersion: ArtifactVersion;
     fault?: FaultHook;
@@ -116,8 +117,7 @@ export class DurableStore {
     this.committed = options.frames;
     this.journal = options.journal;
     this.journalVersion = options.journalVersion;
-    this.requests = new Map();
-    for (const frame of options.frames) this.requests.set(frame.record.requestId, frame);
+    this.requests = options.requests;
     this.fault = options.fault;
     this.replayWarnings = Object.freeze(options.replayWarnings);
     this.projection = options.projection;
@@ -152,7 +152,7 @@ export class DurableStore {
         "manifest",
         options.fault,
       );
-    const inspection = await inspectStore(directory);
+    const inspection = await inspectForOwner(directory);
     if (inspection.tail.length)
       throw new StorageError(
         "commit_unknown",
@@ -208,6 +208,7 @@ export class DurableStore {
         manifest,
         owner,
         frames: inspection.frames,
+        requests: inspection.requests,
         journal,
         journalVersion,
         fault: options.fault,

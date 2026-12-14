@@ -8473,3 +8473,123 @@ Pi 1.10 and the new runtime case on all three Node versions.
 Tests cover a nested subscription during publication, a throwing
 listener, a shallow-frozen input, mutation via detached copies,
 new owner epochs, faulted syncs and real owner loss.
+
+#### After actual workers have finished
+
+For this check `lab/history-real.mjs 1 5` copied the release
+journals, checkpoints and artifacts from the single and repeated
+1,000-worker queues. Only the manifest location and workspace
+changed. The first journal has 26,001 revisions, 24,561,923 bytes
+and 8,007 artifact files. The second has 134,001 revisions,
+121,868,235 bytes and 36,007 artifact files. Both still have every
+result and delivery. `check-real` compared every event ID and
+transition digest with the first journal. The fixture hashes and
+expected states live in `history-fixtures/create-*-real.jsonl`.
+
+`events-real` ran six pairs through 5f1423e against the release.
+First complete subscription fell from 178 to 20.6 ms (8.77×,
+7.71–9.52, SD 0.63). The next full query fell from 175 to 5.09 ms
+(33.75×, 15.88–38.41, SD 8.43). Heap growth while holding that
+answer fell 93 → 72 MiB. Through exit, 3,368 → 2,437 ms (1.39×,
+1.36–1.40, SD 0.016), CPU 5,489 → 4,087 ms, peak 436 → 359 MiB,
+close 123 → 119 ms. Recovery alone still took 1,405 ms and blocked
+the event loop for 727 ms.
+
+Two diagnostic pairs on the larger copy (`events-long`) exposed
+that ceiling. A first complete subscription took 916 → 117 ms,
+query 939 → 25 ms, whole process 16.36 → 11.01 s, CPU 26.85 →
+19.16 s and peak 1,435 → 1,216 MiB. Restore alone took 7.60 →
+7.02 s, with a 4.26 → 3.93 s worst timer gap. Collected heap
+growth with the answer held fell 435 → 333 MiB. With that answer
+gone, both owners still needed about 304 MiB.
+
+#### Work between journal reads
+
+The million-revision trace spent about 114 ms making a second
+index of all request IDs after already checking each for uniqueness.
+The owner can fill its retry lookup as it verifies the chain and
+discard it on any failure. Readers still use sets. We also check
+the elapsed time after every 128 frames, returning to the event loop
+after about 2 ms. This keeps the IO block size and all validation.
+One large record, an artifact and GC can each overrun this interval.
+
+`map-first` and `map-extra` compare that change alone to 5f1423e,
+five pairs with the 1 ms loop monitor. The first phase includes
+startup in the loop observations. Node 26.14, same files per pair.
+
+| Shape and first open | Elapsed ms | CPU ms | p99 gap ms | Worst gap ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1k fixed owner | 50 → 51 | 80 → 78 | 27 → 20 | 27 → 20 |
+| 10k long owner | 138 → 136 | 224 → 193 | 35 → 25 | 35 → 25 |
+| 100k fixed owner | 555 → 556 | 835 → 813 | 18.6 → 6.0 | 39 → 21 |
+| 100k fixed saved | 543 → 536 | 809 → 783 | 37.7 → 5.6 | 38 → 18 |
+| 100k mixed owner | 1,397 → 1,425 | 1,949 → 1,998 | 11.0 → 6.2 | 588 → 587 |
+| 100k mixed saved | 991 → 1,030 | 1,487 → 1,559 | 10.6 → 5.8 | 37 → 40 |
+| 1M fixed owner | 4,879 → 4,746 | 6,532 → 6,583 | 30.5 → 5.9 | 126 → 57 |
+
+At 1M the paired p99 ratio was 5.15× (4.01–5.72, SD 0.64).
+Peak RSS fell 930 → 888 MiB. Whole time fell 5,061 → 4,946 ms
+(1.03×, 1.00–1.03, SD 0.011) while CPU rose 6,733 → 6,786 ms.
+Mixed runs took 2–4% longer on this screen. Their largest stalls
+survived the scan change. In particular a p99 from a timer running
+inside the stalled process can miss nearly all the time waiting.
+
+`lab/recovery-input.mjs` instead sends numbered lines from a
+separate process roughly every 2 ms and measures from each write
+to its handler and back. Only writes during open count. It checks
+order and count through EOF, revision, full state digest, last ten
+events on owners, delivery counts where present and confirmed
+close. It checks manifest and journal hashes around every child.
+This is a control for responsiveness during open. The application
+still has to do its own work after receiving input.
+
+`scan-quantum` has four rotations of nine designs from
+`lab/scan-quantum.py`. With 100k fixed records, time to the
+handler at p99 fell from 33.5 to 15.3 ms. Keeping only the new
+index gave 31.4 ms, using 256 KiB blocks 23.5 ms, pausing every
+512 records 22.9 ms. Resetting the clock at each block gave
+14.7 ms. Waiting 4, 6 and 8 ms gave 16.2, 19.3 and 20.2 ms.
+Mixed saved p99 stayed around 30 ms for all nine. In three
+rotations at 1M, `pipe-bounds`, the 2, 4 and 8 ms checks gave
+16.5, 19.0 and 20.9 ms. The 2 ms version let the fewest lines
+wait over 16 ms. Use the same interval as saved projection replay.
+
+`pipe-owner` ran six fresh rotations at 1M. The generator keeps
+the same rate for the whole open, so longer opens receive more
+lines. The medians below are over per-process observations.
+
+| Measure | v0.2.2 | 5f1423e | Combined scan |
+| --- | ---: | ---: | ---: |
+| Writes during open | 4,380 | 2,377 | 2,344 |
+| To handler p50 / p95 ms | 15 / 1,284 | 8.5 / 31.5 | 1.3 / 4.4 |
+| To handler p99 / worst ms | 1,645 / 1,734 | 106 / 143 | 16.1 / 53 |
+| Write to reply p99 ms | 1,646 | 107 | 16.1 |
+| Open elapsed / CPU ms | 9,009 / 10,626 | 4,889 / 6,626 | 4,810 / 6,637 |
+| Through exit elapsed / CPU ms | 9,708 / 11,677 | 5,575 / 7,639 | 5,505 / 7,648 |
+| Peak RSS including sender MiB | 1,022 | 1,018 | 979 |
+
+The paired p99 improvement was 101.58× against the release
+(89.62–107.71, SD 6.35) and 6.47× against 5f1423e (5.51–7.79,
+SD 0.79). Through exit 1.77× (1.72–1.81, SD 0.032) and 1.01×
+(1.00–1.02, SD 0.008). Peak 45 descriptors, one reader child
+and none left. The million records change capacity in a fixed
+projection. An interactive run with real workers has more to do.
+
+`pipe-open` repeated at 100k in six more rotations. Fixed owner
+p99 was 170 → 32 → 14 ms, open 956 → 553 → 573 ms. Mixed saved
+p99 was 476 → 29 → 30 ms, open 1,587 → 1,054 → 1,046 ms. Mixed
+owner p99 was 752 → 576 → 560 ms, open 1,914 → 1,429 → 1,450 ms.
+The three processes with checks and sender cost 5,478 → 4,038 →
+4,086 ms, CPU 7,191 → 5,744 → 5,817 ms and peak 467 → 451 →
+457 MiB. Keep the scan change for the improvement on long streams
+of short frames. There is a small elapsed cost at 100k fixed and
+no clear gain from this change on the mixed reader. Next target
+the half-second checkpoint stall. Aim below 60 ms at p99 with no
+loss of semantic validation.
+
+`logs/p4-thirteenth` includes the repository checks, 240 tests
+on Node 24.19 and the new retry test on all three runtimes.
+A validly rehashed duplicate in frame 257 still fails at the
+exact offset. The test also retries the first, middle and last
+requests out of order, including a literal `__proto__` ID.
+`logs/p4-fifteenth` and `p4-sixteenth` cover the pipe runs.
