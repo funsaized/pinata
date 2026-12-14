@@ -7024,6 +7024,38 @@ Keep investigating replay. Peak descriptors stayed at 107 and
 closed hosts held 22. Saved bytes rose from 76,126,001 to
 76,170,304. The tests retained the history.
 
+### Five turns on every worker in the same run
+
+`store-long` extends that driver to five rounds on the same 1,000
+workers. This is a capacity and retention check, one run per arm.
+Each run reached 134,001 revisions, 5,000 results and 5,000 delivered
+notices. The driver charged every collection and the benchmark's
+verification pass, checked the final state and event cursor across
+close, collected the dropped host and reopened the saved run.
+
+| After each wait | Release, heap + buffers in MiB | 8c5fb72, MiB | Elapsed since driver start, s |
+| --- | ---: | ---: | ---: |
+| 1 | 139.58 | 127.00 | 26.5 → 27.0 |
+| 2 | 201.51 | 194.52 | 58.0 → 56.1 |
+| 3 | 265.85 | 257.32 | 90.2 → 87.2 |
+| 4 | 331.32 | 320.88 | 125.6 → 118.7 |
+| 5 | 394.40 | 382.56 | 162.4 → 154.6 |
+
+The open history still grows by about 64 MiB per thousand
+additional results. Close took 54 → 67 ms. Collected heap and
+buffers immediately after close fell from 395.54 to 245.22 MiB,
+including 111.72 → 0.33 MiB of buffers. After the queries they
+occupied 394.69 → 244.50 MiB, after dropping the host 56.72 →
+56.57. Both held 22 descriptors and reported no active resources
+at that last sample. RSS remained high at 1,090 → 799 MiB.
+
+Queue wall was 164 → 156 s, CPU **233 → 258 s** and event loop
+p99 31 → 24 ms. Through independent verification and exit wall
+was 325 → 320 s, CPU **417 → 442 s**, peak sampled RSS 3,834 →
+3,153 MiB. The CPU increase warrants investigation. The full
+subscriber replay alone still took 1,188 → 932 ms. See the
+per-arm logs, reports and profiles beside `store-long/paired`.
+
 ### Continuous traffic to a real Pi parent
 
 A fixed group of ready senders lets Pi yield after 3 ms without
@@ -7346,6 +7378,53 @@ exit too gives 36.90 → 3.97 s (9.28×, 9.02–9.67, SD 0.25), CPU
 descriptors. Repeat before drawing a conclusion about the retry
 ratio. All five implementation files in this arm match the branch.
 
+#### Twelve pairs with the same 512 lost replies
+
+`resume-heavy-repeat` added six pairs starting with the other
+arm. The driver and each arm's source digests matched the first
+six pairs. The experimental engine also matched 122b7d7 throughout.
+`resume-12` links the original cells in order. Recompute with
+`python3 -I lab/paired.py resume-12 notices` from this evidence root.
+The median of the paired ratios can differ from the ratio of medians.
+
+| Boundary in ms | Release | Candidate | Paired ratio (range, SD) |
+| --- | ---: | ---: | ---: |
+| First send | 97.62 | 98.21 | 1.02× (0.93–1.07, 0.045) |
+| First attempt, all replies lost | 16,785 | 782 | 21.57× (20.15–23.74, 1.08) |
+| Retry after both stores reopen | 15,984 | 156 | 103.38× (92.78–111.67, 5.68) |
+| Initial request through verified recovery | 33,736 | 1,665 | 20.26× (19.03–21.69, 0.68) |
+| With setup and final checks | 36,118 | 3,370 | 10.66× (10.13–11.14, 0.28) |
+| With imports and process exit too | 36,592 | 3,882 | 9.46× (8.92–9.88, 0.29) |
+
+All twelve pairs recovered without duplicate sends and won on
+the last five measures. Only confirmation after reopen crossed
+100× at the median. Process CPU fell from 63.87 to 5.24 s and
+sampled peak RSS from 2,346 to 430 MiB. Peak descriptors were
+534 → 23. Between the first attempt and verified recovery, logical
+reads fell from 3,839 to 42 MiB and p99 event loop delay from
+120 to 18 ms. The longest timer gap fell from 15.24 s to 243 ms.
+A user can still notice that pause.
+
+#### Check normal streaming with the final group sizes
+
+`progress-latest` repeated the busy parent test with d5175bc and
+122b7d7 in six fresh alternating pairs. Time from releasing the
+parent until the next provider request still improves with a
+busy session. One notice shows no reliable benefit.
+
+| Notices / history / burst | To next provider in ms | Paired ratio (range, SD) | Whole case in ms |
+| --- | ---: | ---: | ---: |
+| 1 / 8 / 1 | 20.89 → 21.57 | 1.00× (0.85–1.04, 0.07) | 323 → 324 |
+| 32 / 256 / 32 | 110 → 38 | 2.93× (2.76–3.55, 0.35) | 383 → 287 |
+| 128 / 1,024 / 32 | 678 → 107 | 6.53× (5.95–8.38, 0.84) | 1,266 → 549 |
+| 128 / 10,000 / 128 | 3,944 → 384 | 10.19× (7.26–10.61, 1.27) | 4,823 → 984 |
+
+For the last case, drain lag fell from 2,716 to 168 ms but read
+lag rose from 48 to 50 ms. Closing took 5.51 → 5.75 ms. All four
+cases through exit took 7.39 → 2.72 seconds (2.75×, 2.58–3.01,
+SD 0.14). CPU fell from 10.43 to 3.12 seconds, peak sampled RSS
+from 758 to 286 MiB and peak descriptors from 150 to 29.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -7373,3 +7452,193 @@ individual factors.
    installations without optional dependencies. Reject faster paths
    that depend on another worker's state, break module identity or
    move costs to the next call.
+
+### Repeat the first supervised tool
+
+`lab/transition.sh 122b7d7` ran `process-recheck` and
+`process-trace`. Each detached copy used Node 24.19, Pi 1.5 and
+the process backend test fixture. The scripted worker read an
+actual file. The second request had to include its contents.
+We checked six steering inputs and exact retries, six checkpoints,
+handoff to a new epoch after input three, reattachment with replay
+and a confirmed cancelled outcome. No shell was started by the
+worker. The process family is the host, guardian and worker.
+An independent Linux observer charged descendants through the
+last wait. See `lab/process-compare.sh`, the copied drivers and
+`process-recheck/evidence-{cold,warm}/{pairs,summary.json}`.
+
+Eight fresh pairs compared d5175bc and 122b7d7. Times are medians
+in ms from starting the backend, after fixture setup. Enrollment
+uses the file mtime. Requests use timestamps inside the provider.
+Ready measures return to the host, which can follow a request.
+Elapsed through exit also charges imports, setup, 500 ms before
+checking the tool result, an 800 ms idle window, controls and cleanup.
+
+| Measure | Cold | Warm |
+| --- | ---: | ---: |
+| Enrollment file | 163 → 161 | 122 → 120 |
+| First request | 866 → 865 | 779 → 770 |
+| Next request with proof | 873 → 871 | 787 → 776 |
+| Paired ratio for proof (range, SD) | 1.002× (0.969–1.028, 0.024) | 1.013× (0.960–1.058, 0.037) |
+| Host ready | 876 → 875 | 791 → 779 |
+| Input | 4.66 → 4.90 | 4.58 → 4.69 |
+| Reattach | 6.40 → 6.31 | 6.22 → 6.56 |
+| Cancel through stop | 197 → 201 | 196 → 203 |
+| Stable thread CPU at idle | 14.43 → 14.35 | 14.11 → 14.72 |
+| Family RSS at idle, MiB | 405 → 407 | 351 → 353 |
+| Family CPU | 1,858 → 1,826 | 1,524 → 1,467 |
+| Through exit | 2,672 → 2,674 | 2,498 → 2,495 |
+
+All 32 runs held 81 descriptors at the median idle sample and
+closed without a sampled survivor. Warm cancellation was slower
+in every pair and idle RSS rose in both profiles. The throughput
+changes to date give no convincing single-process latency gain.
+
+Two further rotations traced module and session boundaries. On
+122b7d7 cold, the guardian entered its loader at 52 ms, finished
+imports at 127, became ready at 182 and received authorization
+at 198. The payload entered its loader at 228, completed imports
+at 818, connected at 836, finished model refresh at 870, started
+session creation at 889, prompted at 895 and reached the provider
+at 899. Tool execution occupied 901–904 and proof arrived at 905.
+Warm, the same loader interval was 156–705 ms. The marks themselves
+cost time. Even removing all 198 ms before authorization from that
+cold trace would still leave about 707 ms.
+
+### Can a finished shell give its guardian back?
+
+A shell can detach children and redirect all their output before
+it returns. The command ending, empty pipes or an empty sample
+of processes do not prove the worker is through with its scope.
+Compare two disposable designs in `lab/scope-variants.py`. One
+knows which exact test commands only print a marker. The other
+loads a private Linux N-API experiment at guardian startup.
+
+The experiment asks Linux to [reparent orphaned descendants to
+the guardian](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html).
+After exit and output drain it tries a non-consuming
+[wait for any child](https://man7.org/linux/man-pages/man2/waitpid.2.html).
+Only ECHILD allows retirement to start. Both prototypes keep the
+grace interval, settle every stop and import all three proofs at
+worker shutdown. This probes a lower cost, without establishing
+that those proofs suffice in all cases.
+
+Five rotations on Node 26.14 used the scripted Pi adapter, one
+successful command, 16 successful commands and cancellation after
+eight commands in each fresh process. Compare 122b7d7, the known
+commands and the kernel probe. See `shell-empty-scope/paired`,
+`lab/{scope-linux.c,build-scope.sh,pi-shell.mjs}` and the recorded
+source digests. The experimental helper was compiled separately.
+
+| Median | Current | Known commands | Kernel probe |
+| --- | ---: | ---: | ---: |
+| One, setup through close in ms | 470 | 438 | 441 |
+| Sixteen, last provider call in ms | 2,124 | 2,136 | 2,160 |
+| Sixteen, last call to settlement in ms | 268 | 170 | 175 |
+| Sixteen, setup through close in ms | 2,425 | 2,347 | 2,374 |
+| Sixteen, host CPU in ms | 428 | 609 | 613 |
+| Eight, cancel to acknowledgement in ms | 3.4 | 3.8 | 4.1 |
+| Eight, acknowledgement to settlement in ms | 226 | 165 | 166 |
+| Through exit in ms | 4,760 | 4,628 | 4,620 |
+| Family CPU in ms | 7,085 | 7,043 | 7,091 |
+| Sampled peak family RSS in MiB | 1,577 | 391 | 385 |
+
+The kernel experiment cut the sampled peak by 4.13× (3.95–4.21,
+SD 0.10) but only saved 1.03× elapsed (1.02–1.05, SD 0.011).
+`shell-descendants` tested foreground, background, two generations
+and an early background exit twice. Both live jobs kept writing
+after foreground return in both designs. Both experimental runs
+changed their parent, and a child that finished early was still
+a zombie at inspection both times. The control had reaped it.
+Reject both prototypes. Keep looking for ways to shrink an idle
+guardian without changing process ownership or adding a compiled
+package dependency.
+
+### An idle worker still writes to storage
+
+`lab/component-cpu.py` compares the first and last inner samples
+of each idle period in `process-recheck`, keeping threads present
+in both samples. On 122b7d7 cold the guardian accounted for
+13.23 ms CPU in 758 ms, including 8.71 on the main thread, 1,262
+read calls, about 129 kB read and 993 bytes written. Linux charged
+118,784 bytes in `write_bytes`. This is per-process accounting on
+Btrfs. Physical device traffic may differ. The median guardian used
+32 descriptors and 106 MiB cold, 84 warm. See `per-component`.
+
+`pollObservations` calls `inspect` as a fallback every second.
+Each inspect enumerates the process table and replaces a durable
+enrollment projection. Keep the cadence and fresh membership
+checks. Test avoiding a replace when every byte already matches.
+Compare checking metadata, verifying and syncing the open file,
+skipping projection and skipping membership entirely. The last
+two are diagnostic bounds. Reject any result that misses a
+descendant, trusts a substituted file or changes a stop proof.
+
+Four fresh Node 26.14 processes rotated nine ways of observing
+about 618 PIDs. Each ran 19 rounds after one warmup. In
+`process-floor/paired` the median full scan with membership took
+7.20 ms. Enumerating and sorting PID names took 0.74, reading the
+stat strings over the fixed PID list 4.86, parsing the saved
+bodies with validation 1.29. These independent microbenchmarks
+have their own yields. A reusable 8 KiB buffer cut read time to
+4.68 ms. Reading just the first few fields would take 0.18 ms on
+saved bodies but omits the birth identity. File access alone
+prevents a 2× gain from a different parser.
+
+### What does a fresh installation load?
+
+`entries-cold2` packed the release and 122b7d7 and extracted each
+under its own `node_modules` with the same locked dependencies in
+the enclosing checkout. Packing with the release script's staging
+step for the branch took 1,238 ms for 2,621,457 bytes vs 541 ms
+and 2,544,423 bytes on d5175bc. Those are single observations.
+`entries-cold` stopped before measuring any commands because the
+driver omitted thread accounting at pack time. The replacement
+checks child exit and descriptors during packing too.
+
+Three rotations on Node 24.19 ran each task with an empty compile
+cache, then again in a new process sharing just that cache. Each
+has an isolated home and works offline. Compare CLI stdout bytes
+including JSON and API assertions including exported names, identity
+and returned revisions. Read one saved run of 1,000 revisions.
+`define` constructs a real typed definition. `open` creates and
+closes a host with an explicit workspace and agent directory. All
+times below are medians in ms through exit. These are screening
+measurements for choosing experiments.
+
+| Task | Release cold / warm | 122b7d7 cold / warm |
+| --- | ---: | ---: |
+| Empty Node | 17 / 20 | 20 / 18 |
+| CLI help | 21 / 22 | 27 / 24 |
+| Contracts | 145 / 128 | 110 / 87 |
+| Runtime | 181 / 155 | 132 / 110 |
+| Sources | 166 / 142 | 117 / 96 |
+| Host API | 226 / 192 | 162 / 122 |
+| Define through host API | 240 / 200 | 165 / 127 |
+| Root API | 236 / 194 | 165 / 130 |
+| Root and saved source | 269 / 236 | 200 / 163 |
+| Root, open host and close | 813 / 596 | 756 / 538 |
+| One schema | 197 / 166 | 142 / 116 |
+| All schemas | 311 / 285 | 261 / 238 |
+| Tools | 268 / 219 | 220 / 170 |
+| Runs | 181 / 156 | 136 / 110 |
+| Latest status | 226 / 201 | 169 / 145 |
+| Result | 239 / 208 | 171 / 147 |
+| Config explain | 724 / 519 | 705 / 472 |
+| Config with agent directory | 191 / 168 | 144 / 110 |
+| Doctor | 743 / 526 | 685 / 471 |
+| Doctor with agent directory | 188 / 161 | 138 / 108 |
+| Agents list | 761 / 511 | 694 / 472 |
+| Agents validate | 727 / 511 | 696 / 495 |
+
+The first branch import of `pi-pinata/host` took 118 ms before
+3.4 ms to define the agent. The first root import took 117 ms
+before 521 ms to open and close. Help is worth watching for
+regressions. The agent directory option avoids a full SDK import
+in config and doctor. The CLI otherwise calls Pi's `getAgentDir`,
+which respects the package's own application name, directory
+and path normalization. Agent discovery needs Pi's frontmatter
+reader as well. Compare isolating the host implementation, pulling
+saved-run code off other CLI paths, precomputing the schema output
+and selecting just the SDK functions used. Test an edited SDK
+before deciding whether any shortcut is safe.
