@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -633,6 +634,94 @@ test("large conversation pages reuse checked IDs but recheck every file and exte
   await assert.rejects(verifyConversation(manifest, reader), /content changed/);
   damaged = "";
   await verifyConversation(manifest, reader);
+});
+
+test("a changed Pi chain checks repeated names, missing parents and new branches", async () => {
+  const artifacts = artifactPort();
+  const message = (id: string, parentId: string | null) => ({ type: "message", id, parentId });
+  const header = Buffer.concat([
+    Buffer.alloc(16 * 1024 * 1024, 32),
+    Buffer.from('{"type":"session","id":"large"}\n'),
+  ]);
+  const start = { artifact: await artifacts.put(header), offset: 0, firstEntry: 0, entries: 0 };
+  const hash = createHash("sha256").update(header);
+  const first = [message("root", null), message("named", "root"), message("leaf", "named")];
+  async function save(tail: typeof first): Promise<ConversationManifest> {
+    const chunks = [start];
+    let entries = 0;
+    let offset = header.byteLength;
+    const digest = hash.copy();
+    for (const group of [first, tail]) {
+      const bytes = Buffer.from(group.map((entry) => JSON.stringify(entry) + "\n").join(""));
+      chunks.push({
+        artifact: await artifacts.put(bytes),
+        offset,
+        firstEntry: entries,
+        entries: group.length,
+      });
+      digest.update(bytes);
+      offset += bytes.length;
+      entries += group.length;
+    }
+    return {
+      schemaVersion: 1,
+      metadata: { kind: "pi", session: "large" },
+      content: { size: offset, digest: digest.digest("hex") },
+      chunks,
+      entries,
+    };
+  }
+  const last = [message("a", "root"), message("b", "a")];
+  const original = await save(last);
+  await verifyConversation(original, artifacts);
+  // A comma occurs between adjacent quoted names, but is not itself an ID.
+  await assert.rejects(
+    verifyConversation(await save([...last, message("c", ",")]), artifacts),
+    /broken entry chain/,
+  );
+
+  first[2].parentId = "root";
+  const next = [...last, message(",", "named")];
+  const branch = await save(next);
+  await verifyConversation(branch, artifacts);
+  assert.deepEqual(await readConversationPage(branch, artifacts, 3, 3), next);
+  for (const tail of [
+    [...next, message(",", "b")],
+    [...last, message("leaf", "b")],
+    [...last, message("c", ",")],
+    [message("a", "b"), message("b", "root")],
+    [
+      message("a", "root"),
+      ...Array.from({ length: 8 }, (_, i) => message("m" + i, "a")),
+      message("leaf", "a"),
+    ],
+  ]) {
+    await assert.rejects(verifyConversation(await save(tail), artifacts), /broken entry chain/);
+  }
+  // A reader growing the manifest after the last lookup was planned
+  // must not make a sparse set look like the entire prefix.
+  const growing = await save([...next, message("added", "a")]);
+  const extra = Buffer.from(JSON.stringify(message("leaf", "added")) + "\n");
+  const artifact = await artifacts.put(extra);
+  const changing = {
+    async read(ref: typeof artifact) {
+      if (ref.digest === start.artifact.digest)
+        growing.chunks.push({
+          artifact,
+          offset: growing.content.size,
+          firstEntry: growing.entries,
+          entries: 1,
+        });
+      return artifacts.read(ref);
+    },
+  };
+  await assert.rejects(
+    verifyConversation(growing, changing, artifacts),
+    /changed during verification|broken entry chain/,
+  );
+  first[1].id = "renamed";
+  await assert.rejects(verifyConversation(await save(next), artifacts), /broken entry chain/);
+  await verifyConversation(original, artifacts);
 });
 
 test("a bounded link index never treats an omitted chunk as a complete chain", async () => {

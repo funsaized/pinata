@@ -171,7 +171,12 @@ function chunkEntries(chunk: Chunk, bytes: Buffer) {
 type EntryLink = { id: string; parentId: string | null };
 type VerifiedChunk = { links: EntryLink[] | string; isPlain: boolean };
 type VerifiedChunks = Map<string, VerifiedChunk>;
-type Verification = { chunks: VerifiedChunks; content: string; order?: string };
+type Verification = {
+  chunks: VerifiedChunks;
+  content: string;
+  order?: string;
+  chain?: string[];
+};
 const checked = new WeakMap<object, Verification>();
 
 // Chunk keys are JSON with no literal newlines. An identical sequence
@@ -231,9 +236,49 @@ function compactLinks(chunk: VerifiedChunk, available: number): string | undefin
     }
     length += id.length;
     if (length > available) return undefined;
+    // A repeated name must fail before the Set loses the duplicate.
+    if (names.has(id)) brokenChain();
     names.add(id);
   }
   return JSON.stringify([parents, [...names]]);
+}
+
+// Only private compactLinks strings reach this function. Matching records
+// prove the same ordered IDs and external parents. Rebuild that prefix
+// only where a record changes. A later chunk may need any ID in it.
+async function prefixIds(chain: string[], count: number, last?: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  let search: string[] | undefined;
+  if (last) {
+    // For the last chunk we know all the IDs we will look up. The old
+    // chunk's names were absent from this prefix and its parents present.
+    const [parents, names]: [string[], string[]] = JSON.parse(last);
+    const needed = new Set([...parents, ...names]);
+    if (chain[count]) {
+      const [external, local]: [string[], string[]] = JSON.parse(chain[count]);
+      for (const name of local) needed.delete(name);
+      for (const parent of external) {
+        ids.add(parent);
+        needed.delete(parent);
+      }
+    }
+    if (!needed.size) return ids;
+    if (needed.size <= 4) search = [...needed].map((name) => JSON.stringify(name));
+  }
+  let until = performance.now() + 2;
+  for (let i = 0; i < count; i++) {
+    const record = chain[i];
+    // Only skip clear misses. A substring match still needs an exact ID.
+    if (!search || search.some((token) => record.includes(token))) {
+      const [, names]: [string[], string[]] = JSON.parse(record);
+      for (const name of names) ids.add(name);
+    }
+    if (performance.now() >= until) {
+      await setImmediate();
+      until = performance.now() + 2;
+    }
+  }
+  return ids;
 }
 
 export async function verifyConversation(
@@ -242,7 +287,7 @@ export async function verifyConversation(
   owner: object = artifacts,
 ): Promise<void> {
   const hash = createHash("sha256");
-  const ids = new Set<string>();
+  let ids = new Set<string>();
   // Bound the work before the first read. Rehash every file and check
   // the order again from the references actually read.
   const previous = checked.get(owner);
@@ -253,12 +298,17 @@ export async function verifyConversation(
   const repeat = bounded && previous && matchesOrder(manifest, previous);
   const next: VerifiedChunks = new Map();
   const compact = manifest.content.size > 16 * 1024 * 1024 || manifest.entries > 100_000;
+  const count = manifest.chunks.length;
+  const chain: string[] | undefined =
+    compact && bounded && !repeat && manifest.metadata.kind === "pi" ? [] : undefined;
+  let prefix = chain && previous?.chain;
   let remainingUnits = 2 * 1024 * 1024;
   let index = 0;
   for (const batch of fileBatches(manifest.chunks, {
     maxFiles: 4,
     sizeOf: (chunk) => chunk.artifact.size,
   })) {
+    const first = index;
     const chunks = batch.map(() => chunkAt(manifest, index++));
     const files = await Promise.allSettled(
       chunks.map((chunk) => readBytes(chunk.artifact, artifacts)),
@@ -270,15 +320,27 @@ export async function verifyConversation(
       order?.update(chunk.key).update("\n");
       if (repeat) continue;
       const verified = previous?.chunks.get(chunk.key) ?? verifyChunk(chunk, file.value);
-      checkLinks(ids, verified);
+      let record: string | undefined;
       if (!compact) next.set(chunk.key, verified);
       else if (next.size < 4096 && chunk.key.length < remainingUnits) {
         const links = compactLinks(verified, remainingUnits - chunk.key.length);
         if (links && links.length + chunk.key.length <= remainingUnits) {
           next.set(chunk.key, { isPlain: verified.isPlain, links });
           remainingUnits -= links.length + chunk.key.length;
+          chain?.push(links);
+          record = links;
         }
       }
+      const at = first + position;
+      // A sparse prefix is safe only if the final chunk stays final.
+      if (chain && at >= count)
+        throw new DomainError("context_unavailable", "Conversation changed during verification");
+      if (prefix) {
+        if (record && prefix[at] === record) continue;
+        ids = await prefixIds(prefix, at, at + 1 === count ? record : undefined);
+        prefix = undefined;
+      }
+      checkLinks(ids, verified);
     }
   }
   const content = hash.digest("hex");
@@ -292,7 +354,13 @@ export async function verifyConversation(
     if (sequence !== previous.order)
       throw new DomainError("context_unavailable", "Conversation changed during verification");
     checked.set(owner, previous);
-  } else if (next.size || sequence) checked.set(owner, { chunks: next, content, order: sequence });
+  } else if (next.size || sequence)
+    checked.set(owner, {
+      chunks: next,
+      content,
+      order: sequence,
+      chain: chain?.length === count ? chain : undefined,
+    });
   else checked.delete(owner);
 }
 
