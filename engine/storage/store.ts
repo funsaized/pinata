@@ -419,6 +419,7 @@ export class DurableStore {
     return this.serialize(async () => {
       await this.assertOwner();
       const staged = new Map<string, JournalFrame>();
+      const references = new Map<string, ArtifactRef>();
       const results: JournalFrame[] = [];
       let last = this.committed.at(-1);
       for (const input of inputs) {
@@ -448,7 +449,12 @@ export class DurableStore {
           transition: input.transition,
           artifacts: input.artifacts ?? [],
         });
-        for (const artifact of record.artifacts) await this.verifyReference(artifact);
+        for (const artifact of record.artifacts) {
+          const previous = references.get(artifact.digest);
+          if (previous && previous.size !== artifact.size)
+            throw new StorageError("conflict", `Conflicting sizes for artifact ${artifact.digest}`);
+          references.set(artifact.digest, artifact);
+        }
         const frame: JournalFrame = {
           record,
           digest: isLargeAcceptance(record.transition)
@@ -461,6 +467,9 @@ export class DurableStore {
         results.push(frame);
       }
       if (!staged.size) return structuredClone(results);
+      // Several observations can name the same parent checkpoint. Verify it
+      // once for this write, with no proof carried over to the next group.
+      for (const artifact of references.values()) await this.verifyReference(artifact);
       try {
         await this.assertOwner();
         const before = await stat(join(this.directory, "journal.jsonl"), { bigint: true });

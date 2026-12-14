@@ -1262,6 +1262,34 @@ test("persistent journal handles fence external edits and replacements without o
   }
 });
 
+test("shared artifact verification ends with the journal group and checks each size", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const bytes = Buffer.from("one checkpoint");
+  const artifact = await store.putArtifact(bytes);
+  const requests = (prefix: string) =>
+    ["first", "second"].map((key) => ({
+      ...entry(prefix + key),
+      artifacts: [{ ...artifact }],
+    }));
+  try {
+    const invalid = requests("bad");
+    invalid[1].artifacts[0].size++;
+    await assert.rejects(store.appendBatch(invalid), { code: "conflict" });
+    assert.equal(store.frames.length, 0);
+    const frames = await store.appendBatch(requests("accepted"));
+    assert.deepEqual(
+      frames.map((frame) => frame.record.artifacts),
+      [[artifact], [artifact]],
+    );
+    await writeFile(join(directory, "artifacts", artifact.digest), Buffer.alloc(bytes.length));
+    await assert.rejects(store.appendBatch(requests("changed")), { code: "conflict" });
+    assert.deepEqual(store.frames, frames);
+  } finally {
+    await store.close();
+  }
+});
+
 test("journal replay verifies chunks referenced by conversation manifests", async (t) => {
   const directory = await temporaryStore(t);
   const store = await DurableStore.open({ directory, manifest: manifest(directory) });
@@ -1285,6 +1313,21 @@ test("journal replay verifies chunks referenced by conversation manifests", asyn
   await store.append({ ...entry(), artifacts: [artifact] });
   const saved = parseConversationManifest(await artifacts.read(artifact));
   assert(saved);
+  const chunk = saved.chunks[1].artifact;
+  const path = join(directory, "artifacts", chunk.digest);
+  const original = await readFile(path);
+  await writeFile(path, Buffer.alloc(original.length));
+  await assert.rejects(
+    store.appendBatch(
+      ["one", "two"].map((id) => ({
+        ...entry(id),
+        artifacts: [artifact],
+      })),
+    ),
+    { code: "conflict" },
+  );
+  assert.equal(store.frames.length, 1);
+  await writeFile(path, original);
   await store.close();
   await rm(join(directory, "artifacts", saved.chunks[1].artifact.digest));
   await assert.rejects(inspectStore(directory), /Corrupt committed journal frame/);
