@@ -7435,6 +7435,55 @@ cases through exit took 7.39 → 2.72 seconds (2.75×, 2.58–3.01,
 SD 0.14). CPU fell from 10.43 to 3.12 seconds, peak sampled RSS
 from 758 to 286 MiB and peak descriptors from 150 to 29.
 
+### Revisit CPU after settlement
+
+`lab/retained-profile.mjs` repeats the long-host study
+with the storage and conversation changes through `qb-complete`.
+`rr-pilot` checks the recorder. `rr-md` profiles four
+rounds of 256 assignments. `rr-lg` profiles three rounds
+of 1,000. Reopen from disk after checking the held runtime
+and dropping the last strong reference. One diagnostic run
+per arm with V8 profiling and GC samples. A directory search
+in the old results overlapped part of the first candidate
+run at 1,000. Keep these observations out of speed claims.
+
+| 1,000 per round | v0.2.2 | Branch |
+| --- | ---: | ---: |
+| Queue wall s | 104.66 | 101.78 |
+| CPU s | 155.18 | 154.90 |
+| Round CPU s, including system time | 40.76 / 56.34 / 53.92 | 39.06 / 54.37 / 58.59 |
+| Loop p99 ms | 25.49 | 19.87 |
+| Heap and buffers after wait three, MiB | 267 | 257 |
+| After close, MiB | 267 | 176 |
+| After dropping host, MiB | 57.72 | 57.95 |
+| Family elapsed / CPU s | 182.41 / 255.60 | 170.83 / 241.55 |
+| Peak family MiB | 2,004 | 1,914 |
+
+At 256, family elapsed was 47.22 → 43.98 s,
+CPU 64.16 → 56.84 s. No survivors, up to 107
+descriptors per family. The CPU loss after five rounds
+remains unresolved. In `rr-lg` the last round alone
+cost an extra 4.67 CPU seconds. Both arms took more
+minor faults as the run grew, from about 177k in the
+first round to 679k and 663k in the third. On the
+branch, GC samples rose from 1.71 to 4.22 s, joining
+checkpoint buffers from 0.33 to 1.43 s, total capture
+from 0.68 to 1.70 s. Release also spent 1.38 s in
+buffer concatenation that round. GC samples and GC
+observer durations differ. See `round-*.cpu` and
+`round-*.json`, including individual follow-up timings.
+
+Test the actual checkpoint writer with the same input
+at the same 256-revision spacing. Aim to halve
+repeated CPU and reduce p95 input wait below 5 ms.
+Require every byte of v1 output to match. Keep sync,
+atomic publication, the owner check, error behavior,
+the interval between checkpoints and recovery from
+older histories. Try direct vector writes against
+smaller contiguous groups, identity checks and tracking
+only edited groups. Protect the first checkpoint and
+small runs. Charge retained memory and cleanup.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -11910,6 +11959,31 @@ six pairs. Peak sampled RSS 524 → 370 MiB, held heap
 74.76 → 76.07 MiB. Across both benchmarks at most 29 open
 descriptors, no observed survivors. Neither exercise times
 visible terminal frames.
+
+### Older conversations in a single artifact
+
+An older backend can supply a Pi JSONL checkpoint or
+an assignment transcript as one file. A current native
+session switches to chunks above 128 entries or 256 KiB.
+Keep these populations separate. In `ConversationQueries`,
+a single file over 16 MiB misses the snapshot cache
+even on the next page. Each 100 entries can cost
+a full read and revalidation of every earlier and
+later entry. Below that limit, a fresh query can
+still reparse the same bytes.
+
+Measure both formats, direct readers and custom ports.
+Try verifying the digest before reusing parsed entries,
+then indexing only page offsets above the current bound.
+Target 10× lower repeated latency at 100k entries and
+keep fresh work responsive. Preserve the complete
+first verification, strict identity, parent links,
+normalization, caller isolation, cache bound and
+cursor signature. Recheck the entire oversized
+source for every read, including late corruption.
+Include first page, repeat, refresh, release and
+an evicted cursor in total cost. Check the common
+small and chunked paths separately.
 
 ## Large checkouts from capture through patch handoff
 
@@ -16433,3 +16507,85 @@ runs had been below 4.5 on release, the worst at
 `logs/ux-tested-*` passed 185 focused tests, seven
 per supported Node version, check, API, reference,
 installation and docs.
+
+#### Live input, resize and worker activity together
+
+`ux-eight` repeats the unchanged eight-worker workload
+on system Pi 1.10.0 with the changes through `6dc236b`.
+Eight fresh pairs against v0.2.2. All 16 runs passed
+the scripted viewer checks. An extra navigation scanner
+expected a pre-key selection that the standard trace
+doesn't record and failed. See `logs/p6-tested`.
+`live-stats.py` checked the PTY output and selection,
+`requests-eight.py` checked requests on this trace.
+Across 32 arrows per arm the pooled p95 from handler
+entry to request was 0.48 → 0.41 ms, from sending
+the key to receiving the complete frame 10.79 →
+9.40 ms. The p95 age of 2,184 commits at the first
+covering frame fell 27.94 → 24.71 ms, across 550 →
+533 frames. The median of session p95s to see Running
+rose 14.72 → 17.75 ms and Completed fell 14.25 →
+12.71 ms. Family elapsed / CPU 11.02 / 6.52 →
+10.94 / 6.02 s, peak 606 → 610 MiB, 138 → 146.5
+descriptors.
+
+`ux-nav-{8,32,64}` repeats the separate fixed-clock
+scenarios from `lab/ui-loaded.py` with the extra
+selection markers. Six fresh pairs per team.
+All 336 keys per build moved to the intended worker,
+none merged. Medians of per-session p95s in ms.
+The first two columns start when the PTY sends the key.
+A frame ends at the last byte of the synchronized update.
+This doesn't measure a physical display.
+
+| Team and layout | Through request | Through frame | Frame ratio, range, SD, wins | Resize | Loop p99 | Composition p95 | Output kB |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 8, resize | 4.36 → 4.11 | 5.63 → 5.33 | 1.55×, 0.38–2.57, 0.85, 4 | 2.86 → 2.77 | 8.96 → 6.55 | 0.63 → 0.56 | 104 → 105 |
+| 32, resize | 20.37 → 12.65 | 21.36 → 15.83 | 1.39×, 0.95–2.80, 0.70, 5 | 28.86 → 14.82 | 22.32 → 18.02 | 0.80 → 0.87 | 224 → 218 |
+| 64, 120 columns | 18.62 → 14.59 | 20.55 → 15.69 | 1.33×, 1.00–1.61, 0.25, 5 | — | 21.48 → 23.71 | 1.23 → 0.82 | 400 → 432 |
+
+| Team | Runtime CPU s | Family elapsed s | Family CPU s | Peak MiB | Peak descriptors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | 1.16 → 1.03 | 10.54 → 10.40 | 5.71 → 5.41 | 613 → 610 | 147 → 154 |
+| 32 | 3.08 → 2.66 | 11.45 → 11.24 | 8.34 → 7.75 | 653 → 660 | 152 → 150 |
+| 64 | 5.00 → 4.28 | 12.59 → 12.12 | 11.25 → 10.17 | 696 → 678 | 155 → 153 |
+
+`ui-pairs`, `row-pairs`, `in-view`, `angles-check`
+and `ux-eight/family` have the spreads, counts,
+event timing and resource samples. No observed
+survivors. At 64 workers CPU fell in all six pairs
+but terminal traffic rose in all six.
+
+For each action, check that the worker's own row
+actually showed its turn before the next change.
+At 64 workers the first model turn appeared in
+51 → 198 of 198 opportunities. For the 51 present
+in both, median session p95 from action start to
+the PTY was 119.48 → 14.18 ms (8.06×, 6.43–13.04,
+SD 2.54, six wins). All 198 second and third turns
+appeared in both. Those took 355 → 297 and 578 →
+519 ms. Even when keys respond quickly the visible
+action can lag by half a second. Across all 384
+workers, pooled p95 from start to the third event
+alone was 633 → 529 ms. The next frame began
+within 15 → 9 ms at p95 for the rows in view.
+
+At eight workers the first matched label improved
+35 → 13 ms but the second and third regressed
+33 → 51 and 40 → 65 ms in every pair. Pooled
+p95 to receive the third event rose 34 → 66 ms.
+At 32 workers the third label regressed 680 →
+873 ms in every pair. Each of the 192 labels on
+each build appeared on the first frame with both
+the row and space for the action. 54 appeared at
+60 columns and 138 after resizing back to 120.
+The narrowest layout shows phase in that space.
+Start to event rose 286 → 321 ms at p95, event
+to the next draw fell 31 → 28, event to a draw
+with room rose 516 → 647, then draw to output rose
+1.19 → 1.63. These percentiles don't add. Keep
+the resize and upstream delays in the user cost.
+All 78 → 66 Running labels over 100 ms at that
+size were outside the first viewport. For 110
+workers in view on both builds, Running took
+26.48 → 19.73 ms.
