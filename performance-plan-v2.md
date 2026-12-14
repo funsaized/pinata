@@ -11401,3 +11401,314 @@ pairs with forced collection before each step of the mixed
 ms CPU. No consistent extra work on append by itself.
 The slowdown at that point of the original sequence remains
 part of the result.
+
+### Can an append extend a single hash?
+
+A checkpoint can hash the old prefix to validate its index,
+the new prefix to save that index and the complete session
+for the manifest. All three operate on **one private read**.
+A fourth pass through the immutable storage port belongs to
+the publisher. Preserve the port, the file and directory
+syncs and the complete new read on every attempt.
+
+`lab/hash-reuse.py` compares `h-plain` (reader at
+`b2abdae`), `h-chain` (one running SHA-256 for the two
+prefixes), `h-share` (extend it to the complete file) and
+`h-match` (also remember a digest of the entire file on
+the manager and skip rebuilding the ID index when it matches).
+Only reuse a partial SHA on this exact read and start over if
+an edit moves the boundary back. No new on-disk format.
+
+`hash-proof` matched all 53 release cases from
+`lab/proof-cases.mjs`. `hash-ident` repeats the six-manager
+protocol, three rotations. Each process submitted 224,880,688
+bytes and all artifact lists agreed. Save the oldest 100k
+manager after collection in 65 / 68 / 51 / 44 ms and 102 /
+119 / 77 / 71 ms CPU. First save 198 / 192 / 185 / 191 ms.
+Worst gap for the oldest 6.0 / 5.8 / 6.6 / 4.9 ms. Through
+exit 2.70 / 2.77 / 2.57 / 2.55 s, peak RSS 555 / 556 / 563 /
+556 MiB. No clear advantage in keeping a second proof.
+
+`lab/stop-trial.py` adds a second checkpoint to each of
+four real SDK restore, answer and save cycles after the
+initial setup and publication. Compare the two checkpoints
+and the restored and materialized bytes, including the old
+prefix and new leaf. The second checkpoint models what
+stop does with the session. It excludes the transcript,
+notification and process cleanup. Time all the cycles and
+processes too. `hash-post` uses the durable port and
+`hash-collect` the process port with two forced collections
+just before that second save. Three rotations each, ms.
+
+| Durable | Plain | Prefixes | Full SHA | Extra proof |
+| --- | ---: | ---: | ---: | ---: |
+| First save | 828 | 807 | 811 | 801 |
+| Four opens | 1,191 | 1,187 | 1,196 | 1,876 |
+| Four answer saves | 586 | 526 | 485 | 477 |
+| Four stop saves | 342 | 330 | 288 | 291 |
+| Sum of measured cycles | 2,122 | 2,044 | 1,970 | 2,649 |
+| Through exit | 4,333 | 4,281 | 4,249 | 4,829 |
+| CPU through exit | 7,219 | 7,052 | 6,914 | 7,731 |
+| Peak RSS, MiB | 684 | 672 | 677 | 690 |
+
+Process port with collection, plain / full SHA / extra
+proof. Four stop saves 518 / 473 / 394 ms, but four opens
+1,108 / 1,099 / 1,747. Through exit 4,698 / 4,436 / 4,948
+ms, CPU 8,264 / 7,714 / 8,378, peak RSS 588 / 609 / 632 MiB.
+At most 29 descriptors with either port, no descendants.
+Reject the extra proof. Without the refreshed ID set the
+next restore may have to rebuild it. Screen a read that
+overlaps hashing with I/O before choosing the smaller change.
+Look for 15% faster repeated saves without increasing the cost
+of restore, failing a byte comparison or lengthening stalls.
+
+#### One hash per snapshot, kept within the save
+
+`lab/share-digests.py` implements the small version, `h-direct`.
+`lab/hash-stream.py` also tries reading the next 256, 512 or
+1,024 KiB while hashing the previous block of a regular file
+between 1 and 128 MiB. The last partial block and changes to
+the prefix can still require another hash. `hash-before`
+agreed on all 53 cases for the release, direct and 512 KiB.
+
+Three rotations per screen, in order plain / direct / 256 /
+512 / 1,024. `hash-file` oldest save 69 / 52 / 46 / 48 / 46 ms,
+CPU 110 / 77 / 77 / 77 / 79 ms. Through exit 2.71 / 2.63 /
+2.54 / 2.53 / 2.48 s, peak 555 / 556 / 564 / 589 / 589 MiB.
+`hash-normal` durable, four answer saves 600 / 492 / 460 /
+458 / 438 ms, four stop saves 333 / 290 / 281 / 263 / 279 ms.
+Through exit 4.43 / 4.40 / 4.17 / 4.21 / 4.36 s, CPU 7.15 /
+7.08 / 7.02 / 6.96 / 7.00 s, peak 668 / 749 / 668 / 664 /
+684 MiB. `hash-more`, process port with collection, plain /
+direct / 512 only. Four answer saves 614 / 501 / 525 ms, stop
+515 / 470 / 423 ms, through exit 4.67 / 4.41 / 4.38 s, CPU
+8.08 / 7.78 / 7.75 s, peak 624 / 587 / 632 MiB. Reject the
+custom read loop. Small and inconsistent extra gains across
+ports, extra RSS on the first and third screens and potential
+changes to how a growing file is read.
+
+Six rotations with fresh processes, Node 26.14, against
+v0.2.2 and the plain version. Same paths as above, no stream
+overlap. Medians in ms except MiB. The paired ratio, range and
+sample SD compare v0.2.2 with the single hash. The later UI
+range change is absent from all three arms here.
+
+| `hash-second`, six managers | Release | Plain | Direct | Paired vs release (range, SD) |
+| --- | ---: | ---: | ---: | --- |
+| First save | 202 | 195 | 189 | 1.08 (1.03–1.11, 0.03) |
+| Most recent after GC | 178 | 70 | 55 | 3.25 (2.85–3.50, 0.22) |
+| Oldest after GC | 187 | 66 | 53 | 3.53 (2.97–3.80, 0.31) |
+| Max gap on oldest | 180 | 6.1 | 5.5 | 34.04 (25.42–36.07, 4.74) |
+| Through exit | 2,887 | 2,659 | 2,584 | 1.12 (1.09–1.14, 0.02) |
+| Peak RSS | 590 | 555 | 557 | 1.05 (0.99–1.07, 0.03) |
+
+All 18 lists of artifact references matched. CPU while saving
+the oldest fell from 350 to 110 to 86 ms, CPU through exit
+5.41 / 4.84 / 4.83 s. Heap with the managers alive 229.3 /
+229.7 / 229.8 MiB, after dropping them 36.0 / 36.4 / 36.5.
+The second step alone bought 1.27× on the oldest (1.16–1.35,
+SD 0.08), only 1.03× through exit.
+
+| `hash-stop`, durable | Release | Plain | Direct | Paired vs release (range, SD) |
+| --- | ---: | ---: | ---: | --- |
+| Four opens | 2,095 | 1,198 | 1,227 | 1.72 (1.52–1.79, 0.10) |
+| Four answer saves | 1,331 | 577 | 477 | 2.79 (2.70–2.89, 0.06) |
+| Four stop saves | 1,169 | 337 | 283 | 4.11 (4.03–4.37, 0.12) |
+| Sum of measured cycles | 4,570 | 2,108 | 1,993 | 2.32 (2.18–2.38, 0.07) |
+| Through exit | 6,981 | 4,412 | 4,224 | 1.63 (1.55–1.67, 0.05) |
+| Peak RSS | 789 | 700 | 700 | 1.11 (1.06–1.25, 0.07) |
+
+CPU through exit 10.21 / 7.12 / 6.95 s, collected heap 93.1 /
+92.6 / 92.6 MiB. The pilot peak increase did not repeat.
+At most 21 and 29 descriptors in the two workloads, no child
+processes or survivors. Relative to plain, all six answer
+saves and stop aggregates improved, respectively 1.23×
+(1.16–1.31, SD 0.06) and 1.19× (1.12–1.27, SD 0.05).
+Opens went the other way, 0.97× (0.89–1.04, SD 0.05), unlike
+the pilot. The sum improved in all six, 1.07× (1.01–1.12,
+SD 0.04). End to end only five wins, 1.04× (1.00–1.08,
+SD 0.03). Keep the save improvement in `e517a92`. It cannot
+eliminate SDK restore, first validation or publication.
+
+`logs/hc-*` include 358 focused passes, nine targeted tests per
+Node 22.19, 24.19 and 26.14, and six matching sets of 53
+observations across release and integrated build
+(`hc-saves-*`, digest starts `0e2c3bf5f50d3095`). The new
+test moves a suffix boundary back inside an earlier prefix,
+checks the bytes of the new long record, repeats, appends
+and rejects a broken branch. Node 24 checks, public API,
+reference and installed package with scripted native Pi passed.
+The five workspace warnings remain. Changed-docs lint found
+no matching paths.
+
+#### Where large readers spend memory during an edit
+
+`hash-durable` repeats the exact v0.2.2 `bench/session.ts`
+protocol on Btrfs, 100,000 entries, durable store, direct
+replies, six alternating pairs against `e517a92` (`p4-done`).
+This script wraps the reader to count bytes and calls. The
+first file holds 30,105,728 bytes. Each run saves, verifies,
+queries and draws the first, unchanged, one-byte, append,
+branch, compaction and early edit steps. Each step also
+compares all bytes, entries, output and scroll bounds with
+a freshly constructed oracle. Wall and CPU through exit include
+this work. The sum of the steps omits setup and the oracle.
+Medians in ms except MiB.
+
+| Stage | v0.2.2 | Branch | Paired, range, SD |
+| --- | ---: | ---: | --- |
+| Append refresh | 285 | 92 | 3.15, 2.81–3.42, 0.24 |
+| Branch refresh | 281 | 86 | 3.39, 3.14–3.46, 0.13 |
+| Edit refresh | 864 | 99 | 8.87, 8.07–9.49, 0.58 |
+| Save sum | 2,912 | 1,859 | 1.58, 1.51–1.63, 0.05 |
+| Verify sum | 2,077 | 834 | 2.48, 2.31–2.62, 0.10 |
+| Query sum | 3,157 | 1,184 | 2.67, 2.57–2.76, 0.06 |
+| Compose sum | 19.3 | 20.0 | 0.97, 0.95–1.02, 0.03 |
+| Measured steps | 8,154 | 3,906 | 2.08, 2.05–2.18, 0.05 |
+| Through exit | 14,380 | 10,074 | 1.43, 1.39–1.46, 0.03 |
+| CPU through exit | 20,600 | 16,209 | 1.27, 1.23–1.30, 0.03 |
+| Peak sampled RSS | 881 | 992 | 0.89, 0.84–0.91, 0.02 |
+
+Verification still read 211,589,643 bytes. Query reads
+fell from 346,643,950 to 279,336,732 bytes in 2,010 → 1,012
+queries. The early edit alone fell from 1,001 to three.
+At most 29 descriptors, no children. Peak RSS got worse
+in all six. The kernel high water mark also rose from 876
+to 998 MiB. Heap after collection rose from 198.9 to 199.8
+MiB. Measure the lifetime of transient data separately from
+the cost of keeping history open.
+
+##### Reader storage and a changing final chunk
+
+`lab/link-slots.py` tests four alternatives to `30cd47e`
+(`pair-ready`). The first (`r-scratch`) reuses four private
+slots of up to 512 KiB **within** verification, only for
+wrapped or custom readers. Keep the exact copy, size, digest
+and reference checks. The other three try to skip rebuilding
+the ID set on an append. The last chunk can change if every
+preceding chunk has exactly the earlier verified order. Check
+the order before use and after reading, and rehash every
+file. Save the preceding IDs with a weak reference, a strong
+one, or a 256 KiB negative membership filter (`r-index`).
+Confirm possible matches against the exact earlier compact
+lists. Limit to compact Pi histories up to 200k entries
+which fit the reader's existing bounds.
+
+`slots-gap` matched 110 cases for all six readers including
+v0.2.2. `slots-check` matched another 53, including unusual
+Unicode and escaped IDs, external parents, duplicates,
+a future parent, an altered file and a different prefix at
+the original chunk count. Both include invalid histories.
+`slots-100` and `slots-repeat` matched all checks too.
+Three rotations each, 100k entries, ms except MiB. The first
+two rows force GC between steps. The repeated interaction
+uses an initial load and four cycles of append, branch and
+return, with JSON round trips and no forced GC between steps.
+The three repeating latencies are medians of per-run means.
+
+| Stage | Control | Slots | Weak | Strong | Filter |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Verify append after GC | 63 | 66 | 67 | 44 | 43 |
+| Verify early edit after GC | 66 | 61 | 64 | 70 | 75 |
+| Process with 10k, 100k, 200k and large entries | 3,721 | 3,754 | 3,723 | 3,743 | 3,682 |
+| Append | 64.6 | — | 52.8 | 42.7 | 45.1 |
+| Branch | 60.0 | — | 47.9 | 43.2 | 43.3 |
+| Return | 59.2 | — | 45.8 | 41.6 | 42.9 |
+| All 13 loads | 2,353 | — | 2,231 | 2,160 | 2,160 |
+| Heap with view held | 74.9 | — | 74.9 | 79.7 | 74.9 |
+
+Weak references lost their benefit after GC. In the repeated
+interaction CPU through exit went from 5.31 to 5.65 s. Strong
+ownership cost 4.8 MiB per reader. Reject both. A filter also
+needs construction, exact fallback and another index per reader.
+
+`slots-wrapped` exercised the slots in five fresh wrapped
+reader pairs. All checks agreed. Elapsed through exit 4.57 →
+4.35 s, paired 1.04× (1.04–1.07, SD 0.01), CPU 7.22 → 6.48 s,
+1.11× (1.09–1.16, SD 0.02), peak 235 → 231 MiB. But verifying
+an append at 200k took 215 → 211 ms with RSS at that point up
+203 → 220 MiB and max loop delay up 4.38 → 7.34 ms, both worse
+in every pair. `slots-bench`, three rotations of the unchanged
+100k durable protocol, compared `30cd47e`, the integrated
+hashes and just the slots. Through exit 10.09 / 10.00 /
+10.06 s, CPU 16.37 / 16.19 / 15.65 s, peak 981 / 985 / 987 MiB.
+Keep the simpler reader.
+
+##### Can a few new IDs use the data we already retain?
+
+`lab/tail-prefix.py` removes the filter. Names from the
+old last chunk were absent from its verified prefix. Its
+external parents were present. Look up the few other
+IDs against the compact lists, decoding all possible
+matches. Rebuild the set if there are more than six searches.
+`prefix-pass` and `prefix-omit` matched the same 53 and 110
+release cases. `prefix-reader`, three rotations with GC at
+100k. Verify append 64 / 43 / 44 ms on control, lookup, filter.
+Verify edit 63 / 70 / 71 ms. At 200k append took 178 / 183 /
+176 ms. The prefix did not fit.
+
+`prefix-many` repeats the 13-load interaction six times.
+Lookup reduced append 66.6 → 44.5 ms, 1.52× (1.23–1.60,
+SD 0.14), branch 64.9 → 43.7 ms, 1.47× (1.20–1.58, SD 0.14).
+Through exit 4.10 → 3.89 s, 1.05× (1.01–1.08, SD 0.02),
+CPU 5.56 → 5.13 s, 1.11× (0.87–1.18, SD 0.12). Peak rose
+314 → 336 MiB, worse in five. Held heap 74.84 → 74.89 MiB.
+`prefix-mixed` includes early edits too, three rotations.
+100k middle refresh 76.8 → 78.8, append 71.2 → 42.1,
+branch 65.5 → 41.3 ms. Sum 4,116 → 4,073 ms. All checks
+matched. Reject a special path for a change to the final
+chunk alone. It also risks a single long synchronous rebuild
+with many new parents. Try comparing the verified links for
+every chunk, with bounded reconstruction on divergence.
+
+#### Recheck 128 rounds on eight live sessions
+
+`rounds-integrated` compares `e517a92` with v0.2.2. Six pairs
+in alternating order on Btrfs, Node 26.14, pinned Pi SDK.
+`lab/continue.mjs` uses the unmodified `runCell`, in-process,
+eight workers, 128 rounds, scripted provider with 1 ms token
+delay, no viewer, no extra instrumentation. Check every result,
+assignment count, lease release and runtime shutdown.
+`logs/integrated-windows` uses each round's eight individual
+samples. Each row below is the median of the six trial p50s.
+The windows are rounds 2–17, 56–71 and 113–128. The last
+column uses late minus early **within** each trial. All in ms.
+Individual medians need not add up.
+
+| Stage | Early | Middle | Late | Change, range |
+| --- | ---: | ---: | ---: | --- |
+| Release to admission | 9.3 | 11.9 | 14.0 | +4.54, 2.76–5.55 |
+| Admission to setup | 44.3 | 58.9 | 67.7 | +23.78, 13.83–26.95 |
+| Setup to provider | 39.1 | 50.9 | 58.5 | +19.80, 12.68–24.60 |
+| Command to provider | 92.7 | 121.2 | 141.0 | +47.43, 30.43–58.62 |
+| Request to settlement | 139.3 | 202.6 | 229.5 | +91.12, 56.31–109.99 |
+| Command to settlement | 228.1 | 324.1 | 362.6 | +132.08, 106.93–164.98 |
+| Branch to admission | 9.7 | 11.9 | 13.3 | +3.46, 0.33–4.46 |
+| Admission to setup | 43.1 | 54.6 | 61.3 | +18.23, 4.26–21.44 |
+| Setup to provider | 37.0 | 46.9 | 52.9 | +15.08, 4.14–19.80 |
+| Command to provider | 88.5 | 112.1 | 125.8 | +36.97, 12.74–43.79 |
+| Request to settlement | 145.0 | 195.4 | 209.7 | +62.75, 12.71–85.16 |
+| Command to settlement | 227.4 | 305.3 | 333.7 | +104.81, 25.26–128.13 |
+
+The release reproduces the roughly 50 ms increase, with most
+of it between admission and the provider. See the earlier
+[writer breakdown](#what-kept-the-writer-busy-over-those-128-rounds)
+for the additional service and queueing on both sides of setup.
+These intervals include other workers. After the first request
+the provider and coordinator both contribute to elapsed time.
+
+Late command-to-provider p95 175 → 154 ms, paired 1.15×
+(1.07–1.23, SD 0.06), late settlement p95 419 → 372 ms,
+1.14× (1.06–1.23, SD 0.06), both six wins. Early trial p95
+medians rose 116 → 138 and 253 → 319 ms, even with four wins.
+Individual paired ratios spanned 0.44–1.38 and 0.38–1.61.
+All 1,024 assignments together had p95 162 → 147 and 391 →
+360 ms. Workload wall 47.69 → 44.73 s, CPU 55.69 → 55.90 s,
+loop p99 13.35 → 12.66 ms. Measured RSS 444 → 374 MiB and
+settled heap delta 22.6 → 20.1 MiB. Through exit 56.89 →
+54.81 s, paired 1.05× (0.97–1.11, SD 0.06), four wins.
+CPU through exit 65.46 → 65.22 s, three wins. Peak process
+tree 598 → 551 MiB. Each completed with 27,641 frames, about
+1.365 billion OS read bytes and 249 million retained bytes.
+Up to 107 descriptors, no observed survivors. Repeat in
+reverse order because of early variance.
