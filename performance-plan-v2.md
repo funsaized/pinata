@@ -11859,6 +11859,48 @@ The formatted implementation also matched the release
 digests in `changed-ids` (97 cases) and `changed-omit`
 (110 cases).
 
+##### Combined cost against the release
+
+Six alternating fresh pairs each on Node 26.14, v0.2.2
+against `f9edb2d`, 100k session entries. Times in ms.
+
+| Direct durable benchmark, `chain-final` | Release | Branch | Paired | Range | SD | Wins |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Save across seven steps | 2,963 | 1,855 | 1.60 | 1.56–1.67 | 0.04 | 6 |
+| Verify | 2,100 | 697 | 3.02 | 2.90–3.08 | 0.07 | 6 |
+| Query | 3,189 | 1,019 | 3.14 | 3.06–3.31 | 0.09 | 6 |
+| Compose | 19 | 20 | 0.95 | 0.92–1.03 | 0.04 | 1 |
+| Whole append step | 936 | 269 | 3.50 | 3.37–3.56 | 0.08 | 6 |
+| Whole edit step | 1,524 | 503 | 3.04 | 2.96–3.62 | 0.25 | 6 |
+| All seven steps | 8,293 | 3,595 | 2.32 | 2.24–2.39 | 0.05 | 6 |
+| CPU across steps | 10,671 | 6,345 | 1.69 | 1.56–1.71 | 0.06 | 6 |
+| Through exit | 14,597 | 9,797 | 1.49 | 1.46–1.53 | 0.03 | 6 |
+| CPU through exit | 21,113 | 15,934 | 1.33 | 1.26–1.35 | 0.03 | 6 |
+
+The first step still needs 1,000 queries. Total 2,010 →
+1,012. The benchmark counted 558 → 491 MB read and 212 MB
+written on each side. Peak sampled RSS **rose in every
+pair**, 881 → 984 MiB. Internal peak 879 → 993 MiB, heap
+after collection 198.92 → 199.81 MiB. Keep this regression
+open alongside the earlier allocation trace.
+
+`chain-edits` loads ten checkpoints in the UI router, passing
+each call through schemas and JSON in memory. All 12 runs
+matched every complete transcript. An early edit took
+1,840 → 56 ms with 1,000 → 4 calls, paired 33.04×
+(30.98–35.09, SD 1.68). Middle edit 1,054 → 49 ms with
+502 → 4 calls, 21.42× (20.69–24.79, SD 1.58). The largest
+timer gap was 5.74 → 3.84 ms for early and 4.26 → 2.85 ms
+for middle. Early p99 tick increased 2.64 → 2.98 ms.
+Full loads 11.63 → 3.90 s, 2.98× (2.91–3.05, SD 0.05),
+174 → 78 MB of replies. Through exit 12.96 → 5.31 s,
+2.44× (2.43–2.49, SD 0.02), CPU 15.70 → 6.73 s, 2.38×
+(2.29–2.51, SD 0.09). All five time comparisons won all
+six pairs. Peak sampled RSS 524 → 370 MiB, held heap
+74.76 → 76.07 MiB. Across both benchmarks at most 29 open
+descriptors, no observed survivors. Neither exercise times
+visible terminal frames.
+
 ### Large checkouts from capture through patch handoff
 
 Return to the 10,000-file case. Use v0.2.2 as control,
@@ -12077,3 +12119,259 @@ and execution model. The forced copy succeeded on
 Btrfs. No claim about how many physical extents were shared.
 Do not replace the portable small-file path with shell copies
 or change the large-file threshold on these results.
+
+#### Manifest, snapshot and patch experiments
+
+Record these screens separately. All use private copies of
+the source. Keep the original protocol and controls available
+for release comparisons once a candidate is ready.
+
+##### Manifest processing
+
+`lab/manifest-proto.py` first changes only the SHA-256 input
+construction, then the complete canonical encoding, then
+where the event loop can run. `table-equal` compares both
+successful output and rejection details for 188 checks with
+`lab/m-validate.mjs`. All eight arms agree, including v0.2.2,
+`e517a92`, 255/256/257-entry boundaries, control characters,
+UTF-16 surrogates, submodules, empty and absent fields,
+duplicate keys, extra keys and unsafe or aliased paths.
+`table-initial` checks exact bytes and parsed values for
+1k, 10k, 10k with Unicode and 100k. One sample per arm.
+
+| Variant | Read + encode 10k | Largest gap | Read + encode 100k | Largest gap | 100k CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 65 | 65 | 689 | 690 | 1,160 |
+| Fingerprint alone | 50 | 50 | 536 | 537 | 792 |
+| Ordered encoding and cheaper parent checks | 43 | 44 | 358 | 359 | 464 |
+| Yield between blocks | 42 | 26 | 358 | 216 | 455 |
+| Also split schema validation | 43 | 12 | 354 | 84 | 408 |
+| Also freeze checked objects | 42 | 11 | 367 | 80 | 409 |
+| Also fingerprint each observation once | 43 | 12 | 364 | 79 | 411 |
+
+`table-curve` runs each on 1,000 dirty files. `table-wide`
+runs four choices twice with 10,000 files, setup and the
+durable store. Median maximum gaps in ms across both trials.
+
+| Variant | Freeze | Repeat | Prepare | Preview | Next | Apply | Through exit | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 88 | 79 | 47 | 94 | 102 | 94 | 18,514 | 28,673 |
+| Fingerprint | 60 | 50 | 33 | 50 | 55 | 54 | 18,959 | 28,159 |
+| Split schema | 21 | 18 | 20 | 19 | 21 | 13 | 19,084 | 28,243 |
+| Once | 13 | 7 | 12 | 19 | 20 | 13 | 17,559 | 27,956 |
+
+The last two columns are whole process measurements. Every
+arm peaked at 108 descriptors and finished without observed
+survivors. Variability is high. Split schema alone took 4.85
+and 6.74 seconds for the first capture. Aim to sustain the
+smaller gaps in repeated comparisons, keep throughput and
+avoid needing a cache of trusted mutable objects. Try
+incremental decoding too. The 84 ms gap at 100k is still
+large for interactive use.
+
+`lab/m-segment.py` and `window-eq` add four decoders. All
+matched the 188 checks. `window-trial` rotates twice with
+10k, 10k wide and 100k. At 100k the read and encode together
+took the following times. The last column is the change in
+live and uncollected heap during that step.
+
+| Variant | ms | CPU ms | Longest timer gap ms | Heap MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 755 | 1,339 | 755 | 230 |
+| Once | 361 | 407 | 81 | 111 |
+| Split typical JSON every 64 KiB | 321 | 356 | 30 | 100 |
+| 16 KiB | 329 | 366 | 31 | 98 |
+| 64 KiB, assemble encoded buffers | 301 | 334 | 13 | 37 |
+| Also duplicate the entry schema by hand | 254 | 283 | 13 | 50 |
+
+Reject the duplicate schema. Try the buffer variant on full
+workloads. Only split canonical-looking JSON, never text
+inside a quoted string. Check each part against the original
+strict schema and fall back to the existing whole parser on
+an uncertain boundary, bad record or different layout. Add
+malformed and mutation cases at the actual split points.
+
+##### Repository identity on repeated file changes
+
+`lab/g-checkout.py`, `lab/g-test.mjs`, `g-sha` and `g-other`
+compare fresh Git replies with separate queries. Cover SHA-1,
+SHA-256, a separate Git directory and reftable. Try detached
+and unborn HEADs, a literal HEAD filename, linked checkouts
+including a line break, changed index, branch aliases and
+nested symbolic refs. `git rev-parse` can return the object
+and full name in one call. It answered incorrectly in 16
+of 110 cases. A competing ref named HEAD can resolve to an
+object even though the checked-out branch has no commit.
+Even forcing ambiguity warnings failed those cases. Reject
+both versions. A guard requiring agreement with the literal
+HEAD file, falling back to symbolic-ref on uncertain input,
+matched all cases in this screen.
+
+`g-speed` uses 96 changes on 256 files, including an unrelated
+local edit, with all destination checks still in place. Two
+rotations, control, unsafe joined command and guarded recheck.
+Application, retry and rollback together took 10,488 / 5,671 /
+6,110 ms. Through exit 15,144 / 9,611 / 10,365, family CPU
+13,080 / 9,932 / 10,250. Each ran 202 rev-parses in application
+and 195 during rollback. The saving comes from fewer separate
+symbolic-ref commands and their supervision records. Require
+the same conflict detection after an index change and a branch
+change to the same commit. Check ambiguous names in other
+namespaces and the cost with many packed refs too.
+
+`g-alias` extends this to 177 repository observations. See
+`lab/g-refs.mjs` and `lab/git-glob.py`. The unguarded command
+missed 36. The literal file check and two attempts to list
+colliding refs matched them all. Median of five consecutive
+checks per size in one host, in ms.
+
+| Refs packed | Release | Direct file check | Separate globs | Full path globs |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 18.74 | 9.36 | 9.28 | 9.29 |
+| 1,000 | 18.76 | 9.56 | 9.33 | 9.78 |
+| 10,000 | 19.94 | 9.51 | 11.17 | 13.67 |
+| 100,000 | 18.58 | 9.39 | 27.41 | 50.93 |
+
+Reject both scans. Restrict the direct file check to the
+ordinary files backend, a fresh Git reply for the expected
+commit and full name, and a bounded read of an unchanged
+regular HEAD file. Use Git's separate symbolic-ref lookup
+for other layouts, chains and unfamiliar output. Never
+reuse the index digest or skip checking the operation lock.
+
+##### Applying saved snapshots and preparing explicit inputs
+
+`lab/work-snapshot.py` adds capture of the edited worktree,
+a second prepared worker using that snapshot as an input,
+then application of the saved snapshot, retry, rollback and
+inspection of the application journal. It checks both workers,
+the source and unrelated changes. This historical path uses
+`apply` and `applyInput`. The ordinary benchmark exercises
+`applyWorktree`. `sn-check` and `sn-preview` passed with 256
+and 3,000 dirty files. One instrumented pair at 3k.
+
+| Stage in ms | Release | Branch |
+| --- | ---: | ---: |
+| Prepare | 2,831 | 2,562 |
+| Capture completed worker | 896 | 822 |
+| Prepare with input | 9,035 | 8,762 |
+| Apply | 7,337 | 6,120 |
+| Retry | 704 | 711 |
+| Roll back | 405 | 398 |
+| Through exit | 27,638 | 24,977 |
+| CPU | 23,644 | 23,200 |
+
+`lab/snap-meter.mjs` shows 5,557 ms inside the two manifest
+checks on branch application, 187 ms validating both Git
+trees. It flushes more than 3,000 local copies individually
+so the journal will outlive the run. Checkout file syncs
+covered 1,894 ms, directory syncs 2,220. Retrying reads more
+than 12,000 local files again. The input path does the same
+work under a separate checkout. Preserve each file and the
+independent verification against Git. Test batches of 32
+files and 8 MiB at each point, reverse each part, and compare
+with a design keeping reads from the originating run serial.
+Aim for 3× on saved application and less time to get the next
+worker ready. Check missing and corrupt content, failure in
+the middle, cancellation and post-recovery rollback.
+
+`lab/snap-proto.py` compares bounded groups of 32 files
+and 8 MiB in `sn-multi`. Two rotations, 2,000 dirty files.
+Grouping reads while retaining the manifest contents saves
+much more than grouping the later verification alone.
+
+| Grouping | Prepare with input | Apply | Retry | Through exit | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 6,811 | 4,343 | 571 | 19,053 | 17,510 |
+| Manifest only | 3,369 | 1,192 | 515 | 12,403 | 16,070 |
+| Tree only | 6,271 | 4,507 | 506 | 18,672 | 17,817 |
+| Both | 3,316 | 1,171 | 455 | 12,287 | 15,875 |
+
+The manifest-only trial cut process write accounting during
+application from 303 and 349 MiB to 59 and 60 MiB. Grouping
+allows independent syncs to overlap. The earlier design also
+calls custom artifact readers concurrently. Those readers
+might reuse storage or depend on invocation order.
+
+`lab/snap-safe.py` and `sn-group` keep calls into the source
+in order and take private copies. One rotation with 3,000
+files. Prepare with input and apply in ms, concurrent
+3,811 / 1,539, ordered 3,943 / 1,506, ordered with direct
+field comparison 3,863 / 1,591, 64 files 3,852 / 1,419.
+Keep the smaller groups and test failures within them.
+Inspect historical journals separately. The retained state
+checks can dominate a later application even with one file
+in the next change.
+
+##### Preview under buffer pressure
+
+`w-spill-first` adds a 16 MiB minus 1 KiB file sorting before
+3k small files. The branch used 2,158 and 2,123 ms to inspect
+then refresh. The first inspection made 5,961 scratch syncs
+covering 938 ms for about 0.1 MiB of payload. Cleanup reached
+2,971 concurrent unlink calls. `w-spill-size` pads 10k source
+files by about 2.3 KiB. Inspection and refresh took 3,122 and
+2,952 ms. These are single trials. Compare reserving the
+buffer for small files, referring to verified run bytes on
+overflow, and grouping private overflow files. Change the
+run store after capture and test a failed cleanup. The
+preview must keep independent evidence, even on failure.
+
+`lab/patch-proto.py` adds three variants. Reserve memory for
+files up to 256 KiB, refer to run artifacts if their bytes
+match, or group up to 32 small spills in one private file.
+Store lengths in each file to identify the members if the
+process dies. Check the whole file and each requested range
+and write the individual artifacts back if cleanup fails.
+
+`spill-guard` interrupts a 180-file preview after capture.
+Every arm returned the same diff with the source intact.
+When the run artifact went missing, the shared version
+failed to show the preview and left only 179 copies on disk
+if a stop was unconfirmed. **Reject sharing.** The private
+versions kept 180, detected a one-byte change to spill
+storage, reported the unconfirmed stop and showed the right
+diff again after recovery.
+
+`spill-big` has the nearly 16 MiB file ahead of 3k small
+files. `spill-pad` has 10k padded files. Two rotations each.
+`spill-count` crosses the separate 16,384 file limit with
+20,384 files, one trial. Times in ms, RSS in MiB. Each
+inspection column includes the refresh after a second edit.
+
+| Input | Variant | Inspection | Its CPU | Exit | Tree CPU | RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Large first | Control | 3,693 | 4,928 | 12,109 | 17,677 | 433 |
+| Large first | Reserve | 1,761 | 1,583 | 9,969 | 14,067 | 419 |
+| Large first | Group | 2,114 | 1,870 | 11,642 | 14,802 | 428 |
+| Large first | Both | 1,756 | 1,546 | 10,211 | 14,296 | 416 |
+| Padded | Control | 4,962 | 6,981 | 21,445 | 32,463 | 457 |
+| Padded | Group | 3,463 | 4,235 | 19,444 | 29,643 | 467 |
+| Padded | Both | 3,900 | 4,267 | 20,709 | 29,799 | 461 |
+| Count | Control | 10,372 | 11,964 | 41,434 | 58,965 | 601 |
+| Count | Group | 6,107 | 8,291 | 35,384 | 56,096 | 603 |
+
+No observed survivors, at most 116 descriptors. Stalls in
+other phases include a 7.96 s preparation and an 8.03 s
+freeze on the padded input. Prefer the simple reservation
+if a more compact spill strategy fails to reproduce the
+wider wins or risks losing any cleanup evidence.
+
+##### Untracked files and the cost of staging
+
+The ordinary dirty fixture already has most objects in Git.
+`lab/work-loose.py` commits two source files and two control
+files. Almost every source blob needs to reach Git during
+the first capture. Vary the object format, number of binary
+files and total bytes. Check every prepared and original
+source file, Git refs, both indexes and `git fsck --full`.
+Include Unicode, NUL and command-like strings inside the
+file contents.
+
+Try the existing one-file-per-digest staging design, a
+length-delimited import and a larger import with more
+memory. Keep the regular path for binary or large files in
+the experiment. Verify every returned object ID. Reject
+any execution of file contents, ref mutation, missing
+helper evidence, weakened durability or unbounded increase
+in retained workspace contents.
