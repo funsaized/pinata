@@ -54,6 +54,7 @@ async function main() {
       "engine/ui/tree.ts",
       "engine/typescript.mjs",
       "engine/typescript-map.json",
+      "engine/headless/discovery.br",
       "bin/pinata.mjs",
       "agents/scout.md",
       "agents/builder.md",

@@ -8011,3 +8011,113 @@ native Pi tests. The installed CLI gave identical tool output
 before and after linking the peers. A separate import check on
 22.19, 24.19 and 26.14 also exercised live generation through
 `runCli` without resolving a Pi peer.
+
+### Generate exact CLI replies with the package
+
+The pinned schema registry and operation list have no session
+inputs. A full CLI reply is 1,938,450 bytes, including the
+newline. The human reference uses shared JSON references and
+different formatting. Substituting it would change what scripts
+receive.
+
+- `entry-script` moved saved-source imports off the path. Cold
+  whole-registry output took 267 → 250 ms in three rotations.
+  Reading JSON after loading the CLI took 190 ms. A single
+  schema barely changed, 149 → 148 ms.
+- `reply-timing` tried generating the actual replies offline.
+  Four rotations gave 39 ms for one schema and 37 for tools
+  with the file checks. `reply-compact` placed byte ranges
+  in the header to avoid a separate copy of each schema.
+  Uncompressed, gzip and Brotli added 96,837, 88,224 and
+  22,324 bytes respectively to that tarball. All returned the
+  registry in 40–42 ms cold. Prefer the smaller package.
+- `reply-small` dropped ranges. Parsing all schemas to retrieve
+  one took 53 ms and more memory. `portable-*` restored ranges
+  and sorted relative names independent of loader order. The
+  compressed artifact matched across all three Node versions.
+- `reply-floor` compared six paths for five rotations. Returning
+  the complete reply as bytes took 35–36 ms vs 43 for converting
+  it to text and back. Dropping input checks took 31 ms. An
+  unchecked raw file for each of the three requests took 22–24.
+  These last two are lower bounds only. Neither handles an edit.
+
+Release staging runs the CLI commands in a fresh subprocess with
+no inherited npm token, Node options or personal configuration.
+It records every loaded engine and Zod file and the Zod manifest.
+The generated artifact contains a checksum, relative paths and
+SHA-256 digests, byte ranges checked against canonical JSON and
+both complete replies. It contains no executable code, workspace
+data, authorizations or absolute paths. A CLI process reads it
+only for exact `schema --json`, `schema <name> --json` and
+`tools --json` calls. It checks the compressed bytes and reads and
+hashes the current files. The checksum detects accidental damage.
+The installed package itself must still be trusted.
+
+A source checkout, ordinary npm pack, custom Node options, Bun,
+unknown names, other flags and missing or changed inputs take the
+live path. The loader now starts only when the CLI actually needs
+TypeScript. Validators, Pi registration, embedded APIs and runtime
+schema replies never consult the generated artifact.
+
+`installed-24.19.0` compared the release, b6504ab and the package
+with this change. Eight fresh three-way rotations. The warm process
+reuses its cold compile cache. These numbers include Node startup,
+checking files, writing stdout to a file and exit. CLI bytes must
+match across arms.
+
+| Node 24.19, median ms cold / warm | d5175bc | b6504ab | Prepared | Paired vs release |
+| --- | ---: | ---: | ---: | ---: |
+| Command schema | 200 / 171 | 148 / 114 | 39 / 38 | 5.05 / 4.46× |
+| All schemas | 318 / 289 | 272 / 242 | 38 / 37 | 8.37 / 7.95× |
+| Tools | 267 / 226 | 153 / 121 | 40 / 40 | 6.77 / 5.57× |
+| Help | 23 / 23 | 27 / 25 | 21 / 21 | 1.05 / 1.07× |
+| List one run | 191 / 160 | 142 / 110 | 141 / 109 | 1.34 / 1.48× |
+| Latest status | 234 / 205 | 175 / 147 | 171 / 147 | 1.36 / 1.38× |
+
+The full reply won every pair. Cold range vs release 7.54–9.29×
+(SD 0.74), warm 7.22–8.41× (0.48). The incremental gain over
+b6504ab was 7.12× cold, 6.49× warm. Cold CPU was 486 → 361 →
+42 ms (11.46× vs release, 10.62–12.58, SD 0.82), peak RSS 150 →
+128 → 65 MiB. Use `maxSingleMiB` from the kernel for these short
+single processes. A 20 ms sample can miss almost all of one.
+Latest and runs were essentially unchanged vs b6504ab. Tools
+improved 3.84× cold and 3.02× warm from that same control.
+
+`installed-22.19.0` and `installed-26.14.0` used the same eight
+rotations. Here are the paired ratios for the complete registry,
+including process exit, versus d5175bc. Every pair improved.
+
+| Node | Cold ms | Paired (range, SD) | Warm ms | Paired (range, SD) |
+| --- | ---: | --- | ---: | --- |
+| 22.19 | 366 → 34 | 10.73× (10.17–11.09, 0.31) | 335 → 33 | 10.33× (8.94–10.84, 0.55) |
+| 26.14 | 309 → 40 | 7.89× (6.77–8.21, 0.48) | 274 → 38 | 7.07× (6.34–7.45, 0.35) |
+
+On 22.19 a single cold command schema gained 6.55× and tools
+9.25×. On 26.14 those ratios were 4.22× and 6.17×. These
+figures apply only to the staged CLI. All three Node versions
+built the same compressed data (SHA-256 starting `3786df37f36e`).
+`installed-proof-*/checks.jsonl` contains 113 checks per runtime,
+including 67 named schemas, argument errors, loader overrides,
+reordered flags, same-size edits, a changed dependency, truncation,
+corrupt compressed bytes and removal and reinstatement of the file.
+See `lab/proof-cli.py`. `logs/pack-cli-*` passed the repository
+checks, 30 focused tests, API, reference, isolated package install,
+scripted native Pi and one focused test on each runtime.
+
+`cli-pipes` ran another six rotations on 24.19. Reading a real
+pipe, the first registry byte arrived after 303 → 33 ms cold,
+the process exited at 324 → 38 ms (8.56×, 7.83–9.02, SD 0.43).
+Delaying the consumer by 1 ms every 64 KiB gave 367 → 71 ms,
+5.06× (4.97–5.54, SD 0.24). No partial responses. Separate
+traced runs started a 1 ms event loop monitor before importing
+the CLI. Median maximum gap dropped from 287 to 15 ms cold,
+228 to 16 for tools. The traced commands had zero active resources
+at the median before and after.
+
+The cost at build time is real. `pack-check-1` through `pack-check-6`
+alternated b6504ab and the new package on 24.19. Each arm produced
+one tarball integrity across six builds. Size was 2,623,184 →
+2,645,355 bytes. Elapsed 1,251 → 1,601 ms, paired increase
+360 ms (284–393, SD 40). Family CPU 1,657 → 2,176 ms, sampled
+peak RSS 217 → 265 MiB, peak descriptors 56 on both sides.
+Staging happens once for a release. Installation runs no new script.

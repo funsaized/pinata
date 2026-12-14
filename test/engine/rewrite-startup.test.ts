@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -90,6 +90,29 @@ test("public entries and CLI tool discovery leave optional Pi peers unloaded", a
   await execute(process.execPath, ["--input-type=module", "-e", probe], {
     cwd: new URL("../../", import.meta.url),
   });
+});
+
+test("prepared discovery checks packaged inputs and preserves exact named schemas", async (t) => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const directory = await mkdtemp(join(tmpdir(), "pinata discovery-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await cp(join(root, "engine"), join(directory, "engine"), { recursive: true });
+  await cp(join(root, "node_modules", "zod"), join(directory, "node_modules", "zod"), {
+    recursive: true,
+    dereference: true,
+  });
+  const env = { ...process.env, NODE_OPTIONS: "" };
+  const { stdout } = await execute(
+    process.execPath,
+    [join(root, "scripts/prepare-discovery.mjs")],
+    {
+      encoding: "buffer",
+      env,
+    },
+  );
+  await writeFile(join(directory, "engine/headless/discovery.br"), stdout);
+  const probe = join(root, "test/engine/fixtures/rewrite-prepared.mjs");
+  await execute(process.execPath, [probe, directory], { env });
 });
 
 test("Node uses native TypeScript when available and scopes fallback hooks to the engine", async (t) => {

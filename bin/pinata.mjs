@@ -1,20 +1,32 @@
 #!/usr/bin/env node
 import { writeSync } from "node:fs";
-import { hooks } from "../engine/typescript.mjs";
 import { usage } from "../engine/headless/usage.mjs";
 
+let hooks;
+async function cli() {
+  ({ hooks } = await import("../engine/typescript.mjs"));
+  return import("../engine/headless/main.ts");
+}
+
 async function run(argv, io) {
-  // Any additional arguments still need full option validation.
+  let text;
   if (!argv.length || (argv.length === 1 && ["help", "--help"].includes(argv[0]))) {
+    text = usage + "\n";
+  } else if (argv[0] === "schema" || argv[0] === "tools") {
+    const { preparedDiscovery } = await import("../engine/headless/prepared.mjs");
+    text = preparedDiscovery(argv);
+  }
+  if (text !== undefined) {
     try {
-      io.out(`${usage}\n`);
+      io.out(text);
       return 0;
     } catch (error) {
-      const { reportError } = await import("../engine/headless/main.ts");
-      return reportError(error, io);
+      const { reportError } = await cli();
+      const { parseArguments } = await import("../engine/headless/arguments.ts");
+      return reportError(error, io, parseArguments(argv));
     }
   }
-  const { runCli } = await import("../engine/headless/main.ts");
+  const { runCli } = await cli();
   return runCli(argv, io);
 }
 

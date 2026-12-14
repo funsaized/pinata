@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
@@ -42,12 +43,23 @@ export async function stagePackage(root, directory, files) {
   await writeFile(join(target, "engine", "typescript-map.json"), JSON.stringify(index), {
     flag: "wx",
   });
+  if (files.some(({ path }) => path.replaceAll("\\", "/") === "engine/headless/prepared.mjs")) {
+    // Generate with the installed build dependencies in a new Node process.
+    // Keep publish credentials, configuration and loader hooks out of it.
+    const discovery = execFileSync(process.execPath, ["scripts/prepare-discovery.mjs"], {
+      cwd: root,
+      env: process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {},
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await writeFile(join(target, "engine/headless/discovery.br"), discovery, { flag: "wx" });
+  }
   return target;
 }
 
 export function checkStagedFiles(preview, packed) {
-  const original = packed.files.filter((file) => file.path !== "engine/typescript-map.json");
-  assert.equal(packed.files.length, original.length + 1, "Missing TypeScript erasure index");
+  const prepared = new Set(["engine/typescript-map.json", "engine/headless/discovery.br"]);
+  const original = packed.files.filter((file) => !prepared.delete(file.path.replaceAll("\\", "/")));
+  assert.equal(prepared.size, 0, "Missing generated package files");
   assert.deepEqual(
     original,
     preview.files,
