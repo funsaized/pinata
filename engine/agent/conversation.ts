@@ -40,6 +40,7 @@ const entrySchema = z.looseObject({
   timestamp: z.string(),
 });
 
+type EntryVisitor = (entry: z.infer<typeof entrySchema>) => void;
 type ValidationIndex = {
   prefix?: { id: string; ids: Set<string>; size: number; digest: string };
 };
@@ -60,14 +61,20 @@ function rememberIndex(manager: object, index: ValidationIndex): void {
 
 // Pi owns the payload grammar. Validate framing/version/identity before asking its
 // supported loader to restore bytes; never silently drop malformed JSONL lines.
-export function validateConversation(bytes: Uint8Array): { id: string; entries: number } {
-  return validateRecords(Buffer.from(bytes));
+export function validateConversation(
+  bytes: Uint8Array,
+  visit?: EntryVisitor,
+): { id: string; entries: number } {
+  return validateRecords(Buffer.from(bytes), { visit });
 }
 
 function validateRecords(
   bytes: Buffer,
-  index?: ValidationIndex,
-  verified?: ArtifactRef,
+  {
+    index,
+    verified,
+    visit,
+  }: { index?: ValidationIndex; verified?: ArtifactRef; visit?: EntryVisitor },
 ): { id: string; entries: number } {
   if (bytes.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Saved Pi conversation has an incomplete record");
@@ -100,6 +107,7 @@ function validateRecords(
         throw new Error("Unknown entry, duplicate ID or broken session branch");
       ids.add(entry.id);
       last = entry.id;
+      visit?.(entry);
     }
     const entries = ids.size;
     // Reparse the final record even when only its last byte changes.
@@ -145,7 +153,7 @@ export async function openConversation(launch: SessionLaunch): Promise<SessionMa
   // manager can race this one. validateRecords checks the prefix bytes again.
   const index: ValidationIndex = { prefix: source?.prefix };
   if (source) source.prefix = undefined;
-  const saved = validateRecords(bytes, index, prefix);
+  const saved = validateRecords(bytes, { index, verified: prefix });
   if (saved.id !== checkpoint.id)
     throw new DomainError(
       "context_unavailable",
@@ -187,7 +195,7 @@ export async function checkpointConversation(
   const bytes = await readFile(path);
   const prior = indexes.get(manager);
   const index = (prior instanceof WeakRef ? prior.deref() : prior) ?? {};
-  const saved = validateRecords(bytes, index);
+  const saved = validateRecords(bytes, { index });
   if (saved.id !== manager.getSessionId())
     throw new DomainError("context_unavailable", "Saved conversation identity changed");
   const artifact = await storeConversation(bytes, { kind: "pi", session: saved.id }, artifacts);

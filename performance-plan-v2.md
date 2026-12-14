@@ -6917,3 +6917,459 @@ can rebuild them. `logs/notices-and-store.{check,focus,additional}`
 records the Node 24.19 checks and 268 focused passes, including late
 operations, edits after close, failed publication and interrupted
 journal writes.
+
+### Rejected shortcut in shared workspace release
+
+The final workspace check reads the operation history and puts
+its last record in the artifact store. Preparation already published
+the initial record. For a shared checkout with no later operations,
+both can be identical. In `release-method` I tried substituting a
+read of the bytes named by the exact preparation reference. I also
+measured a lower bound that trusted the reference alone. All three
+used the full scripted 1,000-assignment queue, one diagnostic run
+each. These are comparisons with cc0350f.
+
+| Measure | Existing | Check bytes | Trust reference |
+| --- | ---: | ---: | ---: |
+| Artifact puts | 15,005 | 14,005 | 14,005 |
+| Publication groups | 6,331 | 5,824 | 6,075 |
+| Workspace release median / p95, ms | 4.96 / 8.82 | 0.55 / 1.93 | 0.39 / 0.88 |
+| Time in at least one release, s | 2.21 | 0.32 | 0.24 |
+| Queue wall, s | 27.00 | 26.42 | 26.67 |
+| CPU, s | 34.61 | 34.87 | 35.80 |
+
+Most of that wait overlapped other work. More importantly,
+`lab/release-failure.mjs` replaced the immutable file between
+preparation and release. When the bytes changed without a size
+change, d5175bc and cc0350f fenced the writer, failed the next put
+and kept the owner at close. The read variant reported a conflict
+but allowed the put and released ownership. Trusting the reference
+missed the edit. When the replacement had identical bytes the
+existing code synced it again. Neither shortcut did. Reject both.
+See `release-failure/*/log`, `release-method/details` and
+`lab/release-proofs.py`. No change to workspace release.
+
+### How to distribute a burst of notifications
+
+`notices-priority` tests 128 addressed retries with 1,024 previous
+entries. Three rotations against cc0350f. Dispatch calls Pi. A
+receipt also requires durable evidence. These are medians in ms
+using the SessionManager and the scripted transport.
+
+| Design | First dispatch | First receipt | Last receipt | Longest timer gap | Journal syncs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prior branch | 2.11 | 552 | 562 | 5.72 | 132 |
+| Share current checks and group 32 intents | 6.07 | 34 | 44 | 4.72 | 8 |
+| Give the first intent its own turn | 2.85 | 34 | 51 | 5.07 | 9 |
+| Group only microtasks | 4.90 | 257 | 267 | 49.25 | 8 |
+| Groups of eight | 3.44 | 95 | 121 | 4.65 | 32 |
+
+An ownership check does asynchronous I/O. A group closed in a
+microtask misses the neighboring replies and repeats most file
+reads. Give the first intent its own turn, share adjacent intents
+through the ordered writer and collect parent checks until the
+next event loop turn. Keep the existing full-outbox rule that all
+intents must be durable before sending any.
+
+`lab/sdk-notices.mjs` adds an AgentSession and sends through a
+bound Pi extension. Its active-parent cases hold a real scripted
+turn, retry while messages are queued and then verify each saved
+ID and receipt after the turn ends. For 128 addressed messages
+with 10,000 previous entries, `notices-sdk-profile` measured
+4,370 → 280 ms in two rotations. The dispatch calls themselves took
+121 ms on the candidate. When reattaching a whole outbox those
+synchronous calls can monopolize a turn.
+
+In `sdk-input-slices`, three rotations with the same SDK, simply
+yielding after 3 ms of sends increased addressed delivery from 275
+to 1,002 ms. Reads rose from 16.7 to 123.3 MiB because each partial
+group triggered another full validation. Keeping the check open
+over up to 16 yields recovered 269 ms, 16.7 MiB, and cut the
+longest timer gap from 33 to 27 ms. The equivalent reattach gap
+fell from 122 to 23 ms, but elapsed rose from 177 to 189 ms.
+Compare a fixed group of ready sends with this time-based approach.
+Check continuous arrivals for starvation as well as aggregate speed.
+
+### Holding the closed runtime after a thousand assignments
+
+Six fresh alternating pairs compared d5175bc with 8c5fb72 on
+Node 26.14 and Btrfs. `lab/closed-heap.mjs` uses the tasks and
+width from `scale-queue-1000`, a separate run ID and explicit
+collections. All twelve runs completed 26,001 revisions. The driver
+checked status and the last three events before and after close,
+let the host go and reopened every saved result. See
+`store-closed-pairs/{paired,series.json}`.
+
+| Median | Release | Candidate |
+| --- | ---: | ---: |
+| Collected heap and buffers before close, MiB | 138.48 | 125.44 |
+| Held after close and final queries, MiB | 138.29 | 98.01 |
+| Of which array buffers, MiB | 22.38 | 0.33 |
+| After dropping the host, MiB | 52.91 | 52.81 |
+| Growth attributable to the held host, MiB | 85.36 | 45.20 |
+| Queue wall / CPU, s | 30.77 / 37.57 | 29.03 / 35.28 |
+| Event loop p99, ms | 15.04 | 13.30 |
+| Replay to subscriber, ms | 190.00 | 195.46 |
+| Close, ms | 17.87 | 18.94 |
+| Through exit, wall / CPU, s | 44.24 / 56.99 | 43.38 / 53.69 |
+| Peak sampled RSS, MiB | 574 | 539 |
+
+The closed host's extra memory fell in all six pairs, by a median
+factor of 1.89 (1.88–1.89, SD 0.005). This measures all changes
+since release. The earlier single-change comparisons separate
+the contribution from discarding writer state. CPU and peak RSS
+also fell in every pair. Queue elapsed won four, median 1.05×
+(0.92–1.17, SD 0.105). Close lost four and replay lost five.
+Keep investigating replay. Peak descriptors stayed at 107 and
+closed hosts held 22. Saved bytes rose from 76,126,001 to
+76,170,304. The tests retained the history.
+
+### Continuous traffic to a real Pi parent
+
+A fixed group of ready senders lets Pi yield after 3 ms without
+rescanning the session after every yield. New deliveries wait for
+their own group. We check the signal and session again before each
+send, and a throwing transport fails only its own request. There is
+no subscription, timer or conversation index left after the checks.
+A check removes its group from the waiting map before it starts.
+A later request gets a new view of memory and a fresh validation
+of the saved bytes. A message in memory alone is still uncertain.
+
+Three rotations in `sdk-send-groups` compared this approach with
+the earlier shared check. On reattaching 128 messages after 10,000
+entries, elapsed went 171 → 168 ms, longest timer gap 120 → 22 ms.
+Explicitly waiting across yields took 190 ms, cutting groups at 64
+took 184 ms. For 128 addressed requests elapsed went 275 → 277 ms
+and the gap went 34 → 27 ms. There is little to gain from extra
+coordination here.
+
+`notice-flow` first required every single call to confirm success.
+In the third release run, a read caught an incomplete record during
+a simultaneous append. All 512 entries were present in the final
+file. Keep this failed trial. For `flow-retry` and `flow-final`,
+`lab/flow-retry.mjs` records each uncertain result, checks the
+entire saved order before retrying, retries those IDs only and
+checks again. It requires exactly one send, parent observation
+and saved message per ID. One release call in the final 512 case
+needed this recovery (message 7, pair 7). No candidate did.
+
+The driver calls the Pi delivery port directly with an AgentSession.
+It offers groups 4 ms apart and charges time spent waiting to issue
+them, including the delay when synchronous work blocks the timer.
+It includes the first saved check and any retries in elapsed. These
+eight pairs omit the Piñata writer. All durations below are median
+ms across fresh processes. The wait column takes the p95 within
+each case. The gap column takes the maximum.
+
+| Messages / prior entries / group | Elapsed | Paired median (range, SD) | Caller wait | Timer gap | Worst input delay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128 / 1,024 / 8 | 364 → 83 | 4.36× (3.88–4.63, 0.24) | 90 → 16 | 30 → 5.7 | 27 → 3.9 |
+| 512 / 1,024 / 32 | 1,857 → 150 | 12.26× (11.03–12.78, 0.62) | 630 → 81 | 202 → 9.9 | 190 → 6.1 |
+| 128 / 10,000 / 8 | 3,020 → 260 | 11.43× (10.48–12.64, 0.71) | 2,210 → 206 | 341 → 28 | 337 → 19 |
+
+First dispatch for the smallest case rose from 0.95 to 1.04 ms.
+The first caller finished sooner in all 24 cases. CPU in the
+512-message case fell from 2,424 to 170 ms, bytes read from 241
+to 5.4 MiB. Including initialization, verification, closure and exit,
+the three cases took 5.98 → 1.22 s, 8.64 → 1.66 s of CPU,
+526 → 265 MiB peak sampled RSS and 170 → 23 descriptors.
+See `flow-final/paired` and the individual `trace.json` files.
+
+### Follow progress all the way into the next request
+
+A worker can send many updates during one coordinator turn. The
+extension records the exact parent branch represented in the next
+provider payload. It used to submit consumption receipts one at a
+time. Each receipt reread the entire checkpoint, even when several
+records in one write referenced the same bytes.
+
+`lab/parent-progress.mjs` imports the released Pi surface test
+fixture, with paths redirected to the tree under test. It starts
+the extension, an SDK AgentSession and a real worker with a scripted
+provider. While a coordinator turn is held, the worker sends a fixed
+number of updates in groups. Every update must be uncertain and
+absent from the parent until the turn ends. All must then appear
+once, including on reopen. The following prompt must reach the
+provider with every ID and a durable receipt for each, in the
+actual order of entries, all with the same checkpoint. Finally the
+worker finishes, its completion reaches the parent, the runtime
+closes and the independent saved state must equal the live state.
+
+Two rotations of `progress-designs` used 128 simultaneous updates
+and 10,000 earlier parent entries. These medians in ms compare to
+cc0350f. The read column measures process reads in MiB during the
+second coordinator prompt.
+
+| Design | End held turn | Next prompt to provider | Of which receipts | Read | Full case |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Earlier branch | 3,366 | 702 | 590 | 431 | 4,977 |
+| Share intent and parent checks | 228 | 657 | 552 | 431 | 1,461 |
+| Also submit 32 receipts at once | 246 | 484 | 382 | 431 | 1,279 |
+| Verify each distinct reference once per write | 239 | 131 | 23 | 13.5 | 924 |
+| New bulk API in groups of 32 | 236 | 131 | 25 | 13.5 | 932 |
+| Bulk API in groups of 128 | 262 | 124 | 10 | 3.4 | 1,007 |
+
+Keep the existing calls. Submit up to 32 in order and let the writer
+group them. Drain every pending observation even if one fails. Check
+every distinct digest before writing, reject conflicting lengths and
+revalidate on the next write. Each notification still has its own
+revision and independent consumption proof. No receipt can be inferred
+from another marker or from an entry omitted from the actual payload.
+
+Eight fresh pairs in `progress-final` compare the complete candidate
+against the release. The interval to the next request starts when
+the held coordinator response is released. It includes end-of-turn
+processing, checks, two deliberate 4 ms timer sampling pauses and
+the next prompt through entry to the provider. The full case includes
+setup, preparing the prior history, both sessions, the scripted
+responses, settlement, cleanup, reopened verification and a collection.
+Results in ms. Ratios are paired, with range and SD.
+
+| Updates / history / group | End held turn | Through next request | Paired median (range, SD) | Full case | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 / 8 / 1 | 7.08 → 7.33 | 21.05 → 21.06 | 1.00× (0.83–1.13, 0.09) | 320 → 313 | 392 → 387 |
+| 32 / 256 / 32 | 45 → 15 | 114 → 38 | 2.94× (2.63–4.04, 0.44) | 391 → 272 | 396 → 299 |
+| 128 / 1,024 / 32 | 438 → 69 | 685 → 112 | 6.17× (5.42–6.90, 0.45) | 1,279 → 541 | 1,512 → 648 |
+| 128 / 10,000 / 128 | 3,372 → 239 | 4,041 → 386 | 10.54× (9.58–11.09, 0.46) | 4,855 → 951 | 7,717 → 1,136 |
+
+In the last case, sending through uncertainty took 409 → 217 ms.
+The longest timer gap during the end of the held turn fell from
+2,816 to 163 ms. The next prompt reached the provider in 663 →
+134 ms. Receipts took 560 → 24 ms, 128 → 4 checkpoint checks
+and 128 → 4 journal syncs. Completing the scripted answer took
+676 → 144 ms from that prompt. Time before the first consumption
+call rose 102 → 109 ms. The longest timer gap during the second
+prompt rose 50 → 53 ms, closing rose 5.47 → 5.91 ms and collected
+heap rose 55 → 60 MiB. Investigate context capture separately.
+
+Across all four cases, including imports and exit, elapsed went
+7.39 → 2.62 s, CPU 10.78 → 3.13 s, peak sampled RSS 753 →
+285 MiB and peak descriptors 150 → 29. The single-update case is
+flat. The 10.54× result applies to the interval between releasing
+the busy coordinator and entering its next request. That full
+case improved 5.09× (4.82–5.49, SD 0.26). No live model was timed.
+See `progress-final/{paired,series.json}` and the per-case event
+and sync times in `time-*.json`.
+
+#### Five pairs with 512 progress updates
+
+The same driver in `progress-final-long` increased the backlog
+to 512. Sending in groups of 32 after 1,024 earlier entries took
+1,572 → 838 ms through uncertainty. Releasing the parent through
+its next request took 3,193 → 365 ms (8.84×, 8.52–9.62, SD 0.47).
+The full case took 5,126 → 1,544 ms and 6,407 → 1,554 ms of CPU.
+
+With 10,000 entries and groups of 128, sending took 2,400 →
+854 ms. Ending the busy turn took 13,806 → 826 ms. From release
+through the next request took 16,152 → 1,052 ms (15.48×,
+14.71–15.53, SD 0.36). The next prompt itself took 2,299 →
+212 ms to reach the provider. Receipts took 2,184 → 98 ms.
+The full case took 19.22 → 2.31 s (8.14×, 8.13–8.62, SD 0.24)
+and 29.82 → 2.46 s of CPU. The longest timer gap during turn end
+fell from 12,155 to 672 ms. It rose during the next prompt from
+54 to 60 ms. Collected heap rose from 60.3 to 63.5 MiB. Both
+cases through exit took 24.86 → 4.46 s, 37.03 → 4.82 s of CPU,
+2,182 → 304 MiB peak sampled RSS and 534 → 29 descriptors.
+
+#### A coordinator returns to an interrupted run
+
+`lab/sdk-notices.mjs` reopens a saved run with uncertain delivery
+and attaches a Pi session. It verifies that Pi saw each new message
+once, the reopened session agrees and a retry sends nothing. Each
+case first copies the store and opens the SDK parent. The delivery
+column times the runtime call through all its receipts. The full case
+also includes preparation, checks, collection, exit from both sessions
+and an independent open of the resulting store. A fault observer counts
+journal syncs. That preserves individual line writes within each
+group. Check ordinary grouped writes separately below.
+
+All values are median ms. Reattach means one request for the whole
+outbox. Addressed means simultaneous targeted requests. Serial
+waits for each. Held includes a retry while the parent is busy
+and another after it finishes. `notices-sdk` ran eight pairs
+for the first five rows and `notices-sdk-wide` ran six for the
+last four. Each row won every pair on delivery and full case.
+
+| Method, count / history | First send | Delivery | Paired delivery (range, SD) | Max timer gap | Full case |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reattach 32 / 8 | 7.7 → 9.7 | 27 → 19 | 1.47× (1.29–1.77, 0.18) | 6.8 → 5.6 | 317 → 254 |
+| Held 32 / 256 | 2.0 → 3.1 | 162 → 37 | 4.37× (4.04–5.29, 0.40) | 5.2 → 5.3 | 363 → 212 |
+| Reattach 128 / 1,024 | 13.5 → 17.1 | 458 → 62 | 7.51× (6.97–7.79, 0.31) | 313 → 7.3 | 1,085 → 488 |
+| Addressed 128 / 1,024 | 2.1 → 2.9 | 584 → 67 | 8.73× (7.96–9.66, 0.60) | 12 → 5.5 | 1,161 → 471 |
+| Serial 32 / 1,024 | 1.9 → 1.8 | 202 → 183 | 1.11× (1.04–1.26, 0.07) | 4.2 → 3.3 | 408 → 343 |
+| Reattach 512 / 1,024 | 114 → 126 | 2,559 → 320 | 8.09× (7.50–8.47, 0.36) | 2,032 → 22 | 4,609 → 1,829 |
+| Addressed 512 / 1,024 | 2.9 → 4.2 | 3,015 → 324 | 9.26× (8.98–9.65, 0.26) | 14 → 7.0 | 4,919 → 1,635 |
+| Reattach 128 / 10k | 15.3 → 15.5 | 3,922 → 165 | 23.82× (23.52–24.84, 0.47) | 3,326 → 22 | 4,714 → 730 |
+| Addressed 128 / 10k | 2.3 → 3.3 | 4,228 → 253 | 16.77× (14.44–17.31, 1.06) | 43 → 24 | 4,972 → 841 |
+
+The first send often got later. For 128 addressed updates on
+1,024 entries, the first completed caller moved from 568 to 46 ms
+and p95 from 584 to 67 ms. Journal syncs fell from 132 to nine.
+Sequential calls still needed 64 syncs and read 11.2 MiB on each
+side. The two suites through process exit took 3.89 → 2.27 s and
+19.73 → 5.50 s, CPU 5.13 → 3.29 s and 26.97 → 7.79 s. Peak
+sampled RSS fell 298 → 261 MiB and 904 → 412 MiB. Descriptor
+peaks fell 130 → 23 and 534 → 24.
+
+In `notices-port`, six pairs isolated the Pi transport with an
+SDK SessionManager and a small append stub. Checking 512 previously
+saved IDs in one burst took 1,709 → 5.4 ms (307×, 287–338, SD 19).
+It read 252 → 0.49 MiB. Including fixture setup, verification and
+closure took 1,785 → 61 ms. That isolated result excludes the
+runtime, actual Pi send and journal. A single new ID took 5.09 →
+5.37 ms, with three wins. Serial confirmation of 64 improved from
+220 to 182 ms. The important recovery question is what happens
+after losing real replies and reopening both sessions.
+
+#### Is the remaining turn-end pause necessary?
+
+`turn-counter` wrapped the existing SessionManager operations and
+subscribed to public parent events. In three rotations with 512
+updates and 10,000 entries, the candidate made 513 calls to build
+the session projection at turn end. Those calls took 655 ms.
+Appending the 512 custom entries took 13 ms. The Pi 1.5 SDK queues
+custom messages while streaming. At turn end it appends them and
+refreshes the entire active context after each one. The 3 ms slices
+in Piñata can yield between calls into Pi. They cannot interrupt a
+synchronous loop inside the SDK.
+
+I prototyped returning all the custom messages as drafts from Pi's
+`turn_end` hook. Projection fell to two calls and 3.2 ms. Turn end
+fell 857 → 178 ms and its longest timer gap fell 707 → 23 ms. End
+of the held turn through the next request took 1,096 → 404 ms. The
+same content reached the provider and all receipts survived reopen.
+But the public SDK listener lost all 512 `message_start` and
+`message_end` pairs and got 512 `entry_appended` events instead.
+Other extensions could also miss pending messages in the boundary
+preview. Reject this change. A supported bulk append preserving
+pending state and event delivery would remove most of this pause.
+See `lab/turn-probe.py`, `turn-counter/paired` and the event records
+in `time-*.json`.
+
+#### First dispatch versus a lost acknowledgment
+
+`lab/sdk-lost.mjs` forces the transport to lose every reply after Pi
+confirms delivery. It checks the uncertain state, closes the runtime
+and the SDK session, reopens both, retries and requires zero further
+sends. Two rotations in `lost-proof` still counted syncs with the
+per-line fault observer. For 512 messages after 1,024 entries the
+candidate got through the last intent sync in 92 ms. Its first owner
+check finished 10 ms later. It then spent 19 ms admitting all 512
+calls at the port before the first send. On release the first caller
+proceeded almost immediately at that point.
+
+Giving the first owner check a head start moved the first send
+from 120 to 98 ms but took 154 instead of 141 ms to retry. Pacing
+the owner reads in groups of 32 reached the first send at 90 ms,
+but broke up the conversation checks. It read 12.6 instead of 0.9
+MiB on retry and took 195 ms. A single proof of ownership for a
+group took 103 and 136 ms. Keep fresh checks before each dispatch.
+
+`notice-handoff` removed the fault observer. `lab/sdk-resume.mjs`
+counts syncs at the journal handle with ordinary grouped writes.
+Three rotations with 512 messages moved the first send from 119
+to 111 or 102 ms when staging 64 or 128 intents at a time. In the
+128-intent variant, giving the first owner check a head start
+improved this further to 84 ms but slowed recovery for 128 updates
+on a 10,000-entry parent from 40 to 64 ms. Check the larger group
+alone. It bounds a list of fixed-shape dispatch transitions in
+one existing transaction. The outbox still waits for every intent
+to become durable before making any send.
+
+#### Recovery after every send loses its reply
+
+`resume-outbox` used eight rotations of three fresh processes each
+on Node 26.14 with Pi 1.5 and Btrfs. It kept the release, the
+32-intent candidate and a version staging 128 intents per write.
+The last version used the same runtime calls, owner checks, transport,
+record format and individual revision order. Going from 32 to 128
+cut the median first send from 103 to 83 ms for the 512 case,
+15 to 11 ms for 128 on 1,024 entries, and 13 to 10 ms for 128
+on 10,000. Each won all eight comparisons. Keep 128 for this one
+operation. Adjacent targeted calls and consumption still use 32.
+
+Below, compare release and the retained version in ms. First attempt
+ends with the durable uncertain receipts. Retry begins **after**
+reopening both sessions and checking their state. The full case
+includes the initial copy, both attempts, the reopen in between,
+checks, shutdown and saved verification. Every retry and full case
+improved in every pair. Each retry issued zero messages.
+
+| Updates / history | First send | First attempt | Retry | Paired retry (range, SD) | Full case |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32 / 8 | 6.56 → 8.69 | 26 → 17 | 14.6 → 7.2 | 2.15× (1.71–2.35, 0.21) | 409 → 340 |
+| 128 / 1,024 | 10.35 → 10.87 | 430 → 51 | 363 → 22 | 16.68× (14.04–18.56, 1.48) | 1,602 → 691 |
+| 512 / 1,024 | 85.53 → 83.07 | 2,508 → 255 | 2,263 → 131 | 17.15× (14.24–18.61, 1.39) | 7,749 → 2,509 |
+| 128 / 10,000 | 12.82 → 9.90 | 3,908 → 162 | 3,748 → 42 | 90.40× (77.01–93.09, 5.27) | 8,689 → 989 |
+
+The last case spent 6,286 → 46 ms of CPU and read 433 → 3.4 MiB
+on confirmation after reopening. The longest timer gap including
+reopen fell from 3,292 to 52 ms there and 2,057 to 249 ms on the
+512 case. The first call to Pi took an extra 2.13 ms on the small
+32-message case in all eight pairs. All four cases together
+through exit took 18.95 → 4.98 s, 27.20 → 6.77 s of CPU,
+854 → 412 MiB peak RSS and 534 → 23 observed descriptors.
+See `resume-outbox/{paired,series.json}` and `counts.json` for
+timestamps at each boundary.
+
+Node 24.19 passed `npm run check` and 245 focused tests in
+`logs/receipts-final.{check,focus}`. These include a failure after
+syncing the last of 129 intents. Only 128 were visible live,
+all 129 were on disk with the owner retained and no message went
+out. A lost receipt sync also kept all three affected receipts off
+the live projection and retained the proofs for recovery. Other
+cases cover a late reply after consumption, duplicates, a bad
+neighbor, close during a claim, same-length edits, partial files,
+session switches, reentry while reading, abort before send and
+delivery of a shared parent checkpoint before the provider sees
+the updates. The independent storage tests include edited child
+artifacts and conflicting sizes within the same group.
+
+#### A larger interrupted outbox
+
+`resume-heavy` repeated the lost-reply protocol with 512 completions
+and 10,000 prior entries. Six alternating fresh pairs kept all
+53,248 revisions and closed. After reopen, retrying every ID with
+no duplicate send took 16,031 → 161 ms, paired median 100.23×
+(92.78–104.00, SD 4.08). This narrow result is sensitive to which
+side of 100 a sample falls on. Confirmation used 29.79 → 0.20 s
+of CPU and read 1,903 → 3.83 MiB. The first send took 104 → 102 ms
+and the first attempt through uncertainty took 16.94 → 0.78 s.
+
+From the initial request through both closures in between,
+reopening and verifying all receipts took 33.98 → 1.68 s
+(20.21×, 19.03–20.68). The longest timer gap was 15.43 → 0.25 s,
+p99 loop delay 134 → 18 ms. With fixture preparation and final
+checks the case took 36.36 → 3.45 s. Charging imports and process
+exit too gives 36.90 → 3.97 s (9.28×, 9.02–9.67, SD 0.25), CPU
+64.55 → 5.29 s, peak sampled RSS 2,347 → 430 MiB and 534 → 23
+descriptors. Repeat before drawing a conclusion about the retry
+ratio. All five implementation files in this arm match the branch.
+
+## Cold startup and process architecture
+
+Work on launch scheduling remains closed. This section studies
+what a single process loads and owns. Use the public CLI, installed
+entry points and process backend. Keep imports, setup, attachment,
+idle time, cancellation and final exit on the bill. Never contact
+a live provider. Measure cold processes with a new compile cache
+and warm processes with that cache populated. Leave OS file caches
+alone. Compare d5175bc with the latest accepted source, then reverse
+individual factors.
+
+1. Repeat the surviving-worker trace, including the point at which
+   the provider sees a real tool result. Look for at least 100 ms off
+   the cold path and aim to halve it. Compare smaller module graphs
+   and independent preparation with a separate process design.
+2. Measure how many resources each shell command needs while its
+   worker stays alive. Try to remove the idle cost of finished
+   commands. Preserve background work, scope ownership, enrollment,
+   all evidence and independent cancellation. A single process table
+   scan cannot establish that a rapidly changing scope is empty.
+3. Measure fresh CLI inspection and API calls with and without Pi.
+   Seek twice the speed for common read-only commands. Separate
+   dependency load, definition parsing, provider and model setup,
+   verification and output. Test edited packages, alternate peers and
+   installations without optional dependencies. Reject faster paths
+   that depend on another worker's state, break module identity or
+   move costs to the next call.

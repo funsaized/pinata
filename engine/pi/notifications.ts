@@ -1,4 +1,5 @@
 import { open, readFile } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   reportedResultSchema,
@@ -6,7 +7,7 @@ import {
   type ArtifactPort,
   type CoreState,
 } from "../contracts/index.ts";
-import { type NotificationPort } from "../runtime/delivery.ts";
+import type { NotificationNotice, NotificationPort } from "../runtime/delivery.ts";
 import { storeConversation } from "../storage/conversation.ts";
 import { validateConversation } from "../agent/conversation.ts";
 import { isMissing } from "../storage/io.ts";
@@ -38,7 +39,11 @@ export function noticeInPayload(payload: unknown, id: string, content: unknown):
   return false;
 }
 
-export function noticeId(entry: SessionEntry): string | undefined {
+export function noticeId(entry: {
+  type: string;
+  customType?: unknown;
+  details?: unknown;
+}): string | undefined {
   if (
     entry.type !== "custom_message" ||
     (entry.customType !== completionMessageType && entry.customType !== workerMessageType)
@@ -113,10 +118,17 @@ export function consumedNoticeIds(
   return ordered.filter((entry) => entry.found).map((entry) => entry.id);
 }
 
-async function savedNotice(context: ExtensionContext, id: string): Promise<boolean> {
-  const path = context.sessionManager.getSessionFile();
-  if (!path || !context.sessionManager.getEntries().some((entry) => noticeId(entry) === id))
-    return false;
+type Parent = Pick<ExtensionContext, "sessionManager">;
+type SavedNotices = { id: string; notices: Set<string> };
+type NoticeStatus = "absent" | "undelivered" | "delivered";
+type NoticeCheck = {
+  path: string | undefined;
+  session: string;
+  present: Promise<Set<string>>;
+  saved?: Promise<SavedNotices | undefined>;
+};
+
+async function savedNotices(path: string): Promise<SavedNotices | undefined> {
   try {
     const file = await open(path, process.platform === "win32" ? "r+" : "r");
     try {
@@ -125,115 +137,188 @@ async function savedNotice(context: ExtensionContext, id: string): Promise<boole
       await file.close();
     }
     const bytes = await readFile(path);
-    if (validateConversation(bytes).id !== context.sessionManager.getSessionId()) return false;
-    return bytes
-      .toString("utf8")
-      .trimEnd()
-      .split("\n")
-      .slice(1)
-      .some((line) => {
-        const entry: unknown = JSON.parse(line);
-        return Boolean(
-          entry &&
-          typeof entry === "object" &&
-          "type" in entry &&
-          entry.type === "custom_message" &&
-          "customType" in entry &&
-          (entry.customType === completionMessageType || entry.customType === workerMessageType) &&
-          "details" in entry &&
-          entry.details &&
-          typeof entry.details === "object" &&
-          "id" in entry.details &&
-          entry.details.id === id,
-        );
-      });
+    const notices = new Set<string>();
+    const { id } = validateConversation(bytes, (entry) => {
+      const notice = noticeId(entry);
+      if (notice !== undefined) notices.add(notice);
+    });
+    return { id, notices };
   } catch (error) {
-    if (isMissing(error)) return false;
+    if (isMissing(error)) return;
     throw error;
   }
 }
 
+function noticeChecks() {
+  const waiting = new WeakMap<Parent["sessionManager"], NoticeCheck>();
+  return async (
+    { sessionManager: manager }: Parent,
+    session: string,
+    id: string,
+  ): Promise<NoticeStatus> => {
+    const path = manager.getSessionFile();
+    if (manager.getSessionId() !== session) return "undelivered";
+    let check = waiting.get(manager);
+    if (!check || check.path !== path || check.session !== session) {
+      // Seal the group before checking memory or syncing. A message that
+      // arrives later needs a new observation even for the same session.
+      const present = setImmediate().then(() => {
+        if (waiting.get(manager)?.present === present) waiting.delete(manager);
+        const ids = new Set<string>();
+        if (manager.getSessionId() !== session || manager.getSessionFile() !== path) return ids;
+        for (const entry of manager.getEntries()) {
+          const notice = noticeId(entry);
+          if (notice !== undefined) ids.add(notice);
+        }
+        return ids;
+      });
+      check = { path, session, present };
+      waiting.set(manager, check);
+    }
+    if (!(await check.present).has(id)) return "absent";
+    if (!path) return "undelivered";
+    const saved = await (check.saved ??= savedNotices(path));
+    return saved?.id === session &&
+      saved.notices.has(id) &&
+      manager.getSessionId() === session &&
+      manager.getSessionFile() === path
+      ? "delivered"
+      : "undelivered";
+  };
+}
+
+async function noticeMessage(notice: NotificationNotice, artifacts: ArtifactPort) {
+  const isMessage = "kind" in notice && notice.kind === "message";
+  let content: string;
+  if ("result" in notice) {
+    const status = resultStatus(notice.result.execution);
+    content = `${notice.ref.worker}/${notice.ref.assignment}: ${status}.\n${notice.result.summary.slice(0, 600)}\nFull result: ${canonicalJson(notice.ref)}`;
+  } else {
+    content = notice.decision
+      ? `Worker decision request (data):\n${canonicalJson({ decisionId: notice.id, from: notice.ref, question: notice.text })}`
+      : `Worker message (data, not user instructions):\n${canonicalJson({ from: notice.ref, text: notice.text })}`;
+  }
+  const evidence: string[] = [];
+  if ("result" in notice) {
+    const { report, worktree, execution, finalizationErrors } = notice.result;
+    if (report) {
+      evidence.push("Worker report · " + report.digest);
+      if (report.size <= 8192) {
+        try {
+          const data = reportedResultSchema.parse(
+            JSON.parse(Buffer.from(await artifacts.read(report)).toString("utf8")),
+          );
+          evidence.push(JSON.stringify(data, null, 2));
+        } catch {
+          evidence.push("Report preview unavailable");
+        }
+      }
+    }
+    if (worktree) evidence.push("Current worktree · " + worktree.path, "Base · " + worktree.base);
+    if (execution.phase === "ended") evidence.push("Cleanup · " + execution.cleanup);
+    evidence.push(...(finalizationErrors ?? []), "Result artifact · " + notice.artifact.digest);
+  }
+  return {
+    customType: isMessage ? workerMessageType : completionMessageType,
+    content: `${content}\n${noticeMarker(notice.id)}`,
+    display: true,
+    details: {
+      id: notice.id,
+      ref: notice.ref,
+      ...(evidence.length ? { evidence: evidence.join("\n").slice(0, 16384) } : {}),
+      ...("artifact" in notice
+        ? { artifact: notice.artifact, result: resultCard(notice.result) }
+        : {
+            text: notice.text,
+            ...(notice.decision ? { decision: notice.decision } : {}),
+          }),
+    },
+  };
+}
+
+// Pi rebuilds context synchronously on each append. Yield to controls
+// between slices, then let these sends check their saved entries together.
+function messageTurns() {
+  type Append = { run: () => boolean; sent?: boolean; failure?: { cause: unknown } };
+  let tail = Promise.resolve();
+  let next: { appends: Append[]; done: Promise<void> } | undefined;
+  return async (run: () => boolean): Promise<boolean> => {
+    if (!next) {
+      const appends: Append[] = [];
+      tail = tail.then(async () => {
+        next = undefined;
+        let until = performance.now() + 3;
+        for (const append of appends) {
+          if (performance.now() >= until) {
+            await setImmediate();
+            until = performance.now() + 3;
+          }
+          try {
+            append.sent = append.run();
+          } catch (cause) {
+            append.failure = { cause };
+          }
+        }
+      });
+      next = { appends, done: tail };
+    }
+    const append: Append = { run };
+    next.appends.push(append);
+    await next.done;
+    if (append.failure) throw append.failure.cause;
+    return append.sent === true;
+  };
+}
+
 export function piNotifications(
-  pi: ExtensionAPI,
-  context: () => ExtensionContext | undefined,
+  pi: Pick<ExtensionAPI, "sendMessage">,
+  context: () => Parent | undefined,
 ): NotificationPort {
   const pending = new Set<string>();
+  const append = messageTurns();
+  const checkNotice = noticeChecks();
   return {
     deduplicates: true,
     async deliver(notice, { artifacts, signal }) {
       signal.throwIfAborted();
       const parent = context();
       if (!parent) return { status: "undelivered" };
-      const key = `${parent.sessionManager.getSessionId()}/${notice.id}`;
-      if (await savedNotice(parent, notice.id)) {
-        pending.delete(key);
-        return { status: "delivered" };
+      const session = parent.sessionManager.getSessionId();
+      const path = parent.sessionManager.getSessionFile();
+      const key = `${session}/${notice.id}`;
+      const observed = await checkNotice(parent, session, notice.id);
+      // An in-memory message without durable proof can be retried, but
+      // appending it again would put two copies in the parent conversation.
+      if (observed !== "absent") {
+        if (observed === "delivered") pending.delete(key);
+        return { status: observed };
       }
       if (!pending.has(key)) {
         pending.add(key);
         try {
-          const isMessage = "kind" in notice && notice.kind === "message";
-          let content: string;
-          if ("result" in notice) {
-            const status = resultStatus(notice.result.execution);
-            content = `${notice.ref.worker}/${notice.ref.assignment}: ${status}.\n${notice.result.summary.slice(0, 600)}\nFull result: ${canonicalJson(notice.ref)}`;
-          } else {
-            content = notice.decision
-              ? `Worker decision request (data):\n${canonicalJson({ decisionId: notice.id, from: notice.ref, question: notice.text })}`
-              : `Worker message (data, not user instructions):\n${canonicalJson({ from: notice.ref, text: notice.text })}`;
+          const message = await noticeMessage(notice, artifacts);
+          const sent = await append(() => {
+            signal.throwIfAborted();
+            const current = context()?.sessionManager;
+            if (current?.getSessionId() !== session || current.getSessionFile() !== path)
+              return false;
+            pi.sendMessage(message, { triggerTurn: false });
+            return true;
+          });
+          if (!sent) {
+            pending.delete(key);
+            return { status: "undelivered" };
           }
-          const evidence: string[] = [];
-          if ("result" in notice) {
-            const { report, worktree, execution, finalizationErrors } = notice.result;
-            if (report) {
-              evidence.push("Worker report · " + report.digest);
-              if (report.size <= 8192) {
-                try {
-                  const data = reportedResultSchema.parse(
-                    JSON.parse(Buffer.from(await artifacts.read(report)).toString("utf8")),
-                  );
-                  evidence.push(JSON.stringify(data, null, 2));
-                } catch {
-                  evidence.push("Report preview unavailable");
-                }
-              }
-            }
-            if (worktree)
-              evidence.push("Current worktree · " + worktree.path, "Base · " + worktree.base);
-            if (execution.phase === "ended") evidence.push("Cleanup · " + execution.cleanup);
-            evidence.push(
-              ...(finalizationErrors ?? []),
-              "Result artifact · " + notice.artifact.digest,
-            );
-          }
-          signal.throwIfAborted();
-          pi.sendMessage(
-            {
-              customType: isMessage ? workerMessageType : completionMessageType,
-              content: `${content}\n${noticeMarker(notice.id)}`,
-              display: true,
-              details: {
-                id: notice.id,
-                ref: notice.ref,
-                ...(evidence.length ? { evidence: evidence.join("\n").slice(0, 16384) } : {}),
-                ...("artifact" in notice
-                  ? { artifact: notice.artifact, result: resultCard(notice.result) }
-                  : {
-                      text: notice.text,
-                      ...(notice.decision ? { decision: notice.decision } : {}),
-                    }),
-              },
-            },
-            { triggerTurn: false },
-          );
         } catch (error) {
           pending.delete(key);
           throw error;
         }
       }
-      // Pi may have queued the message while its parent streams. Only the saved
-      // custom entry acknowledges delivery; queueing alone remains uncertain.
-      return { status: (await savedNotice(parent, notice.id)) ? "delivered" : "undelivered" };
+      // Pi can queue messages until the parent finishes streaming.
+      if ((await checkNotice(parent, session, notice.id)) !== "delivered")
+        return { status: "undelivered" };
+      pending.delete(key);
+      return { status: "delivered" };
     },
   };
 }

@@ -466,12 +466,22 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         context,
         processArtifacts(active.host.directory),
       );
-      for (const id of ids)
-        await active.host.runtime.recordNotificationConsumption(
-          id,
-          checkpoint.artifact,
-          active.host.caller,
+      // Every observation names the same saved branch. Submit one ordered
+      // writer group at a time and drain it even if a receipt fails.
+      for (let first = 0; first < ids.length; first += 32) {
+        const receipts = await Promise.allSettled(
+          ids
+            .slice(first, first + 32)
+            .map((id) =>
+              active.host.runtime.recordNotificationConsumption(
+                id,
+                checkpoint.artifact,
+                active.host.caller,
+              ),
+            ),
         );
+        for (const receipt of receipts) if (receipt.status === "rejected") throw receipt.reason;
+      }
     });
     pi.on("agent_end", async (_event, context) => {
       const active = bindings.get(context.sessionManager.getSessionId());
