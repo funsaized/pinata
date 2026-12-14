@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, rename } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type { ArtifactPort, CleanupReceipt } from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef, type AssignmentRef } from "../contracts/common.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
@@ -20,6 +22,13 @@ import {
   writeSynced,
   type FaultHook,
 } from "../storage/io.ts";
+import { finishReplay } from "../storage/replay.ts";
+import {
+  decodeApplicationJournal,
+  encodeApplicationJournal,
+  indexApplicationOperations,
+  type ApplicationHistory,
+} from "./journal.ts";
 import { ApplicationLock } from "./lock.ts";
 import { applicationLeaseSchema, type ApplicationLease } from "../contracts/application.ts";
 import { ApplicationHelpers, type ApplicationHelperOptions } from "./helpers.ts";
@@ -28,7 +37,6 @@ import { repository } from "../workspace/location.ts";
 import { manifestAtTree } from "../workspace/tree.ts";
 import { selectWorktree } from "./worktree.ts";
 import {
-  applicationJournalSchema,
   type ApplicationChange,
   type ApplicationCursor,
   type ApplicationJournal,
@@ -54,6 +62,7 @@ export type ApplicationOptions = {
 };
 
 const operations = new Map<string, Promise<void>>();
+const journalSliceMs = 0.5;
 function serialize<T>(destination: string, operation: () => Promise<T>): Promise<T> {
   const previous = operations.get(destination) ?? Promise.resolve();
   const pending = previous.then(operation);
@@ -71,6 +80,12 @@ const sameArtifact = (left: ArtifactRef, right: ArtifactRef): boolean =>
   left.digest === right.digest && left.size === right.size;
 const cursorKey = (snapshot: WorkspaceSnapshot): string =>
   JSON.stringify([snapshot.ref.run, snapshot.ref.worker]);
+
+// Only compare schema-checked JSON here. The canonical fallback preserves
+// historical equivalences such as zero and negative zero.
+function sameRecord(left: unknown, right: unknown): boolean {
+  return isDeepStrictEqual(left, right) || canonicalJson(left) === canonicalJson(right);
+}
 
 async function ensureDirectory(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
@@ -135,7 +150,7 @@ export class ApplicationStore {
   }
 
   async inspect(): Promise<ApplicationJournal> {
-    return structuredClone(await this.readJournal());
+    return this.readJournal();
   }
 
   private async readJournal(): Promise<ApplicationJournal> {
@@ -157,33 +172,32 @@ export class ApplicationStore {
         operations: [],
       };
     }
-    const input: unknown = JSON.parse(bytes.toString("utf8"));
-    const parsed = applicationJournalSchema.safeParse(input);
-    if (!parsed.success)
-      throw new DomainError(
-        "context_unavailable",
-        "Application journal lacks authoritative phase and cursor evidence; explicit reconstruction is required",
-      );
-    const journal = parsed.data;
+    const journal = await finishReplay(decodeApplicationJournal(bytes), journalSliceMs);
     if (journal.destination !== this.destination)
       throw new DomainError("conflict", "Application journal belongs to another destination");
     let cursors: ApplicationJournal["cursors"] = {};
-    const ids = new Set<string>();
+    const byId = await finishReplay(indexApplicationOperations(journal), journalSliceMs);
+    // This read owns a fresh document. A rollback can refer to the same
+    // bytes many times. Verify them again on the next journal read.
+    const verified = new Map<string, number>();
+    let until = performance.now() + journalSliceMs;
     for (const [index, operation] of journal.operations.entries()) {
-      const lease = applicationLeaseSchema.parse(operation.lease);
+      if (performance.now() >= until) {
+        await setImmediate();
+        until = performance.now() + journalSliceMs;
+      }
+      const { lease } = operation;
       if (
-        ids.has(operation.id) ||
         operation.destination !== this.destination ||
         operation.repository.root !== this.destination ||
         lease.operationId !== operation.id ||
         lease.checkout.root !== this.destination ||
-        digestValue(operation.beforeCursors) !== digestValue(cursors) ||
+        !sameRecord(operation.beforeCursors, cursors) ||
         (operation.phase === "pending" && index !== journal.operations.length - 1) ||
         (operation.phase === "applied" && operation.direction !== "apply") ||
         (operation.phase === "rolled_back" && operation.direction !== "rollback")
       )
         throw new DomainError("conflict", "Application journal contains inconsistent authority");
-      ids.add(operation.id);
       if (operation.direction === "apply" && operation.worktree) {
         const selected = Object.entries(operation.afterCursors).filter(
           ([, cursor]) => cursor.operationId === operation.id,
@@ -195,9 +209,8 @@ export class ApplicationStore {
           key !== JSON.stringify([cursor.ref.run, cursor.ref.worker]) ||
           cursor.destination !== this.destination ||
           cursor.tree !== operation.tree ||
-          digestValue(cursor.worktree ?? null) !== digestValue(operation.worktree) ||
-          digestValue(operation.afterCursors) !==
-            digestValue({ ...operation.beforeCursors, [key]: cursor })
+          !sameRecord(cursor.worktree ?? null, operation.worktree) ||
+          !sameRecord(operation.afterCursors, { ...operation.beforeCursors, [key]: cursor })
         )
           throw new DomainError(
             "conflict",
@@ -211,28 +224,31 @@ export class ApplicationStore {
         if (paths.has(normalized))
           throw new DomainError("conflict", "Application journal repeats a destination path");
         paths.add(normalized);
-        for (const state of [change.before, change.after])
-          if (state) await verifiedArtifact(this.artifacts, state.blob);
+        for (const state of [change.before, change.after]) {
+          if (!state || verified.get(state.blob.digest) === state.blob.size) continue;
+          await verifiedArtifact(this.artifacts, state.blob);
+          verified.set(state.blob.digest, state.blob.size);
+        }
       }
       if (operation.direction === "rollback") {
-        const original = journal.operations.find(
-          (candidate) => candidate.id === operation.rollbackOf,
-        );
+        const original = operation.rollbackOf && byId.get(operation.rollbackOf);
         if (
           !original ||
           original.direction !== "apply" ||
           original.phase !== "applied" ||
-          digestValue(original.snapshot ?? null) !== digestValue(operation.snapshot ?? null) ||
-          digestValue(original.worktree ?? null) !== digestValue(operation.worktree ?? null) ||
+          !sameRecord(original.snapshot ?? null, operation.snapshot ?? null) ||
+          !sameRecord(original.worktree ?? null, operation.worktree ?? null) ||
           original.tree !== operation.tree ||
-          digestValue(
-            original.changes.map((change) => ({
-              path: change.path,
-              before: change.after,
-              after: change.before,
-            })),
-          ) !== digestValue(operation.changes) ||
-          digestValue(original.beforeCursors) !== digestValue(operation.afterCursors)
+          original.changes.length !== operation.changes.length ||
+          original.changes.some(({ path, before, after }, position) => {
+            const reverse = operation.changes[position];
+            return (
+              path !== reverse.path ||
+              !sameFile(before, reverse.after) ||
+              !sameFile(after, reverse.before)
+            );
+          }) ||
+          !sameRecord(original.beforeCursors, operation.afterCursors)
         )
           throw new DomainError(
             "conflict",
@@ -241,7 +257,7 @@ export class ApplicationStore {
       }
       if (operation.phase !== "pending") cursors = operation.afterCursors;
     }
-    if (digestValue(cursors) !== digestValue(journal.cursors))
+    if (!sameRecord(cursors, journal.cursors))
       throw new DomainError(
         "conflict",
         "Application cursors disagree with the authoritative terminal journal",
@@ -250,7 +266,7 @@ export class ApplicationStore {
       if (
         cursor.destination !== this.destination ||
         key !== JSON.stringify([cursor.ref.run, cursor.ref.worker]) ||
-        !ids.has(cursor.operationId)
+        !byId.has(cursor.operationId)
       )
         throw new DomainError("conflict", "Application cursor identity is invalid");
     }
@@ -260,8 +276,12 @@ export class ApplicationStore {
   private async publishJournal(
     journal: ApplicationJournal,
     phase: "intent" | "recovery" | "terminal",
-  ): Promise<void> {
-    const bytes = Buffer.from(canonicalJson(applicationJournalSchema.parse(journal)));
+    previous?: ApplicationHistory,
+  ): Promise<ApplicationHistory | undefined> {
+    const { bytes, history } = await finishReplay(
+      encodeApplicationJournal(journal, previous),
+      journalSliceMs,
+    );
     const staged = join(this.directory, `.journal-${randomUUID()}`);
     const label = `application.journal.${phase}`;
     await writeSynced(staged, bytes, label, this.fault);
@@ -271,6 +291,7 @@ export class ApplicationStore {
     await this.fault?.(`${label}.directory-sync.before`);
     await syncDirectory(this.directory);
     await this.fault?.(`${label}.directory-sync.after`);
+    return history;
   }
 
   private async projection(journal: ApplicationJournal): Promise<void> {
@@ -546,8 +567,8 @@ export class ApplicationStore {
           operations: [...journal.operations, operation],
         };
         intent = true;
-        await this.publishJournal(pending, "intent");
-        return await this.finish(pending, operation, lease, request.signal);
+        const history = await this.publishJournal(pending, "intent");
+        return await this.finish(pending, operation, lease, history, request.signal);
       } finally {
         if (!intent) await this.release(lease);
       }
@@ -666,8 +687,8 @@ export class ApplicationStore {
           operations: [...journal.operations, operation],
         };
         intent = true;
-        await this.publishJournal(pending, "intent");
-        return await this.finish(pending, operation, lease, request.signal);
+        const history = await this.publishJournal(pending, "intent");
+        return await this.finish(pending, operation, lease, history, request.signal);
       } finally {
         if (!intent) await this.release(lease);
       }
@@ -727,8 +748,8 @@ export class ApplicationStore {
           operations: [...journal.operations, operation],
         };
         intent = true;
-        await this.publishJournal(pending, "intent");
-        return await this.finish(pending, operation, lease, signal);
+        const history = await this.publishJournal(pending, "intent");
+        return await this.finish(pending, operation, lease, history, signal);
       } finally {
         if (!intent) await this.release(lease);
       }
@@ -802,7 +823,7 @@ export class ApplicationStore {
         revision: journal.revision + 1,
         operations: [...journal.operations.slice(0, -1), operation],
       };
-      await this.publishJournal(journal, "recovery");
+      const history = await this.publishJournal(journal, "recovery");
       if (operation.phase !== "pending") {
         await this.assertRepository(operation.repository, signal);
         for (const change of operation.changes)
@@ -825,7 +846,7 @@ export class ApplicationStore {
         await this.release(lease);
         return receipt;
       }
-      return this.finish(journal, operation, lease, signal);
+      return this.finish(journal, operation, lease, history, signal);
     });
   }
 
@@ -833,6 +854,7 @@ export class ApplicationStore {
     journal: ApplicationJournal,
     operation: ApplicationOperation,
     lease: ApplicationLease,
+    history: ApplicationHistory | undefined,
     signal?: AbortSignal,
   ): Promise<ApplicationReceipt> {
     await this.assertRepository(operation.repository, signal);
@@ -874,7 +896,7 @@ export class ApplicationStore {
       operations: [...journal.operations.slice(0, -1), terminal],
     };
     await this.helpers.assertStopped(lease);
-    await this.publishJournal(committed, "terminal");
+    await this.publishJournal(committed, "terminal", history);
     await this.projection(committed);
     const receipt: ApplicationReceipt = {
       status: terminal.phase === "applied" ? "applied" : "rolled_back",

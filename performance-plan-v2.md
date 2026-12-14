@@ -12408,6 +12408,329 @@ passed individually on Node 22.19, 24.19 and 26.14. They
 include a blocked sibling during a failed sync and recovery
 and rollback after deleting the original run artifacts.
 
+##### Snapshot handoff against the release
+
+`snapshot-proof` compares v0.2.2 and `d2e8c70`, six
+alternating fresh pairs, 3,000 dirty files with setup.
+The second worktree consumes the first one's saved
+snapshot. These timings cover the real checkout layer and
+a scripted change, without a provider. Time in ms.
+
+| Stage | Release | Branch | Paired | Range | SD | Wins |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Prepare with input | 8,545 | 4,156 | 2.04 | 1.42–2.12 | 0.28 | 6 |
+| Apply saved result | 6,099 | 1,777 | 3.39 | 2.64–3.79 | 0.48 | 6 |
+| Retry | 656 | 663 | 1.01 | 0.93–1.03 | 0.04 | 3 |
+| Roll back | 379 | 349 | 1.11 | 0.98–1.15 | 0.07 | 5 |
+| Apply through rollback | 7,129 | 2,789 | 2.54 | 2.15–2.75 | 0.26 | 6 |
+| Their CPU | 3,446 | 2,376 | 1.42 | 1.36–1.50 | 0.05 | 6 |
+| Through exit | 24,071 | 15,514 | 1.54 | 1.30–1.63 | 0.13 | 6 |
+| CPU through exit | 22,603 | 20,409 | 1.11 | 1.08–1.15 | 0.03 | 6 |
+
+Peak RSS 391 → 393 MiB, up to 108 descriptors, no observed
+survivors. Preparation with input had loop p99 1.80 → 1.79,
+largest gap 15.71 → 13.85. Apply p99 1.77 → 1.82, largest
+gap 7.51 → 8.76. Retry p99 3.11 → 3.52, largest gap
+10.01 → 10.80. Rollback p99 1.64 → 1.70, largest gap
+3.31 → 4.27, higher in all six pairs. The group reduces
+new copies. Retry still has to prove the whole snapshot.
+
+##### Repeated reads of application history
+
+`lab/app-history.mjs` performs a real one-file application
+and rollback. It repeats that pair in a synthetic journal,
+with distinct operation and lease operation IDs and matching
+cursors. Vary the number of changed paths and distinct
+retained blobs. Assert that inspection returns the full
+canonical contents, leaves the file untouched and releases
+the checkout. These results isolate reading the journal.
+They exclude the cost of generating the synthetic history.
+The through-exit measurements include generating and checking
+it. Do not read them as the cost of executing all those
+operations.
+
+`lab/app-variants.py` and `journal-preview` first failed to
+load the grouped reader due to a duplicate import. Keep
+the failed tree as `app-group-import-error`. The corrected
+`lab/app-repair.py` and `journal-basics` compare tampered
+sizes, bytes, rollback IDs, authority, cursors and paths.
+Grouping all blob checks after the structural checks changed
+the reported failure for a size mismatch. Reject that order.
+
+`journal-comparison`, two rotations, Node 26.14. Each row
+shows the time in ms to return an independent inspection.
+
+| Operations × changed paths × distinct blobs | Starting branch | Check once | Also index, omit clone | Also yield | Group after structure |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,024 × 1 × 2 | 119 | 64 | 47 | 50 | 49 |
+| 512 × 8 × 8 | 284 | 56 | 39 | 41 | 40 |
+| 128 × 1 × 2 at 256 KiB | 93 | 7 | 5 | 6 | 4 |
+| 1,024 × 1 × 1,024 | 109 | 67 | 54 | 52 | 35 |
+| 4,096 × 1 × 2 | 458 | 213 | 138 | 131 | 131 |
+
+For 4,096 operations the first change alone reduced process
+read calls from 16,432 to 54, but increased the largest
+timer gap from 76 to 135 ms. The duplicate reads had also
+given the event loop opportunities to run. Indexing removes
+the linear search on each rollback. Every inspection owns
+a fresh parse, so a second deep copy would repeat that work.
+Even after yielding in the verification loop, parsing the
+large document in one call still costs 74 ms.
+
+##### Does the savings survive another apply and rollback?
+
+`lab/app-write.mjs` adds a fresh one-file apply, an identical
+retry and rollback after each history. It checks status,
+revision, checkout contents, unchanged historical prefix and
+canonical bytes after each call. The combined time excludes
+the fixture, earlier inspection and assertions. One more
+reader alone would miss the cost of publishing both intent
+and outcome.
+
+`lab/app-doc.py` and `app-writers`, two rotations after 4,096
+operations. Wall times in ms. Read and publish are exclusive
+of each other but included in the three calls.
+
+| Variant | Three calls | Read | Publish | Worst timer gap |
+| --- | ---: | ---: | ---: | ---: |
+| Release | 1,959 | 1,177 | 541 | 134 |
+| Index and check repeated blobs once | 1,158 | 380 | 560 | 139 |
+| Also split decoding | 1,171 | 387 | 580 | 145 |
+| Also split encoding | 1,014 | 377 | 410 | 8 |
+| Also keep encoded history in a WeakMap | 850 | 389 | 238 | 9 |
+| Also reorder keys before stringify | 801 | 383 | 200 | 8 |
+
+Do not keep the map. Even a weak key could keep unrelated
+entries alive, and identity alone would allow later reuse
+after mutation. Reordering a JavaScript object before
+stringify cannot represent the same order for all numeric
+keys. The prototype rejected some otherwise valid keys.
+Keep the canonical encoder.
+
+`lab/slice-proto.py`, `journal-schedule` and
+`journal-latency` test a narrower lifetime. Reuse only
+the private prefix from the same locked operation. The active
+operation, cursors and revision always go through validation
+and encoding. Discard the prefix on return or failure.
+Rebuild everything from disk on retry or recovery.
+
+- With 0.5 ms slices, roughly 32 KiB decode blocks and groups
+  of eight operations to encode, 850 ms after 4,096 operations.
+  Repeating the history work at publication cost 1,034 ms.
+  With 2 ms slices and double the block sizes, 848 ms.
+- For a read of 10k operations those settings gave p99
+  2.5 vs 4.4 ms, largest gap 8.2 vs 10.7. Yielding after
+  every block took 321 vs 311 ms with no clear p99 benefit.
+  Halving the short settings again took 324 ms with p99 2.2.
+
+##### Read, publish and interrupt the first implementation
+
+`j-direct` adds reference checks for the prefix. The
+decoder accepts a split only when the surrounding document
+with an empty array matches the canonical header. Decode
+successive groups as complete JSON arrays under the existing
+row schema. Use the whole parser on older formats or
+uncertainty. File replacement and synchronization are
+unchanged.
+
+`app-replay` and `app-republish`, six rotations each
+against the release. Node 26.14, Btrfs. The last two
+columns show the paired median speedup and range, then
+the standard deviation of paired ratios. All timing rows
+won six pairs.
+
+| Operation | Wall ms | CPU ms | Largest gap ms | Ratio | SD |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Read 128, two 256 KiB blobs | 94.5 → 5.8 | 128 → 6 | 2.51 → 1.62 | 16.52 (14.17–18.71) | 1.51 |
+| Read 1,024, 1,024 blobs | 111 → 56 | 130 → 66 | 15.3 → 2.3 | 1.99 (1.91–2.18) | 0.10 |
+| Read 10k, two small blobs | 1,229 → 316 | 1,391 → 401 | 179 → 8.2 | 3.84 (3.78–4.05) | 0.11 |
+| Apply through rollback, 512 × 8 paths | 1,084 → 324 | 1,233 → 315 | 33.9 → 5.3 | 3.35 (3.13–3.49) | 0.15 |
+| Same, 256 × 1, two 256 KiB blobs | 809 → 182 | 890 → 138 | 9.8 → 5.1 | 4.36 (4.30–4.46) | 0.14 |
+| Same, 4,096 × 1, two small blobs | 1,975 → 789 | 2,390 → 804 | 137 → 6.8 | 2.50 (2.12–2.54) | 0.16 |
+
+For the first row the process read 67,419,322 → 832,895
+bytes including file metadata and helper traffic. At 10k
+the timer p99 **rose** in all six pairs, 1.79 → 2.82 ms.
+The old reader spent much more time waiting for small reads.
+An occasional long pause can fall above p99.
+
+Full process families through exit, including fixtures,
+checks and all shapes in each run.
+
+| Driver | Wall ms | CPU ms | Peak MiB | Speedup (range, SD) |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 3,934 → 2,196 | 5,347 → 3,321 | 527 → 495 | 1.78 (1.75–1.84, 0.04) |
+| Apply | 6,455 → 3,148 | 8,645 → 4,207 | 411 → 356 | 2.04 (1.98–2.10, 0.04) |
+
+At most 32 observed descriptors, no observed survivors.
+`app-regression`, `app-replay` and `app-republish` agreed
+within each fixture including failures. The middle arm in
+the latter tests the preceding snapshot changes without
+this journal work. On the 4,096 case its largest gap was
+138 ms. It took 6,269 ms through exit.
+
+`logs/j-actual-*` records the check, 343 focused tests,
+API, reference, installed package and documentation checks,
+and six targeted cases on each Node. They include interruption
+before and after replacement. `lab/j-fuzz.mjs` compares
+the decoder and two publications to the release schema,
+parser and canonical encoding. Each of `j-fuzz-22.19.0`,
+`j-fuzz-24.19.0` and `j-fuzz-26.14.0` agreed on all
+361 cases, including 93 valid, 76 schema failures and 192
+syntax errors. The probes vary alias keys, UTF-8, escaped
+delimiters, historical defaults, truncation and damage near
+each split.
+
+##### The remaining stall at 100,000 operations
+
+`lab/app-scale.mjs` generates 1k, 10k and 100k operations
+without retaining a second full fixture. It streams a fresh
+digest over the returned object outside timing. In
+`j-scale-screen`, one pair, 100k took 23.58 → 2.74 s with
+a worst timer gap of 1,604 → 64 ms. `lab/j-index.py` and
+`index-pilot` test the theory that constructing the ID
+index blocks the reader. Two rotations. Constructing the
+map directly, inserting in a loop, yielding by time or
+checking every 256 rows all left a 59–62 ms worst gap
+and 2.68–2.72 s elapsed. Look elsewhere.
+
+`lab/jg-comp.py`, `comp-probe` and `comp-write` isolate
+repeated validation and serialization. Two rotations on
+10k operations gave 310 ms to read, 292 after using the
+lease already validated in each operation, 275 after
+comparing reversed file changes directly, 242 after
+removing unused digest computations for equality tests,
+231 with deep comparison and a canonical fallback, 228
+with stringify and the same fallback. At 4,096 operations,
+the last two took 679 ms from apply through rollback vs
+772 for the sliced index alone. All returned the same
+results and failures. Verify negative zero, changed order
+and every field of both directions before acceptance.
+
+##### A linear scan before the first yield
+
+`lab/j-end.py` and `jend-screen` timed reading bytes,
+locating the end of the operations array, decoding and
+indexing separately. The forward search for the end alone
+blocked for 61.14 ms on a 239 MB document. Searching
+backwards through the short suffix took 0.034 ms. The
+largest gap fell from 63.8 to 6.5 ms, with the 170 ms read
+and 1,389 ms of decoding still charged. Older and malformed
+documents still use the full parser if a split is uncertain.
+
+`jend-cost`, two rotations. With the long scan gone, building
+the index without a yield now dominated the worst gap. At
+100k, inserting in a loop took 1,838 ms to inspect with a
+17.5 ms gap. Yielding by elapsed time every 256 operations
+took 1,833 ms with a 6.3 ms gap. Halving the block size and
+time slice gave 1,859 ms and 6.1. Doubling block size gave
+1,807 and 6.2 with p99 2.9 ms. `jend-cases` returned the
+same receipts and errors across all five variants, 668–683
+ms at 4,096 operations. Keep the 32 KiB block and 0.5 ms
+slice. Compare reversed paths and files in place and use
+deep comparison with canonical fallback on schema-checked
+snapshot, worktree and cursor data. Keep all content hashes, read every
+distinct blob and reject any inconsistent size.
+
+##### Final inspection and handoff measurements
+
+`j-proof`, six fresh pairs on Node 26.14 and Btrfs.
+`logs/journal-done-*` covers the check, 344 focused tests,
+public API, generated reference, installed package and seven
+cases per Node including changed reverse paths, content,
+permissions, null endpoints, missing entries, cursor
+substitution and negative zero. `j-check-22.19.0`,
+`j-check-24.19.0`, `j-check-26.14.0` matched all 361
+decoding and encoding cases on each runtime.
+
+`j-history-proof` uses the varied shapes above. The rows
+marked “handoff” are from `j-small-proof` and include apply,
+identical retry and rollback. Medians, ms. The last column
+gives paired median speedup, range and SD. All six pairs
+finished faster in every row.
+
+| Operation | Wall | CPU | Worst gap | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Inspect 128, two 256 KiB blobs | 95.5 → 4.3 | 119 → 4 | 2.33 → 1.59 | 22.20 (18.57–24.17, 2.01) |
+| Inspect 1,024, 1,024 blobs | 107 → 43 | 124 → 51 | 14.47 → 1.95 | 2.58 (2.14–2.67, 0.20) |
+| Inspect 4,096, two small blobs | 459 → 94 | 523 → 119 | 77.80 → 2.86 | 4.87 (4.69–5.04, 0.14) |
+| Inspect 10k, two small blobs | 1,227 → 225 | 1,401 → 310 | 178.90 → 3.04 | 5.47 (5.21–5.64, 0.18) |
+| Handoff 4 × 1 | 161 → 133 | 97 → 81 | 4.55 → 4.64 | 1.22 (1.15–1.34, 0.07) |
+| Handoff 32 × 2 | 189 → 138 | 135 → 93 | 4.29 → 4.75 | 1.36 (1.29–1.50, 0.07) |
+| Handoff 64 × 1 | 199 → 140 | 147 → 100 | 6.36 → 4.93 | 1.43 (1.39–1.46, 0.02) |
+| Handoff 256 × 1, two 256 KiB blobs | 796 → 170 | 974 → 135 | 10.73 → 5.21 | 4.72 (4.36–4.80, 0.17) |
+| Handoff 512 × 8 | 1,055 → 276 | 1,153 → 257 | 31.45 → 5.15 | 3.86 (3.63–4.03, 0.15) |
+| Handoff 4,096 × 1 | 1,963 → 683 | 2,427 → 702 | 140.51 → 7.00 | 2.89 (2.72–2.98, 0.09) |
+
+`j-scale-proof` generates a separate three-size series
+from the original apply and rollback. It avoids an extra
+in-memory fixture copy and verifies a fresh digest of the
+entire returned history. Again these are operations in a
+synthetic **checkout journal**, separate from run revisions.
+The fixtures repeat two blobs. More unique blobs cost more
+I/O. Reads still scale with history.
+
+| Operations | Wall ms | CPU ms | Timer p99 | Worst gap | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1k | 131 → 37 | 191 → 84 | 14.41 → 2.42 | 31.54 → 3.21 | 3.52 (3.36–4.33, 0.37) |
+| 10k | 1,289 → 254 | 1,528 → 365 | 2.06 → 2.61 | 225 → 4.03 | 5.08 (4.88–5.32, 0.15) |
+| 100k | 22,521 → 1,827 | 24,111 → 2,626 | 1.42 → 2.92 | 1,656 → 6.27 | 12.42 (11.82–12.93, 0.39) |
+
+At 100k, live plus uncollected heap at return was 804 →
+347 MiB. After release and collection, 12.85 → 13.33
+MiB, higher in all six pairs. RSS at that point was 946
+→ 492 MiB. Full process families from start through exit
+including fixtures, validation, earlier sizes and cleanup
+had at most 32 observed descriptors and no observed
+survivors. All receipts, digests and expected rejections
+agreed within each series.
+
+| Series | Wall ms | CPU ms | Peak MiB | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Varied reads | 3,879 → 2,047 | 5,295 → 3,187 | 530 → 498 | 1.89 (1.86–1.94, 0.03) |
+| Handoff | 7,223 → 3,579 | 9,469 → 4,690 | 401 → 356 | 2.02 (1.97–2.04, 0.03) |
+| Three sizes | 27,363 → 5,524 | 29,613 → 6,861 | 1,636 → 729 | 4.96 (4.82–5.17, 0.14) |
+
+##### Input during inspection
+
+`lab/app-pipe.py` builds `lab/app-pipe.mjs`. An independent
+process sends numbered, timestamped lines every 2 ms.
+Read all lines and check their order. Measure delay to the
+host's line handler for sends during inspection, including
+delivery after inspection. Include both processes through
+exit. These are input timings below the UI layer. No layout,
+rendering or terminal output is included.
+
+The 1 ms event loop monitor ticks only when its host can
+run. Its p99 rose in every pair at 10k even as hundreds of
+ms of blocking disappeared. `j-input10` sent about 485
+lines per second on both arms. Six pairs at 10k gave
+handler p50 0.05 → 0.33 ms, p95 163 → 1.38, p99 213 →
+2.11 and maximum 225 → 2.17. P95 paired speedup ranged
+from 94 to 191. Increase the sample. In one pair at 100k
+(`j-input100`), p95 969 → 1.88, p99 1,446 → 2.69, worst
+1,670 → 13, p50 0.15 → 0.34. There were 1,387 → 0 lines
+delayed by 100 ms or more.
+
+The twelve new pairs in `j-input-repeat` confirm the
+tradeoff. At 10k the two senders averaged about 485
+lines/s while active. The faster reader saw fewer inputs,
+median 628 → 131.5. Input p50 0.05 → 0.33 ms and timer
+p99 2.29 → 2.84 both rose in all pairs. Handler p95 162.91
+→ 1.54 (107.35×, range 84.84–189.53, SD 29.35), p99
+215.16 → 2.22 (97.73×, 78.79–134.00, SD 14.62) and max
+227.60 → 2.50 all fell in every pair. The tail improvement
+is large. Its exact ratio is noisy.
+
+With the sender and receiver running, inspection took
+1,300 → 272 ms. Through exit including both sizes and
+processes 2,248 → 1,110 ms (2.03×, 1.86–2.16, SD 0.10),
+CPU 2,800 → 1,488, peak 345 → 256 MiB, 45 descriptors at
+most and no observed survivors. The full handler delay
+samples the monitor missed included more than 100 ms
+of waiting on the release. These measurements say nothing
+about Pi's time to show the next frame.
+
 ##### Preview under buffer pressure
 
 `w-spill-first` adds a 16 MiB minus 1 KiB file sorting before
@@ -12480,3 +12803,116 @@ the experiment. Verify every returned object ID. Reject
 any execution of file contents, ref mutation, missing
 helper evidence, weakened durability or unbounded increase
 in retained workspace contents.
+
+`loose-test`, `loose-256`, `loose-pilot` and `loose-chars`
+found a harness error. I asserted that refs would never
+change, including after creating the worktree and applying
+its patch. Piñata deliberately retains the base commit and
+applied tree. `lab/loose-recovery.py` checks unchanged refs
+at freeze, then checks exactly those additions by name and
+object ID. Keep the failed fixtures. `u-test` and `u-256`
+passed after the correction.
+
+`lab/loose-proto.py` sends Git only counted blobs and mark
+queries, then a required end marker. Compare every returned
+ID with the object hash computed independently from the
+artifact. Keep the original path for non-UTF-8 bytes. In
+`u-pilot` on 3k files, two trials each, freeze took 3,519 →
+2,287 ms. Through exit 11,283 → 10,396. In `u-chars`,
+one trial on 4,096 padded files including 256 binary files,
+7,291 → 3,345 with 512 KiB groups and 2,759 with 4 MiB.
+But peak RSS rose from 421 to 467 and 520 MiB.
+
+More importantly, the Git service retains its requests.
+`logs/u-retained` shows 2.57 → 8.00 MB and **3,840**
+copies of the marker from file contents. Reject this
+transport. The checkout already has its own artifact store.
+
+##### Can a staged group keep the evidence small?
+
+`lab/spooled.py` stages concatenated bytes privately and
+sends lengths in the request. The live notice carries
+the expected request digest. The Git helper checks it
+and the staged digest and constructs the import stream
+itself. This version accepts binary files too.
+`ub-check` and `ub-check256` passed. `ub-flood` ran two
+rotations on 4,096 padded binary files. All times in ms
+with peak process tree RSS in MiB. Control is the earlier
+branch at `e517a92`.
+
+| Method | Freeze | Exit | CPU | RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Stage one file per blob | 5,061 | 14,429 | 19,032 | 411 |
+| Groups near 512 KiB | 3,982 | 12,464 | 16,337 | 411 |
+| Groups near 1 MiB | 3,131 | 11,763 | 16,486 | 422 |
+| Groups near 4 MiB | 3,377 | 13,336 | 16,599 | 417 |
+
+`ub-write`, one 10k binary run per method, 10,770 →
+5,420 ms to freeze and 24.80 → 17.88 s through exit.
+CPU 37.97 → 29.50 s. Peak RSS 460 → 430 MiB. Up to
+112 descriptors and no observed survivors. The request
+files shrank from 6,235,210 to 3,588,278 bytes and
+contained no source markers. See `logs/ub-bytes`.
+
+##### What about repeated changes?
+
+`lab/git-bursts.mjs` tests real tree creation with synthetic
+in-memory artifacts in one process and one Git scope. It
+retains samples of old object IDs and requests them again
+with the new ones between writes. Assert exact trees,
+clean refs and index, full object verification, no remaining
+successful staging directories and confirmed scope shutdown.
+Disable Git auto maintenance in the isolated fixture to
+expose accumulation. Keep user repositories out of that
+experiment.
+
+- `burst-check` and `burst-check256` matched on both object
+  formats. `burst-natural` ran 64 batches of 128 unique
+  binary files in two rotations against the release. Total
+  time writing trees 7,371 → 4,187 ms. Typical writes in
+  the first eight took 111 → 63, last eight 117 → 66.
+  Read p95 16.1 → 14.1. Exit 8,487 → 5,106, CPU 9,634 →
+  4,585, peak RSS 340 → 336 MiB.
+- That left **64 packs** plus 128 loose objects vs 8,320
+  loose objects. `burst-unpacked` forced Git to unpack the
+  imported objects. All loose again, but 11.71 seconds
+  through exit. Never repack a user's repository to hide
+  these costs. Reserve imports for larger groups.
+  `uc-small` confirmed 12 batches of 128 still used
+  the original method.
+
+##### Who should frame the data?
+
+`lab/uc-proto.py` puts lengths and delimiters in the staged
+file instead of the retained request. Only a digest, size
+and stage identity need cross the private request boundary.
+Try sending the same data encoded through the live connection
+as a separate control. Keep all existing size limits.
+
+`uc-check` passed on SHA-256. The inline arm disconnected
+on both `uc-bytes` and `uc-count`. The first input alone
+was 1,109,020 bytes before base64, over the existing
+1,048,576 character limit. Cleanup reported stopped.
+`lab/uc-limit.py` reduces the target to 256 KiB with
+individual files up to 8 KiB on that path. `ucl-safe`
+passed. Two more rotations each on the padded 4,096 files
+(`ucl-flood`) and the 10,000 small files (`ucl-count`).
+
+| Variant | Padded freeze | Padded exit | 10k freeze | 10k exit |
+| --- | ---: | ---: | ---: | ---: |
+| Lengths in request, near 1 MiB | 2,701 | 10,977 | 6,343 | 20,056 |
+| Staged stream, near 1 MiB, up to 8,192 files | 2,873 | 11,200 | 5,574 | 18,452 |
+| Inline, near 256 KiB | 3,153 | 11,841 | 7,792 | 21,483 |
+| Force packing, near 1 MiB | 3,990 | 12,919 | — | — |
+| Force packing, near 4 MiB | 2,546 | 11,205 | — | — |
+
+The 10k inline freezes differed by 3.62 s. No firm ranking
+of close alternatives. The 10k staged stream used two Git
+requests totaling 1,659 bytes for these imports, without
+recording the source marker (`logs/ucl-retained`). Its
+CPU through exit was 29.69 vs 30.61 s inline. No observed
+survivors, peak 435 vs 427 MiB. Retain staging for the
+next trial. Preserve evidence if Git fails and verify all
+source artifacts before importing the first group. Keep
+the installed Git's choice about unpacking. Test missing
+commands and old flags before attempting any import.

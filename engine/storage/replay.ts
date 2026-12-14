@@ -9,9 +9,9 @@ import { checkpointCursor, matchesCheckpoint } from "./checkpoint.ts";
 import { verifyArtifact } from "./journal.ts";
 
 // A partially replayed state belongs to this reader until the last step.
-export async function finishReplay<T>(steps: Generator<void, T>): Promise<T> {
+export async function finishReplay<T>(steps: Generator<void, T>, sliceMs = 2): Promise<T> {
   for (;;) {
-    const until = performance.now() + 2;
+    const until = performance.now() + sliceMs;
     do {
       const next = steps.next();
       if (next.done) return next.value;
