@@ -18,11 +18,24 @@ for all results and then reopened the saved run went from **86.77
 to 7.48 seconds** through exit. Only the parent ran. This result
 doesn't predict how fast 10,000 active sessions would finish.
 
-The strict launch gate is still red. See [final verification](#final-verification)
-for the controlled retries, the separate direct Pi profile, input
-and cleanup latency, and the remaining work. The branch is ready
-for review. A release decision needs a separate look at the missed
-budgets and regressions.
+**The strict launch gate still fails.** At 64 workers the first settled
+result arrived sooner in Pi and Node, and steering reached the
+provider sooner. The clean 32-worker strict retries got slower.
+Running the 1,000-assignment queue with eight slots also took longer
+in three of four pairs, even as CPU and heap use fell. See
+[final verification](#final-verification) for the missed budgets and
+regressions. The branch is ready for engineering review.
+
+| Priority | Investigation | Final checks |
+| --- | --- | --- |
+| Launch and controls | [Setup](#which-work-overlaps-the-40-ms-budget), [worker tools](#worker-tools), [live input](#why-eight-messages-took-half-a-second) | [Controlled](#interleave-launches-on-the-controlled-machine), [direct Pi](#direct-pi-and-the-550-ms-target), [Node](#node-critical-path-and-provider-time), [steering](#eight-inputs-to-a-team-of-64) |
+| Finishing work | [Settlement](#settlement-experiments), [supervisor stops](#concurrent-supervisor-stops), [queued children](#when-many-children-finish) | [Cancellation](#cancellation-and-handoff-on-the-final-source), [idle ownership](#after-five-large-queues), [batch release](#fan-in-batch-release-and-queue-throughput) |
+| Startup | [Module costs](#which-imports-account-for-half-a-second), [installed workers](#installed-workers-through-shutdown), [first tool](#measure-the-first-real-tool-from-the-provider) | [Packages and runtimes](#compatibility) |
+| Long sessions | [Verification](#first-verified-replay), [follow-ups](#why-the-eighth-worker-waits-longer-in-a-continuing-session), [pages](#serial-paging-across-the-cache-boundary) | [Recovery and differential cases](#behavior-and-recovery) |
+| Workspaces | [Preparation and patching](#cost-of-independent-worktrees) | [Application and rollback faults](#behavior-and-recovery) |
+| Terminal | [Narrow screens](#narrow-terminals-and-native-cards), [reconnect](#reconnect-resize-and-launch-under-load), [search](#editing-a-search-across-finished-work) | [Input to visible output](#from-fleet-input-to-visible-output) |
+
+See [remaining work in order](#remaining-work-in-order) for the next decisions.
 
 These are selected comparisons with v0.2.2 at the implementation
 stages named in the linked sections. Times are medians in ms.
@@ -31,6 +44,9 @@ five pairs. The rows overlap and their ratios cannot be multiplied.
 
 | Scripted operation | v0.2.2 | Branch | Paired | What the timer covers |
 | --- | ---: | ---: | ---: | --- |
+| [64-worker direct Pi](#direct-pi-and-the-550-ms-target) | 1,106 | 849 | 1.25× | Command to first provider request p95, target 550 ms |
+| [64 workers in Node](#node-critical-path-and-provider-time) | 2,326 | 1,396 | 1.79× | First settled result on the instrumented profile |
+| [Eight inputs while 64 workers launch](#eight-inputs-to-a-team-of-64) | 474 | 170 | 2.79× | Steering to provider p95 |
 | [10,000 queued children](#ten-thousand-queued-children-against-v022) | 86,767 | 7,480 | 11.68× | Full process through saved verification and exit |
 | [Same team, cancellation](#ten-thousand-queued-children-against-v022) | 45,217 | 4,956 | 9.13× | Request through all results |
 | [256 simultaneous readers of one 12 MB result](#serial-paging-across-the-cache-boundary) | 6,150 | 57 | 105.89× | Cold first pages in a single burst, 18.45× through exit |
@@ -6205,3 +6221,197 @@ in workspace cleanup. There were no lint errors.
 These are Linux results. The Windows Job Object and macOS
 filesystem paths still need their own platform runs. No paid
 provider ran and no package or Git ref was published.
+
+### From Fleet input to visible output
+
+`ship-v2-interactive/` has seven alternating pairs in actual Pi
+1.10.0 under a pseudoterminal. Node 26.14, Btrfs, 8 streaming
+workers, 24 provider calls, 273 committed events and 3,000 activity
+events per session. The harness adds timestamps to copies of both
+trees. It sends Down, Down, Up and Up while the streams run.
+`lab/live-stats.py` reconstructs each synchronized update from the
+output bytes and checks it against the corresponding component
+rows. All 487 release frames and 473 candidate frames matched.
+All 56 keys selected the intended worker. All cells passed.
+
+`requests.py` pairs component input with the first render request
+at or after that input. Every request preceded composition at the
+same revision. Pooled across 28 keys per side, p95 was 0.43 →
+0.41 ms against the **100 ms** target. Start instead at injection
+into the PTY and stop at receipt of the last byte of the matching
+frame and p95 was 9.70 → 9.10 ms. This measures output available
+to the terminal. The monitor and terminal emulator add their own
+latency.
+
+The small input sample matters. In the following table p95 is
+computed within each session, so it selects the slowest of four
+keys or eight workers. Values are medians across sessions, in ms.
+See `{table,stats,requests.txt}` for ranges and frame counts.
+
+| Timer | v0.2.2 | Branch | Paired ratio and range |
+| --- | ---: | ---: | ---: |
+| Injection to input handler p95 | 4.88 | 6.58 | 0.65× (0.41–9.48) |
+| Injection to selected row p95 | 6.53 | 8.05 | 0.72× (0.46–6.41) |
+| Commit to frame at or past that revision p95 | 26.36 | 22.74 | 1.16× (0.61–2.40) |
+| Running to visible Running p95 | 15.11 | 16.69 | 0.85× (0.66–0.98) |
+| Settlement to visible Completed p95 | 13.59 | 11.18 | 1.10× (0.88–1.87) |
+| Time composing all frames | 31.70 | 28.32 | 1.16× (1.08–1.34) |
+
+Both states appeared separately for every worker. **Running
+appeared later relative to its transition in all seven pairs.**
+The slowest key in a session also got slower at the median,
+though its SD fell from 5.97 to 2.17 ms. The largest delay in
+that path was before component input. Composition to PTY p95
+was 0.59 → 0.63 ms. Median bytes fell from 98,024 to 95,714.
+Family CPU went from 6.23 to 5.78 s and elapsed through exit
+from 10.91 to 10.62 s, paired 1.01× (0.98–1.04). Peak family
+RSS was 605 → 606 MiB. No observed child remained. These
+results give no clear overall improvement in interactive latency.
+
+### After five large queues
+
+`lab2/long-host.sh` ran five queues in one Node 26.14 process
+on Btrfs, with 1,000 assignments and capacity eight per queue.
+The release host ran before implementation. The candidate host
+also recorded descriptor targets at idle. These are two sequences
+of calls and **cannot establish a paired speedup**. See
+`host-release/`, `ship-v2-host/{log,verified,table,gc.json}`
+and `lab3/host-final.py`.
+
+Every run completed with full usage, confirmed closure and
+26,001 journal frames. The five sets of evidence on each side
+occupy about 379.5 MB. The benchmark still holds the results
+when it measures settled heap growth. In the first run this
+went from 41.64 to 29.05 MiB. In runs two to five it was
+34.86–35.14 vs 24.16–24.36 MiB. After dropping results and
+collecting twice, the difference was much smaller.
+
+| Live heap in MiB | Start | After 1 | After 2 | After 3 | After 4 | After 5 | Idle |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.2.2 | 45.84 | 53.02 | 53.02 | 53.11 | 53.29 | 53.47 | 52.55 |
+| Branch | 46.03 | 52.92 | 52.91 | 52.95 | 53.12 | 53.32 | 52.43 |
+
+No sampled runtime, backend, store, observer, session manager or
+Pi session remained after a call. All weak references cleared.
+V8 counted one object on the default resource loader prototype
+chain **before the first assignment** on the branch. The count
+stayed at one. The branch defines a subclass of that loader.
+Listeners stayed fixed, active resources were empty and the
+descriptor count went from 21 to 22 once, with an extra
+`/dev/null`. The five idle CPU samples were each under 1 ms
+per 350 ms. After two more seconds RSS fell from 395 to 194 MiB.
+This is consistent with a warm host plus a small drift. Five
+queues cannot rule out slower growth over a day.
+
+Keep the fifth run. The branch spent 41.42 s in that cell and
+57.64 s through the full call, including 1.71 s of GC. The
+other four calls took 36.82–41.76 s total. Across all five the
+median loop p99 was 14.59 → 13.12 ms. **Total elapsed increased**
+from 229.68 to 245.18 s, and family CPU from 287.03 to 310.89 s.
+Both hosts peaked near 575 MiB across the family with no observed
+survivors. The single slow call warrants a longer repeat before
+drawing conclusions about latency over time.
+
+### Loopback
+
+The official one- and eight-worker loopback cases passed on
+both clean trees in `ship-v2-smoke-loopback/`. All four cells
+completed with zero findings and no observed survivors. This
+single pair checks behavior only.
+
+### Fan-in, batch release and queue throughput
+
+`lab3/large-comparison.sh ship-v2-batches` ran the three original
+scale scenarios together on Node 26.14 and Btrfs, lean and detached.
+Each invocation started a fresh process. The revisions used separate
+compile caches and alternated order. The time limit stopped the
+series between pairs, after four of the planned five. **These
+numbers are descriptive.** All 24 cells passed, with 14,152
+assignments, complete usage, closed runtimes, released leases and
+no observed survivors. The reports in `ship-v2-batches/` include
+all four pairs. See `big.table`, `big.stats`, `big.detail.json`
+and `syncs.csv`.
+
+| Scenario | Elapsed in s | Paired ratio and range | CPU in s | Loop p99 in ms | Settled heap growth in MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256 roots, one dependent | 5.47 → 5.27 | 0.95× (0.91–1.35) | 6.46 → 5.96 | 15.61 → 13.90 | 10.32 → 9.00 |
+| Eight batches of 64 | 11.26 → 11.79 | 0.94× (0.82–1.12) | 14.99 → 13.98 | 22.09 → 21.52 | 25.72 → 23.78 |
+| 1,000 at capacity eight | 30.28 → 34.20 | 0.88× (0.82–1.05) | 38.48 → 36.59 | 14.91 → 13.05 | 39.40 → 28.27 |
+
+Medians can hide a loss. Fan-in finished sooner in only one
+pair. In the batch case the time from dependency readiness to
+launch at p99 was 685 → 674 ms. Its SD rose from 17 to 260 ms.
+From readiness to first request p95 was 962 → 963 ms.
+
+On the queue, CPU, loop p99, peak cell RSS (381 → 363 MiB)
+and settled heap growth fell in every pair. **Notification p95
+rose in all four**, 22.5 → 30.1 ms. Cleanup p95 went from 23.9
+to 29.9 ms. Queue elapsed SD rose from 0.87 to 4.52 s. The
+two slowest candidate cells took 37.64 and 37.17 s. Both ran
+first in their pair. They spent 10.10 and 10.47 s in journal
+syncs compared with 5.94 and 5.69 s in their release controls,
+despite fewer sync calls. Capacity wait p95 rose to 31.39 and
+30.50 s. The storage intervals overlap other work. This sample
+cannot tell how much of the change comes from order or storage
+load. Keep both runs.
+
+Through exit the **entire profile took longer in every pair**,
+76.82 → 83.65 s, paired 0.94× (0.88–0.99). Family CPU fell
+from 93.38 to 87.77 s. Sampled peak RSS went from 702 to
+699 MiB and descriptors peaked at 161 on both sides. The
+throughput goal for this workload remains open.
+
+After verification I cleared 52,757,638 bytes of disposable
+Node compile caches in completed final runs. See
+`lab3/cleared-compile-caches`. The original study, reports,
+journals and failed trials remain available.
+
+## Remaining work in order
+
+1. **Launch and controls.** The 40 ms setup gate and 550 ms direct Pi
+   target remain open. The 32-worker clean strict run regressed. The
+   next experiment should time one worker's enrollment, capture, model
+   receipt and first response while its peers issue tools. Measure the
+   queue for each append separately from bytes written and its sync.
+   Reversals in this log show the cost of moving contention to the first
+   answer. Check first result, both later gaps, interruption at every
+   launch phase, steering delivery and final settlement together.
+2. **Finishing.** Repeat the scale profile with more pairs, recording
+   storage load and order. Reverse the queue changes independently.
+   Account for the longer post-release interval during launch and the
+   slower direct Pi notification and cleanup tails.
+   Repeat the long host with a single run kept open, a held subscriber
+   and alternating saved readers. Distinguish caller-held projections
+   and required evidence from memory that survives disposal.
+3. **Cold processes.** Isolate the SDK imports still paid by a new
+   worker before its first read. Verify any smaller entry point with
+   third-party extensions, reattachment, first tool output, idle
+   ownership and shutdown. The alternative runtime experiment moved
+   costs to cancellation and complicated accounting.
+4. **Long runs.** First verification of a mixed 100k journal still takes
+   about 1.4 s. Test whether a verified prefix can reduce restore work
+   across follow-ups while preserving corruption checks after same-size
+   edits and interrupted appends. Keep verification time in the result.
+5. **Workspaces.** The dirty 10,000-file case still pays for metadata
+   and sync on each small file. Measure an actual isolated worker
+   in that fixture from first capture through disposal. The large
+   comparison times workspace operations separately. Exercise the
+   portable copy path on macOS and Windows and the Linux path on a
+   filesystem without reflinks.
+6. **Terminal.** Running appeared later relative to its transition even
+   though composition got cheaper. Extend the synchronized output
+   capture to heavier launches with navigation, reconnects and resize.
+   Keep the input handler, request and output timestamps separate.
+
+## Review decision
+
+**Ready for engineering review. The performance gates do not support
+a release.** Start with the search helper's cancellation and cleanup,
+the ordering of live inputs, private replay and receipt equality, then
+the verified workspace copies and staged package. Slow launches,
+mixed input results and untested operating systems remain risks.
+
+The local branch keeps the original tests, performance profiles, budgets
+and tolerances. No live model quality or remote provider latency was
+measured. All comparisons above are with v0.2.2 unless explicitly
+identified as an experiment against another local revision.
