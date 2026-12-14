@@ -374,6 +374,61 @@ test("non-Git discovery validates manifests and skips unreadable evidence withou
   assert(foreign.startsWith(first));
 });
 
+test("a project listing checks every store and resolves each workspace again after reading the manifests", async (t) => {
+  const root = await temporary(t);
+  const first = join(root, "repo-a");
+  const other = join(root, "repo-b");
+  const linked = join(root, "linked");
+  for (const path of [first, other]) await promisify(execFile)("git", ["init", "--quiet", path]);
+  await mkdir(linked);
+  const marker = join(linked, ".git");
+  const pointer = (project: string) => "gitdir: " + join(project, ".git") + "\n";
+  await writeFile(marker, pointer(first));
+  const names = Array.from({ length: 10 }, (_, i) => "retained-" + i);
+  for (const name of names) await save(linked, name);
+  const catalog = projectRuns(first, () => []);
+  const listed = await catalog.list();
+  assert.deepEqual(
+    listed.runs.map((run) => run.run),
+    names,
+  );
+  assert.equal(listed.skipped, 0);
+  const selected = listed.runs[0];
+  await catalog.open(selected);
+
+  // Change the Git pointer between batches, after some folders have been
+  // read. No early batch should retain or publish its old membership.
+  const read = readFile;
+  let manifests = 0;
+  let pointers = 0;
+  const hook = t.mock.method(fs.promises, "readFile", async (path: string, encoding: "utf8") => {
+    const result = await read(path, encoding);
+    if (path === marker) pointers++;
+    if (path.endsWith("run.json") && ++manifests === names.length)
+      await writeFile(marker, pointer(other));
+    return result;
+  });
+  try {
+    syncBuiltinESMExports();
+    assert.deepEqual(await catalog.list(), { runs: [], skipped: 0 });
+    assert.equal(manifests, names.length);
+    assert.equal(pointers, 1);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await assert.rejects(catalog.open(selected), /no longer belongs/);
+  await writeFile(marker, "invalid");
+  assert.deepEqual(await catalog.list(), { runs: [], skipped: names.length });
+  await writeFile(marker, pointer(first));
+  const path = join(selected.directory, "run.json");
+  const original = JSON.parse(await readFile(path, "utf8"));
+  await writeFile(path, JSON.stringify({ ...original, store: listed.runs[1].directory }));
+  const lists = await Promise.all([catalog.list(), catalog.list()]);
+  for (const list of lists) assert.deepEqual(list, { runs: listed.runs.slice(1), skipped: 0 });
+  await assert.rejects(catalog.open(selected), /no longer belongs/);
+});
+
 test("run ordering compares instants, then exact IDs and paths, with undated stores last", () => {
   const saved = { run: "a", directory: "2", workspace: ".", live: false, control: false };
   const dated = { ...saved, createdAt: "2026-01-02T00:00:00Z" };

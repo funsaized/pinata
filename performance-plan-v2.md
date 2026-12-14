@@ -8121,3 +8121,166 @@ one tarball integrity across six builds. Size was 2,623,184 →
 360 ms (284–393, SD 40). Family CPU 1,657 → 2,176 ms, sampled
 peak RSS 217 → 265 MiB, peak descriptors 56 on both sides.
 Staging happens once for a release. Installation runs no new script.
+
+### Listing many saved runs
+
+`lab/catalog-data.mjs` built valid v1 manifests on Btrfs with
+distinct canonical directories, tied timestamps and one checkout or
+32 roots. The latter use local Git pointers to the same common
+directory. They simulate registrations, without real working trees.
+No worker, artifact or journal history contributes to these timings.
+`lab/catalog.mjs` checks the order, total and SHA-256 of every list
+against the fixture, then compares every CLI byte to the canonical
+answer. Node 26.14, imports outside individual calls. Charge imports,
+collection, cross-checks and exit in the whole process.
+
+`catalog-instrument` traced 10k manifests. On a single workspace,
+realpath / lstat / readFile calls went from 40,002 / 60,006 / 10,000
+to 20,004 / 12 / 10,000. Across 32 roots they went from 59,376 /
+79,380 / 29,374 to 20,128 / 260 / 10,062. At most eight operations
+outstanding in both. Resolve every directory and the store named by
+every manifest. Group by the exact workspace string **only for this
+list**. Resolve each group's project after reading the manifests.
+Check the project and manifest again on selection, even with a source
+already open. A pointer changed between two batches now applies to
+both batches. See the failing control at `logs/catalog-red`.
+
+In four rotations in `catalog-vary` the first 1k list across 32
+workspaces took 84 ms at 122b7d7. Skipping the current workspace
+check took 96, sharing each check within one batch 91, keeping
+promises for the list 33 and grouping after all reads 31. Synchronous
+reads took 44 ms. In `catalog-order`, 10k took 622 ms. Grouping alone
+took 262 ms, parsing dates once as well took 221. Reading four at a
+time took 300 and 32 at a time took 170. Keep the same descriptor
+bound. Dropping the second realpath took 165 ms but gave up an
+independent check on where the manifest points.
+
+`catalog-final` is the first implementation with both checks. Its
+whole process fell from 5.22 to 1.90 seconds, but loop p99 on a
+shorter list operation sometimes rose. `catalog-input` sent 512
+numbered messages over a real pipe at 2 ms intervals in five pairs.
+All arrived once in order. Stall traces still showed 14–17 ms near
+the beginning. `catalog-delay` varied when to build the paths, parse
+dates and yield. Across four rotations the first 10k list took
+223 ms with a 17.4 ms maximum gap. Building paths in each batch
+took 186 and 7.8 ms. Parsing dates in the same batch took 191 and
+4.9 ms. Adding three explicit yields took 194 and 2.4 ms. Keep
+the first two changes. They spread work across existing reads and
+avoid holding a second list of 10k paths.
+
+`catalog-bounded` has eight fresh rotations of d5175bc, c968bef
+and the final implementation. Each scenario does a first and
+second listing then runs the in-process CLI. All checks passed.
+These first calls are in order within a process. The one-run
+call also pays for warming the code.
+
+| Runs and workspaces | First ms, release → branch | Paired (range, SD) | CPU ms | Max loop gap ms |
+| --- | ---: | --- | ---: | ---: |
+| 1 × 1 | 3.43 → 3.56 | 0.97× (0.89–1.05, 0.06) | 3.71 → 3.84 | 2.23 → 2.02 |
+| 8 × 1 | 1.78 → 1.33 | 1.36× (1.26–1.76, 0.16) | 3.13 → 2.03 | 1.54 → 1.42 |
+| 128 × 1 | 12.33 → 4.75 | 2.67× (1.96–3.16, 0.36) | 29.5 → 12.4 | 1.40 → 1.55 |
+| 1k × 1 | 72 → 24 | 2.89× (2.79–3.26, 0.15) | 190 → 73 | 3.26 → 1.42 |
+| 1k across 32 | 82 → 25 | 3.32× (3.02–3.58, 0.20) | 245 → 73 | 2.68 → 1.38 |
+| 10k × 1 | 622 → 184 | 3.42× (3.27–3.73, 0.17) | 1,671 → 581 | 27.4 → 6.2 |
+| 10k across 32 | 759 → 163 | 4.68× (4.26–4.80, 0.18) | 2,306 → 541 | 27.0 → 5.1 |
+
+Across all 21 operations, process elapsed 5,104 → 1,813 ms
+(2.84×, 2.78–2.90, SD 0.05). CPU 13.74 → 4.62 s, sampled
+peak RSS 187 → 175 MiB, peak fds about 22. Against c968bef
+the same process gained 2.82×. First and repeat 10k across 32
+gained 4.65× and 4.41× against that control. Before collection
+the 1k calls grew by about 3 MiB more than the release. The 10k
+calls grew by 15–22 MiB less. Loop p99 measured every millisecond
+rose for 10k across 32 from 1.19 to 1.38 ms in spite of the
+shorter worst stall. Check separately against external inputs.
+
+`catalog-responsive` repeats the 512-message pipe test in seven
+alternating pairs with the final code. Among **inputs sent during
+the operation** on the 10k list across 32, p99 to the handler fell
+19.0 → 3.84 ms (paired median 5.14×, 4.06–9.94, SD 2.33).
+Selecting the latest and reading status took 819 → 215 ms and
+its active p99 fell 22.2 → 2.46 ms. Serializing all 10k runs took
+the active p99 to 37.4 → 21.5 ms. Over the fixed entire stream,
+including idle time after listing, the list's p99 was 15.37 →
+0.64 ms. The shorter operation leaves more idle messages in that
+sample. Do not attribute the full ratio to handler improvements.
+
+`logs/p4-third` covers the scoped format and package checks,
+`npm run check`, 23 focused tests, API and reference verification,
+offline Pi 1.10 and the Git pointer test on 22.19, 24.19 and
+26.14. The project listing holds no cross-call identity cache.
+A workspace pointer can still move after it was checked. Opening
+a listing always checks the selected project independently.
+
+`catalog-packed` launched the installed CLI on 24.19 for this
+10k fixture across 32 roots. Eight rotations, cold then warm
+compile cache in independent processes, through exit. Every
+`status --latest --json` selected `run-00408`. Every
+`runs --json` returned the same 3,436,893 bytes.
+
+| Operation | Cold ms | Paired (range, SD) | Warm ms | Paired (range, SD) |
+| --- | ---: | --- | ---: | --- |
+| Latest | 1,386 → 485 | 2.86× (2.76–2.96, 0.07) | 1,380 → 447 | 3.12× (2.91–3.23, 0.10) |
+| List | 1,430 → 506 | 2.83× (2.64–2.97, 0.11) | 1,392 → 480 | 2.91× (2.79–3.02, 0.08) |
+
+Cold CPU fell 3,545 → 1,110 ms and 3,624 → 1,137 ms respectively.
+Kernel peak RSS fell 173 → 105 and 189 → 124 MiB. Peak sampled
+descriptor count stayed at 28. Against c968bef, the cold commands
+improved 2.75× and 2.76×.
+
+## Long-running sessions and verified histories
+
+### Reproduce the shape of a cold read
+
+Use `lab/run-history.py`, the unchanged `bench/history.ts` and
+release fixtures in `history-fixtures` on Btrfs. Check SHA-256
+of journal and manifest before and after every run, projection
+digest, worker result and revision. A saved process reads without
+an owner, queries status, result and tail, then opens through a
+new catalog while the first reader is still live. A separate
+owning process verifies the checkpoint, restores the runtime,
+queries it and closes. Use a separate compile cache per arm and
+workload on Node 26.14.
+
+Here are screening medians in ms from two rotations of release
+and c968bef in `history-round`. `history-extra` adds one diagnostic
+pair at one million revisions (422,790,504 bytes). These numbers
+include earlier improvements in this branch. Measure any new
+change against both controls.
+
+| Shape | First saved | New catalog | Owner reopen |
+| --- | ---: | ---: | ---: |
+| 1k fixed | 55 → 45 | 1 → 1 | 55 → 48 |
+| 1k long | 51 → 36 | 2 → 1 | 60 → 50 |
+| 1k mixed | 53 → 47 | 2 → 2 | 64 → 60 |
+| 10k fixed | 147 → 101 | 4 → 4 | 154 → 101 |
+| 10k long | 166 → 118 | 4 → 4 | 186 → 127 |
+| 10k mixed | 203 → 155 | 9 → 9 | 244 → 204 |
+| 100k fixed | 971 → 554 | 25 → 26 | 951 → 542 |
+| 100k mixed | 1,579 → 993 | 61 → 61 | 1,990 → 1,466 |
+| 1M fixed | 8,867 → 4,679 | 218 → 245 | 9,025 → 4,951 |
+
+`history-profile` captured 150 µs CPU profiles of c968bef. See
+`lab/cpu-tree.py` and the adjacent `.cpu` files. In the 100k mixed
+saved process the nearest engine frame was the journal scan for
+535 ms and the specialized digest for 96 ms. Canonical JSON
+and GC took another 116 and 172 ms. The owner trace showed a
+588 ms maximum loop gap during open, with replay, checkpoint
+validation, copying and request indexing still synchronous.
+The profiler changes timings. Repeat with independent input.
+
+1. Compare cheaper validation of common records against a different
+   representation of a scanned history. Seek a further 20% off
+   100k first read and half the peak working memory at one million.
+   Include exact semantic, byte offset, malformed and torn cases.
+2. Compare slicing the owner's work against removing copies and
+   serializations. Seek at least 5× shorter stalls with no change
+   in checkpoint diagnostics, recovery or ability to resume.
+3. Measure full and partial event delivery, held and abandoned
+   readers and suffix updates. Seek 10× on repeated delivery. Keep
+   complete byte verification on a new reader. A digest written
+   beside editable data cannot authenticate that data.
+4. Retest signed continuation, context assembly and growth with many
+   turns, including late steering, history damage and interruptions.
+   Separate mandatory reads of mutable evidence from work that can
+   depend only on the change in history.

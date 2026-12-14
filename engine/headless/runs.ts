@@ -1,12 +1,7 @@
 import { resolve } from "node:path";
 import { DomainError } from "../contracts/common.ts";
 import { safeLabel } from "../sources/preview.ts";
-import {
-  newestFirst,
-  projectRuns,
-  type ProjectRunList,
-  type ProjectRunCatalog,
-} from "../sources/project.ts";
+import { projectRuns, type ProjectRunList, type ProjectRunCatalog } from "../sources/project.ts";
 import type { RuntimeSource } from "../sources/runtime.ts";
 import { openSavedSource } from "../sources/saved.ts";
 import { isMissing, StorageError } from "../storage/io.ts";
@@ -58,7 +53,8 @@ export async function selectSource(
 
   const { catalog, list } = await listedRuns(args);
   let skipped = list.skipped;
-  for (const run of list.runs.sort(newestFirst)) {
+  // This catalog has only saved runs, already in newest-first order.
+  for (const run of list.runs) {
     let source: RuntimeSource;
     try {
       source = await catalog.open(run);

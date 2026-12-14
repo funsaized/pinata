@@ -1,6 +1,8 @@
+import type { Dirent } from "node:fs";
 import { readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { DomainError, manifestSchema } from "../contracts/index.ts";
+import { fileBatches } from "../storage/file-batches.ts";
 import { isMissing } from "../storage/io.ts";
 import { discoverWorkspaceStore } from "../workspace/location.ts";
 import { openSavedSource } from "./saved.ts";
@@ -22,17 +24,27 @@ export type ProjectRunCatalog = {
   open(run: ProjectRun): Promise<RuntimeSource>;
 };
 
+type DatedRun = { run: ProjectRun; time: number };
+
 function compareText(left: string, right: string): number {
   if (left === right) return 0;
   return left < right ? -1 : 1;
 }
 
-// Bound custom stores can lack creation times. Sort dated runs first, using
-// instants (manifest offsets can differ) and a locale-independent tie break.
-export function newestFirst(left: ProjectRun, right: ProjectRun): number {
-  const time = (run: ProjectRun) => (run.createdAt ? Date.parse(run.createdAt) : -Infinity);
+// Bound custom stores can lack creation times. Compare instants, since
+// manifest offsets can differ, then break ties independently of locale.
+function created(run: ProjectRun): number {
+  return run.createdAt ? Date.parse(run.createdAt) : -Infinity;
+}
+
+export function newestFirst(
+  left: ProjectRun,
+  right: ProjectRun,
+  leftTime = created(left),
+  rightTime = created(right),
+): number {
   return (
-    time(right) - time(left) ||
+    rightTime - leftTime ||
     compareText(left.run, right.run) ||
     compareText(left.directory, right.directory)
   );
@@ -61,6 +73,22 @@ async function projectIdentity(workspace: string): Promise<string> {
   return location.commonDirectory ?? location.root;
 }
 
+async function readManifest(directory: string): Promise<ProjectRun | undefined> {
+  const canonical = await realpath(directory);
+  const saved = manifestSchema.parse(
+    JSON.parse(await readFile(join(canonical, "run.json"), "utf8")),
+  );
+  if ((await realpath(saved.store)) !== canonical) return undefined;
+  return {
+    run: saved.run,
+    workspace: saved.workspace,
+    directory: canonical,
+    createdAt: saved.createdAt,
+    live: false,
+    control: false,
+  };
+}
+
 // Discovery reads only this project's store and explicitly bound sources. It
 // never opens an owning host, scans global sessions or grants control.
 export function projectRuns(
@@ -68,47 +96,47 @@ export function projectRuns(
   sources: () => readonly RuntimeSource[],
 ): ProjectRunCatalog {
   const opened = new Map<string, RuntimeSource>();
-  const manifest = async (directory: string, identity: string): Promise<ProjectRun | undefined> => {
-    const canonical = await realpath(directory);
-    const saved = manifestSchema.parse(
-      JSON.parse(await readFile(join(canonical, "run.json"), "utf8")),
-    );
-    if (
-      (await realpath(saved.store)) !== canonical ||
-      (await projectIdentity(saved.workspace)) !== identity
-    )
-      return undefined;
-    return {
-      run: saved.run,
-      workspace: saved.workspace,
-      directory: canonical,
-      createdAt: saved.createdAt,
-      live: false,
-      control: false,
-    };
-  };
   return {
     workspace,
     async list() {
       const location = await discoverWorkspaceStore(workspace);
       const identity = location.commonDirectory ?? location.root;
-      const runs = new Map<string, ProjectRun>();
+      const runs = new Map<string, DatedRun>();
       let skipped = 0;
-      let directories: string[] = [];
+      let entries: Dirent[] = [];
       try {
-        directories = (await readdir(location.store, { withFileTypes: true }))
-          .filter((entry) => entry.isDirectory())
-          .map((entry) => join(location.store, entry.name));
+        entries = await readdir(location.store, { withFileTypes: true });
       } catch (error) {
         if (!isMissing(error)) throw error;
       }
-      for (let offset = 0; offset < directories.length; offset += 8) {
-        const entries = await Promise.allSettled(
-          directories.slice(offset, offset + 8).map((directory) => manifest(directory, identity)),
+      // Each store must name its actual directory. Recheck project membership
+      // once per distinct workspace after reading this list. Opening a run
+      // always checks the current manifest and Git pointers again.
+      const groups = new Map<string, DatedRun[]>();
+      for (const batch of fileBatches(entries, { maxFiles: 8 })) {
+        const folders = batch.filter((entry) => entry.isDirectory());
+        const manifests = await Promise.allSettled(
+          folders.map((entry) => readManifest(join(location.store, entry.name))),
         );
-        for (const entry of entries) {
-          if (entry.status === "rejected") skipped++;
-          else if (entry.value) runs.set(entry.value.directory, entry.value);
+        for (const manifest of manifests) {
+          if (manifest.status === "rejected") skipped++;
+          else if (manifest.value) {
+            const run = manifest.value;
+            const dated = { run, time: created(run) };
+            const group = groups.get(run.workspace);
+            if (group) group.push(dated);
+            else groups.set(run.workspace, [dated]);
+          }
+        }
+      }
+      for (const batch of fileBatches(groups, { maxFiles: 8 })) {
+        const checks = await Promise.allSettled(batch.map(([path]) => projectIdentity(path)));
+        for (const [index, check] of checks.entries()) {
+          const [, group] = batch[index];
+          if (check.status === "rejected") skipped += group.length;
+          else if (check.value === identity) {
+            for (const dated of group) runs.set(dated.run.directory, dated);
+          }
         }
       }
       for (const source of sources()) {
@@ -116,25 +144,26 @@ export function projectRuns(
         try {
           if ((await projectIdentity(source.location.workspace)) !== identity) continue;
           const directory = await realpath(source.location.directory);
-          runs.set(directory, {
-            ...runs.get(directory),
+          const run = {
+            ...runs.get(directory)?.run,
             run: source.run,
             workspace: source.location.workspace,
             directory,
             summary: summarize(source),
             live: source.capabilities.live,
             control: source.capabilities.control,
-          });
+          };
+          runs.set(directory, { run, time: created(run) });
         } catch {
           skipped++;
         }
       }
-      return {
-        runs: [...runs.values()].sort(
-          (left, right) => Number(right.live) - Number(left.live) || newestFirst(left, right),
-        ),
-        skipped,
-      };
+      const ranked = [...runs.values()];
+      ranked.sort(
+        (a, b) =>
+          Number(b.run.live) - Number(a.run.live) || newestFirst(a.run, b.run, a.time, b.time),
+      );
+      return { runs: ranked.map(({ run }) => run), skipped };
     },
     async open(run) {
       const identity = await projectIdentity(workspace);
@@ -148,8 +177,12 @@ export function projectRuns(
         )
           return source;
       }
-      const checked = await manifest(directory, identity);
-      if (!checked || checked.run !== run.run)
+      const checked = await readManifest(directory);
+      if (
+        !checked ||
+        (await projectIdentity(checked.workspace)) !== identity ||
+        checked.run !== run.run
+      )
         throw new DomainError("conflict", "This run no longer belongs to the selected project");
       const existing = opened.get(directory);
       if (existing) return existing;
