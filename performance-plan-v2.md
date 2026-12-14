@@ -12731,6 +12731,127 @@ samples the monitor missed included more than 100 ms
 of waiting on the release. These measurements say nothing
 about Pi's time to show the next frame.
 
+##### Can a large handoff avoid the last copy?
+
+`lab/app-commit.mjs` uses the same generated checkout
+history, then applies a saved change, retries it and rolls
+it back. At each step check the complete prior prefix by
+digest, canonical new records, cursors, revision, receipt
+and checkout bytes. Include independent checks and fixture
+creation in the process figures only. The first harness
+(`jv-small`) expected a literal backslash and n instead of
+the fixture's newline. `lab/app-commit-fixed.py` fixes that
+oracle. The reference passed with the corrected harness.
+Keep the failure for comparison.
+
+`lab/jv-proto.py`, `jv-corrected` and `jv-choice` compare
+one write per block, small concatenations, one large
+allocation filled in steps and vector writes of at most
+64 buffers at a time. At 10k operations in two rotations,
+publishing the two terminal records took 45.5 ms with
+the previous branch implementation and 103.1 writing one
+block at a time. Vector writes took 22.8. Only 1,397 →
+1,381 ms across the three calls. Reversing the extra
+schema pass over the private prior operations reduced
+this further to 1,155.
+
+Single 100k-operation trial in `jv-full`. Times in ms.
+
+| Design | Three calls | Of which terminal | Worst timer gap | Through exit | CPU through exit | Peak tree MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.2.2 | 76,878 | 7,688 | 3,927 | 79,810 | 96,543 | 2,301 |
+| Earlier change `j-proof` | 11,148 | 387 | 112 | 13,969 | 19,858 | 1,231 |
+| Cooperative copy | 11,574 | 395 | 36 | 14,393 | 20,587 | 1,082 |
+| 1 MiB groups | 11,184 | 375 | 39 | 13,909 | 21,016 | 1,046 |
+| Vector writes | 10,755 | 160 | 34 | 13,590 | 18,459 | 1,018 |
+| Also skip duplicate parsing | 9,033 | 164 | 32 | 11,834 | 16,465 | 1,050 |
+
+Test the last design. Each operation still rereads and
+validates all prior rows and checks retained artifacts.
+Only the private output of that reader can supply the
+prefix. The active operation, lease, cursors and header
+must pass the complete schema before encoding. Never
+reuse history across handoffs. Keep the exclusive staged
+file, sync, rename and directory sync. Cap groups by
+both bytes and count and handle partial writes explicitly.
+
+##### Vector writes at three sizes
+
+`logs/journal-vectors-*` passed 353 focused cases, the
+repository check, public API, reference, docs and installed
+scripted Pi smoke. The nine targeted cases passed on Node
+22.19, 24.19 and 26.14. They include real short writes at
+the start of a block and inside it, zero progress, exceptions
+after writing part of a vector and interruptions around
+sync. Check the original uncommitted bytes or committed
+intent on disk and recover through rollback. Each
+`jv-check-<version>` agreed with the release parser across
+361 cases (103 accepted, 52 schema failures, 206 syntax
+failures), including exact canonical output on success.
+`lab/jv-fuzz.mjs` joins the returned buffers for comparison.
+
+`jv-range` rotates all three versions six times. Timings
+sum the three calls, in ms. The starting size excludes
+the new application and rollback. Numbers in the last
+column give the effect of this change on top of `j-proof`.
+
+| Prior operations | Release | `j-proof` | `v-proof` | Paired vs release (range, SD) | Paired vs previous (range, SD) |
+| ---: | ---: | ---: | ---: | --- | --- |
+| 32 | 184 | 139 | 133 | 1.39 (1.33–1.77, 0.165) | 1.04 (1.01–1.06, 0.018) |
+| 512 | 411 | 230 | 209 | 1.99 (1.93–2.07, 0.054) | 1.08 (1.06–1.13, 0.026) |
+| 10,000 | 4,779 | 1,393 | 1,151 | 4.18 (4.11–4.22, 0.048) | 1.21 (1.16–1.26, 0.040) |
+
+All six won at each size. At 10k, terminal publication took
+661 → 41 → 22 ms and the largest timer gap 339 → 13 → 8.6.
+At 32 the gap rose from 4.34 to 4.46 ms. All three sizes
+together through exit took 6.14 → 2.49 → 2.22 s, CPU
+8.10 → 3.26 → 2.79 s and peak tree RSS 468 → 277 → 259 MiB.
+Peak descriptors 32, no observed survivors. All 18 sets
+of receipts, revisions and freshness matched.
+
+##### Applying after 100,000 checkout operations
+
+`jv-proof` repeats the large synthetic checkout case in
+six alternating pairs against v0.2.2. Two small retained
+blobs recur throughout the history. The independent prefix
+digest and checkout checks passed in each cell. Times in
+ms. Paired ratios use the original full calls including
+their own verification. Indented rows describe work and
+pauses within those calls.
+
+| Measurement | v0.2.2 | `v-proof` | Paired speedup | Range | SD |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Apply | 29,722 | 3,566 | 8.20 | 7.74–8.51 | 0.263 |
+| Retry | 20,947 | 1,942 | 10.75 | 10.58–11.23 | 0.248 |
+| Rollback | 28,191 | 3,444 | 8.17 | 7.70–8.48 | 0.277 |
+| Three calls | 78,315 | 8,970 | 8.71 | 8.57–9.00 | 0.155 |
+| ↳ Journal reads | 61,928 | 5,363 | 11.55 | 11.28–11.90 | 0.217 |
+| ↳ Intent publications | 7,971 | 2,997 | 2.65 | 2.58–2.75 | 0.062 |
+| ↳ Terminal publications | 7,704 | 167 | 45.82 | 45.13–46.66 | 0.592 |
+| ↳ Worst timer gap | 4,033 | 33.2 | 122.16 | 117.61–133.03 | 5.699 |
+| Through exit | 81,126 | 11,642 | 6.96 | 6.89–7.10 | 0.091 |
+| CPU through exit | 98,831 | 15,871 | 6.16 | 6.09–6.28 | 0.065 |
+| Tree peak MiB | 2,298 | 1,037 | 2.21 | 2.17–2.22 | 0.018 |
+
+Every row improved in all six pairs. Gaps of at least 40 ms
+on the 2 ms timer fell from nine to zero. As with inspection
+alone the 1 ms loop monitor sampled more short delays and
+reported worse p99. Apply 1.59 → 3.06 ms, retry 1.57 →
+2.90, rollback 1.50 → 2.82. Live plus uncollected heap
+immediately after apply grew from 319 to 351 MiB and after
+rollback from 319 to 362. Collected heap after all three
+calls with the owner still open grew from 12.92 to 13.45
+MiB, array buffers 0.26 MiB on both. Peak 32 descriptors
+on both, no observed survivors.
+
+Keep vector writes. Try two further alternatives. Compare
+canonical encoders on actual journal shapes. Separately,
+test whether a digest of the last successful publication
+can remove repeated work without keeping a large object
+graph. Charge every byte read and hashed to the caller.
+Reject any difference in authorization, corruption checks,
+canonical output, errors or cleanup.
+
 ##### Preview under buffer pressure
 
 `w-spill-first` adds a 16 MiB minus 1 KiB file sorting before

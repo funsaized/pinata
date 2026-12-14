@@ -50,7 +50,7 @@ export type ApplicationHistory = {
 export function* encodeApplicationJournal(
   journal: ApplicationJournal,
   previous?: ApplicationHistory,
-): Generator<void, { bytes: Buffer; history?: ApplicationHistory }> {
+): Generator<void, { bytes: Buffer | Buffer[]; history?: ApplicationHistory }> {
   if (journal.operations.length <= 32)
     return { bytes: Buffer.from(canonicalJson(applicationJournalSchema.parse(journal))) };
 
@@ -74,18 +74,16 @@ export function* encodeApplicationJournal(
   } else {
     const blocks: Buffer[] = [];
     for (let index = 0; index < operations.length; index += 8) {
-      const group = applicationJournalSchema.shape.operations.parse(
-        operations.slice(index, index + 8),
-      );
+      const group = operations.slice(index, index + 8);
       blocks.push(Buffer.from(canonicalJson(group).slice(1, -1) + ","));
       yield;
     }
     history = { operations, blocks };
   }
-  const bytes = Buffer.concat([
+  const bytes = [
     Buffer.from(encoded.slice(0, split)),
     ...history.blocks,
     Buffer.from(encoded.slice(split)),
-  ]);
+  ];
   return { bytes, history };
 }

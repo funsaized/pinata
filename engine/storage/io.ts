@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileBatches } from "./file-batches.ts";
 
 export type FaultHook = (point: string) => void | Promise<void>;
 
@@ -70,16 +71,39 @@ export async function syncDirectory(path: string): Promise<void> {
   }
 }
 
+// Avoid copying a long journal into one contiguous buffer on every publication.
+// A short vector write can stop inside a block. Resume at the file's current
+// position and let writeFile finish the suffix, even on zero progress.
+async function writeBlocks(file: FileHandle, blocks: Buffer[]): Promise<void> {
+  for (const batch of fileBatches(blocks, { maxFiles: 64, sizeOf: (block) => block.length })) {
+    if (batch.length === 1) {
+      await file.writeFile(batch[0]);
+      continue;
+    }
+    const { bytesWritten } = await file.writev(batch);
+    let skip = bytesWritten;
+    for (const block of batch) {
+      if (skip >= block.length) {
+        skip -= block.length;
+        continue;
+      }
+      await file.writeFile(block.subarray(skip));
+      skip = 0;
+    }
+  }
+}
+
 export async function writeSynced(
   path: string,
-  bytes: Uint8Array,
+  bytes: Uint8Array | Buffer[],
   phase: string,
   fault?: FaultHook,
 ): Promise<void> {
   const file = await open(path, "wx", 0o600);
   try {
     await fault?.(`${phase}.write.before`);
-    await file.writeFile(bytes);
+    if (Array.isArray(bytes)) await writeBlocks(file, bytes);
+    else await file.writeFile(bytes);
     await fault?.(`${phase}.write.after`);
     await fault?.(`${phase}.sync.before`);
     await file.sync();

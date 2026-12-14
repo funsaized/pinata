@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { open, readFile, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
@@ -51,7 +51,8 @@ test("large application journals preserve exact bytes, alternate encodings and e
   const decoded = await finishReplay(steps);
   assert.deepEqual(decoded, journal);
   const initial = await finishReplay(encodeApplicationJournal(decoded));
-  assert.deepEqual(initial.bytes, encoded);
+  assert(Array.isArray(initial.bytes));
+  assert.deepEqual(Buffer.concat(initial.bytes), encoded);
   assert(initial.history);
   const last = decoded.operations.at(-1);
   assert(last);
@@ -61,7 +62,8 @@ test("large application journals preserve exact bytes, alternate encodings and e
     operations: [...decoded.operations.slice(0, -1), { ...last }],
   };
   const result = await finishReplay(encodeApplicationJournal(updated, initial.history));
-  assert.deepEqual(result.bytes, Buffer.from(canonicalJson(updated)));
+  assert(Array.isArray(result.bytes));
+  assert.deepEqual(Buffer.concat(result.bytes), Buffer.from(canonicalJson(updated)));
   await assert.rejects(
     finishReplay(encodeApplicationJournal(structuredClone(updated), initial.history)),
     /history changed/,
@@ -90,6 +92,94 @@ test("large application journals preserve exact bytes, alternate encodings and e
     code: "context_unavailable",
   });
 });
+
+async function filePrototype(path: string): Promise<FileHandle> {
+  const file = await open(path);
+  try {
+    return Object.getPrototypeOf(file);
+  } finally {
+    await file.close();
+  }
+}
+
+test("short vector writes finish the exact journal from the first missing byte", async (t) => {
+  const { fixture, snapshot, path, journal } = await history(t);
+  const prototype = await filePrototype(path);
+  const write = prototype.writev;
+  let calls = 0;
+  t.mock.method(prototype, "writev", async function (this: FileHandle, blocks: Buffer[]) {
+    assert(blocks.length > 1);
+    const lengths = [0, blocks[0].length, blocks[0].length + 7, blocks[0].length - 1];
+    const length = lengths[calls++];
+    if (!length) return { bytesWritten: 0, buffers: blocks };
+    return write.call(this, [Buffer.concat(blocks).subarray(0, length)]);
+  });
+  const applied = await fixture.store.apply({ snapshot });
+  for (const phase of ["applied", "rolled_back"]) {
+    if (phase === "rolled_back") await fixture.store.rollback(applied.operationId);
+    const current = await fixture.store.inspect();
+    assert.equal(current.operations.at(-1)?.phase, phase);
+    assert.deepEqual(current.operations.slice(0, journal.operations.length), journal.operations);
+    assert.equal(await readFile(path, "utf8"), canonicalJson(current));
+  }
+  assert.equal(calls, 4);
+});
+
+for (const interruption of [
+  "partial",
+  "intent.sync.before",
+  "intent.sync.after",
+  "terminal.sync.after",
+]) {
+  test(`a large journal recovers after ${interruption} during staged publication`, async (t) => {
+    const { fixture, snapshot, journal, encoded, path } = await history(t);
+    const target = join(fixture.root, "file.txt");
+    await fixture.store.close();
+    const owner = await fixture.reopen((point) => {
+      if (point === "application.journal." + interruption) throw new Error("Sync failed");
+    });
+    try {
+      if (interruption === "partial") {
+        const prototype = await filePrototype(path);
+        const write = prototype.writev;
+        t.mock.method(
+          prototype,
+          "writev",
+          async function (this: FileHandle, blocks: Buffer[]) {
+            await write.call(this, blocks.slice(0, 2));
+            throw new Error("Partial write");
+          },
+          { times: 1 },
+        );
+      }
+      await assert.rejects(
+        owner.apply({ snapshot }),
+        interruption === "partial" ? /Partial write/ : /Sync failed/,
+      );
+    } finally {
+      await owner.close();
+    }
+    const recovery = await fixture.reopen();
+    try {
+      const pending = interruption === "terminal.sync.after";
+      if (pending) assert.equal((await recovery.inspect()).operations.at(-1)?.phase, "pending");
+      else assert.deepEqual(await readFile(path), encoded);
+      assert.equal(await readFile(target, "utf8"), pending ? 'new },{"afterCursors":\n' : "base\n");
+      const receipt = await recovery.reconcile();
+      if (pending) assert.equal(receipt?.status, "applied");
+      else assert.equal(receipt, null);
+      const applied = receipt ?? (await recovery.apply({ snapshot }));
+      await recovery.rollback(applied.operationId);
+      const current = await recovery.inspect();
+      assert.deepEqual(current.operations.slice(0, journal.operations.length), journal.operations);
+      assert.deepEqual(current.cursors, journal.cursors);
+      assert.equal(await readFile(path, "utf8"), canonicalJson(current));
+      assert.equal(await readFile(target, "utf8"), "base\n");
+    } finally {
+      await recovery.close();
+    }
+  });
+}
 
 test("each journal inspection checks retained bytes, repeated sizes and rollback authority anew", async (t) => {
   const { fixture, journal, path, encoded } = await history(t);
