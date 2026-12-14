@@ -497,6 +497,82 @@ test("large conversation pages reuse checked IDs but recheck every file and exte
   await verifyConversation(manifest, reader);
 });
 
+test("session assembly preserves byte order, split records and serial custom reads", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-session-assembly-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const files = processArtifacts(directory);
+  const header = '{"type":"session","id":"test"}\n';
+  const rows = Array.from({ length: 640 }, (_, index) => JSON.stringify({ index }) + "\n");
+  const last = JSON.stringify({ text: "final 🍬 entry" }) + "\n";
+  const source = Buffer.from(header + rows.join("") + last);
+  const ref = await storeConversation(source, { kind: "pi", session: "test" }, files);
+  const manifest = parseConversationManifest(await files.read(ref));
+  assert(manifest && manifest.chunks.length > 4);
+  const prefix = source.subarray(0, source.length - Buffer.byteLength(last));
+  const expected = { bytes: source, prefix: { size: prefix.length, digest: digestBytes(prefix) } };
+  assert.deepEqual(await readPiSession(ref, files), expected);
+  let active = 0;
+  let accesses = 0;
+  const calls: string[] = [];
+  const reader = {
+    get read() {
+      accesses++;
+      return async function (this: object, artifact: typeof ref) {
+        assert.equal(this, reader);
+        calls.push(artifact.digest);
+        assert.equal(++active, 1);
+        await setImmediate();
+        const bytes = await files.read(artifact);
+        active--;
+        return bytes;
+      };
+    },
+  };
+  assert.deepEqual(await readPiSession(ref, reader), expected);
+  assert.deepEqual(calls, [ref.digest, ...manifest.chunks.map(({ artifact }) => artifact.digest)]);
+  assert.equal(accesses, calls.length);
+
+  const scratch = new Uint8Array(source.length);
+  const restored = await readPiSession(ref, {
+    async read(artifact) {
+      scratch.fill(0);
+      scratch.set(await files.read(artifact));
+      return scratch.subarray(0, artifact.size);
+    },
+  });
+  scratch.fill(0);
+  assert.deepEqual(restored, expected);
+
+  // Older manifests can cut the last record before the final chunk.
+  const split = prefix.length + 6;
+  const chunks = [
+    {
+      offset: 0,
+      firstEntry: 0,
+      entries: rows.length,
+      artifact: await files.put(source.subarray(0, split)),
+    },
+    {
+      offset: split,
+      firstEntry: rows.length,
+      entries: 1,
+      artifact: await files.put(source.subarray(split)),
+    },
+  ];
+  const unusual = await files.put(
+    Buffer.from("pinata.conversation.chunks.v1\n" + JSON.stringify({ ...manifest, chunks })),
+  );
+  assert.deepEqual(await readPiSession(unusual, files), expected);
+  const [first, second] = manifest.chunks.map(({ artifact }) => artifact);
+  const path = (digest: string) => join(directory, "artifacts", digest);
+  const original = await readFile(path(first.digest));
+  await writeFile(path(first.digest), Buffer.alloc(original.length));
+  await rm(path(second.digest));
+  await assert.rejects(readPiSession(ref, files), new RegExp(first.digest));
+  await writeFile(path(first.digest), original);
+  await assert.rejects(readPiSession(ref, files), new RegExp(second.digest));
+});
+
 test("chunked Pi checkpoints share immutable prefixes and restore exact bytes through branching and compaction", async (t) => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-chunked-session-")));
   t.after(() => rm(directory, { recursive: true, force: true }));

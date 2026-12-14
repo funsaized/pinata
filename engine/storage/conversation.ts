@@ -80,8 +80,12 @@ export function parseConversationManifest(input: Uint8Array): ConversationManife
   return manifestSchema.parse(JSON.parse(bytes.subarray(marker.length).toString("utf8")));
 }
 
-async function readBytes(reference: ArtifactRef, artifacts: Reader): Promise<Buffer> {
-  const read = artifacts.read;
+async function readBytes(
+  reference: ArtifactRef,
+  artifacts: Reader,
+  read = artifacts.read,
+  slot?: Buffer,
+): Promise<Buffer> {
   const expected = { ...reference };
   const input = await Reflect.apply(read, artifacts, [expected]);
   // Only the exact built-in file reader returns a private buffer already
@@ -93,7 +97,13 @@ async function readBytes(reference: ArtifactRef, artifacts: Reader): Promise<Buf
     reference.size === expected.size
   )
     return input;
-  const bytes = Buffer.from(input);
+  // Snapshot shared or reusable bytes before validation. A restore can
+  // use its private destination for the snapshot.
+  let bytes: Buffer;
+  if (slot && input instanceof Uint8Array && input.length === slot.length) {
+    slot.set(input);
+    bytes = slot;
+  } else bytes = Buffer.from(input);
   if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
     throw new DomainError("context_unavailable", "Conversation artifact content changed");
   return bytes;
@@ -284,13 +294,52 @@ export async function readPiSession(
   if (!manifest) return { bytes };
   if (manifest.metadata.kind !== "pi")
     throw new DomainError("context_unavailable", "Expected a Pi conversation checkpoint");
+  // Bound allocation from a manifest before its referenced files have
+  // been checked. Assemble ordinary sessions as each batch arrives.
+  const total = manifest.content.size;
+  const destination = total <= 64 * 1024 * 1024 ? Buffer.alloc(total) : undefined;
   const chunks: Buffer[] = [];
-  for (const chunk of manifest.chunks) chunks.push(await readBytes(chunk.artifact, artifacts));
-  const restored = Buffer.concat(chunks, manifest.content.size);
-  // Check the complete session and the bytes up to its last record in
-  // one pass. Only the latter can supply IDs for a later checkpoint.
+  let hash = createHash("sha256");
+  let hashed = 0;
+  const accept = (part: Buffer, slot?: Buffer) => {
+    if (!destination) chunks.push(part);
+    else if (part !== slot) part.copy(destination, hashed);
+    // Leave the last chunk for the prefix check below.
+    if (hashed + part.length < total) {
+      hash.update(part);
+      hashed += part.length;
+    }
+  };
+  for (const batch of fileBatches(manifest.chunks, {
+    maxFiles: 4,
+    sizeOf: (chunk) => chunk.artifact.size,
+  })) {
+    const read = artifacts.read;
+    if (batch.length > 1 && fileVerifier(read)) {
+      const parts = await mapFileBatch(batch, (chunk) =>
+        readBytes(chunk.artifact, artifacts, read),
+      );
+      for (const part of parts) accept(part);
+    } else {
+      // Custom ports keep their original serial read and error order.
+      for (const [i, chunk] of batch.entries()) {
+        const slot = destination?.subarray(chunk.offset, chunk.offset + chunk.artifact.size);
+        accept(
+          await readBytes(chunk.artifact, artifacts, i === 0 ? read : artifacts.read, slot),
+          slot,
+        );
+      }
+    }
+  }
+  const restored = destination ?? Buffer.concat(chunks, total);
+  // Derive the prefix from the actual final newline, even if an unusual
+  // manifest splits the last record between chunks.
   const size = restored.lastIndexOf(10, restored.length - 2) + 1;
-  const hash = createHash("sha256").update(restored.subarray(0, size));
+  if (hashed > size) {
+    hash = createHash("sha256");
+    hashed = 0;
+  }
+  hash.update(restored.subarray(hashed, size));
   const prefix = { size, digest: hash.copy().digest("hex") };
   if (hash.update(restored.subarray(size)).digest("hex") !== manifest.content.digest)
     throw new DomainError(
