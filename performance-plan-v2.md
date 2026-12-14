@@ -12191,6 +12191,141 @@ strict schema and fall back to the existing whole parser on
 an uncertain boundary, bad record or different layout. Add
 malformed and mutation cases at the actual split points.
 
+##### Can verified manifests stay responsive during handoff?
+
+`lab/mg-gen.py` reuses the journal's bounded array
+decoder, validates entries in groups, checks every path
+and computes the same canonical fingerprint directly
+from typed fields. Only the reader's private deep-frozen
+objects qualify for reuse. Check identity in a weak set.
+Never infer trust from a frozen caller input.
+
+All ten arms matched the 188 checks in `mg-equal`.
+In two rotations of `mg-table`, a verified read and
+encode at 100k entries took 766 → 305 ms, CPU 1,298 →
+336 ms and worst gap 766 → 9.7 ms. Growth in live and
+uncollected heap during that call went from 122 → 50
+MiB. Observed GC time 155 → 13 ms. Filling the final
+buffer in steps took 309 ms with a 10 ms gap. Using
+JSON.stringify with a list of keys took 381 ms. Keep
+the original schema and small direct field projection.
+
+`mg-screen` uses 3,000 dirty files. `mg-big` rotates
+four variants twice on 10k with setup and durability.
+Medians of maximum gaps on a 2 ms timer in ms.
+
+| Variant | Freeze | Repeat | Prepare | Preview | Next | Apply | Through exit | CPU | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier branch `mg-base` | 96 | 86 | 46 | 95 | 91 | 95 | 18,747 | 29,308 | 462 |
+| Always revalidate | 29 | 22 | 25 | 25 | 28 | 20 | 18,771 | 29,939 | 415 |
+| Trust private checked objects | 15 | 8 | 6 | 21 | 24 | 11 | 18,367 | 28,974 | 402 |
+| Also fill the final buffer in steps | 14 | 7 | 5 | 19 | 22 | 10 | 19,451 | 28,895 | 398 |
+
+With private checked objects, repeat freeze improved
+from 1,650 to 1,387 ms and apply from 2,397 to 2,081.
+First freeze took 5,153 → 5,204 ms and preparation
+4,394 → 4,895. Retest. None of these variants removes
+the cost of materialization or durability.
+
+##### Verified manifest reader against the release
+
+`lab/mg-ready.py` combines the candidate with the Git changes.
+`trees/m-final` has the formatted implementation. Pass private
+copies of artifact references across ports. Check cancellation
+again before publishing an encoded manifest or recording
+provisioning activity after reading one. Validate every entry,
+including the last group and every external object. Recompute
+the fingerprint on every file read. Application snapshots
+retain their own path, tree and blob checks.
+
+`logs/manifest-slices-*` passed the repository check, 440
+focused cases, API, reference, docs and installed scripted
+Pi smoke. Fifteen targeted tests passed per Node version.
+`mg-check-<version>` matched all 188 cases with the release.
+`lab/mg-fuzz.mjs` also compares with the release in the
+same process, including the location of schema errors.
+`mg-fuzz0` and `mg-mut-<version>` agreed on 865 outcomes
+each, with 70 accepted, 514 syntax errors, 187 schema
+errors and 94 domain errors. Both sets matched across
+Node 22.19, 24.19 and 26.14.
+
+`mg-curve` runs `lab/m-ready.mjs` in six alternating
+pairs on Node 26.14. The read starts from supplied bytes.
+Check the decoded document and exact encoded bytes in
+each cell. Combined read and encode, in ms.
+
+| Entries | Release | Branch | Paired ratio | Range | SD | CPU | Largest gap |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 256 | 2.56 | 1.93 | 1.32 | 1.21–1.78 | 0.214 | 3.34 → 2.72 | 2.62 → 1.99 |
+| 1,000 | 7.46 | 4.84 | 1.64 | 1.34–1.85 | 0.206 | 9.26 → 4.90 | 7.55 → 1.69 |
+| 10,000 | 64.1 | 41.1 | 1.54 | 1.50–1.78 | 0.108 | 87.5 → 54.1 | 64.3 → 1.81 |
+| 10,000 wide | 69.4 | 41.4 | 1.67 | 1.44–1.78 | 0.131 | 79.3 → 43.4 | 69.6 → 2.41 |
+| 100,000 | 722 | 312 | 2.26 | 2.23–2.38 | 0.062 | 1,373 → 353 | 722 → 10.2 |
+
+At 100k the largest timer gap improved 68.43× (63.17–74.05,
+SD 4.05), but p99 on the loop monitor went 1.02 → 2.86 ms.
+The release often missed the entire call between samples.
+Growth in uncollected and live heap went 300 → 51 MiB,
+observed GC 122 → 14 ms. Given an arbitrary mutable
+object instead of a file, the initial defensive validation
+still runs synchronously, 415 → 224 ms at 100k. It must
+finish copying before the caller can mutate the input.
+
+All sizes and independent checks through exit took
+3,696 → 2,486 ms, 1.49× (1.41–1.55, SD 0.051), CPU
+5,952 → 3,444 ms, peak RSS 643 → 465 MiB. Peak descriptors
+21, no observed survivors.
+
+##### What changes in a dirty 10k checkout?
+
+`mg-real` repeats the metered durable run with setup in
+six rotations. `release` uses the engine from v0.2.2.
+`v-proof` reverses only the manifest changes in this
+comparison. The last column uses matched release and
+full branch pairs, giving the median ratio, range, SD
+and number of wins. Times in ms. During the second
+release process a small separate set of seven module
+checks overlapped for about 1.6 s. Keep that pair and
+repeat the full comparison after materialization.
+
+| Worst gap on a 2 ms timer | Release | Without | With | Paired ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- |
+| First freeze | 99.63 | 96.76 | 9.38 | 11.16 (5.54–13.12, 2.613) 6 |
+| Second | 82.99 | 83.59 | 9.77 | 9.00 (5.67–10.90, 2.493) 6 |
+| Prepare | 45.73 | 47.59 | 5.60 | 8.04 (7.09–9.64, 0.844) 6 |
+| Preview | 100.01 | 96.48 | 18.66 | 5.28 (4.96–6.57, 0.707) 6 |
+| Changed preview | 98.27 | 94.30 | 18.95 | 5.17 (4.63–6.65, 0.692) 6 |
+| Apply | 96.16 | 94.59 | 9.61 | 9.73 (6.16–10.92, 2.024) 6 |
+
+The corresponding ratios against `v-proof` were 10.62,
+8.54, 8.48, 5.38, 4.80 and 9.61, winning all six in
+each case. The p99 loop monitor changed less. First
+freeze 2.09 → 1.94, second 3.63 → 2.75, prepare 1.88
+→ 1.85, preview 3.72 → 2.44, apply 3.75 → 2.75. The
+maximum gaps for resume, retry and rollback stayed near
+4–5 ms. These probes measure loop availability. They
+say nothing about when a terminal displays a frame.
+
+| Elapsed or resource | Release | Without | With | Paired ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- |
+| First freeze | 5,363 | 5,233 | 5,082 | 1.06 (0.97–1.54, 0.208) 5 |
+| Second | 1,713 | 1,564 | 1,510 | 1.15 (1.05–1.27, 0.097) 6 |
+| Prepare | 4,616 | 4,668 | 4,965 | 0.90 (0.85–1.47, 0.238) 1 |
+| Resume | 327 | 326 | 344 | 0.94 (0.87–1.15, 0.100) 1 |
+| Both inspections | 3,206 | 2,806 | 2,914 | 1.08 (1.01–1.23, 0.087) 6 |
+| Apply | 2,367 | 2,195 | 2,399 | 1.01 (0.77–1.20, 0.187) 3 |
+| Retry | 308 | 293 | 316 | 0.98 (0.83–1.02, 0.071) 1 |
+| Rollback | 397 | 362 | 372 | 1.07 (0.88–1.22, 0.140) 3 |
+| Through exit | 19,817 | 18,477 | 19,310 | 1.00 (0.97–1.20, 0.094) 3 |
+| CPU | 30,613 | 29,441 | 28,590 | 1.08 (1.03–1.10, 0.023) 6 |
+| Peak tree MiB | 443 | 434 | 408 | 1.08 (0.97–1.12, 0.059) 5 |
+
+Peak descriptors 111 → 108. No observed survivors.
+The preparation regression deserves a closer look.
+Against the reversal, preparation and elapsed time
+each lost five pairs. Keep the responsiveness gain.
+No claim for overall time on this fixture.
+
 ##### Repository identity on repeated file changes
 
 `lab/g-checkout.py`, `lab/g-test.mjs`, `g-sha` and `g-other`
@@ -13191,3 +13326,31 @@ workspace requests, 6,204,631 → 3,555,953 bytes. The
 source marker never appeared in these import requests.
 These sizes exclude the temporary input and Git output
 records. Process measurements include both.
+
+##### Recheck binary checkouts after splitting manifest work
+
+`mg-binary` and `mg-binary256` use the same protocols as
+`ut-raw` and `ut-raw256`. `m-end` points to `trees/m-final`.
+These are six fresh alternating comparisons against v0.2.2.
+The preceding tracked run isolates the manifest changes.
+Times in ms.
+
+| Phase | SHA-1 10k | Paired ratio (range, SD) wins | SHA-256 4,096 padded | Paired ratio (range, SD) wins |
+| --- | ---: | --- | ---: | --- |
+| Freeze | 10,701 → 5,426 | 1.93 (1.55–2.19, 0.265) 6 | 4,464 → 3,029 | 1.43 (1.35–1.58, 0.080) 6 |
+| Second | 1,869 → 1,420 | 1.29 (1.25–1.52, 0.111) 6 | 1,057 → 942 | 1.12 (1.03–1.20, 0.067) 6 |
+| Prepare | 4,772 → 4,682 | 1.04 (0.85–1.53, 0.275) 3 | 2,982 → 2,901 | 0.97 (0.90–1.13, 0.093) 3 |
+| Both inspections | 3,344 → 2,720 | 1.22 (1.17–1.40, 0.082) 6 | 2,031 → 1,775 | 1.15 (1.04–1.24, 0.066) 6 |
+| Apply, retry, rollback | 3,464 → 2,884 | 1.20 (1.09–1.25, 0.057) 6 | 2,361 → 2,074 | 1.15 (1.04–1.28, 0.090) 6 |
+| Through exit | 25,836 → 18,400 | 1.40 (1.31–1.56, 0.089) 6 | 13,520 → 11,584 | 1.18 (1.12–1.22, 0.046) 6 |
+| CPU | 39,677 → 29,645 | 1.34 (1.32–1.39, 0.023) 6 | 19,838 → 16,120 | 1.23 (1.21–1.25, 0.016) 6 |
+| Peak tree MiB | 462 → 424 | 1.10 (1.06–1.18, 0.047) 6 | 401 → 396 | 1.01 (0.95–1.06, 0.039) 5 |
+
+Worst timer gaps on freeze went from 98 to 12 and 49 to
+6.7 ms, all pairs. On preparation, 51 → 6.1 and 27 → 5.6.
+The freeze loop p99 **increased in every pair** from 1.89
+to 1.93 ms and 1.87 to 1.96. On second freeze p99 went
+3.48 → 2.50 and 3.25 → 2.45. Peak descriptors 108,
+no observed survivors. No clear effect on preparation time
+or on the retry alone. The gain on the full script came
+mostly from importing new objects more efficiently.

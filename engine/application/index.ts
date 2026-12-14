@@ -7,7 +7,6 @@ import type { ArtifactPort, CleanupReceipt } from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef, type AssignmentRef } from "../contracts/common.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
 import {
-  workspaceManifestSchema,
   workspaceSnapshotSchema,
   type RepositoryObservation,
   type WorkspaceEntry,
@@ -34,6 +33,7 @@ import { applicationLeaseSchema, type ApplicationLease } from "../contracts/appl
 import { ApplicationHelpers, type ApplicationHelperOptions } from "./helpers.ts";
 import { applicationArtifacts, type ApplicationArtifacts } from "./artifacts.ts";
 import { repository } from "../workspace/location.ts";
+import { decodeManifest } from "../workspace/manifest.ts";
 import { manifestAtTree } from "../workspace/tree.ts";
 import { selectWorktree } from "./worktree.ts";
 import {
@@ -305,9 +305,8 @@ export class ApplicationStore {
 
   private async manifest(ref: ArtifactRef, signal?: AbortSignal): Promise<WorkspaceManifest> {
     signal?.throwIfAborted();
-    const manifest = workspaceManifestSchema.parse(
-      JSON.parse(Buffer.from(await verifiedArtifact(this.artifacts, ref)).toString("utf8")),
-    );
+    const bytes = Buffer.from(await verifiedArtifact(this.artifacts, ref));
+    const manifest = await finishReplay(decodeManifest(bytes), journalSliceMs);
     if (manifest.observation.status !== "stable")
       throw new DomainError("conflict", "Application requires a stable saved workspace snapshot");
     const paths = new Set<string>();

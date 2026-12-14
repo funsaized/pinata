@@ -33,7 +33,8 @@ import {
   type FaultHook,
 } from "../storage/io.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { captureManifest, readManifest, writeTree } from "./capture.ts";
+import { manifestBytes, readManifest } from "./manifest.ts";
+import { captureManifest, writeTree } from "./capture.ts";
 import { GitCommands, gitLine } from "./git.ts";
 import { WorkspaceOperations } from "./operations.ts";
 import { resolveSetup, setupKey, SetupJournal } from "./setup.ts";
@@ -79,6 +80,16 @@ async function plannedPath(path: string): Promise<string> {
     if (!isMissing(error)) throw error;
     return join(await plannedPath(dirname(path)), path.slice(dirname(path).length + 1));
   }
+}
+
+async function saveManifest(
+  manifest: WorkspaceManifest,
+  artifacts: ArtifactPort,
+  signal?: AbortSignal,
+): Promise<ArtifactRef> {
+  const bytes = await manifestBytes(manifest);
+  signal?.throwIfAborted();
+  return artifacts.put(bytes);
 }
 
 function emptyManifest(current: WorkspaceManifest): WorkspaceManifest {
@@ -191,7 +202,7 @@ export class WorkspaceLayer implements WorkspacePort {
           "conflict",
           "Workspace changed during base capture; retry after the edits settle",
         );
-      const base = await artifacts.put(Buffer.from(canonicalJson(manifest)));
+      const base = await saveManifest(manifest, artifacts, signal);
       const baseTree = await writeTree(root, manifest, git, artifacts, signal);
       const parent = await plannedPath(
         resolve(this.options.worktreeRoot ?? join(repo.commonDirectory, "pinata", "worktrees")),
@@ -365,6 +376,7 @@ export class WorkspaceLayer implements WorkspacePort {
             if (!isMissing(error)) throw error;
           }
           const base = await readManifest(plan.base, request.artifacts);
+          signal.throwIfAborted();
           git = this.scope(request.artifacts, request.ownerEpoch, request.ref);
           await operations.retainHelper("provision", git);
           const baseTree = await writeTree(plan.source, base, git, request.artifacts, signal);
@@ -885,7 +897,7 @@ export class WorkspaceLayer implements WorkspacePort {
           });
         }
         if (!copied) {
-          const bytes = await artifacts.read(entry.blob);
+          const bytes = await artifacts.read({ ...entry.blob });
           if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
             throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
           if (!checked) await this.options.fault?.(`workspace.file.${entry.path}.before`);
@@ -968,7 +980,7 @@ export class WorkspaceLayer implements WorkspacePort {
           "conflict",
           "Workspace changed during final capture; retained edits need another observation",
         );
-      const current = await artifacts.put(Buffer.from(canonicalJson(manifest)));
+      const current = await saveManifest(manifest, artifacts, signal);
       let base: ArtifactRef;
       let baseTree: string | undefined;
       let mode: "shared" | "worktree" = "shared";
@@ -990,7 +1002,7 @@ export class WorkspaceLayer implements WorkspacePort {
         const original = manifest.repository
           ? await manifestAtTree(prepared.cwd, manifest.repository.head, git, artifacts, signal)
           : emptyManifest(manifest);
-        base = await artifacts.put(Buffer.from(canonicalJson(original)));
+        base = await saveManifest(original, artifacts, signal);
       }
       const tree =
         manifest.repository && manifest.repository.root === prepared.cwd

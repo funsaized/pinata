@@ -4,11 +4,9 @@ import { mkdir, readdir, readlink, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
-  digestValue,
+  artifactRefSchema,
   DomainError,
-  workspaceManifestSchema,
   type ArtifactPort,
-  type ArtifactRef,
   type RepositoryObservation,
   type WorkspaceEntry,
   type WorkspaceManifest,
@@ -17,13 +15,11 @@ import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { digestBytes, isMissing } from "../storage/io.ts";
 import { GitCommands, gitLine, nulPaths } from "./git.ts";
 import { writeTreeBlobs } from "./git-blobs.ts";
+import { observedManifest, treeInput } from "./manifest.ts";
 import { repository } from "./location.ts";
-import {
-  inspectWorkspaceFiles,
-  sameFileState,
-  validateManifestPath,
-  workspacePath,
-} from "./paths.ts";
+import { inspectWorkspaceFiles, sameFileState, workspacePath } from "./paths.ts";
+
+export { validateManifest, readManifest } from "./manifest.ts";
 
 // Keep the two full observations asynchronous without allocating a
 // FileHandle and its listeners for every path on both passes.
@@ -32,56 +28,6 @@ const openFile = promisify(open);
 const inspectFile = promisify(fstat);
 const readContents = promisify(readFile);
 const closeFile = promisify(close);
-
-export function validateManifest(input: unknown): WorkspaceManifest {
-  const manifest = workspaceManifestSchema.parse(input);
-  const paths = new Set<string>();
-  const folded = new Set<string>();
-  for (const entry of manifest.entries) {
-    const problem = validateManifestPath(entry.path);
-    if (problem || paths.has(entry.path))
-      throw new DomainError(
-        "invalid_input",
-        `${problem ?? "Duplicate manifest path"}: ${entry.path}`,
-      );
-    const key = entry.path.toLowerCase();
-    if (process.platform !== "linux" && folded.has(key))
-      throw new DomainError(
-        "conflict",
-        `Manifest paths may alias on this filesystem: ${entry.path}`,
-      );
-    paths.add(entry.path);
-    folded.add(key);
-  }
-  for (const path of paths) {
-    const parts = path.split("/");
-    while (parts.length > 1) {
-      parts.pop();
-      if (paths.has(parts.join("/")))
-        throw new DomainError(
-          "invalid_input",
-          `Manifest contains both a file and its descendant: ${path}`,
-        );
-    }
-  }
-  const fingerprint = digestValue({
-    entries: manifest.entries,
-    repository: manifest.repository ?? null,
-  });
-  if (fingerprint !== manifest.observation.fingerprint)
-    throw new DomainError(
-      "conflict",
-      "Manifest fingerprint does not match its file and repository observations",
-    );
-  return manifest;
-}
-
-export async function readManifest(
-  ref: ArtifactRef,
-  artifacts: ArtifactPort,
-): Promise<WorkspaceManifest> {
-  return validateManifest(JSON.parse(Buffer.from(await artifacts.read(ref)).toString("utf8")));
-}
 
 async function filePaths(root: string, paths: string[]): Promise<string[]> {
   const selected: string[] = [];
@@ -237,7 +183,7 @@ async function scan(
     options.signal?.throwIfAborted();
     const { path, before, bytes } = file;
     const blob = artifacts
-      ? await artifacts.put(bytes)
+      ? artifactRefSchema.parse(await artifacts.put(bytes))
       : { digest: digestBytes(bytes), size: bytes.length };
     const mode = before.isSymbolicLink()
       ? "120000"
@@ -305,26 +251,12 @@ export async function captureManifest(
   const first = await scan(root, git, undefined, options);
   await options.betweenScans?.();
   const second = await scan(root, git, artifacts, options);
-  const fingerprint = digestValue({
-    entries: second.entries,
-    repository: second.repository ?? null,
-  });
-  const initialFingerprint = digestValue({
-    entries: first.entries,
-    repository: first.repository ?? null,
-  });
-  return validateManifest({
-    schemaVersion: 1,
-    entries: second.entries,
-    ...(second.repository ? { repository: second.repository } : {}),
-    observation: {
+  return observedManifest(
+    second,
+    {
       startedAt,
       endedAt: new Date().toISOString(),
-      fingerprint,
-      status:
-        first.changed || second.changed || fingerprint !== initialFingerprint
-          ? "unstable"
-          : "stable",
+      status: first.changed || second.changed ? "unstable" : "stable",
       scope: [
         ...(options.paths ?? [
           "tracked and nonignored untracked files; non-Git excludes runtime metadata and node_modules; submodules record their checked-out commit",
@@ -334,7 +266,8 @@ export async function captureManifest(
         ),
       ],
     },
-  });
+    first,
+  );
 }
 
 export async function writeTree(
@@ -344,7 +277,7 @@ export async function writeTree(
   artifacts: ArtifactPort,
   signal?: AbortSignal,
 ): Promise<string> {
-  const manifest = validateManifest(input);
+  const manifest = treeInput(input);
   if (!manifest.repository)
     throw new DomainError("invalid_input", "Git tree capture requires a Git repository");
   if (manifest.repository.root !== root)
