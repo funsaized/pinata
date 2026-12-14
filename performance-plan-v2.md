@@ -8284,3 +8284,192 @@ The profiler changes timings. Repeat with independent input.
    turns, including late steering, history damage and interruptions.
    Separate mandatory reads of mutable evidence from work that can
    depend only on the change in history.
+
+### Scanning and keeping only what a reader needs
+
+`lab/history-vary.py` builds isolated variants of c968bef. The
+screens in `scan-first` used four rotations and a 1 ms timer.
+The first timer interval can include startup. Cold read elapsed
+starts at the call. All 128 opens and the subsequent inspections
+passed. Rounded medians in ms follow.
+
+| Scanner | Fixed 100k | Mixed 100k | Mixed CPU | Mixed loop p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Existing | 559 | 992 | 1,500 | 10.5 |
+| Narrow Zod schema for two flat events | 505 | 968 | 1,375 | 13.7 |
+| Check the decoded fields by hand | 415 | 908 | 1,316 | 8.2 |
+| Use the Zod leaf checks | 462 | 950 | 1,348 | 11.2 |
+| Check the transition with its whole schema | 487 | 968 | 1,367 | 13.6 |
+| Match a restricted capacity wire format | 425 | 1,101 | 1,614 | 8.9 |
+| Keep only revision, transition and digest | 553 | 1,005 | 1,507 | 10.9 |
+| Reuse digest string identities | 566 | 988 | 1,464 | 10.8 |
+| Read 128 KiB blocks | 560 | 1,052 | 1,566 | 4.7 |
+| Yield after 2 ms at 128-record boundaries | 575 | 1,012 | 1,513 | 5.7 |
+| Hand checks, smaller records, reuse and yields | 407 | 908 | 1,274 | 5.0 |
+
+A second grammar for a restricted subset of the wire format lost
+on mixed records and still needed the ordinary parser on unusual
+inputs. The fastest validation shortcut duplicates the constraints
+on three nested objects and two kinds of transition. Under 10%
+off the mixed first read does not justify a second schema. Even
+that shortcut left 577 ms maximum owner stalls in three rotations
+of `scan-owner`, against 599 on the original. `cpu-verify` shows
+another 110 ms building the owner's request index on one million
+records directly after checking all the IDs.
+
+`scan-million` and `kept-memory` show why a smaller record during
+verification is only part of the answer. Two rotations per
+screen. With one million fixed records, keeping only a digest
+and a nested revision and transition pair cut peak RSS during
+open from 890 to 719 MiB in the latter, but **raised** the live
+heap after collection by 40 MiB. The old reader flattens the
+record after replay. Keeping the nested pair adds a million objects.
+All arms returned to within 1.3 MiB of the initial heap after drop.
+
+`lab/layout.py` compares flat entries, separate digest and transition
+arrays, packed binary digests in 64 KiB blocks and sharing up to
+32 repeated capacity values. These are first-open experiments, with
+no general implementation for appends to a partially filled block.
+`layout-sanity` checks the returned IDs, revisions and transition
+digests against the journal for 1k mixed frames. `layout-million`
+uses two rotations, three collections per boundary and a fresh
+process each time. Growth refers to collected heap while the
+source is held. External includes buffers and the initial level.
+
+| Fixed one million | Open ms | Growth MiB | External MiB | Process peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 17e03a3 | 5,168 | 227 | 4 | 905 |
+| Flat digest and transition | 5,107 | 229 | 4 | 662 |
+| Also keep revision | 5,089 | 237 | 4 | 702 |
+| Two arrays | 4,839 | 201 | 4 | 606 |
+| Binary digests | 4,888 | 115 | 35 | 535 |
+| Also share repeated capacity values | 4,777 | 62 | 35 | 430 |
+| Flat pair, narrow schema, periodic yields | 4,324 | 230 | 4 | 445 |
+
+The fixed control has just eight capacity values. Sharing these
+saves almost nothing on the 100k mixed fixture. In three rotations
+of `layout-100k` the ordinary reader retained 37.4 MiB of heap
+and took 51 ms for a full event query. Packed digests retained
+26.1 MiB plus the extra buffers and took 57 ms. Peak sampled RSS
+through the calls including queries rose from 276 to 293 MiB.
+Reject a custom digest codec and a cache specific to one benchmark.
+
+### Replaying committed events on a live runtime
+
+`lab/history-events.mjs` checks subscriptions and event queries
+with a coordinator identity. The first two runs `event-smoke`
+and `event-baseline` stopped on a mistaken harness assertion.
+A saved source freezes the array and each event. The owning
+runtime freezes the outer query result too. `events-smoke` and
+`events-baseline` check both exact contracts. During replay
+every event must be frozen with a frozen transition, carry the
+current owner epoch and have the next revision. The differential
+mode compares every ID and canonical transition digest against
+the original journal.
+
+On 100k mixed revisions, a subscriber that failed synchronously
+after three callbacks still paid for copying 100k journal frames.
+`events-model`, four rotations on 17e03a3, compares the full
+operation. Here the first subscriber fails. A second subscribes
+from zero, then a full query is repeated while the previous reply
+is still held. The process also pays for open, another successful
+subscription, queries and subscriptions near the tail, post-GC
+samples, status validation, checkpoint, close and final file checks.
+The 100k history starts with an acceptance for 1,000 workers.
+
+| Design | Failed listener ms | Full listener ms | Query ms | Repeat ms | Whole ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 307 | 356 | 360 | 387 | 4,218 | 572 |
+| Clone 128 frames per batch | 16 | 286 | 287 | 283 | 3,589 | 463 |
+| Clone one event's fields | 17 | 308 | 300 | 301 | 3,660 | 475 |
+| Freeze the full journal frame on access | 4.6 | 71 | 17 | 13 | 2,483 | 358 |
+| Freeze all transitions at open | 0.6 | 10 | 14 | 10 | 2,498 | 358 |
+| Freeze requested transitions on access | 4.7 | 32 | 17 | 14 | 2,467 | 355 |
+| Also weakly cache a whole query | 5.3 | 34 | 17 | 0.05 | 2,458 | 351 |
+| Keep the last full query strongly | 4.5 | 33 | 16 | 0.09 | 2,459 | 353 |
+| Yield during the serialized query | 4.9 | 32 | 18 | 15 | 2,469 | 355 |
+
+See `lab/event-vary.py`, `events-screen` and `events-shape`. A
+strong cache can retain a large reply until another query, and
+a weak one depends on what the consumer still holds. Both changed
+whole elapsed by less than 1% vs sharing just the transitions.
+Freezing up front added 38 ms to open even for a reader requesting
+only the last event. Keep publication on demand. Leave registration
+and replay synchronous so a listener can join in the middle of
+publishing a group and see each revision exactly once.
+
+#### A first listener that reads to the end
+
+The store keeps parsed transitions private. A published transition
+from a live commit is already deeply frozen. After reopening, freeze
+a transition before its first publication. Each call gets its own
+immutable event envelope with the current owner and the original
+transaction ID. The runtime reads up to the captured revision and
+stops as soon as a listener is detached. It never exposes the
+journal frame, request or artifact inventory. Ordinary storage
+callers can still mutate their detached copies.
+
+`events-fresh` has eight rotations of release, 17e03a3 and this
+change on the same mixed history. Node 26.14, 100,000 revisions,
+1,000 workers. No event was delivered before the first full
+subscription. A full query follows with the first subscriber gone.
+The next query runs while its predecessor is held. The collector
+runs at explicit boundaries. No cached reply. See `lab/run.sh`,
+`events-fresh/series.json` and `paired` in that folder.
+
+| Boundary | Elapsed ms | Paired (range, SD) vs release | CPU ms | Max gap ms |
+| --- | ---: | --- | ---: | ---: |
+| Restore owner | 1,840 → 1,377 | 1.35× (1.32–1.39, 0.03) | 2,402 → 1,933 | 759 → 547 |
+| First complete subscription | 348 → 38 | 9.25× (8.71–11.09, 0.76) | 525 → 60 | 350 → 39 |
+| Full event query | 342 → 17.2 | 20.09× (18.05–23.50, 1.80) | 515 → 23 | 344 → 19 |
+| Repeat full query | 371 → 12.4 | 29.79× (26.53–30.91, 1.40) | 573 → 16 | 373 → 14 |
+| Second complete subscription | 348 → 18.4 | 18.95× (17.66–20.43, 0.95) | 520 → 43 | 349 → 20 |
+| Last ten events | 0.10 → 0.05 | 2.07× (1.45–2.61, 0.33) | 0.11 → 0.06 | 1.24 → 1.18 |
+| Close | 84.8 → 88.2 | 0.96× (0.92–2.22, 0.45) | 116 → 120 | 7.1 → 6.0 |
+| Process through exit | 4,624 → 2,457 | 1.87× (1.84–1.93, 0.03) | 7,376 → 4,436 | — |
+
+Every complete replay, query and whole process improved. Close
+was slower in seven pairs versus release. Against 17e03a3 open
+was flat at 1,380 → 1,377 ms and close 89.3 → 88.2 ms. This
+change alone gained 9.61× on the first subscription, 21.45× on
+the full query and 1.72× through exit. The shorter owner open
+against the release comes from earlier work.
+
+Sampler peak RSS fell 679 → 355 MiB, peak descriptors about 22
+in both, no observed surviving descendants. With a full query
+held, collected heap growth was 145 → 107 MiB. With all replies
+dropped it was 88 → 85 MiB, after close 95 → 90 MiB and after
+dropping the host 1.44 → 2.57 MiB. The last figure was 2.56 MiB
+before this change. The late subscriber failing after three
+callbacks took 319 → 0.20 ms. Its transitions had already been
+frozen for earlier readers.
+
+`events-cold` asked for all events before subscribing in seven
+rotations of the fixed-state 100k control. That first query
+took 277 → 18.9 ms (14.64×, 11.86–16.05, SD 1.54). CPU 413 →
+26 ms, worst timer gap 279 → 20 ms. Whole process 3,042 →
+1,281 ms (2.35×, 2.24–2.55, SD 0.10), CPU 5,154 → 2,483 ms,
+peak 538 → 298 MiB. Close rose 5.37 → 5.81 ms.
+
+`events-failures` ran six more rotations, with a listener
+throwing after three callbacks before any other viewer. On 1k
+mixed, 10k long and 100k mixed histories that cost 3.50 → 0.84,
+20.25 → 0.20 and 323 → 3.54 ms. The paired ratios were 4.27×,
+103× and 92×. The first three records on the mixed run include
+the large acceptance. The next reader received every event,
+taking 373 → 33.6 ms at 100k (10.87×, 10.40–11.61, SD 0.52).
+The whole process fell from 5,600 to 3,143 ms (1.78×, 1.74–1.84,
+SD 0.04), CPU 9.00 → 5.48 s and peak RSS 566 → 350 MiB. Close
+rose 7.0 → 7.4, 6.9 → 8.4 and 85.2 → 86.1 ms respectively.
+
+`events-compare` checked each individual event and the complete
+state on 1k fixed, 10k long and 100k mixed. `logs/events-red`
+reported only test filenames, so `logs/events-red-same` repeated
+the control in one isolate. The new tests failed on distinct
+copies and the missing reader. `logs/events-green-same` passed
+after the change. `logs/p4-ninth` includes the repository checks,
+239 tests, API and reference verification, isolated pack, scripted
+Pi 1.10 and the new runtime case on all three Node versions.
+Tests cover a nested subscription during publication, a throwing
+listener, a shallow-frozen input, mutation via detached copies,
+new owner epochs, faulted syncs and real owner loss.

@@ -16,6 +16,7 @@ import {
 } from "../contracts/index.ts";
 import { replayTransitions } from "../core/state.ts";
 import {
+  freezeOwned,
   isFrozenSnapshot,
   isLargeAcceptance,
   isValidatedTransition,
@@ -252,6 +253,16 @@ export class DurableStore {
   framesSince(revision: number, through = this.committed.length): readonly JournalFrame[] {
     // Revisions are contiguous and start at one, so the cursor indexes the next frame.
     return structuredClone(this.committed.slice(revision, through));
+  }
+
+  // The store owns each parsed transition. Only a deeply frozen live
+  // transition or a previous read can have frozen its root. Keep the rest
+  // of the journal record private, even when a reader leaves mid-replay.
+  committedTransition(revision: number): { digest: string; transition: Transition } {
+    const { digest, record } = this.committed[revision - 1];
+    const { transition } = record;
+    if (!Object.isFrozen(transition)) freezeOwned(transition);
+    return { digest, transition };
   }
 
   async assertOwner(): Promise<void> {

@@ -409,6 +409,59 @@ test("subscriptions replay committed IDs, isolate failing hooks and preserve imm
   stopReplay();
 });
 
+test("history readers share only immutable transitions within an owner", async (t) => {
+  const world = await fixture(t);
+  const live: Transition[] = [];
+  const stop = world.runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind === "committed") live.push(event.transition);
+  });
+  accepted(await world.runtime.execute(create, caller));
+  accepted(
+    await world.runtime.execute(
+      {
+        requestId: "capacity",
+        command: { kind: "capacity", maxConcurrent: 2 },
+      },
+      caller,
+    ),
+  );
+  stop();
+  const read = async () => {
+    const result = await world.runtime.query({ kind: "events", since: 0 }, caller);
+    assert(result.kind === "events");
+    assert(Object.isFrozen(result) && Object.isFrozen(result.events));
+    assert.equal(result.cursor, 2);
+    const first = result.events[0];
+    assert(first.kind === "committed" && first.transition.kind === "accepted");
+    assert(Object.isFrozen(first));
+    const tools = first.transition.workers[0].tools;
+    assert.throws(() => tools.push("forged"), TypeError);
+    assert.deepEqual(tools, ["read", "write"]);
+    return first;
+  };
+  const original = await read();
+  assert.equal(live.length, 2);
+  assert.equal(original.transition, live[0]);
+  await world.reopen();
+
+  const seen: Transition[] = [];
+  const visits = t.mock.method(DurableStore.prototype, "committedTransition");
+  world.runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind === "committed") seen.push(event.transition);
+    throw new Error("viewer left");
+  })();
+  assert.equal(visits.mock.callCount(), 1);
+  assert.equal(seen.length, 1);
+  assert.equal(world.runtime.diagnostics().length, 1);
+  const replay = await read();
+  assert.equal(replay.id, original.id);
+  assert.notEqual(replay.ownerEpoch, original.ownerEpoch);
+  assert.notEqual(replay.transition, original.transition);
+  assert.equal(replay.transition, seen[0]);
+  assert.equal((await read()).transition, seen[0]);
+  assert.deepEqual(replay.transition, original.transition);
+});
+
 test("detached subscriptions still report pending failures after shutdown", async (t) => {
   const observed: string[] = [];
   const world = await fixture(t, {

@@ -49,7 +49,7 @@ import {
   type WaitResult,
 } from "../contracts/runtime.ts";
 import { exportSchemas } from "../contracts/schemas.ts";
-import type { JournalFrame, Manifest } from "../contracts/storage.ts";
+import type { Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
 import { messageTarget, prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
@@ -842,8 +842,7 @@ export class Runtime {
       if (transition.kind === "settled") this.progress.delete(assignmentKey(transition.result.ref));
       this.messages.committed(this.state, transition);
       this.delivery?.committed(transition, this.state.outbox);
-      // Store results are already detached from both the journal and state.
-      if (this.subscribers.size) this.publish(freezeOwned(this.event(frames[index])));
+      if (this.subscribers.size) this.publish(this.event(frames[index].record.revision));
       if (
         (transition.kind === "accepted" && transition.decisions) ||
         transition.kind === "control_accepted" ||
@@ -966,12 +965,14 @@ export class Runtime {
             ...(stored ? { artifact: stored.artifact } : {}),
           });
         }
-        case "events":
-          return freezeOwned({
-            kind: "events",
-            events: this.store.framesSince(request.since).map((frame) => this.event(frame)),
-            cursor: this.state.revision,
-          });
+        case "events": {
+          const cursor = this.state.revision;
+          const events: RuntimeEvent[] = [];
+          for (let revision = request.since + 1; revision <= cursor; revision++)
+            events.push(this.event(revision));
+          Object.freeze(events);
+          return Object.freeze({ kind: "events", events, cursor });
+        }
         case "schemas": {
           const schemas = exportSchemas(request.name);
           return immutable(
@@ -1171,9 +1172,10 @@ export class Runtime {
     } else {
       // A subscriber can join from another subscriber's callback. A durable
       // group may still have later revisions awaiting publication.
-      for (const frame of this.store.framesSince(request.since, this.state.revision)) {
+      const through = this.state.revision;
+      for (let revision = request.since + 1; revision <= through; revision++) {
         if (!subscriber.listener) break;
-        this.deliver(subscriber, freezeOwned(this.event(frame)));
+        this.deliver(subscriber, this.event(revision));
       }
       for (const progress of this.progress.values())
         this.deliver(
@@ -1189,15 +1191,16 @@ export class Runtime {
     return unsubscribe.bind(undefined, subscriber);
   }
 
-  private event(frame: JournalFrame): RuntimeEvent {
-    return {
+  private event(revision: number): RuntimeEvent {
+    const { digest, transition } = this.store.committedTransition(revision);
+    return Object.freeze({
       schemaVersion: 1,
       kind: "committed",
-      id: `${this.store.manifest.run}/transaction/${frame.record.revision}/${frame.digest}`,
-      revision: frame.record.revision,
+      id: `${this.store.manifest.run}/transaction/${revision}/${digest}`,
+      revision,
       ownerEpoch: this.store.owner.epoch,
-      transition: frame.record.transition,
-    };
+      transition,
+    });
   }
 
   private publish(event: RuntimeEvent): void {

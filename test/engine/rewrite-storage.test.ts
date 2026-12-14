@@ -1832,6 +1832,33 @@ test("a failed combined journal write fences the writer before any acknowledgmen
   assert.deepEqual(saved.tail, Buffer.from('{"record'));
 });
 
+test("a committed transition cannot expose a mutable journal row", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  try {
+    const input = entry();
+    Object.freeze(input.transition);
+    const appended = await store.append(input);
+    const read = store.committedTransition(1);
+    assert.equal(read.digest, appended.digest);
+    assert.deepEqual(read.transition, appended.record.transition);
+    assert(read.transition.kind === "effect_intent");
+    const ref = read.transition.effect.ref;
+    assert.throws(() => {
+      ref.assignment = 9;
+    }, TypeError);
+    input.transition.effect.ref.assignment = 7;
+    const [copy] = store.framesSince(0);
+    assert(copy.record.transition.kind === "effect_intent");
+    copy.record.transition.effect.ref.assignment = 3;
+    assert.equal(ref.assignment, 1);
+    assert.deepEqual(store.frames, [appended]);
+    assert.equal(store.committedTransition(1).transition, read.transition);
+  } finally {
+    await store.close();
+  }
+});
+
 test("shared journal inputs retain only a validated and deeply frozen transition", async (t) => {
   const directory = await temporaryStore(t);
   const store = await DurableStore.open({ directory, manifest: manifest(directory) });
