@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { selectWorktree } from "../application/worktree.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { digestBytes } from "../storage/io.ts";
+import { digestFileBytes, publishImmutable } from "../storage/io.ts";
 import { GitCommands } from "../workspace/git.ts";
 import { processArtifacts } from "../backends/process-transport.ts";
 import {
@@ -44,14 +44,21 @@ export function worktreePreviews(source: RuntimeSource, directory: string, nodeC
     const buffered = new Map<string, Buffer>();
     let privateBytes = 0;
     const spilled = new Set<string>();
-    let largest: Buffer | undefined;
+    let largest: { bytes: Buffer; digest: string } | undefined;
     let smallOverflows = 0;
     let moving: Promise<void> | undefined;
 
+    // Only capture publishes here. Its private bytes and computed
+    // digest stay together when the preview spills to disk.
+    function spill(bytes: Uint8Array, digest: string) {
+      return publishImmutable(join(scratch, "artifacts", digest), bytes, "process-artifact");
+    }
+
     // Move at most one large file per preview. It still counts against
     // both limits until we have an independent copy in scratch storage.
-    async function spillLarge(bytes: Buffer): Promise<void> {
-      const { digest } = await local.put(bytes);
+    async function spillLarge(file: { bytes: Buffer; digest: string }): Promise<void> {
+      const { digest, bytes } = file;
+      await spill(bytes, digest);
       buffered.delete(digest);
       spilled.add(digest);
       bufferedFiles--;
@@ -62,7 +69,7 @@ export function worktreePreviews(source: RuntimeSource, directory: string, nodeC
 
     const artifacts: ArtifactPort = {
       async put(bytes) {
-        const digest = digestBytes(bytes);
+        const digest = await digestFileBytes(bytes);
         // Wait for a batch's worth of small overflows before displacing a
         // large file. A single extra edit should only spill its own bytes.
         if (
@@ -90,13 +97,14 @@ export function worktreePreviews(source: RuntimeSource, directory: string, nodeC
         ) {
           const copy = Buffer.from(bytes);
           buffered.set(digest, copy);
-          if (!moving && copy.length > (largest?.length ?? 1024 * 1024)) largest = copy;
+          if (!moving && copy.length > (largest?.bytes.length ?? 1024 * 1024))
+            largest = { digest, bytes: copy };
           bufferedFiles++;
           bufferedBytes += bytes.length;
           privateBytes += bytes.length;
         } else {
           spilled.add(digest);
-          return local.put(bytes);
+          await spill(bytes, digest);
         }
         return { digest, size: bytes.length };
       },

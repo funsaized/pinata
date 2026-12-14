@@ -6,7 +6,7 @@ import { DomainError } from "../contracts/common.ts";
 import type { RepositoryObservation, WorkspaceEntry } from "../contracts/workspace.ts";
 import { fileVerifier } from "../storage/artifact-reader.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { digestBytes, publishImmutable } from "../storage/io.ts";
+import { digestBytes, digestFileBytes, publishImmutable } from "../storage/io.ts";
 import { GitCommands } from "./git.ts";
 import { blobImportArguments, type BlobInput } from "./git-protocol.ts";
 
@@ -132,12 +132,15 @@ export async function writeTreeBlobs(options: {
       const read = artifacts.read;
       const source = await read.call(artifacts, { ...entry.blob });
       const selected = entry.objectId && missing.get(entry.objectId) === entry;
-      // Only missing blobs live beyond this synchronous check.
-      const bytes = selected && !fileVerifier(read) ? Buffer.copyBytesFrom(source) : source;
-      const objectId = createHash(objectFormat)
-        .update(`blob ${bytes.length}\0`)
-        .update(bytes)
-        .digest("hex");
+      // Borrowed bytes must be checked synchronously. Take a private
+      // copy only when staging will keep them beyond this turn.
+      const privateRead = fileVerifier(read);
+      const bytes = selected && !privateRead ? Buffer.copyBytesFrom(source) : source;
+      const hash = createHash(objectFormat).update(`blob ${bytes.length}\0`);
+      const objectId =
+        selected || privateRead
+          ? await digestFileBytes(bytes, hash)
+          : hash.update(bytes).digest("hex");
       if (entry.objectId !== objectId || bytes.length !== entry.blob.size)
         throw new DomainError("conflict", `Git blob does not match its manifest: ${entry.path}`);
       if (!selected) return;

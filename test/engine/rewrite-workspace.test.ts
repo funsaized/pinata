@@ -611,6 +611,36 @@ test(
   },
 );
 
+test("large capture keeps Git and artifact hashes distinct across a mutable port", async (t) => {
+  const { root, git, artifacts, setup } = await fixture(t);
+  const payload = Buffer.alloc(2 * 1024 * 1024 + 17, 31);
+  payload[payload.length - 1] = 0;
+  for (const path of ["first.bin", "second.bin"]) await writeFile(join(root, path), payload);
+  const expected = await setup("hash-object", "--no-filters", "first.bin");
+  let puts = 0;
+  const manifest = await captureManifest(root, git, {
+    ...artifacts,
+    async put(bytes) {
+      const result = await artifacts.put(bytes);
+      if (payload.equals(bytes)) {
+        puts++;
+        bytes.fill(0);
+      }
+      return result;
+    },
+  });
+  assert.equal(manifest.observation.status, "stable");
+  assert.equal(puts, 1);
+  const tree = await writeTree(root, manifest, git, artifacts);
+  for (const path of ["first.bin", "second.bin"]) {
+    const entry = manifest.entries.find((file) => file.path === path);
+    assert(entry && entry.mode !== "160000");
+    assert.equal(entry.blob.digest, digestBytes(payload));
+    assert.equal(entry.objectId, expected);
+    assert.equal(await setup("rev-parse", tree + ":" + path), expected);
+  }
+});
+
 test(
   "capture publishes identical contents once per batch with independent modes and refs",
   { timeout: 30000 },

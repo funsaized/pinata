@@ -15365,6 +15365,70 @@ and copy time to release. Even the smallest case had
 higher input p95 on six pairs. Check whether the extra
 private copy can cost less across many files.
 
+#### Keep the terminal available while previewing a binary patch
+
+Finish deriving the batch key from the owned file
+during capture. For Git that key includes its blob header
+and uses the repository algorithm. Check byte equality
+too. Publish all siblings together as before. Hash the
+preview's private input in slices. If it needs to spill,
+publish with that digest through the same immutable
+writer. A borrowed Git input still has to be checked in
+one turn. Only the trusted file reader and a private
+staging copy can yield during a Git hash.
+
+`px-check` used three rotations of the 13 MiB case.
+For two concurrent previews, input p95 / p99 went from
+7.42 / 13.74 ms on `pw-good` to 5.73 / 12.82 with the
+reader, 1.92 / 6.09 with sliced capture and preview
+and 1.31 / 5.33 with digest reuse and Git slicing.
+In `pz-solo` reversing just Git slicing moved first
+inspection p99 back up from 5.35 to 10.23. Reversing
+preview changes too raised parallel p95 from 1.39
+to 5.30. Keep both. See `lab/px-build.py` and
+`lab/p5-capture-hash.sh`.
+
+`lab/pk-input.mjs`, six fresh rotations per size.
+Inspect, make a different edit of equal length,
+restore the timestamp, inspect again, then run two
+at once. Compare v0.2.2 with `pz-final`. The pipe
+and timer run during inspection. Whole family time
+also pays for the fixture, checking each tree, cleanup
+and exit. Medians in ms except family peak in MiB.
+`paired` includes all controls, variability and wins.
+
+| Fixture | Four calls | Parallel input p95 / p99 | Worst timer | Full elapsed | Family CPU | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pz-review`, 768 × 8 KiB and 13 MiB | 4,388 → 2,993 | 5.77 / 13.96 → 1.49 / 5.94 | 22.3 → 11.1 | 4,856 → 3,449 | 7,270 → 5,050 | 593 → 602 |
+| `pz-solo`, 64 text files and 16 MiB less 1 KiB | 2,104 → 2,065 | 10.98 / 17.42 → 1.34 / 7.00 | 24.1 → 14.9 | 2,504 → 2,501 | 3,534 → 3,538 | 593 → 582 |
+| `pz-small`, 768 × 512 bytes | 2,744 → 2,228 | 1.54 / 6.55 → 0.54 / 2.00 | 16.6 → 8.5 | 3,139 → 2,847 | 4,619 → 3,705 | 544 → 534 |
+
+Parallel input p95 paired ratios were 3.92×
+(1.80–8.21, SD 2.21, six wins), 8.58× (5.91–11.01,
+SD 2.07, six) and 2.63× (0.99–3.79, SD 1.11, five).
+For full elapsed the ratios were 1.39× (1.09–1.61,
+SD 0.19, six), 1.01× (0.83–1.19, SD 0.12, four)
+and 1.14× (0.97–1.35, SD 0.15, five).
+
+Most of the throughput gain predates this change.
+Against `pw-good` the same parallel input ratios were
+5.18×, 10.68× and 1.09×, full elapsed 0.98×, 1.04×
+and 0.93×. On small inputs the branch lost five pairs
+on full elapsed and worst timer. Timed work and family
+CPU split three each. No throughput claim against
+the earlier branch. The 13 MiB parallel event loop
+p99 fell 6.07 → 2.80 in all six pairs.
+
+All 72 samples agreed within each fixture on the
+patch digest, Git trees and entry count. The harness
+checked HEAD, index, user file and scratch cleanup.
+`pz-recovery-*` repeated corruption and uncertain
+cleanup on all three Node versions. See
+`logs/hashed-preview-*` for check, 508 focused tests,
+six per Node line, API, reference, installation and
+docs. The new test mutates the port's bytes after
+publication and checks both Git identities independently.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived

@@ -14,7 +14,7 @@ import {
   type WorkspaceManifest,
 } from "../contracts/index.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { digestBytes, isMissing } from "../storage/io.ts";
+import { digestFileBytes, isMissing } from "../storage/io.ts";
 import { GitCommands, gitLine, nulPaths } from "./git.ts";
 import { writeTreeBlobs } from "./git-blobs.ts";
 import { observedManifest, treeInput } from "./manifest.ts";
@@ -100,14 +100,13 @@ async function readEntry(
   }
 }
 
-type PublishBlob = (bytes: Buffer, objectId?: string) => Promise<ArtifactRef>;
+type PublishBlob = (bytes: Buffer, key: string) => Promise<ArtifactRef>;
 
 // Only the published bytes are shared. Paths and modes stay independent,
 // and the next batch or capture always consults its own artifact port.
 function batchPublisher(artifacts: ArtifactPort, signal?: AbortSignal): PublishBlob {
   const pending = new Map<string, { bytes: Buffer; write: Promise<ArtifactRef> }>();
-  return (bytes, objectId) => {
-    const key = objectId ?? digestBytes(bytes);
+  return (bytes, key) => {
     const prior = pending.get(key);
     if (prior?.bytes.equals(bytes)) return prior.write;
     // Compare the whole batch before a custom port can touch its buffers.
@@ -198,7 +197,7 @@ async function scan(
       throw new DomainError("unsupported", `Cannot capture non-file workspace entry: ${path}`);
     return { path, absolute, before };
   };
-  type ReadFile = { path: string; before: BigIntStats; bytes: Buffer };
+  type ReadFile = { path: string; before: BigIntStats; bytes: Buffer; key: string };
   const read = async (file: PendingFile | Observation): Promise<ReadFile | Observation> => {
     if (!("before" in file)) return file;
     options.signal?.throwIfAborted();
@@ -220,24 +219,27 @@ async function scan(
       return { changed: true };
     }
     if (content.changed) return { changed: true };
-    return { path, before, bytes: content.bytes };
+    // Finish hashing every owned view before the batch can call a
+    // custom port. A Git identity is also a candidate key for equality.
+    const { bytes } = content;
+    const key = repo
+      ? await digestFileBytes(bytes, createHash(repo.objectFormat).update(`blob ${bytes.length}\0`))
+      : await digestFileBytes(bytes);
+    return { path, before, bytes, key };
   };
   const publish = async (file: ReadFile | Observation, put?: PublishBlob): Promise<Observation> => {
     if (!("bytes" in file)) return file;
     options.signal?.throwIfAborted();
-    const { path, before, bytes } = file;
+    const { path, before, bytes, key } = file;
     const mode = before.isSymbolicLink()
       ? "120000"
       : (before.mode & 0o111n) !== 0n
         ? "100755"
         : "100644";
-    const objectId = repo
-      ? createHash(repo.objectFormat).update(`blob ${bytes.length}\0`).update(bytes).digest("hex")
-      : undefined;
     const blob = put
-      ? artifactRefSchema.parse(await put(bytes, objectId))
-      : { digest: digestBytes(bytes), size: bytes.length };
-    return { entry: { path, mode, blob, ...(objectId ? { objectId } : {}) } };
+      ? artifactRefSchema.parse(await put(bytes, key))
+      : { digest: repo ? await digestFileBytes(bytes) : key, size: bytes.length };
+    return { entry: { path, mode, blob, ...(repo ? { objectId: key } : {}) } };
   };
   const entries: WorkspaceEntry[] = [];
   let changed = false;
