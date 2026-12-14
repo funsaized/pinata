@@ -577,6 +577,76 @@ test("large conversation pages reuse checked IDs but recheck every file and exte
   await verifyConversation(manifest, reader);
 });
 
+test("a bounded link index never treats an omitted chunk as a complete chain", async () => {
+  const artifacts = artifactPort();
+  const metadata = { kind: "pi" as const, session: "bounded" };
+  const line = (id: string, parentId: string | null) =>
+    JSON.stringify({ type: "message", id, parentId }) + "\n";
+  const first = Buffer.from(
+    '{"type":"session","id":"bounded"}\n' +
+      Array.from({ length: 128 }, (_, i) => line("m" + i, null)).join(""),
+  );
+  const middle = Buffer.concat([
+    Buffer.from(line("needed", "m127")),
+    Buffer.alloc(15 * 1024 * 1024, 32),
+    Buffer.from(line("x".repeat(2 * 1024 * 1024 + 1), "needed")),
+  ]);
+  const last = Buffer.from(line("last", "needed"));
+  const save = async (chunks: Buffer[]) => {
+    const ref = await storeConversation(Buffer.concat(chunks), metadata, artifacts);
+    const manifest = parseConversationManifest(await artifacts.read(ref));
+    assert(manifest);
+    return manifest;
+  };
+  const valid = await save([first, middle, last]);
+  const missing = await save([first, last]);
+  assert.equal(valid.chunks.length, 3);
+  assert.deepEqual(
+    missing.chunks.map((c) => c.artifact),
+    [valid.chunks[0].artifact, valid.chunks[2].artifact],
+  );
+  await verifyConversation(valid, artifacts);
+  await assert.rejects(verifyConversation(missing, artifacts), /broken entry chain/);
+  await assert.rejects(
+    verifyConversation({ ...missing, content: valid.content }, artifacts),
+    /broken entry chain/,
+  );
+  await verifyConversation(valid, artifacts);
+});
+
+test("an unchanged order must match the files actually read by each batch", async () => {
+  const artifacts = artifactPort();
+  const save = async (lastParent: string) => {
+    const entries = Array.from({ length: 513 }, (_, i) =>
+      JSON.stringify({ type: "message", id: "m" + i, parentId: i === 512 ? lastParent : null }),
+    );
+    const ref = await storeConversation(
+      Buffer.from(['{"type":"session","id":"a"}', ...entries].join("\n") + "\n"),
+      { kind: "pi", session: "a" },
+      artifacts,
+    );
+    const manifest = parseConversationManifest(await artifacts.read(ref));
+    assert(manifest);
+    assert.equal(manifest.chunks.length, 5);
+    return manifest;
+  };
+  const valid = await save("m123");
+  const broken = await save("m999");
+  const owner = {};
+  await verifyConversation(valid, artifacts, owner);
+  const changed = structuredClone(valid);
+  const swapping = {
+    async read(ref: typeof valid.content) {
+      changed.chunks[4] = broken.chunks[4];
+      changed.content = broken.content;
+      return artifacts.read(ref);
+    },
+  };
+  await assert.rejects(verifyConversation(changed, swapping, owner), /changed during verification/);
+  await assert.rejects(verifyConversation(broken, artifacts, owner), /broken entry chain/);
+  await verifyConversation(valid, artifacts, owner);
+});
+
 test("session assembly preserves byte order, split records and serial custom reads", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "pinata-session-assembly-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

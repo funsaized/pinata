@@ -141,10 +141,10 @@ export class ExecutionCoordinator {
     return active.handle.focusWorkspace(AbortSignal.any([signal, active.controller.signal]));
   }
 
-  async checkpoint(ref: AssignmentRef): Promise<SessionCheckpoint | undefined> {
+  async checkpoint(ref: AssignmentRef, owner?: object): Promise<SessionCheckpoint | undefined> {
     const checkpoint = await this.liveCheckpoint(ref);
     if (!checkpoint) return undefined;
-    await verifyConversationArtifact(checkpoint.artifact, this.host.artifacts);
+    await verifyConversationArtifact(checkpoint.artifact, this.host.artifacts, owner);
     await this.host.assertOwner();
     return checkpoint;
   }

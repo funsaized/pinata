@@ -154,6 +154,7 @@ function readEntries(
 // arbitrary artifact reader. Reopening a runtime requires a fresh first page.
 export class ConversationQueries {
   private readonly artifacts: Pick<ArtifactPort, "read">;
+  private readonly chunks: Pick<ArtifactPort, "read">;
   private readonly secret = randomBytes(32);
   private readonly snapshots = new Map<string, CachedConversation>();
   private readonly loading = new Map<
@@ -165,8 +166,15 @@ export class ConversationQueries {
   private generation = 0;
   private readonly previews = new Map<string, Promise<ConversationPreview>>();
 
-  constructor(artifacts: Pick<ArtifactPort, "read">) {
+  constructor(artifacts: Pick<ArtifactPort, "read">, chunks = artifacts) {
     this.artifacts = artifacts;
+    this.chunks = chunks;
+  }
+
+  // A live checkpoint and its first page verify the same files. They
+  // may share checked links until clear(), never bytes or authority.
+  get verificationOwner(): object {
+    return this.verification;
   }
 
   async preview(ref: AssignmentRef, snapshot?: ConversationSnapshot): Promise<ConversationPreview> {
@@ -228,7 +236,7 @@ export class ConversationQueries {
           ? structuredClone(saved.entries.slice(cursor.offset, cursor.offset + 100))
           : await readConversationPage(
               saved.manifest,
-              this.artifacts,
+              this.chunks,
               cursor.offset,
               100,
               this.verification,
@@ -314,7 +322,7 @@ export class ConversationQueries {
         if (refresh)
           await verifyConversation(
             manifest,
-            this.artifacts,
+            this.chunks,
             generation === this.generation ? this.verification : {},
           );
         snapshot = {

@@ -280,7 +280,9 @@ export class Runtime {
       put: (bytes: Uint8Array) => store.putArtifact(bytes),
       read: (artifact: ArtifactRef) => store.readArtifact(artifact),
     };
-    this.conversations = new ConversationQueries(artifacts);
+    this.conversations = new ConversationQueries(artifacts, {
+      read: artifactReader(store.directory),
+    });
     if (options.application)
       this.applications = new RuntimeApplications(
         {
@@ -930,7 +932,7 @@ export class Runtime {
       const checkpoint =
         request.kind === "conversation_preview"
           ? await this.execution?.previewCheckpoint(request.ref)
-          : await this.execution?.checkpoint(request.ref);
+          : await this.execution?.checkpoint(request.ref, this.conversations.verificationOwner);
       const snapshot = checkpoint
         ? request.kind === "conversation_preview" && checkpoint.transcript
           ? { source: "assignment" as const, artifact: checkpoint.transcript }

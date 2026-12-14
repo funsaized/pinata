@@ -171,7 +171,19 @@ function chunkEntries(chunk: Chunk, bytes: Buffer) {
 type EntryLink = { id: string; parentId: string | null };
 type VerifiedChunk = { links: EntryLink[] | string; isPlain: boolean };
 type VerifiedChunks = Map<string, VerifiedChunk>;
-const checked = new WeakMap<object, VerifiedChunks>();
+type Verification = { chunks: VerifiedChunks; content: string; order?: string };
+const checked = new WeakMap<object, Verification>();
+
+// Chunk keys are JSON with no literal newlines. An identical sequence
+// binds the session header, format, counts and every file in order, even
+// when a large chunk's links did not fit in the bounded index.
+function matchesOrder(manifest: ConversationManifest, previous: Verification): boolean {
+  if (!previous.order || previous.content !== manifest.content.digest) return false;
+  const hash = createHash("sha256");
+  for (let i = 0; i < manifest.chunks.length; i++)
+    hash.update(chunkAt(manifest, i).key).update("\n");
+  return hash.digest("hex") === previous.order;
+}
 
 function verifyChunk(chunk: Chunk, bytes: Buffer): VerifiedChunk {
   const { entries, isPlain } = chunkEntries(chunk, bytes);
@@ -231,9 +243,14 @@ export async function verifyConversation(
 ): Promise<void> {
   const hash = createHash("sha256");
   const ids = new Set<string>();
-  // Only the last bounded verification can supply links. Rehash every file
-  // and check the entire chain in its current order, including reused chunks.
+  // Bound the work before the first read. Rehash every file and check
+  // the order again from the references actually read.
   const previous = checked.get(owner);
+  const bounded =
+    manifest.chunks.length <= 4096 &&
+    (manifest.metadata.kind !== "pi" || manifest.metadata.session.length <= 4096);
+  const order = bounded ? createHash("sha256") : undefined;
+  const repeat = bounded && previous && matchesOrder(manifest, previous);
   const next: VerifiedChunks = new Map();
   const compact = manifest.content.size > 16 * 1024 * 1024 || manifest.entries > 100_000;
   let remainingUnits = 2 * 1024 * 1024;
@@ -250,7 +267,9 @@ export async function verifyConversation(
       if (file.status === "rejected") throw file.reason;
       hash.update(file.value);
       const chunk = chunks[position];
-      const verified = previous?.get(chunk.key) ?? verifyChunk(chunk, file.value);
+      order?.update(chunk.key).update("\n");
+      if (repeat) continue;
+      const verified = previous?.chunks.get(chunk.key) ?? verifyChunk(chunk, file.value);
       checkLinks(ids, verified);
       if (!compact) next.set(chunk.key, verified);
       else if (next.size < 4096 && chunk.key.length < remainingUnits) {
@@ -262,21 +281,28 @@ export async function verifyConversation(
       }
     }
   }
-  if (hash.digest("hex") !== manifest.content.digest)
+  const content = hash.digest("hex");
+  if (content !== manifest.content.digest)
     throw new DomainError(
       "context_unavailable",
       "Conversation chunks do not match the saved content digest",
     );
-  if (next.size) checked.set(owner, next);
+  const sequence = order?.digest("hex");
+  if (repeat) {
+    if (sequence !== previous.order)
+      throw new DomainError("context_unavailable", "Conversation changed during verification");
+    checked.set(owner, previous);
+  } else if (next.size || sequence) checked.set(owner, { chunks: next, content, order: sequence });
   else checked.delete(owner);
 }
 
 export async function verifyConversationArtifact(
   reference: ArtifactRef,
   artifacts: Reader,
+  owner?: object,
 ): Promise<void> {
   const manifest = parseConversationManifest(await readBytes(reference, artifacts));
-  if (manifest) await verifyConversation(manifest, artifacts);
+  if (manifest) await verifyConversation(manifest, artifacts, owner);
 }
 
 export async function materializeConversation(
@@ -375,7 +401,7 @@ export async function readConversationPage(
     const to = offset + limit - chunk.firstEntry;
     // Rehash every read. Only skip decoding adjacent records if this exact
     // chunk passed complete verification without any schema normalization.
-    if (checked.get(owner)?.get(chunk.key)?.isPlain) {
+    if (checked.get(owner)?.chunks.get(chunk.key)?.isPlain) {
       const header = chunk.header === null ? 0 : 1;
       const selected = records(bytes).slice(from + header, to + header);
       for (const line of selected) result.push(JSON.parse(line));
