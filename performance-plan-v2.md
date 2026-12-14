@@ -9827,6 +9827,570 @@ exercise the storage and query APIs, without running a new
 runtime on the older snapshot module. Run full integration
 on the branch itself.
 
+#### Where the full benchmark reaches its memory peak
+
+`lab/memory-options.py` adds measurements to a separate copy
+of the session driver. Collect allocation and CPU counters at
+each original timing boundary, then after each independent
+correctness check and on both sides of the final collection.
+Keep GC traces. `lab/session-load.py` writes per-stage median
+tables. Label the interleaved runs by their source copies,
+including the isolated module overlays described above.
+
+Four rotations at 10k (`memory-10k`) put peak RSS at 349 MiB
+on release and 343 MiB after reader changes. At 100k
+(`memory-100k/stages`, three rotations) it was 865 → 961.
+Holding the benchmark result after collection cost 199 →
+201 MiB. The peaks in all three reader runs occurred between
+the compact step's last independent comparison and the start
+of the timed edit save. That interval reads the current file
+as UTF-8, changes a line, then writes the result back. The
+median heap sample rose 271 → 368 MiB in that interval.
+The immediately preceding materialization reached 203 MiB
+of array buffers. GC took 666 ms on release versus 601 ms on
+the reader over the run. Earlier finish with fewer collections
+can leave more memory committed. These observations locate
+the peak without establishing a single cause.
+
+Give the destination its own buffer at the outset (subject to
+a size cap) and peak was 945 MiB. Parse Pi records one at a
+time and it was 963. Both together gave 945. Rechecking links
+only after the first different chunk gave 964. No reliable fix
+for this peak. Keep the full benchmark and separately check the
+cost with a live owner and without the independent parse.
+
+`memory-read` tests `processArtifacts` directly. Three
+rotations of the 100k query and restore protocol in
+`lab/conv-bench.mjs`. All 30 processes agreed. Base session
+materialization in ms, including the whole digest and the
+prefix digest for validation but excluding Pi. The release
+doesn't produce a separate prefix for its manager.
+
+| Strategy | Elapsed | Max timer gap |
+| --- | ---: | ---: |
+| Release | 104 | 29.05 |
+| Verified file reader | 77 | 26.82 |
+| Preallocate only | 77 | 14.20 |
+| Slice just the final digest | 80 | 17.53 |
+| Assemble and hash each part as it arrives | 78 | 2.80 |
+| Also read four files at once | 58 | 3.36 |
+
+The four-file version took 2.36 seconds through exit, 3.67 CPU
+seconds and 303 MiB peak. This compares with 2.43, 3.71 and
+303 on the verified reader. Use the bounded version for a
+fuller restore trial. Recompute the checked prefix from zero
+if even the final record crosses a chunk boundary.
+
+#### Overlap checked files and hash in order during restoration
+
+`lab/p4-thirty-seven.sh` compares `pg-all`, the integrated
+reader before the assembly change, with `pg-complete` and
+release. Only the exact built-in file reader may start four
+independent reads. Drain siblings on failure. Custom readers
+still run in order and can change their implementation between
+calls. Cap destination allocation based on the manifest at
+64 MiB. For larger sizes wait until the parts have been checked
+before concatenating. Compute the complete digest in order as
+parts arrive, leaving the final part for the prefix calculation.
+
+`asm-direct` calls the process artifact port. `asm-port`
+counts the same reads through a wrapper. Six rotations on
+Node 26.14 and Btrfs. Materialize each base, append and edit
+in order for the five workloads. Verify all bytes against the
+expected digest. The table reports base elapsed / maximum
+timer gap, in ms. All checks matched within each comparison.
+
+| Entries | Direct release | Direct prior | Direct candidate | Wrapped prior | Wrapped candidate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1k | 4.60 / 3.21 | 4.57 / 3.15 | 4.73 / 3.57 | 4.79 / 3.32 | 5.01 / 3.46 |
+| 10k | 11.43 / 3.14 | 8.90 / 3.11 | 6.55 / 1.38 | 12.37 / 3.26 | 12.18 / 1.45 |
+| 100k | 111 / 26.63 | 88 / 27.21 | 58 / 3.27 | 111 / 26.65 | 106 / 3.01 |
+| 200k | 199 / 50.99 | 157 / 50.84 | 112 / 5.61 | 203 / 52.92 | 203 / 5.72 |
+| 1k long | 38 / 10.90 | 24 / 10.21 | 29 / 1.94 | 36 / 10.85 | 36 / 1.38 |
+
+Direct 100k against release 1.86× (1.64–2.07, SD 0.18),
+200k 1.80× (1.53–3.05, SD 0.54). Overall 1,407 → 997 ms
+(1.43×, 1.30–1.53), CPU 1,991 → 1,612 ms and peak RSS
+330 → 243 MiB. Up to 23 instead of 21 descriptors. The long
+rows lost in all six trials compared with the prior reader
+and took more CPU. Wrapped through exit against prior 1,423 →
+1,454 ms (0.98×, 0.96–1.02), CPU 2,019 → 2,211 and peak RSS
+329 → 268 MiB. Test the long rows first and try copying
+a custom reader's input straight into the private destination.
+
+`assembled-{22.19.0,24.19.0,26.14.0}` matched all 104
+differential checks across three variants on each Node line.
+`logs/asm-*` includes the new split-record and custom reader
+tests. 352 focused passes, ten per Node line, package install,
+API, reference and static checks passed.
+
+Test session opening with the real SDK in `asm-open` (wrapped)
+and `asm-files` (direct). Both use the process artifact port.
+`asm-v022` is release, `asm-prior` is the earlier reader and
+`asm-final` uses the initial assembly implementation. The extra
+`bench/actual.ts` in each measurement tree sets the exact read
+method on the port. It lacks the wrapper's read counters.
+Start at 100k. Every cycle opens a new session, appends a
+scripted answer and saves. Sum those operations over four
+cycles and report complete process time separately, including
+fixture creation, first save, checks and exit. Six rotations.
+
+| Time in ms | Release | Prior | Initial | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| Four opens, wrapped | 2,232 | 1,243 | 1,225 | 1.83×, 1.78–1.84, 0.03 |
+| Four cycles | 3,850 | 1,982 | 1,964 | 1.92×, 1.79–2.19, 0.14 |
+| Complete | 6,228 | 4,182 | 4,198 | 1.46×, 1.40–1.60, 0.07 |
+| Four opens, direct | 2,291 | 1,157 | 1,110 | 2.08×, 1.91–2.18, 0.11 |
+| Four cycles | 3,744 | 1,822 | 1,806 | 2.07×, 1.89–2.34, 0.16 |
+| Complete | 5,960 | 4,057 | 3,998 | 1.49×, 1.43–1.62, 0.08 |
+
+Direct CPU 8,629 / 6,068 / 6,245 ms, peak RSS 743 / 724 /
+702 MiB. Wrapped CPU 8,689 / 6,391 / 6,281 ms, peak
+730 / 675 / 671 MiB. No observed descendants, up to 28
+descriptors. The difference from the prior reader for the four
+cycles was inconclusive, paired 1.01× (0.88–1.34) direct,
+1.00× (0.96–1.08) wrapped.
+
+#### Use a private destination for custom reads too
+
+`lab/assembly-options.py` and `lab/p4-thirty-eight.sh`
+test the same copies with different destinations and read
+orders. In `asm-bounds`, four screening rotations through
+a wrapper, waiting to concatenate left 340 MiB of peak
+RSS and a 13.32 ms gap on the 100k base. Limiting early
+allocation to 16 MiB gave 335 MiB and 13.13 ms. Copying
+straight to private memory before verification gave 244
+MiB and 2.62 ms, with 1.82 CPU seconds versus 2.08 when
+copying twice. Preserve custom read order and one getter
+access per file. Overwrite a shared scratch buffer between
+reads in the deterministic test.
+
+`asm-start` and `asm-narrow` put the 1k long fixture first,
+then 100k and 200k. Six rotations. All 86 processes across
+the three comparisons agreed within their workload. In
+`asm-start` the long base took 46 ms with the prior direct
+reader and 36 with four simultaneous files, but CPU rose
+51 → 75 ms. Serial reads erased the time advantage (47 ms).
+Sixteen files took 31 ms and 60 CPU ms but raised the gap
+over four (4.09 → 5.50 ms) and process peak (244 → 261 MiB).
+Reading directly into slices with a separate file protocol
+took 29 and 53 ms. It reduced the peak to 210 MiB, but the
+complete run took 915 ms with either four-file approach.
+Keep one verification protocol. A zero-filled destination
+took 932 ms, peak 248 MiB. Use it for ordinary sessions.
+
+`asm-narrow` isolates the single-copy change through a
+wrapper. Long base 61 → 56 ms against prior, paired 1.13×
+(0.99–1.17). 200k base 193 → 181 ms, 1.07× (1.01–1.14).
+Maximum timer gap 51.40 → 5.79 ms there. Through exit
+1,303 → 1,267 ms, 1.03× (1.02–1.06), CPU 1,841 → 1,745
+ms, peak RSS 330 → 238 MiB. Recheck the combined choice
+on the original five fixtures.
+
+In `lab/p4-thirty-nine.sh`, `asm-safe` matches the reader
+and tests committed in `99499ee`. The isolated tree passed
+all eleven conversation tests. `asm-wrapped` and `asm-chosen`
+each had six rotations, 18 processes with matching checks.
+Base materialization medians in ms.
+
+| Entries | Direct release | Direct prior | Direct final | Wrapped release | Wrapped prior | Wrapped final |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1k | 4.68 | 4.46 | 4.33 | 4.80 | 4.78 | 5.12 |
+| 10k | 11.07 | 8.59 | 6.11 | 11.63 | 11.30 | 10.30 |
+| 100k | 107 | 84 | 55 | 108 | 104 | 89 |
+| 200k | 189 | 156 | 106 | 188 | 193 | 177 |
+| 1k long | 33.40 | 24.31 | 27.04 | 33.76 | 33.98 | 34.62 |
+
+At 200k, release to final direct 1.74× (1.68–1.86, SD
+0.07). Maximum gap 50.36 → 5.48 ms. Through exit 1,340 →
+953 ms, 1.40× (1.39–1.43), CPU 1,886 → 1,570 ms, peak
+330 → 247 MiB, up to 21 → 24 descriptors. Against prior
+1.21× through exit (1.14–1.26), CPU inconclusive. At 1k
+long, the direct reader was slower than prior in five pairs
+and cost more CPU (25.28 → 44.76 ms), even though the
+maximum gap fell 11.12 → 1.88 ms.
+
+Wrapped 200k against release 1.09× (0.97–1.16), maximum
+gap 50.56 → 5.45 ms. Through exit 1,348 → 1,295 ms, 1.05×
+(0.99–1.07). CPU 1,876 → 1,779 ms, peak 329 → 254 MiB.
+The long fixture also cost more CPU here, 33.60 → 40.44
+ms. Up to 21 descriptors. No observed descendants in either
+comparison. Keep this for responsiveness and the common
+direct path. The long-record CPU cost remains a drawback.
+
+#### When the ID set disappears before the answer is saved
+
+Verification for a reader and validation for the Pi manager
+have different owners and responsibilities. Trace the manager
+with `lab/agent-index.py` and `lab/index-window.py`. The
+restore driver comes from the earlier `lab2/restore.py`.
+Four consecutive opens of a 100,000-entry Pi conversation,
+each followed by appending one answer and saving it. Check
+the manager's branch, session ID, count, original file, exact
+byte prefixes, full materialization and final validation.
+Use the sum over the twelve measured operations. The separate
+forced-collection experiment collects twice after the answer,
+outside the save interval. Its CPU and wall time still count
+through exit.
+
+Two screening rotations (`index-seek`) averaged 884 ms
+per cycle on release, 470 with weak reuse, 437 reading one
+record at a time, 449 keeping only the latest index strong,
+508 replacing its set with JSON, 535 with a delimited list
+and 448 with a custom compact set and incremental inserts.
+Three `index-flush` rotations revealed the cost of a lost
+hint. Total save time 1,413 ms with weak reuse, 581 with
+a strong index and 590 with incremental inserts. Avoid the
+extra set implementation.
+
+`lab/p4-thirty-two.sh` compares holding a second, compact
+copy for just the most recent manager on a port. A live
+weak reference takes precedence. Recheck the exact prefix
+digest before reuse. Three rotations of `win-score` and
+`win-gc`, two of `win-normal`. The last column is the sum
+of seven saves on the same open manager in the unmodified
+session benchmark. All times in ms.
+
+| Approach | Four cycles | Cycles under GC | Saves under GC | Seven saves |
+| --- | ---: | ---: | ---: | ---: |
+| Weak only | 1,774 | 2,589 | 1,400 | 3,054 |
+| Parse one line at a time | 1,983 | 2,562 | 1,387 | 3,037 |
+| JSON fallback | 1,842 | 1,849 | 632 | 2,078 |
+| Compress with deflate | 1,895 | 1,989 | 752 | 2,054 |
+| Compress with Brotli | 1,891 | 1,885 | 671 | 2,109 |
+| Parse by line plus JSON | 1,800 | 1,866 | 644 | 2,104 |
+
+
+The short cycles didn't justify adding a second copy.
+Repeated saves after other work had triggered GC did
+benefit. Test whether a fallback can use data that Pi
+already holds.
+
+`managers-plain` and `managers-random` use
+`lab/manager-memory.mjs` to isolate what the index retains.
+Six minimal session holders share one hashing sink, each
+with 100,000 short sequential or shuffled hexadecimal IDs.
+Count the allocated heap and buffers after collection with
+all six present, then after dropping them. This includes
+other objects that die between those two points. A small
+negative baseline means the difference is below the
+measurement noise. Two runs each. All 28 processes agreed
+on the artifacts within each shape. The sink received
+6,264 puts per process. It doesn't represent disk time.
+
+| Most recent manager only | Held heap, MiB, sequential / hex | Held buffers, MiB | Save latest / older, ms, hex |
+| --- | ---: | ---: | ---: |
+| Weak | −0.05 / −0.04 | 0 / 0 | 184 / 183 |
+| Strong set | 4.74 / 4.76 | 0 / 0 | 70 / 206 |
+| Incremental set | 0.61 / 0.82 | 0 / 0 | 51 / 221 |
+| JSON | 0.80 / 1.01 | 0 / 0 | 81 / 215 |
+| Deflate | −0.03 / −0.03 | 0.21 / 0.48 | 91 / 220 |
+| Brotli | −0.03 / −0.04 | 0.23 / 0.44 | 82 / 204 |
+
+Compression left another 0.08 MiB of array buffers after
+dropping the managers. Revisiting an older manager still
+had to parse its records. Next compare a fingerprint of the
+ordered IDs against retaining the IDs themselves. Pi's
+installed `getEntries()` API returns a shallow copy. Treat
+it as a hint. Check both the order of names and the digest
+of the exact file prefix before reusing any name. Fall back
+to ordinary validation after a change. Require no new
+persistent state, a measurable gain under pressure and no
+significant slowdown in ordinary operation.
+
+#### Recover the IDs from a live manager
+
+`lab/proof-options.py` adds a digest of the ordered, validated
+IDs, the session ID, count, prefix size and SHA-256 digest.
+The candidate limits this to real managers with large sessions.
+If the weak hint is gone, collect names from Pi's public entry
+list. Trust the reconstructed set only after both the ID list
+and the bytes read from the file match their respective digests.
+Always check the final record and anything new. Don't restore
+this hint from user content or persist it.
+
+`cert-live`, `cert-weak`, `cert-normal` and `cert-sdk` in
+`lab/p4-thirty-three.sh` test this on the same workloads as
+above. Three screening rotations for the four restores, two
+for the seven-save benchmark and the six open Pi managers.
+Use the real SDK with shuffled hexadecimal IDs in the last
+test. Times in ms.
+
+| When to record the hint | Four cycles | With forced GC | Save portion under GC | Seven saves |
+| --- | ---: | ---: | ---: | ---: |
+| Never | 1,782 | 2,705 | 1,479 | 3,012 |
+| After open only | 1,766 | 1,906 | 678 | 2,946 |
+| Open or first save | 1,832 | 1,925 | 681 | 1,970 |
+| After each validation | 1,802 | 1,943 | 698 | 2,039 |
+| When the prefix changes | 1,804 | 1,858 | 654 | 2,000 |
+
+After each validation, the complete process without forced GC
+took 4.13 s versus 4.12 with weak reuse alone. Peak rose
+661 → 728 MiB. With forced collection, 5.54 → 4.62 s, CPU
+9.23 → 8.29 s and peak 686 → 660 MiB. On the seven saves
+including the queries, comparisons and exit, 11.76 → 10.72 s,
+18.47 → 17.60 CPU seconds and peak 1,008 → 988 MiB.
+Everything through exit includes the work of the benchmark.
+
+Holding all six managers across collection cost 193.32 MiB
+versus 193.31 with the per-validation digest. All twelve
+processes returned the same artifact references. Saving
+the latest took 190 → 70 ms and the oldest 207 → 75.
+Both had been around 160–175 ms on release. The first
+save still had a maximum timer gap of about 191 ms and a
+repeat about 65. Check stale and malicious manager data,
+limits on transient memory and the responsiveness cost of
+constructing and rechecking the hints before accepting this.
+
+#### Finding the long event-loop turns during save
+
+`lab/checkpoint-slices.py` stopped partway through variant
+generation. It expected one more semicolon in a prototype
+(`logs/sliced-versions`). No save timings from that attempt.
+`lab/checkpoint-slices-two.py` and `lab/p4-thirty-six.sh`
+repeat from clean copies. Start with the six-manager SDK test,
+then require an advantage in ordinary restores, durable saves
+and the presence of other work. All times in ms.
+
+`slices-hold`, three screening rotations per arm, 100k
+randomized short IDs on each manager. A hashing sink accepts
+6,264 puts totalling 214.46 MiB per process. All 30 processes
+agree on the artifact references. Every trial measures save
+time through publication, waits four ms for the 1 ms timer
+to record the last gap and keeps those four ms outside the
+operation. Both repeat saves follow forced collection.
+
+| Variant | First save | Max gap | Save latest | Max gap | Save oldest | Max gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Weak only | 208 | 187 | 197 | 183 | 200 | 194 |
+| Also sign ordered IDs | 207 | 186 | 69 | 64 | 64 | 58 |
+| Yield while parsing and digesting | 219 | 53 | 71 | 41 | 67 | 38 |
+| Decode records in bounded groups | 203 | 61 | 84 | 47 | 80 | 45 |
+| Also slice final whole-file hash | 197 | 41 | 84 | 33 | 81 | 33 |
+| Hash batches during publication, yield during splitting | 200 | 14 | 84 | 14 | 82 | 14 |
+| Also yield while rebuilding IDs | 196 | 14 | 81 | 13 | 80 | 13 |
+| Transfer the buffer instead of copying it again | 186 | 10 | 69 | 5 | 66 | 5 |
+| Use field checks, keep the copy | 177 | 14 | 85 | 13 | 83 | 13 |
+| Bounded checks, keep the copy and weak reuse only | 197 | 15 | 188 | 13 | 188 | 13 |
+
+Heap held by six live managers 193.31–193.34 MiB and no
+measurable difference in retained buffers. Avoid the extra
+field grammar, and restrict transfers to private snapshots.
+`slices-cycle`, three rotations at 100k on the durable port,
+put the four ordinary cycles at 1,769 ms before these changes,
+1,834 with small steps but a second copy, 1,669 with the
+private bytes. Through exit 4.12, 4.16 and 3.95 seconds,
+6.69, 6.81 and 6.15 seconds CPU, peak 750, 682 and 664 MiB.
+
+`lab/proof-cases.mjs` opens a Pi manager on 512 records over
+16 MiB. `slices-proof` tests a changed prefix, extra and
+missing records, reordered and damaged manager data, throwing
+accessors, ambiguous delimiters, unusual Unicode, duplicate IDs,
+wrong session identity, simultaneous siblings and repair.
+The three variants consulted Pi's list 50 times each following
+forced GC. All five processes including release produced
+53 matching observations, nine required rejections, 3,186
+puts and digest prefix `0e2c3bf5f50d30`. Rerun on the
+integrated version and on the other Node lines.
+
+`slices-all` repeated the instrumented seven-step workload at
+100k. Three rotations, `slices-all/stages`. Release, verified
+reader, transfer prototype. Seven saves 2,918 / 2,941 /
+1,825 ms. Sum of all original measured operations 8,116 /
+5,401 / 4,294 ms. Through exit 14.32 / 11.52 / 10.24 s,
+CPU 20.54 / 18.22 / 16.44 s. Sampled peak tree RSS
+887 / 965 / 956 MiB, collected heap 199.1 / 200.4 /
+200.5 MiB. The transfer experiment reduced the highest
+median array buffer sample from 203 to 174 MiB but left
+the process peak near the final edit. Do not generalize
+the six-manager retained-memory result to this workflow.
+
+#### Isolate and recheck the bytes when saving
+
+`lab/transfer-index.py`, `lab/validation.ts` and
+`lab/session-index.ts` in `lab/p4-thirty-eight.sh` bring
+the designs together. Compare against release and the
+initial restore change. For the next trial take ownership
+only of private file data. Split and hash in order and give
+a custom writer separate copies of individual chunks. A
+retained buffer must not allow a port to modify later
+batches. Keep the existing 16 MiB limit for strongly held
+prefixes. For larger ones, only a validated prefix up to
+128 MiB, 200k names, 128 code units each and 2 Mi code units
+in total is eligible for reconstruction. Cap the session ID at
+4,096 code units for this hint. These bounds restrict reuse.
+They don't limit accepted sessions.
+
+Three screening rotations in `sv-bound`. Each row keeps
+six genuine Pi managers through GC. Same 6,264 publications
+and output references in all 27 processes. Times in ms
+include reading the file, validation and the hashing sink.
+Each cell gives elapsed / maximum 1 ms timer gap.
+
+| Implementation | First save | Latest after GC | Oldest after GC |
+| --- | ---: | ---: | ---: |
+| Release | 199 / 178 | 169 / 162 | 197 / 191 |
+| Initial restore | 210 / 189 | 180 / 175 | 201 / 195 |
+| Private file, shared views at publication | 183 / 12 | 66 / 5 | 66 / 6 |
+| Without the ordered ID digest | 177 / 8 | 176 / 7 | 161 / 5 |
+| Without splitting long publication turns | 183 / 42 | 70 / 38 | 63 / 35 |
+| With separate publication buffers | 201 / 11 | 80 / 6 | 69 / 5 |
+| Also use one copy for custom restores | 201 / 11 | 70 / 6 | 68 / 7 |
+
+The last version cost 2.73 s through exit, 4.98 s CPU and
+557 MiB peak versus 2.89 s, 5.45 s and 594 MiB on release.
+The private file with shared views cost 2.72 s, 4.87 s CPU
+and 538 MiB. Reject it despite the smaller peak. Six live
+managers after GC cost 193.32–193.37 MiB relative to release
+of the managers across the variants. `sv-test` matched 53
+observations on each of five arms. That omitted the case
+where a custom writer changes an entire backing buffer.
+
+Three screening rotations per arm at 100k. In `sv-continue`
+four normal process cycles took 3,628 / 1,787 / 1,756 ms
+for release, initial restore and the combined version.
+Across those cycles saving alone consumed 2,183 / 1,455 /
+981 CPU ms, but process peak rose 736 / 675 / 747 MiB.
+In `sv-removed`, force collection before saving to a
+durable store. Four cycles 3,557 / 2,634 / 1,835 ms,
+saving 1,413 / 1,419 / 652 ms, peak 700 / 713 / 680 MiB.
+The collection itself is included in the complete process
+times of 6.34 / 5.19 / 4.51 s.
+
+The final reader and save changes passed 354 focused tests
+and six selected tests on each of Node 22.19, 24.19 and
+26.14. See `logs/sv-{focus,check,api,ref,package,doc,test-*}`.
+Package smoke used Node 24.19, native Pi 1.10, five scripted
+assignments and 40 commands. Five existing workspace warnings
+from lint. The prose checker found no matching files for
+this plan.
+
+`sv-bytes-*` checked 104 observations including 69 expected
+failures on release, `asm-safe` and `sv-ready` on each Node
+line. All nine digests start with `2ccd78c036bd7b`.
+`sv-proof-*` matched release for 53 observations per line,
+digest prefix `0e2c3bf5f50d30`, 3,186 puts and 49 calls
+to the manager's entry list in each candidate. The small
+checkpoint in the script now drops the previous hint.
+The deterministic test moves an index to another restore,
+then supplies a forged parent, a duplicate ID, an unreadable
+manager, an edited prefix and a repaired continuation. A
+second test overwrites the caller's input and changes each
+chunk's entire backing buffer after storing it.
+
+Six rotations in `sv-owners` on Node 26.14, Btrfs. Same
+18 lists of saved references. Six managers each with 100k
+entries and 8-digit hex IDs, hashing sink, no provider.
+The first save still pays for full validation. Times in ms.
+
+| Operation | Release | Initial restore | Final | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| First save | 201 | 229 | 206 | 0.99×, 0.96–1.02, 0.02 |
+| First max gap | 179.77 | 207.16 | 10.95 | 16.85×, 15.79–18.48, 0.99 |
+| Latest save after GC | 186 | 195 | 72 | 2.56×, 2.31–2.85, 0.19 |
+| Latest max gap | 175.24 | 188.35 | 5.58 | 31.25×, 28.14–35.40, 2.71 |
+| Oldest save after GC | 188 | 209 | 68 | 2.79×, 2.50–3.10, 0.23 |
+| Oldest max gap | 180.68 | 201.39 | 6.16 | 31.99×, 26.59–37.82, 4.26 |
+| Through exit | 3,083 | 3,211 | 2,781 | 1.10×, 1.05–1.11, 0.03 |
+| Total CPU | 5,764 | 5,991 | 5,153 | 1.13×, 1.06–1.17, 0.04 |
+
+Release to final, first save lost five pairs on wall
+time. The 1 ms timer p99 fell 180 → 7.78 ms. Oldest
+save CPU 363 → 111 ms. Peak RSS 590 → 555 MiB, up to 21
+descriptors and no observed descendants. After GC the
+six managers cost 193.324 → 193.355 MiB above the final
+heap with no managers. Array buffers after release were
+0.063 MiB above the starting sample on the candidate.
+
+#### When adjacent journal records refer to overlapping histories
+
+`lab/manifest-turns.mjs` exercises `DurableStore` directly
+with typed `session_checkpoint` transitions. No manager,
+lifecycle or provider. Publish the real conversation chunks
+and five manifests for the initial, edited tail, appended,
+branched and early-edited versions. Time a first reference,
+individual durable writes cycling through the versions, then
+groups of five. Change two chunks in place, restore their
+timestamps and demand both errors in manifest order with no
+new revisions. Repair each by replacement. Write a successful
+group, close and check owner release. Reopen and repeat after
+losing the publication index. Close and verify the journal,
+each revision and every reconstructed content digest.
+
+`references-one` counts calls. Two groups of five 1k versions
+took 80 checks of published children, although just 12 unique
+children occur in either group. Do the 24 checks and always
+start over on the next write. `references-pack` compares
+three rotations at 10k and 100k before integrating. Node
+26.14 and Btrfs. The table shows ms for 100k. See
+`lab/refs-variants.py` and `lab/p4-thirty-three.sh`.
+
+| Approach | 12 individual | Four groups | Group CPU | Max timer gap | One group after reopen |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Release | 165 | 231 | 255 | 1.69 | 122 |
+| `owner-sync` | 172 | 240 | 269 | 1.56 | 126 |
+| 16 in flight | 75 | 100 | 214 | 1.67 | 122 |
+| Share checks within the group | 173 | 59 | 65 | 1.40 | 32 |
+| Both | 71 | 31 | 58 | 1.58 | 33 |
+| Both with width 64 | 77 | 30 | 55 | 1.42 | 35 |
+| Share and use synchronous stat with yields | 48 | 22 | 22 | 3.85 | 30 |
+
+Synchronous metadata calls risk blocking the event loop for
+a slow filesystem. The maximum gap increased even here.
+A wider batch offered little. Reuse the replay verifier's
+limit of 16 files and 8 MiB expected per batch. Keep a
+single oversized file on its own. Drain a failed batch and
+report its first error in reference order. Count an exact
+digest and size together. Always check the root manifest,
+even if the same bytes already passed as a raw chunk.
+
+Six rotations in `manifest-match` and a separate check of
+call counts in `manifest-debug` (`lab/p4-thirty-four.sh`).
+The integrated implementation on 54ff86e is `ref-ready`.
+The count across two groups at 100k fell from 7,820 to
+1,572, exactly twice the 786 distinct children. A first write
+and two separate writes still checked all 2,346 references.
+All 18 timing processes matched on replay, frame digests,
+file digests and rejection messages. The three counting
+processes also agreed. Medians in ms.
+
+| Entries and references | Release | 54ff86e | Candidate | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| 1k, 24 individual | 35.15 | 36.50 | 31.79 | 1.12×, 0.75–1.57, 0.28 |
+| 1k, eight groups | 20.17 | 21.56 | 15.15 | 1.38×, 0.77–2.06, 0.41 |
+| 10k, 24 individual | 62.80 | 63.68 | 43.98 | 1.49×, 1.06–1.53, 0.18 |
+| 10k, six groups | 51.60 | 47.18 | 13.81 | 3.81×, 3.01–4.01, 0.38 |
+| 100k, 12 individual | 169.16 | 161.05 | 76.58 | 2.29×, 2.03–2.54, 0.21 |
+| 100k, four groups | 237.22 | 240.89 | 28.15 | 8.65×, 7.64–14.88, 2.70 |
+| 100k, after reopen | 127.51 | 124.49 | 33.99 | 3.71×, 3.36–4.33, 0.35 |
+| All cases through exit | 3,001 | 2,941 | 2,424 | 1.32×, 1.02–1.44, 0.16 |
+| All cases CPU | 3,849 | 3,525 | 2,908 | 1.30×, 1.24–1.48, 0.09 |
+
+At 100k, p95 individual write 16.56 → 7.74 ms and the
+slowest group of five 62.86 → 7.89. Across the four
+groups, CPU fell 268 → 56 ms, max timer gap 1.61 → 1.51.
+Peak tree RSS through exit 217 → 185 MiB, up to 28 descriptors
+on both, no observed children. Publication was noisy and its
+median rose 875 → 961 ms, paired 0.91× (0.63–1.35). Repeat
+the largest case in isolation. The 1k cases are inconclusive.
+
+`logs/p4-pages-*` covers both journal and page changes.
+The 351 focused tests include failed group commits,
+corruption and concurrent cursors. All passed. Eight selected
+checks also passed on each Node line. Public API, reference,
+type checks and the installed package passed, including
+40 commands and five scripted assignments on native Pi.
+
+The 100k-only rerun in `manifest-more` used nine more fresh
+rotations. Four groups 240 → 30 ms (8.06×, 7.62–10.04,
+SD 0.95). Individual writes 167 → 81 (2.04×, 1.73–2.56).
+A group after reopen 121 → 36 (3.48×, 2.95–4.21).
+Total 2,374 → 1,853 ms (1.28×, 1.10–1.50), CPU 3,093 →
+2,365 and peak RSS 193 → 185 MiB. Publication took 845 →
+896 ms on release versus candidate, but 1,030 → 896 ms
+against 54ff86e. Neither comparison establishes a change in
+publication. Identical checks across all 27 cells.
+
 ### Reading the results of a large dependency fan-in
 
 #### Identify work on every tool call
@@ -9939,3 +10503,197 @@ Collected heap was 23.79 → 23.84 MiB with the list held,
 21 descriptors and no observed subprocesses. Finding a later
 result still takes linear time. The direct loop reduces its
 cost substantially, without a second source of authority.
+
+### Paging a result larger than the cache
+
+`lab/page-tail.mjs` creates a fresh retained result, publishes
+it through `processArtifacts` and reads it through the actual
+dependency reader or `ToolPages`. No model or worker runs.
+The dependency starts at offset zero. Tool formatting includes
+the initial display page, so the first timed read uses its
+continuation. Compare each page to the original text or exact
+byte slice. Check the canonical wire cap. Repeat 24 times on
+32 MiB, then issue 16 reads together, choosing offsets from
+those already returned. Flip one byte near EOF, restore the
+timestamps, require rejection, repair by replacement and check
+the retry and full file digest. Charge creation, collection
+and all checks through exit.
+
+On Node 26.14, Btrfs, `pg-large` uses multilingual dependency
+text. `pg-tool` uses escape-heavy tool JSON. Three exploratory
+rotations in `lab/p4-thirty-three.sh`. The two diagnostics
+separate handing a large digest to the event loop in pieces
+from reading the file and hashing in parallel. Medians in ms.
+
+| Strategy | Dependency continuations | CPU | Max timer gap | Tool continuations | Max timer gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v0.2.2 | 2,739 | 3,069 | 95.62 | 951 | 17.68 |
+| `owner-sync` | 956 | 1,176 | 18.79 | 912 | 17.69 |
+| Slice the hash | 963 | 1,193 | 4.27 | 918 | 4.18 |
+| Web Crypto | 1,453 | 1,711 | 19.55 | 1,359 | 18.24 |
+| Read and hash a block at a time | 999 | 1,241 | 1.64 | 907 | 1.69 |
+| Start the next read before hashing | 603 | 1,189 | 1.50 | 569 | 1.65 |
+| Also keep just the page range | 377 | 433 | 1.47 | 372 | 1.74 |
+| Use 128 KiB blocks instead of 512 KiB | 389 | 469 | 1.97 | 386 | 1.50 |
+
+`lab/page-reads.py` stopped on a source indentation mismatch
+after making the first four prototypes. It generated no usable
+timings for the two range variants. See `logs/read-choices`
+and the failed `pg-tiny` and `pg-text` attempts. The corrected
+`lab/page-reads-two.py` built `pg-win` and `pg-sel`.
+`pg-mini` and `pg-tools` exercised them at 18 MiB first.
+Page fingerprints agreed across the 24 processes in each
+large run. At 12 MiB the existing reader already keeps file
+bytes, so there is less to gain (`pg-medium`, two rotations).
+
+#### Full verification with a bounded destination
+
+`lab/p4-thirty-four.sh` uses six rotations of release,
+`pg-before` (54ff86e) and `pg-ready` with just the reader
+change. Keep comparison through EOF for cached bytes. Files
+over 16 MiB use two 512 KiB blocks. Start the next read as
+soon as the prior read completes. Update SHA-256 and copy the
+overlap with the requested range before reusing that block.
+Hold just the two UTF-16 page spans that cover an arbitrary
+dependency offset, or up to 32 KiB from a tool cursor. Only
+derive that range from a checked index. Read the whole value
+on first use or when simultaneous callers need different
+offsets. Group only before opening the file. Custom ports
+still go through their own reads, copies and verification.
+
+`page-match` and `page-format` have identical page checks
+across the 18 processes within each run. Medians in ms,
+paired ratios against v0.2.2. The prior column separates
+the cost of the new path from gains earlier on this branch.
+
+| 32 MiB | Release | Prior | Candidate | Paired, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| Dependency first | 114 | 121 | 109 | 1.07×, 0.93–1.08, 0.07 |
+| Next 24 | 2,740 | 926 | 363 | 7.56×, 7.44–7.93, 0.17 |
+| Per-page p95 | 119.2 | 41.1 | 16.0 | 7.40×, 6.97–8.38, 0.52 |
+| 16 simultaneous | 1,449 | 39 | 28 | 53.30×, 50.87–56.31, 2.13 |
+| Process | 5,036 | 1,655 | 1,024 | 4.91×, 4.73–5.02, 0.12 |
+| Total CPU | 5,903 | 2,079 | 1,278 | 4.59×, 4.38–4.82, 0.18 |
+| Format and publish tool output | 219 | 224 | 217 | 1.01×, 0.98–1.01, 0.01 |
+| First tool read | 40 | 41 | 29 | 1.36×, 1.22–1.46, 0.09 |
+| Next 24 | 962 | 961 | 376 | 2.58×, 2.49–2.63, 0.06 |
+| Per-page p95 | 42.9 | 42.7 | 16.2 | 2.62×, 2.55–2.72, 0.07 |
+| 16 simultaneous | 314 | 45 | 33 | 9.25×, 8.71–10.13, 0.51 |
+| Process | 2,127 | 1,839 | 1,152 | 1.84×, 1.78–1.87, 0.03 |
+| Total CPU | 2,836 | 2,304 | 1,388 | 2.04×, 1.93–2.05, 0.05 |
+
+The change alone sped up the 24 reads by 2.55× (2.51–2.65)
+on dependencies and 2.51× (2.39–2.66) on tools. Maximum
+timer gap in that span was 96.83 → 1.42 and 18.01 → 1.61 ms
+against release. First dependency parse still took a long
+turn (88.57 → 79.33 ms). Peak MiB fell 1,372 → 375 and
+713 → 334, close to the prior commit. Heap after collecting
+the burst rose from 124.36 to 125.20 and 91.84 to 92.75 MiB.
+At most 36 → 21 descriptors, no observed children.
+
+`page-usual` keeps the same protocol with a 12 MiB dependency
+and 48 continuations. First page 36.26 → 38.69 ms was slower
+in every pair. Later reads 1,189 → 86 ms, paired 14.03×
+(12.33–18.14), but the prior commit already took 83 ms.
+Whole process 2,042 → 421 ms (4.88×, 4.78–5.01) versus
+417 ms previously. All three arms used up to 36 descriptors.
+Treat the difference from the prior commit as inconclusive.
+
+#### Keep one range for a burst, even with different offsets
+
+The first implementation still allocated a complete destination
+for a mixed burst. `lab/page-merge.py`, `lab/page-multi.mjs`
+and `lab/p4-thirty-five.sh` compare with that implementation
+at 32 MiB. Start with eight sequential reads, then issue eight
+bursts of 16 different or repeated offsets. Six fresh rotations.
+Use the span from the smallest requested start to the largest
+end. This can still be nearly the whole file for distant
+pages. For tools, the authenticated cursor already provides a
+byte offset, so use the same approach from the first read.
+
+In `pg-merge-dep` the combined burst time fell 228 → 136 ms
+(1.68×, 1.57–1.76). CPU fell 337 → 156. Maximum timer gap
+rose 2.27 → 2.96 ms in all six pairs. In `pg-merge-tool`,
+262 → 173 ms (1.52×, 1.45–1.54), CPU 367 → 194, maximum
+timer gap 8.27 → 8.02. Knowing the byte offset on the first
+read cut it from 28.49 to 17.59 ms (1.62×, 1.50–1.79).
+Both processes improved by 1.10× through exit, 1.15× in CPU.
+Peak RSS within 1 MiB. Same output digests in each comparison.
+
+`lab/p4-thirty-seven.sh` repeats the original three workloads
+on the final reader, `pg-final`. All 54 processes agreed on
+the checks within their workload. Six rotations. Medians in
+ms, paired against release. The 16 concurrent requests share
+an exact file reader and arrive before open. No sharing across
+separate processes, late arrivals or user-provided wrappers.
+
+| 32 MiB | Release | 54ff86e | Final | Paired, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| Dependency first | 114 | 123 | 108 | 1.03×, 0.98–1.08, 0.04 |
+| Next 24 | 2,752 | 906 | 364 | 7.59×, 7.54–7.68, 0.06 |
+| 16 simultaneous | 1,456 | 38.3 | 16.7 | 87.44×, 82.21–91.42, 3.03 |
+| Process | 5,070 | 1,655 | 1,023 | 4.96×, 4.78–5.03, 0.09 |
+| Total CPU | 5,947 | 2,087 | 1,247 | 4.77×, 4.45–4.93, 0.16 |
+| Tool first follow-up | 39.6 | 40.7 | 17.0 | 2.30×, 2.19–2.48, 0.11 |
+| Next 24 | 915 | 918 | 372 | 2.45×, 2.40–2.67, 0.11 |
+| 16 simultaneous | 309 | 43.0 | 21.2 | 14.58×, 14.39–14.82, 0.14 |
+| Process | 2,086 | 1,768 | 1,133 | 1.82×, 1.74–1.91, 0.06 |
+| Total CPU | 2,765 | 2,219 | 1,363 | 2.01×, 1.91–2.09, 0.07 |
+
+In `page-done` and `tool-done` the per-page p95 over the
+24 sequential reads was 119.46 → 15.87 and 40.76 → 16.18 ms.
+Max timer gap 97.75 → 1.55 and 17.75 → 1.50. Peak RSS in
+MiB 1,379 → 375 and 713 → 334. Heap after collection still
+rose 0.84 and 0.91 MiB. No observed children. Up to 36 → 21
+descriptors. The initial dependency decode had a 79.72 ms
+gap. Tool formatting and publication took 217 → 223 ms.
+
+`below-done` repeated the 12 MiB dependency control.
+First page again slower than release, 35.44 → 37.22 ms.
+48 further reads 1,209 → 83 ms (14.47×, 11.35–18.46),
+16 simultaneous 451 → 12 ms, peak 652 → 193 MiB, overall
+2,053 → 417 ms (5.00×, 4.15–5.39). The prior commit took
+407 ms overall. The new path is for files above the cache
+limit. No claim of an improvement on its predecessor at 12 MiB.
+
+#### Scaling a simultaneous read to 64 callers
+
+`lab/p4-thirty-eight.sh` runs `lab/fan-pages.mjs` at 32
+and 64. Six fresh rotations of release, `pg-before` and
+`pg-final` each, Node 26.14 on Btrfs. One warm-up access,
+then simultaneous requests for the same offset zero page
+from one 18,876,838-byte dependency. Compare each answer with
+the original text. Alter a byte near EOF, restore times, require
+rejection, repair and recheck. The 18 output digests at each
+width agreed. No provider or new worker starts during the burst.
+
+| Operation, ms | Release | 54ff86e | Final | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| 32 first | 101.56 | 19.11 | 11.14 | 9.23×, 8.85–9.53, 0.26 |
+| 32 p95 | 1,331 | 19.13 | 11.16 | 117.79×, 115.30–128.75, 5.50 |
+| 32 last | 1,377 | 19.13 | 11.16 | 121.84×, 119.25–131.94, 5.20 |
+| 32 through exit | 1,887 | 452 | 414 | 4.51×, 4.28–4.67, 0.17 |
+| 64 first | 182.72 | 21.88 | 13.51 | 13.54×, 12.49–14.18, 0.62 |
+| 64 p95 | 2,833 | 21.93 | 13.55 | 212.96×, 197.04–219.65, 8.89 |
+| 64 last | 2,955 | 21.94 | 13.55 | 222.26×, 207.70–227.47, 8.24 |
+| 64 through exit | 3,635 | 478 | 451 | 8.09×, 7.40–8.50, 0.42 |
+
+`burst-18` and `burst-64` include setup, publication, checks,
+collection and exit in the process rows. At 64, bytes read
+during the burst fell from 1.21 GB to 18.88 MB per Linux
+`rchar`. Burst CPU 3,792 → 16 ms, maximum timer gap
+2,606 → 3.65 ms. Process CPU 4,551 → 523 ms. Sampled peak
+RSS 2,886 → 282 MiB. Up to 84 → 21 descriptors and no
+observed descendants. While holding all 64 pages after GC,
+heap relative to before the burst changed from −0.87 to
++3.07 MiB. After dropping them, heap was 83.20 → 84.29 MiB
+and RSS 1,171 → 161 MiB. For 32, process CPU 2,355 → 478 ms,
+peak RSS 1,557 → 300 MiB, maximum gap 1,042 → 1.47 ms.
+
+Much of this came from sharing a verified read before
+`bd175bc`. The last change improved burst time by 1.72×
+and 1.61× relative to `54ff86e`. Against that version, the
+median process peak rose by 13 and 6 MiB. The large ratios
+apply to overlapping calls with the same built-in reader.
+See the sequential, mixed-offset, wrapper and single-page
+cases above for the limits of that comparison.
