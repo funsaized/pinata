@@ -450,6 +450,75 @@ test(
   },
 );
 
+test("non-Git discovery preserves explicit paths and exclusions on both scans", async (t) => {
+  const { root, git, artifacts } = await fixture(t, false);
+  for (const dir of ["src/deep", "src/.git", "src/.pinata", "src/node_modules", "skip"]) {
+    await mkdir(join(root, dir), { recursive: true });
+    await writeFile(join(root, dir, "a"), dir);
+  }
+  await writeFile(join(root, "src", "\uFFFD"), "valid replacement character");
+  await writeFile(join(root, "first"), "before");
+  const manifest = await captureManifest(root, git, artifacts, {
+    paths: [".", "src", "src/deep/a"],
+    excludePaths: ["skip"],
+    betweenScans: () => writeFile(join(root, "first"), "second"),
+  });
+  assert.equal(manifest.observation.status, "unstable");
+  assert.deepEqual(
+    manifest.entries.map((entry) => entry.path),
+    ["first", "src/deep/a", "src/\uFFFD"],
+  );
+  const explicit = await captureManifest(root, git, artifacts, { paths: ["src/node_modules"] });
+  assert.deepEqual(
+    explicit.entries.map((entry) => entry.path),
+    ["src/node_modules/a"],
+  );
+});
+
+test(
+  "non-Git discovery refuses ambiguous filenames before publication",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root, git, artifacts } = await fixture(t, false);
+    const path = Buffer.concat([Buffer.from(join(root, "bad-")), Buffer.from([0xff])]);
+    await writeFile(path, "unrepresentable");
+    try {
+      await assert.rejects(captureManifest(root, git, artifacts), { code: "ENOENT" });
+    } finally {
+      await rm(path);
+    }
+  },
+);
+
+test(
+  "non-Git discovery observes a directory replaced with a link between scans",
+  { skip: !posix },
+  async (t) => {
+    const { root, directory, git, artifacts } = await fixture(t, false);
+    const dir = join(root, "src");
+    const other = join(directory, "other");
+    await mkdir(dir);
+    await mkdir(other);
+    await writeFile(join(dir, "inside"), "inside");
+    await writeFile(join(other, "outside"), "outside");
+    const manifest = await captureManifest(root, git, artifacts, {
+      async betweenScans() {
+        await rm(dir, { recursive: true });
+        await symlink(other, dir);
+      },
+    });
+    assert.equal(manifest.observation.status, "unstable");
+    assert.deepEqual(
+      manifest.entries.map(({ path, mode }) => [path, mode]),
+      [["src", "120000"]],
+    );
+    await assert.rejects(
+      captureManifest(root, git, artifacts, { paths: ["src/outside"] }),
+      /traverses a link/,
+    );
+  },
+);
+
 test(
   "replacement capture retains modes and link objects without traversing links or accepting unsafe paths",
   { skip: !posix, timeout: 40_000 },

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { close, constants, fstat, lstat, open, readFile, type BigIntStats } from "node:fs";
 import { mkdir, readdir, readlink, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   artifactRefSchema,
@@ -17,7 +18,12 @@ import { GitCommands, gitLine, nulPaths } from "./git.ts";
 import { writeTreeBlobs } from "./git-blobs.ts";
 import { observedManifest, treeInput } from "./manifest.ts";
 import { repository } from "./location.ts";
-import { inspectWorkspaceFiles, sameFileState, workspacePath } from "./paths.ts";
+import {
+  inspectWorkspaceFiles,
+  sameFileState,
+  validateManifestPath,
+  workspacePath,
+} from "./paths.ts";
 
 export { validateManifest, readManifest } from "./manifest.ts";
 
@@ -29,23 +35,40 @@ const inspectFile = promisify(fstat);
 const readContents = promisify(readFile);
 const closeFile = promisify(close);
 
-async function filePaths(root: string, paths: string[]): Promise<string[]> {
-  const selected: string[] = [];
+async function filePaths(root: string, paths: string[], signal?: AbortSignal): Promise<string[]> {
+  const selected = new Set<string>();
   const visit = async (path: string): Promise<void> => {
+    signal?.throwIfAborted();
     const absolute =
       path === "." ? root : await workspacePath(root, path, { allowLeafSymlink: true });
     const info = await inspectPath(absolute);
     if (!info.isDirectory()) {
-      selected.push(path);
+      selected.add(path);
       return;
     }
-    for (const child of await readdir(absolute)) {
-      if ([".git", ".pinata", "node_modules"].includes(child)) continue;
-      await visit(path === "." ? child : `${path}/${child}`);
+    const children = await readdir(absolute, { withFileTypes: true });
+    let until = performance.now() + 1;
+    for (const [index, child] of children.entries()) {
+      if (index % 256 === 0 && performance.now() >= until) {
+        await setImmediate();
+        signal?.throwIfAborted();
+        until = performance.now() + 1;
+      }
+      if ([".git", ".pinata", "node_modules"].includes(child.name)) continue;
+      const name = path === "." ? child.name : `${path}/${child.name}`;
+      // Use directory entries for discovery only. Check each directory before
+      // descending and resolve ambiguous names as before. The scan checks
+      // every selected leaf and its ancestors again before opening the file.
+      if (child.isDirectory() || child.name.includes("\uFFFD")) await visit(name);
+      else {
+        const problem = validateManifestPath(name);
+        if (problem) throw new DomainError("invalid_input", `${problem}: ${name}`);
+        selected.add(name);
+      }
     }
   };
   for (const path of paths) await visit(path);
-  return [...new Set(selected)].sort();
+  return [...selected].sort();
 }
 
 async function readEntry(
@@ -112,7 +135,7 @@ async function scan(
       { signal: options.signal },
     );
     paths = [...new Set([...tracked.keys(), ...nulPaths(others.stdout)])].sort();
-  } else paths = await filePaths(root, options.paths ?? ["."]);
+  } else paths = await filePaths(root, options.paths ?? ["."], options.signal);
   type Observation = { entry: WorkspaceEntry } | { changed: boolean };
   type PendingFile = { path: string; absolute: string; before: BigIntStats };
   const prepare = async (path: string, absolute: string): Promise<Observation | PendingFile> => {

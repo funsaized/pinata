@@ -13675,3 +13675,176 @@ intent and command return, then 82 ms until the outcome.
 `m-final` took 1,968, 648 and 111 ms. Resume took 309
 and 322. The command interval includes dispatch. It
 does not estimate a network install.
+
+#### Discovery outside Git
+
+Shared workspaces can have no Git checkout. The release
+visits every listed name, resolves the root again and
+checks each ancestor before it even knows whether it
+will descend. The actual scan does those checks again.
+Measure the two costs separately. Continue to check
+every opened file, including the second scan and each
+fresh capture.
+
+`lab/ng-work.mjs` prepares a shared workspace, captures
+it twice through the normal layer and verifies the full
+snapshots and manifests. Between captures edit a file
+without changing size or mtime. The source is under
+/tmp on tmpfs, outside any repository. Publish artifacts
+through the durable owner on Btrfs. Each of the three
+screens rotates once with IO counters. `ng-first` has
+128 files four levels down. `ng-tall` has 1,024 at
+depth 16. `ng-many` has 384 and a separate directory
+per file at depth six. All eight arms matched all three
+sets of checks.
+
+`lab/ng-gen.py` compares sharing checks for adjacent
+names with using directory entry types, yielding at
+intervals, iterating the directory and visiting groups
+of directories at once. Both captures together in ms.
+The last three columns use the tall fixture. Count
+promise and callback lstat calls together.
+
+| Method | First | Tall | Many | CPU | realpath | lstat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Release | 830 | 2,448 | 1,414 | 2,484 | 4,300 | 84,846 |
+| Branch | 829 | 2,365 | 1,395 | 2,389 | 4,300 | 84,846 |
+| Batch path checks | 821 | 1,569 | 1,510 | 1,433 | 392 | 17,994 |
+| Directory entry types | 828 | 1,685 | 1,172 | 1,404 | 200 | 11,110 |
+| Also yield | 783 | 1,357 | 1,179 | 1,273 | 200 | 11,110 |
+| Iterate open directory | 809 | 1,387 | 1,364 | 1,294 | 200 | 11,110 |
+| Visit 16 directories | 801 | 1,373 | 1,071 | 1,294 | 200 | 11,110 |
+| Also group parents | 856 | 1,423 | 991 | 1,326 | 200 | 11,110 |
+
+`ng-dirty` found one difference in 57 cases against the
+release. When a filename contained an undecodable byte,
+skipping the first lookup changed an immediate ENOENT
+into an unstable snapshot. Keep the old lookup when
+a name contains a replacement character. A valid name
+can include it too. Repeat the comparison with multiple
+errors to test ordering. See `lab/ng-check.py`.
+
+`ng-vectors` found one difference with directory
+iteration and two with grouped traversal. Both could
+report the wrong first invalid path. Grouped traversal
+could also replace a missing-file error with a later
+invalid-path error. Keep depth-first traversal. Use
+directory entry types, validate each name, check each
+directory before descending and yield periodically.
+On a filesystem that omits entry types Node may still
+need extra lookups. No change to Git discovery.
+
+In `ng-pilot`, two rotations with 2,048 files at depth
+12, the two captures together took 3,562 ms on v0.2.2,
+3,501 before the change and 1,830 with it. CPU went
+4,096 → 3,994 → 2,223 ms. Sharing parent checks took
+1,859 ms and 2,200 CPU.
+
+`logs/file-discovery-*` passed the repository check,
+446 focused tests, API, reference and installed package
+with scripted Pi 1.10.0. The documentation command
+passed. Thirteen selected tests passed on each of
+Node 22.19, 24.19 and 26.14. `ng-same-<version>`
+matched all 60 outcomes against v0.2.2 on each.
+
+##### Capture after a same-size edit
+
+`ng-small` and `ng-tower` rotate the release, `jr-good`
+and `ng-good` six times on 256 files one level down
+and 2,048 files twelve levels down. `ng-spread` uses
+six pairs on 2,048 files, one per directory under eight
+levels. An extra symlink in each. Capture starts with
+a confirmed stop receipt. Both calls read each file
+twice. Reading the returned snapshot, checking every
+saved file and removing the source are charged only
+in the outer time. Times in ms, ratios against v0.2.2
+with range, SD and wins.
+
+| Shape | Phase | Release | Before | After | Paired |
+| --- | --- | ---: | ---: | ---: | --- |
+| Small | First | 491 | 523 | 538 | 1.02 (0.50–1.06, 0.214) 4 |
+| | After edit | 364 | 373 | 361 | 1.07 (0.72–1.26, 0.180) 4 |
+| | Both | 859 | 884 | 922 | 1.01 (0.65–1.13, 0.171) 4 |
+| | Capture CPU | 483 | 479 | 418 | 1.16 (1.14–1.21, 0.025) 6 |
+| | Through exit | 1,122 | 1,148 | 1,233 | 1.03 (0.68–1.09, 0.151) 4 |
+| Tall | First | 2,363 | 2,312 | 1,577 | 1.55 (1.24–1.74, 0.179) 6 |
+| | After edit | 1,383 | 1,430 | 587 | 2.45 (1.99–2.66, 0.229) 6 |
+| | Both | 3,728 | 3,718 | 2,165 | 1.77 (1.45–2.00, 0.186) 6 |
+| | Capture CPU | 4,014 | 3,947 | 2,292 | 1.79 (1.71–1.87, 0.053) 6 |
+| | Through exit | 4,111 | 4,103 | 2,557 | 1.66 (1.38–1.83, 0.152) 6 |
+| Spread | First | 2,837 | | 2,237 | 1.25 (1.13–1.37, 0.096) 6 |
+| | After edit | 1,903 | | 1,207 | 1.57 (1.48–1.66, 0.077) 6 |
+| | Both | 4,797 | | 3,435 | 1.38 (1.26–1.44, 0.075) 6 |
+| | Capture CPU | 5,027 | | 3,687 | 1.37 (1.34–1.44, 0.038) 6 |
+| | Through exit | 5,220 | | 3,855 | 1.35 (1.23–1.40, 0.067) 6 |
+
+The paired and independent medians disagree at 256
+files. No claim for latency there. On the tall input the
+two captures improved 1.83× against just the preceding
+branch (1.50–2.36, SD 0.331, six wins). Peak RSS vs release
+in MiB went 273 → 275, 333 → 302, 334 → 305. Tree CPU
+1,347 → 1,306, 5,286 → 3,571 and 6,390 → 4,997 ms.
+
+Maximum 2 ms timer gaps during the two captures were
+5.56 → 5.04, 31.74 → 5.80 and 28.57 → 4.38 ms. On
+the tall tree the preceding branch was already at 5.41.
+There, p99 loop delay rose from 1.80 to 1.95 ms on
+first capture and 1.70 to 1.98 on the second. The
+latter lost all six pairs. Retest with external input.
+
+`ng-large` extends this to 10,000 files at depth
+16 plus two levels per group of 32 files. Six fresh
+alternating pairs. All pairs agreed on the checks.
+
+| Phase | Release | Branch | Paired | Range | SD |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 11,510 | 6,158 | 1.86 | 1.70–2.02 | 0.112 |
+| After edit | 7,274 | 1,875 | 3.89 | 3.52–4.01 | 0.185 |
+| Both | 18,754 | 8,079 | 2.31 | 2.13–2.46 | 0.116 |
+| Capture CPU | 23,419 | 11,353 | 2.06 | 2.04–2.13 | 0.035 |
+| Maximum gap | 148.25 | 19.52 | 7.56 | 6.77–7.73 | 0.350 |
+| Through exit | 19,735 | 8,895 | 2.20 | 2.05–2.33 | 0.102 |
+| Tree CPU | 25,906 | 13,605 | 1.91 | 1.87–1.96 | 0.029 |
+| Peak tree MiB | 394 | 395 | 1.00 | 0.96–1.09 | 0.045 |
+
+Every row except RSS improved in all six pairs. P99
+delay was worse in all six pairs. First 1.72 → 1.89,
+second 1.19 → 1.65 ms. Gaps over 16 ms per two
+captures fell from six to three. No observed survivors,
+108 descriptors at most across the four fixtures.
+
+`ng-small-more` repeats 256 files in 12 fresh alternating
+pairs. Both captures 930 → 870 ms (1.04, 0.84–1.26,
+SD 0.103, ten wins). CPU 483 → 399 ms (1.24,
+1.10–1.29, SD 0.061, 12). Through exit 1,195 → 1,142
+(1.03, 0.90–1.11, SD 0.067, nine). Peak 273 → 274 MiB.
+
+##### Input arriving during capture
+
+`ng-keys` adds `lab/ng-keys.py` to the tall case. Another
+process sends numbered lines every 2 ms, about 485 per
+second in both arms. Measure from the sender to the
+host's line handler for each line sent during capture.
+Drain the pipe and reap the sender. Eight pairs. Within
+each trial compute the percentile, then compare across
+trials. Time in ms. No rendering in this test.
+
+| Percentile | Release | Branch | Ratio | Range | SD | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First p50 | 0.023 | 0.030 | 0.76 | 0.73–0.83 | 0.042 | 0 |
+| First p95 | 0.295 | 0.329 | 0.84 | 0.75–0.96 | 0.077 | 0 |
+| First p99 | 7.59 | 1.15 | 5.88 | 3.59–11.02 | 2.362 | 8 |
+| First maximum | 30.34 | 3.39 | 9.33 | 1.82–12.63 | 3.333 | 8 |
+| Edited p50 | 0.022 | 0.035 | 0.68 | 0.54–0.77 | 0.078 | 0 |
+| Edited p95 | 0.254 | 0.437 | 0.56 | 0.47–0.91 | 0.149 | 0 |
+| Edited p99 | 11.53 | 1.89 | 6.43 | 4.88–8.38 | 1.339 | 8 |
+| Edited maximum | 25.75 | 3.19 | 8.21 | 6.47–9.66 | 1.049 | 8 |
+
+Keep the discovery change. All eight trials lost by
+fractions of a millisecond on median and p95 delivery.
+The p99 and maximum waits fell by several milliseconds
+and both captures finished earlier in all eight pairs.
+Through exit 4,401 → 2,690 ms, CPU 5,508 → 3,638,
+peak 390 → 357 MiB. At most 131 descriptors, no observed
+survivors. All 40 runs in these two repeats agreed with
+the matching release checks.
