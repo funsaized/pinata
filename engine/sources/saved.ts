@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   assignmentKey,
   configSchema,
@@ -9,6 +10,7 @@ import {
   queryResultSchema,
   surfaceCallSchema,
   type CoreState,
+  type Manifest,
   type Owner,
   type Transition,
   type RuntimeEvent,
@@ -31,7 +33,8 @@ import { readChanges } from "../runtime/changes.ts";
 import { surfaceError, type RuntimeSource, type SnapshotEvent } from "./runtime.ts";
 
 type SavedView = {
-  workspace: string;
+  manifest: Manifest;
+  bytes: number;
   state: CoreState;
   snapshot?: CoreState;
   history: Array<{ digest: string; transition: Transition }>;
@@ -40,6 +43,9 @@ type SavedView = {
 
 type SavedIndex = { view: WeakRef<SavedView>; check?: SavedCheck };
 type Inspection = { view: SavedView; owner?: Owner };
+
+export const recentRunLimit = 8;
+export const recentJournalBytes = 128 * 1024 * 1024;
 
 // A reader owns its index. Counting live indexes must not dereference
 // unrelated views and keep their full histories alive through this job.
@@ -58,8 +64,8 @@ function remember(view: SavedView, check: SavedCheck): void {
     if (!other?.check) continue;
     if (
       directory === check.directory ||
-      next.size >= 8 ||
-      bytes + other.check.size > 128 * 1024 * 1024
+      next.size >= recentRunLimit ||
+      bytes + other.check.size > recentJournalBytes
     ) {
       other.check = undefined;
       continue;
@@ -114,7 +120,8 @@ async function readView(directory: string): Promise<Inspection> {
     transition: record.transition,
   }));
   const view = {
-    workspace: inspected.manifest.workspace,
+    manifest: inspected.manifest,
+    bytes: inspected.check.size,
     state,
     history: prior && suffix ? prior.history.concat(history) : history,
   };
@@ -123,7 +130,20 @@ async function readView(directory: string): Promise<Inspection> {
 }
 
 export async function openSavedSource(directory: string): Promise<RuntimeSource> {
-  const { view, owner } = await inspect(resolve(directory));
+  return savedSource(directory, await inspect(resolve(directory)));
+}
+
+export async function openProjectSource(
+  directory: string,
+  expected: Manifest,
+): Promise<{ source: RuntimeSource; bytes: number }> {
+  const inspected = await inspect(directory);
+  if (!isDeepStrictEqual(inspected.view.manifest, expected))
+    throw new DomainError("conflict", "The selected run changed while opening its saved history");
+  return { source: savedSource(directory, inspected), bytes: inspected.view.bytes };
+}
+
+function savedSource(directory: string, { view, owner }: Inspection): RuntimeSource {
   const { state } = view;
   const messages = new MessageQueries();
   const ownerEpoch = owner?.epoch ?? `saved/${view.history.at(-1)?.digest ?? "empty"}`;
@@ -163,7 +183,7 @@ export async function openSavedSource(directory: string): Promise<RuntimeSource>
   });
   const source: RuntimeSource = {
     run: state.run,
-    location: { workspace: view.workspace, directory },
+    location: { workspace: view.manifest.workspace, directory },
     capabilities: {
       live: false,
       control: false,

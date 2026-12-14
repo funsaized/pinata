@@ -374,6 +374,92 @@ test("non-Git discovery validates manifests and skips unreadable evidence withou
   assert(foreign.startsWith(first));
 });
 
+test("a project reader stays with the selected run across reuse of the same directory", async (t) => {
+  const workspace = await temporary(t);
+  const directory = await save(workspace, "first");
+  const manifest = join(directory, "run.json");
+  const original = JSON.parse(await readFile(manifest, "utf8"));
+  const catalog = projectRuns(workspace, () => []);
+  const [first] = (await catalog.list()).runs;
+  const active = await catalog.open(first);
+  assert.equal(active.run, first.run);
+  await writeFile(manifest, JSON.stringify({ ...original, run: "second" }));
+  await assert.rejects(catalog.open(first), { code: "conflict" });
+  const [second] = (await catalog.list()).runs;
+  const next = await catalog.open(second);
+  assert.equal(next.run, "second");
+  assert.equal(next.snapshot().snapshot.run, "second");
+  assert.equal(active.snapshot().snapshot.run, "first");
+
+  await writeFile(
+    manifest,
+    JSON.stringify({
+      ...original,
+      run: "second",
+      createdAt: "2026-11-16T00:00:00.000Z",
+    }),
+  );
+  await assert.rejects(catalog.open(second), { code: "conflict" });
+  const [replacement] = (await catalog.list()).runs;
+  const current = await catalog.open(replacement);
+  assert.notEqual(current, next);
+  assert.equal(current.run, "second");
+  assert.equal(current.capabilities.control, false);
+  assert.equal(await catalog.open(replacement), current);
+});
+
+test("a manifest change between selection and saved replay cannot populate the project catalog", async (t) => {
+  const workspace = await temporary(t);
+  const directory = await save(workspace, "selected");
+  const manifest = join(directory, "run.json");
+  const original = await readFile(manifest);
+  const saved = JSON.parse(original.toString("utf8"));
+  const catalog = projectRuns(workspace, () => []);
+  const [selection] = (await catalog.list()).runs;
+  const read = readFile;
+  let changed = false;
+  const hook = t.mock.method(fs.promises, "readFile", async (path: string) => {
+    const bytes = await read(path);
+    if (path === manifest && !changed) {
+      changed = true;
+      await writeFile(manifest, JSON.stringify({ ...saved, workspace: join(workspace, "other") }));
+    }
+    return bytes;
+  });
+  try {
+    syncBuiltinESMExports();
+    await assert.rejects(catalog.open(selection), { code: "conflict" });
+    assert(changed);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+    await writeFile(manifest, original);
+  }
+  const source = await catalog.open(selection);
+  assert.equal(source.location?.workspace, workspace);
+  assert.equal(source.snapshot().snapshot.run, selection.run);
+});
+
+test("the catalog preserves active readers across concurrent opens and other histories", async (t) => {
+  const workspace = await temporary(t);
+  for (let i = 0; i < 12; i++) await save(workspace, "saved-" + i);
+  const catalog = projectRuns(workspace, () => []);
+  const { runs } = await catalog.list();
+  assert.equal(runs.length, 12);
+  const [first, ...others] = runs;
+  const concurrent = await Promise.all(Array.from({ length: 5 }, () => catalog.open(first)));
+  for (const reader of concurrent) assert.equal(reader, concurrent[0]);
+  const active = await Promise.all(others.map((run) => catalog.open(run)));
+  assert.equal(await catalog.open(first), concurrent[0]);
+  for (const [i, run] of others.entries()) {
+    assert.equal(await catalog.open(run), active[i]);
+    assert.equal(active[i].snapshot().snapshot.run, run.run);
+  }
+  const second = await projectRuns(workspace, () => []).open(first);
+  assert.notEqual(concurrent[0], second);
+  assert.notEqual(concurrent[0].capabilities, second.capabilities);
+});
+
 test("a project listing checks every store and resolves each workspace again after reading the manifests", async (t) => {
   const root = await temporary(t);
   const first = join(root, "repo-a");

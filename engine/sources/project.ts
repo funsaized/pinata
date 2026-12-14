@@ -1,11 +1,11 @@
 import type { Dirent } from "node:fs";
 import { readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { DomainError, manifestSchema } from "../contracts/index.ts";
+import { DomainError, manifestSchema, type Manifest } from "../contracts/index.ts";
 import { fileBatches } from "../storage/file-batches.ts";
 import { isMissing } from "../storage/io.ts";
 import { discoverWorkspaceStore } from "../workspace/location.ts";
-import { openSavedSource } from "./saved.ts";
+import { openProjectSource, recentJournalBytes, recentRunLimit } from "./saved.ts";
 import type { RuntimeSource } from "./runtime.ts";
 
 export type ProjectRun = {
@@ -73,19 +73,53 @@ async function projectIdentity(workspace: string): Promise<string> {
   return location.commonDirectory ?? location.root;
 }
 
-async function readManifest(directory: string): Promise<ProjectRun | undefined> {
+type SelectedRun = { directory: string; manifest: Manifest };
+
+async function readManifest(directory: string): Promise<SelectedRun | undefined> {
   const canonical = await realpath(directory);
   const saved = manifestSchema.parse(
     JSON.parse(await readFile(join(canonical, "run.json"), "utf8")),
   );
   if ((await realpath(saved.store)) !== canonical) return undefined;
-  return {
-    run: saved.run,
-    workspace: saved.workspace,
-    directory: canonical,
-    createdAt: saved.createdAt,
-    live: false,
-    control: false,
+  return { directory: canonical, manifest: saved };
+}
+
+// An open saved run is a fixed view. Preserve its identity while a caller
+// holds it and keep a small working set for switching back and forth.
+// Another catalog has its own readers, capabilities and cursors.
+function projectReaders() {
+  const readers = new Map<string, { ref: WeakRef<RuntimeSource>; bytes: number }>();
+  const recent = new Map<string, { source: RuntimeSource; bytes: number }>();
+  const collected = new FinalizationRegistry<string>((key) => {
+    if (!readers.get(key)?.ref.deref()) readers.delete(key);
+  });
+  return async ({ directory, manifest }: SelectedRun): Promise<RuntimeSource> => {
+    const key = JSON.stringify([directory, manifest]);
+    let reader = readers.get(key);
+    let source = reader?.ref.deref();
+    if (!source || !reader) {
+      const opened = await openProjectSource(directory, manifest);
+      // Concurrent opens verify independently if reading already began.
+      const shared = readers.get(key)?.ref.deref();
+      if (shared) return shared;
+      source = opened.source;
+      reader = { ref: new WeakRef(source), bytes: opened.bytes };
+      readers.set(key, reader);
+      collected.register(source, key);
+    }
+    // Bound extra readers by the same journal sizes as their indexes.
+    // Leave a single oversized reader entirely in the caller's hands.
+    if (reader.bytes > recentJournalBytes) return source;
+    recent.delete(key);
+    recent.set(key, { source, bytes: reader.bytes });
+    let bytes = 0;
+    for (const item of recent.values()) bytes += item.bytes;
+    for (const [id, item] of recent) {
+      if (recent.size <= recentRunLimit && bytes <= recentJournalBytes) break;
+      bytes -= item.bytes;
+      recent.delete(id);
+    }
+    return source;
   };
 }
 
@@ -95,7 +129,7 @@ export function projectRuns(
   workspace: string,
   sources: () => readonly RuntimeSource[],
 ): ProjectRunCatalog {
-  const opened = new Map<string, RuntimeSource>();
+  const openReader = projectReaders();
   return {
     workspace,
     async list() {
@@ -121,7 +155,15 @@ export function projectRuns(
         for (const manifest of manifests) {
           if (manifest.status === "rejected") skipped++;
           else if (manifest.value) {
-            const run = manifest.value;
+            const { directory, manifest: saved } = manifest.value;
+            const run = {
+              run: saved.run,
+              workspace: saved.workspace,
+              directory,
+              createdAt: saved.createdAt,
+              live: false,
+              control: false,
+            };
             const dated = { run, time: created(run) };
             const group = groups.get(run.workspace);
             if (group) group.push(dated);
@@ -180,15 +222,13 @@ export function projectRuns(
       const checked = await readManifest(directory);
       if (
         !checked ||
-        (await projectIdentity(checked.workspace)) !== identity ||
-        checked.run !== run.run
+        checked.directory !== directory ||
+        checked.manifest.run !== run.run ||
+        (run.createdAt !== undefined && checked.manifest.createdAt !== run.createdAt) ||
+        (await projectIdentity(checked.manifest.workspace)) !== identity
       )
         throw new DomainError("conflict", "This run no longer belongs to the selected project");
-      const existing = opened.get(directory);
-      if (existing) return existing;
-      const source = await openSavedSource(directory);
-      opened.set(directory, source);
-      return source;
+      return openReader(checked);
     },
   };
 }

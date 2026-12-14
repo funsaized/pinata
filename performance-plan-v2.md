@@ -8944,3 +8944,132 @@ and 4.64 ms vs 7.08, 7.32 and 4.63 in the release. The long
 history lost all six pairs on close, with no clear change against
 the middle arm. Through exit across all four runs took 2,289 /
 1,647 / 1,632 ms. Do not project the larger gains onto small runs.
+
+### What the project catalog keeps
+
+The saved reader's weak journal index has its own limit. A project
+catalog also had a strong map of every opened source, including
+readers the caller had released. The key was just the directory.
+Reusing a directory could pass a check against the new manifest
+and still return the old source.
+
+Measure with release histories, the catalog still in scope, at
+least one collection in a later event-loop turn and explicit weak
+references to the readers. Keep callers' open views intact.
+Require the last few repeated visits to stay under 2 ms each
+at p95 and no retained oversized source after the caller releases
+it. Check the cost of a miss. A new reader still has to verify
+the journal and referenced evidence.
+
+#### Comparing retention choices
+
+`lab/cat-seeds.mjs` creates 24 distinct v0.2.2 mixed histories
+from 10,000 through 12,300 revisions in steps of 100. Move them
+to the same project, rewriting only the location in the manifest.
+Check journal and checkpoint hashes before and after. Visit each
+run, get the full snapshot, check its digest and immediately
+reopen the same reader. Hold every eighth reader and check each
+one again before releasing it. Repeat the last three runs twice
+with explicit collections between visits.
+
+In the first screen, `abandon-view`, the test loop itself kept one
+reader alive even after dropping the catalog. Moving those reads
+into their own function in `lab/catalog-drop.mjs` removed that
+reference. `drop-swap` repeats the experiment. `drop-touch`
+instead visits 12 histories, returning to the first after each new
+one, then cycles twice among the last four. Two rotations each,
+Node 26.14, Btrfs. Elapsed times below include first snapshot on
+each revisit. Collection and digest checks are outside these
+intervals.
+
+| Treatment on `cb459cc` | 24 visits, heap over baseline after release (MiB) | Six revisits (ms) | Eight revisits, four runs (ms) |
+| --- | ---: | ---: | ---: |
+| Keep all | 78.4 | 4.9 | 5.6 |
+| Weak only | −0.3 | 723 | 883 |
+| Three most recently opened, in creation order | 12.2 | 3.8 | 811 |
+| Three most recently used | 10.2 | 333 | 836 |
+| Four most recently used | 14.0 | 331 | 411 |
+| Six most recently used | 21.6 | 4.3 | 5.5 |
+| Eight most recently used | 29.0 | 4.1 | 5.5 |
+
+Keep the same eight-run and 128 MiB journal size limits as the
+index. This allows switching among the same number of views.
+A catalog does not keep a reader above the byte limit alive on
+its own. These are input bytes, not a heap allowance. A weak
+reference preserves the identity of readers still in use even
+after eviction. A late finalizer cannot remove a replacement
+that is still alive. Collection timing is up to the runtime.
+
+Use the canonical directory and the entire parsed v1 manifest as
+the identity for this catalog. Recheck workspace membership and
+manifest before lookup. When replay reads the manifest again,
+compare it with the selection before returning or caching the new
+source. Explicitly bound sources still take precedence. A saved
+source remains an immutable view, including while switching to a
+recent view. Open another reader for a new verification. Catalogs
+never share source capabilities or cursor signatures.
+
+#### Fresh comparisons
+
+`lab/p4-twenty-seven.sh` runs six rotating triples on each
+workload. Each column is a median. The intermediate arm has all
+the changes through `d1ddf30`. These tests exercise the catalog,
+not the lifetime of separate routers owned by Pi or the standalone
+viewer. Include full-file checks, collections, setup and shutdown
+in elapsed through exit.
+
+| Metric | v0.2.2 | Previous | Bounded |
+| --- | ---: | ---: | ---: |
+| `cat-retain`, 24 initial visits (ms) | 3,882 | 2,436 | 2,443 |
+| Per-trial p95 visit (ms) | 178 | 118 | 118 |
+| Heap after release (MiB over baseline) | 108.9 | 79.8 | 30.5 |
+| Six revisits (ms) | 5.38 | 4.47 | 4.14 |
+| Through exit (ms) | 5,915 | 4,280 | 3,769 |
+| CPU through exit (ms) | 11,737 | 9,053 | 6,597 |
+| Peak observed RSS (MiB) | 366 | 339 | 316 |
+| `cat-rotate`, 12 plus returns (ms) | 2,044 | 1,309 | 1,307 |
+| Heap after release (MiB over baseline) | 53.7 | 41.3 | 29.6 |
+| Eight revisits (ms) | 5.58 | 5.72 | 5.71 |
+| Through exit (ms) | 3,818 | 2,950 | 2,796 |
+| CPU through exit (ms) | 8,207 | 6,759 | 6,023 |
+| Peak observed RSS (MiB) | 275 | 256 | 246 |
+| `cat-large`, 1M fixed revisions, first visit (ms) | 9,291 | 4,986 | 5,014 |
+| Heap while open (MiB over baseline) | 227.0 | 227.1 | 227.1 |
+| Heap after release (MiB over baseline) | 227.0 | 227.1 | 0.98 |
+| Through exit (ms) | 11,815 | 7,370 | 6,994 |
+| CPU through exit (ms) | 18,174 | 14,109 | 12,527 |
+| Peak observed RSS (MiB) | 950 | 906 | 918 |
+
+Elapsed through exit improved 1.56× (1.52–1.59, paired SD
+0.025), 1.36× (1.34–1.38, 0.014) and 1.69× (1.65–1.73,
+0.033) against the release. Forced GC is a significant part of
+that measure. The first set of 24 visits alone was essentially
+unchanged against the intermediate arm (0.995×). Whole elapsed
+against that arm improved 1.13× and CPU 1.36×. The eight visits
+in `cat-rotate` lost five of six pairs against v0.2.2 (0.98×,
+0.93–1.01, SD 0.027). Per-trial p95 was 0.79 vs 0.77 ms.
+
+After releasing caller references, all six trials of each case
+kept 8, 8 and 0 original sources alive, down from 24, 12 and
+1. The million-revision journal is 422,790,504 bytes. About
+226 MiB of retained heap disappeared when the reader went away.
+Do not treat dividing by the remaining 0.98 MiB as a speedup.
+The caller pays a cold open on a later miss. Each arm reported
+21 descriptors and one active resource at this point. After
+dropping the catalog no original sources remained.
+
+`logs/cat-bound-old` shows all three new tests failed on the
+previous build. They exercise a different run and a later creation
+time at the same path, replacement of the manifest between reads,
+concurrent opens, interleaving twelve readers and identity across
+catalogs. All passed on Node 22.19, 24.19 and 26.14. The combined
+run passed 277 tests, `npm run check`, API and reference checks and
+the package smoke. See `logs/cat-bound-*`.
+
+`cat-relist` checks the earlier list change on 1, 8, 128, 1,000
+and 10,000 runs. Six rotations compared the exact listing and
+CLI output hashes. A first list with 10,000 runs across 32 roots
+took 780 / 186 / 185 ms. The first list of a single run took
+3.36 / 3.65 / 3.51 ms. Elapsed through exit took 2,952 / 1,064 /
+1,075 ms (2.76× vs release, 1.00× vs previous). The grouping
+change still accounts for the speedup.
