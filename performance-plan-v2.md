@@ -6641,3 +6641,87 @@ Node 24.19 passed `npm run check` with the existing workspace warnings.
 The supervision, backend, process and Windows test files passed
 62 cases and skipped seven on Linux. After simplifying one assertion,
 all 32 supervision cases passed again (`logs/shell-{v1,edited}.*`).
+
+### A disposed view can keep a closed run alive
+
+A caller that saves the function returned by `subscribe` kept both
+the callback and the entire runtime alive after calling it. Removing
+the subscriber from the set left the reverse references intact.
+A pending callback also kept the runtime through its rejection handler.
+This is separate from an open run's necessary history.
+
+I compared detaching the listener alone, adding a weak reference to the
+host, and separating late failure reporting from the host. With three
+closed runs and pending promises, detaching alone freed the listeners
+but kept all three hosts, about 26 MiB. Both other designs released
+them. A weak reference could lose a diagnostic after collection.
+Keep the error sink. Each inactive handle now points at an empty
+subscriber, and a late rejection can still reach the observer and
+bounded diagnostics. See `subscriber-designs/`,
+`lab/subscription-variants.py` and `lab/subscription-code.py`.
+
+`subscriber-pairs/paired` compares d5175bc and cc0350f with this
+change. Five alternating pairs in fresh Node 26.14 processes opened
+and closed four copies in succession of the same verified mixed
+10,000-revision history per case. Each open subscribed to the initial
+snapshot through the runtime source. The probe verified the result
+count, revision, close and journal hash. It forced collections on
+separate turns and counted live callbacks and hosts with weak
+references and V8 object counts. These are retained sizes. Timing
+includes intrusive object inspection and has no benchmark meaning.
+
+| What the caller kept | Closed runtimes, all five pairs | Heap growth in MiB, median | SD in MiB |
+| --- | ---: | ---: | ---: |
+| Already called disposer | 4 → 0 | 33.724 → 0.289 | 0.068 → 0.001 |
+| Disposer after close | 4 → 0 | 33.733 → 0.318 | 0.017 → 0.001 |
+| Disposer after callback threw | 4 → 0 | 33.631 → 0.166 | 0.026 → 0.003 |
+| Unresolved callback after removal | 4 → 0 | 33.601 → 0.183 | 0.012 → 0.004 |
+| Closed runtime itself | 4 → 4 | 33.569 → 34.163 | 0.010 → 0.091 |
+
+Dropping everything released the hosts on both sides. The first
+probe (`subscriptions-study/`) accidentally kept the last handle
+through a loop variable during that control. `lab/subscribers.mjs`
+now lets that stack frame return before sampling. Node 24.19 passed
+`npm run check` and 134 runtime, execution and event tests, including
+a late rejection after close and an observer that also throws
+(`logs/sub-v1.*`).
+
+#### Keep the disposers across five 1,000-assignment queues
+
+`lab/held-host.mjs` adds one snapshot subscription per queue to
+[the earlier host test](#after-five-large-queues). It unsubscribes
+immediately but keeps all five functions until after idle. One
+Node 26.14 process per version. Each ran the full scripted queue
+five times in its own stores at capacity eight, with 26,001 revisions
+per queue. All ten queues passed the execution checks, accounted
+for usage, closed and released their workspaces. No sampled child
+remained. See `stale-handle-queues/results` and the per-run files.
+
+| Collected MiB | Start | 1 | 2 | 3 | 4 | 5 | Idle | Handles dropped |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Release heap | 45.84 | 116.39 | 177.27 | 237.43 | 299.64 | 360.03 | 359.22 | 56.34 |
+| Candidate heap | 46.03 | 52.89 | 52.91 | 52.97 | 53.15 | 53.37 | 52.45 | 52.46 |
+| Release array buffers | 0.21 | 22.45 | 44.43 | 66.36 | 88.72 | 110.02 | 110.02 | 0.33 |
+| Candidate array buffers | 0.21 | 0.33 | 0.33 | 0.33 | 0.33 | 0.33 | 0.33 | 0.33 |
+
+Each saved function kept one release runtime, store, observer, backend
+and model runtime. All five sets disappeared when released. None
+remained on the candidate even while the caller kept the functions.
+The one loader prototype on the branch was present from the start.
+The count of process listeners stayed at 21 and the descriptors rose
+from 21 to 22 once. No active resources remained between queues.
+Each 350 ms idle sample used under 1 ms of CPU. Disk evidence still
+grew by about 76 MB per run. The release took 426 s through exit,
+the candidate 245 s. Repeated V8 object counts become especially
+expensive with several retained heaps and inflate RSS. Do not treat
+these process times as a throughput comparison. The retained object
+counts and the separate open/close pairs establish the leak.
+
+The diagnostic observer itself could also throw on every failure.
+Only the original failure used the existing 100-entry limit. Passing
+both errors through the same limit kept the latest 100, including
+observer errors, in the new 150-failure test. The release retained
+200. This affects recent in-memory diagnostics only. The object
+measurements above precede this last correction. See
+`logs/sub-errors-old` and `logs/sub-edited.{check,focus}`.
+All 135 focused cases passed after the correction.

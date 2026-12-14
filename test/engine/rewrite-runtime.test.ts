@@ -409,6 +409,59 @@ test("subscriptions replay committed IDs, isolate failing hooks and preserve imm
   stopReplay();
 });
 
+test("detached subscriptions still report pending failures after shutdown", async (t) => {
+  const observed: string[] = [];
+  const world = await fixture(t, {
+    onDiagnostic(diagnostic) {
+      observed.push(diagnostic.message);
+      if (diagnostic.message === "view detached") throw new Error("diagnostic failed");
+    },
+  });
+  const reject: Array<(error: Error) => void> = [];
+  let calls = 0;
+  function pending(): Promise<void> {
+    calls++;
+    return new Promise((_, fail) => {
+      reject.push(fail);
+    });
+  }
+  const remove = world.runtime.subscribe({}, caller, pending);
+  remove();
+  remove();
+  accepted(await world.runtime.execute(create, caller));
+  const afterClose = world.runtime.subscribe({}, caller, pending);
+  await world.runtime.close();
+  assert.equal(calls, 2);
+  reject[0](new Error("view detached"));
+  reject[1](new Error("host closed"));
+  await Promise.resolve();
+  afterClose();
+  assert.deepEqual(observed, ["view detached", "host closed"]);
+  assert.deepEqual(world.runtime.diagnostics(), [
+    { kind: "subscriber_failed", message: "view detached" },
+    { kind: "subscriber_failed", message: "Diagnostic observer failed: diagnostic failed" },
+    { kind: "subscriber_failed", message: "host closed" },
+  ]);
+});
+
+test("a failing diagnostic observer shares the runtime's recent error limit", async (t) => {
+  const world = await fixture(t, {
+    onDiagnostic() {
+      throw new Error("observer failed");
+    },
+  });
+  for (let i = 0; i < 150; i++) {
+    world.runtime.subscribe({}, caller, () => {
+      throw new Error(`view ${i}`);
+    });
+  }
+  const errors = world.runtime.diagnostics();
+  assert.equal(errors.length, 100);
+  assert.equal(errors[0].message, "view 100");
+  assert.equal(errors.at(-2)?.message, "view 149");
+  assert.equal(errors.at(-1)?.message, "Diagnostic observer failed: observer failed");
+});
+
 test("a committed effect intent is never automatically replayed or repeated by the inert dispatcher", async (t) => {
   let dispatches = 0;
   const world = await fixture(t, {

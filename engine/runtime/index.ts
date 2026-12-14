@@ -129,7 +129,20 @@ export type InertEffectPort = {
 export type RuntimeDiagnostic = { kind: "subscriber_failed" | "execution_failed"; message: string };
 export type { QueryResult } from "../contracts/runtime.ts";
 
-type Subscriber = { active: boolean; consume: (event: RuntimeEvent) => void | Promise<void> };
+type Subscriber = {
+  listener?: {
+    owner: Set<Subscriber>;
+    consume: (event: RuntimeEvent) => void | Promise<void>;
+  };
+};
+
+// Disposers can outlive both the view and the run. Retain only the empty
+// subscriber after removal, even when a callback fails during replay.
+function unsubscribe(subscriber: Subscriber): void {
+  subscriber.listener?.owner.delete(subscriber);
+  subscriber.listener = undefined;
+}
+
 type ConfigResolution = Config | { config: Config; modelLayers: ModelLayers };
 
 export type RuntimeOptions = {
@@ -146,6 +159,38 @@ export type RuntimeOptions = {
   notifications?: NotificationPort;
   onDiagnostic?: (diagnostic: RuntimeDiagnostic) => void;
 };
+
+// A rejected delivery still reports its failure after close. A pending
+// promise needs the diagnostic sink, never the runtime or its history.
+function diagnosticSink(failures: RuntimeDiagnostic[], observe: RuntimeOptions["onDiagnostic"]) {
+  function remember(diagnostic: RuntimeDiagnostic): void {
+    failures.push(diagnostic);
+    if (failures.length > 100) failures.shift();
+  }
+  return (diagnostic: RuntimeDiagnostic): void => {
+    remember(diagnostic);
+    try {
+      observe?.(immutable(diagnostic));
+    } catch (cause) {
+      remember({
+        kind: "subscriber_failed",
+        message: `Diagnostic observer failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      });
+    }
+  };
+}
+
+function subscriberFailed(
+  subscriber: Subscriber,
+  report: (diagnostic: RuntimeDiagnostic) => void,
+  error: unknown,
+): void {
+  unsubscribe(subscriber);
+  report({
+    kind: "subscriber_failed",
+    message: error instanceof Error ? error.message : String(error),
+  });
+}
 
 function requestFor(
   transition: Transition,
@@ -192,6 +237,7 @@ export class Runtime {
   private readonly subscribers = new Set<Subscriber>();
   private readonly progress = new Map<string, AssignmentProgress>();
   private readonly failures: RuntimeDiagnostic[] = [];
+  private readonly diagnostic: (diagnostic: RuntimeDiagnostic) => void;
   private readonly execution?: ExecutionCoordinator;
   private readonly applications?: RuntimeApplications;
   private readonly delivery?: CompletionDelivery;
@@ -204,6 +250,7 @@ export class Runtime {
   private constructor(store: DurableStore, options: RuntimeOptions) {
     this.store = store;
     this.options = options;
+    this.diagnostic = diagnosticSink(this.failures, options.onDiagnostic);
     this.children = new ChildBindings(this, (select) =>
       this.serialize(async () => select(this.state)),
     );
@@ -1104,7 +1151,7 @@ export class Runtime {
     if (this.closing) throw new DomainError("conflict", "Runtime is closing");
     if (request.since !== undefined && request.since > this.state.revision)
       throw new DomainError("conflict", "Subscription cursor is ahead of this run");
-    const subscriber: Subscriber = { active: true, consume };
+    const subscriber: Subscriber = { listener: { owner: this.subscribers, consume } };
     this.subscribers.add(subscriber);
     // Registration, cursor capture and replay are synchronous: a commit cannot
     // slip between choosing the history and installing its live listener.
@@ -1125,7 +1172,7 @@ export class Runtime {
       // A subscriber can join from another subscriber's callback. A durable
       // group may still have later revisions awaiting publication.
       for (const frame of this.store.framesSince(request.since, this.state.revision)) {
-        if (!subscriber.active) break;
+        if (!subscriber.listener) break;
         this.deliver(subscriber, freezeOwned(this.event(frame)));
       }
       for (const progress of this.progress.values())
@@ -1139,10 +1186,7 @@ export class Runtime {
           }),
         );
     }
-    return () => {
-      subscriber.active = false;
-      this.subscribers.delete(subscriber);
-    };
+    return unsubscribe.bind(undefined, subscriber);
   }
 
   private event(frame: JournalFrame): RuntimeEvent {
@@ -1163,36 +1207,14 @@ export class Runtime {
   }
 
   private deliver(subscriber: Subscriber, event: RuntimeEvent): void {
-    if (!subscriber.active) return;
+    const consume = subscriber.listener?.consume;
+    if (!consume) return;
     try {
-      const delivery = subscriber.consume(event);
+      const delivery = consume(event);
       if (delivery instanceof Promise)
-        void delivery.catch((error: unknown) => this.subscriberFailed(subscriber, error));
+        void delivery.catch(subscriberFailed.bind(undefined, subscriber, this.diagnostic));
     } catch (error) {
-      this.subscriberFailed(subscriber, error);
-    }
-  }
-
-  private subscriberFailed(subscriber: Subscriber, error: unknown): void {
-    subscriber.active = false;
-    this.subscribers.delete(subscriber);
-    const diagnostic: RuntimeDiagnostic = {
-      kind: "subscriber_failed",
-      message: error instanceof Error ? error.message : String(error),
-    };
-    this.diagnostic(diagnostic);
-  }
-
-  private diagnostic(diagnostic: RuntimeDiagnostic): void {
-    this.failures.push(diagnostic);
-    if (this.failures.length > 100) this.failures.shift();
-    try {
-      this.options.onDiagnostic?.(immutable(diagnostic));
-    } catch (cause) {
-      this.failures.push({
-        kind: "subscriber_failed",
-        message: `Diagnostic observer failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      });
+      subscriberFailed(subscriber, this.diagnostic, error);
     }
   }
 
@@ -1368,8 +1390,7 @@ export class Runtime {
       await this.delivery?.close();
       return this.serialize(async () => {
         for (const cancel of this.waitCancellations) cancel();
-        for (const subscriber of this.subscribers) subscriber.active = false;
-        this.subscribers.clear();
+        for (const subscriber of this.subscribers) unsubscribe(subscriber);
         await this.checkpointPending;
         if (!confirmed || !applicationConfirmed) {
           await this.store.close({ retainOwner: true });
