@@ -32,8 +32,7 @@ import {
 import {
   assignmentOrder,
   dependentAssignments,
-  occupiedAssignments,
-  queuedAssignments,
+  outstandingAssignments,
   readinessFor,
 } from "../core/indexes.ts";
 import { ProjectionCursor } from "../core/state.ts";
@@ -136,7 +135,7 @@ export class ScreenRouter {
     decisions: ReturnType<typeof decisionGroups>;
     cancelled: CoreState["cancelled"];
     latest: CoreState["latest"];
-    matched: Assignment[];
+    matched: Assignment[] | "finished";
     filter: FleetFilter;
     ascii: boolean;
     completing: number;
@@ -946,13 +945,12 @@ export class ScreenRouter {
     return assignmentOrder(this.viewState).length;
   }
   unfinishedAssignments(): Assignment[] {
-    // Occupancy includes ended rows still waiting on confirmed cleanup.
-    return (this.openRows ??= [
-      ...queuedAssignments(this.viewState),
-      ...occupiedAssignments(this.viewState),
-    ].sort((a, b) => a.sequence - b.sequence));
+    return (this.openRows ??= outstandingAssignments(this.viewState));
   }
   get finishedAttentionCount(): number {
+    return this.finishedAttention().size;
+  }
+  private finishedAttention(): ReadonlySet<Assignment> {
     if (!this.finishedAlerts) {
       this.finishedAlerts = new Set();
       const state = this.viewState;
@@ -961,7 +959,7 @@ export class ScreenRouter {
         if (isFinished(row) && needsAttention(state, row)) this.finishedAlerts.add(row);
       }
     }
-    return this.finishedAlerts.size;
+    return this.finishedAlerts;
   }
   private clearFleetTree(): void {
     this.fleetCache = undefined;
@@ -969,7 +967,18 @@ export class ScreenRouter {
   }
   private refreshFleetRows(edited?: Assignment): void {
     this.searchCache = undefined;
-    this.clearFleetTree();
+    // An active worker can appear on Finished as a parent or a revealed
+    // dependency. Keep the tree only if we know the edited row was absent
+    // and it still doesn't belong. New assignments and snapshots reset it.
+    const cached = this.fleetCache;
+    if (
+      edited &&
+      cached?.matched === "finished" &&
+      !isFinished(this.viewState.assignments[assignmentKey(edited.ref)]) &&
+      this.positions.get(cached.nodes)?.has(edited) === false
+    )
+      this.beforeSearch = undefined;
+    else this.clearFleetTree();
     this.openRows = undefined;
     if (!edited) {
       this.finishedAlerts = undefined;
@@ -991,10 +1000,12 @@ export class ScreenRouter {
     if (edited.execution.phase === "queued") for (const ref of edited.after) update(ref);
   }
   fleetNodes(ascii = false, showCompletions = false): TreeNode[] {
-    const completing = showCompletions ? this.completions.size : 0;
-    const needsHistory =
-      this.search || completing || this.filter === "finished" || this.filter === "attention";
-    const matched = needsHistory ? this.matchingAssignments() : this.unfinishedAssignments();
+    const completing = showCompletions && this.filter !== "finished" ? this.completions.size : 0;
+    const matched = this.search
+      ? this.matchingAssignments()
+      : this.filter === "finished"
+        ? "finished"
+        : this.unfinishedAssignments();
     // Keep the tree Esc can restore only while editing. Both trees expire
     // on a new snapshot, assignment change or branch toggle.
     if (this.searching) this.beforeSearch ??= this.fleetCache;
@@ -1017,11 +1028,23 @@ export class ScreenRouter {
       cached.ascii === ascii
     )
       return cached.nodes;
-    const include = matched.filter(
+    const source = matched === "finished" ? this.matchingAssignments() : matched;
+    const include = source.filter(
       (assignment) =>
         matchesFleetFilter(this.viewState, assignment, this.filter) ||
-        (completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
+        (this.search && completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
     );
+    // Without a search only two kinds of finished rows belong alongside
+    // active work. A clean success can animate but never needs attention.
+    if (!this.search && (completing || this.filter === "attention")) {
+      const size = include.length;
+      if (this.filter === "attention")
+        for (const row of this.finishedAttention()) include.push(row);
+      if (completing)
+        for (const key of this.completions.finishing())
+          include.push(this.viewState.assignments[key]);
+      if (include.length !== size) include.sort((a, b) => a.sequence - b.sequence);
+    }
     // The query may have removed rows only from other filters. Reuse
     // the layout and navigation indexes when every visible row is identical.
     if (

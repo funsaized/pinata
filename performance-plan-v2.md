@@ -15527,3 +15527,152 @@ counts and preview requests match the release. See
 `lab/uf-audit.py`, `logs/uf-timer-comparison` and
 the raw rows in each report. Keep real timers in
 the elapsed comparison.
+
+### Work proportional to what is still happening in Fleet
+
+`lab/ug-build.py` tests the next operation after the
+message fix. Keep the same fixture, mock only the
+inspector delay and compare hashes of every frame.
+`ug-warm-*` keeps the timer pending. Three rotations,
+50,000 older assignments, 16 current. Medians, ms.
+
+| Visible completion strategy | Event p50 | Arrow p50 | Eight steps | Worst gap |
+| --- | ---: | ---: | ---: | ---: |
+| 8b2b7b8 | 22.80 | 17.96 | 518 | 159 |
+| Compare assignments in a set | 10.90 | 6.40 | 224 | 86 |
+| Two caches for navigation and drawing | 21.37 | 0.47 | 204 | 70 |
+| Active rows plus finishing rows | 0.63 | 0.48 | 32 | 23 |
+| Also reuse finished alerts | 0.63 | 0.48 | 33 | 23 |
+
+With 50,000 earlier messages as well, the new
+questions on Attention took 58 → 61 ms using the
+active list only on other tabs. Bringing in the
+existing set of finished alerts took 28 ms. On
+Finished, moving unrelated workers to finalizing
+took 292 ms. Replacing a position lookup with
+linear search took 187. Comparing all included
+rows after the filter took 133. Keeping a tree
+whose positions prove the changed row is absent
+took 35. All alternatives matched the prior frames.
+
+`ug-count-*` adds profiles with both histories and
+a moving timer. Of 1,317 self samples during visible
+completion, 372 went to finished status, 342 to
+checking animation and 262 to assignment keys.
+With `ug-both`, 154 samples remained, 57 in the
+initial copy-on-write. The capture is too short
+for precise attribution.
+
+Use the core's existing ordered outstanding list,
+including workers waiting for cleanup. For an
+unsearched tab, add just the finishing successes
+and, on Attention, the finished alerts. The sets
+are disjoint. Retain the sequence order. Search
+keeps its full set of matches. Finished can reuse
+a tree only for an edit to a worker outside that
+tree that still doesn't belong in Finished. A
+visible active parent or revealed dependency will
+have a position. Defer to a full rebuild if the
+positions are unknown. Clear on admissions,
+snapshots, new owners and changes to a branch.
+
+#### Paired interaction tests
+
+`ug-time-{complete,pick,finished,spare}`. Six fresh
+processes per arm, Node 26.14. Same as above except
+advance the inspector timeout 44 ms per step and
+keep all frames. Presentation time advances with
+the script. This measures work needed to paint the
+same series of views. The PTY tests measure actual
+cadence and delivery. Release → `ug-new`, in ms.
+
+| Metric | Completions | Attention | Finished |
+| --- | --- | --- | --- |
+| First view | 364 → 348 | 547 → 552 | 418 → 432 |
+| Event through composition p50 | 22.49 → 0.64 | 34.92 → 0.58 | 27.88 → 0.40 |
+| Same p95 | 45.83 → 18.14 | 39.53 → 16.59 | 50.13 → 19.74 |
+| Event to request p95 | 18.34 → 16.91 | 38.24 → 15.77 | 44.76 → 18.63 |
+| Arrow through composition p50 | 17.24 → 0.48 | 0.45 → 0.39 | 0.43 → 0.37 |
+| Eight steps | 490 → 35 | 290 → 33 | 266 → 35 |
+| Eight steps CPU | 502 → 41 | 337 → 39 | 288 → 41 |
+| Loop p99 | 87.36 → 20.83 | 40.48 → 17.24 | 52.76 → 22.53 |
+| Worst 2 ms gap | 87.47 → 20.97 | 40.91 → 17.66 | 52.87 → 22.75 |
+| Through exit | 1,324 → 807 | 1,448 → 1,165 | 1,138 → 941 |
+| CPU through exit | 2,075 → 1,505 | 2,772 → 2,432 | 1,977 → 1,796 |
+| Peak MiB | 242 → 242 | 319 → 310 | 286 → 263 |
+
+Paired medians (range, SD), all six won per cell.
+
+| Boundary | Completions | Attention | Finished |
+| --- | --- | --- | --- |
+| Eight steps vs v0.2.2 | 14.05 (12.09–17.64, 1.918) | 9.02 (8.58–9.51, 0.373) | 7.48 (7.09–11.27, 1.591) |
+| Same vs 8b2b7b8 | 14.24 (13.31–16.30, 1.108) | 2.17 (1.89–2.29, 0.149) | 8.67 (5.10–9.62, 1.647) |
+| Through exit vs v0.2.2 | 1.60 (1.51–1.75, 0.096) | 1.23 (1.22–1.28, 0.027) | 1.21 (1.09–1.45, 0.129) |
+
+Opening Finished was slower four times (0.96,
+0.86–1.15, SD 0.100). Peak on completion rose by
+0.54 MiB, five losses. On the control, Unfinished
+with no animation triggered by a change to finalizing,
+eight steps 32.79 → 32.30 against the prior branch,
+0.99 (0.74–1.09, 0.127), three wins. All 66 process
+checks match within each series. At most 21 descriptors,
+no observed survivors.
+
+#### Do costs still grow with history?
+
+`ug-limit-{1000,10000,100000}` and the completion
+case above. Six pairs per row, same 16 current
+workers and eight updates. Times in ms. All six
+faster per row on the updates.
+
+| Earlier assignments | Open | Event p50 | Event p95 | Arrow p50 | Eight steps | Paired (range, SD) | Through exit |
+| ---: | --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 33 → 33 | 1.21 → 0.79 | 4.15 → 3.61 | 0.84 → 0.53 | 32 → 23 | 1.36 (1.19–1.53, 0.125) | 303 → 289 |
+| 10,000 | 86 → 86 | 3.19 → 0.64 | 9.27 → 6.20 | 2.47 → 0.48 | 79 → 23 | 3.41 (3.17–3.85, 0.249) | 445 → 386 |
+| 50,000 | 364 → 348 | 22.49 → 0.64 | 45.83 → 18.14 | 17.24 → 0.48 | 490 → 35 | 14.05 (12.09–17.64, 1.918) | 1,324 → 807 |
+| 100,000 | 768 → 750 | 47.65 → 0.65 | 88.79 → 46.74 | 35.07 → 0.47 | 1,017 → 64 | 16.14 (14.04–18.05, 1.375) | 2,469 → 1,547 |
+
+At 100k, p95 for an arrow and composition 41.38 →
+1.88, 21.01× (19.12–25.67, SD 2.213). CPU through
+exit 4,023 → 3,172, peak 343 → 343 MiB. Through
+exit 1.61× (1.53–1.68, 0.052). Largest interval
+163 → 50 ms. Opening and the first event still
+scale with history. The source used here clones the
+whole state for each snapshot. An in-process live
+runtime can share a frozen projection.
+
+#### Rebuild the same views independently
+
+`lab/ug-mixed.mjs` checks every visible row twice
+against a fresh filter and tree, with and without
+the rows finishing their animation. Compare exact
+assignment, order, status, position and prefix.
+Generate nested teams, earlier failures still
+blocking a dependent, unconfirmed cleanup, new
+questions and answers, cancellations, parent edits,
+search and navigation, gap recovery and reconnect.
+Repeat with and without retaining old revisions and
+with full, reduced and disabled motion. Check the
+old messages and assignments again after all edits.
+Keep hashes of rows, hit targets, selected refs,
+scrolling, drafts, focus and complete frames.
+
+`ug-mixed`, Node 26, 18 seeds, 108 sessions, 11,970
+frames per arm. All positions and interactions agree
+on all three builds. All frames agree between the
+previous and new branch code. The 648 differences
+from the release are exactly the disconnect and
+five post-reconnect screens in each session. The
+branch already changed the connection notices.
+`ug-projection-{22.19.0,24.19.0}` match on 3,480
+frames per build and runtime. The preliminary
+`logs/ug-attempt` tried to hash an undefined
+question list. `logs/ug-after` includes it in a
+tuple and preserves an empty answer.
+
+`logs/fleet-rows-*` has 182 focused tests, four
+selected tests on each runtime, check, public API,
+generated reference and an install with scripted
+Pi 1.10. The new assertions count reads of
+unrelated historical rows and require an active
+parent on Finished to update immediately.

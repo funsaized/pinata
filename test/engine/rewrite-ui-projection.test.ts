@@ -414,6 +414,38 @@ test("a visible lifecycle change leaves unrelated finished rows untouched", asyn
     );
     assert(frame().includes("Working 1"));
     assert.equal(reads, 0);
+    router.setFilter("attention");
+    assert.deepEqual(router.fleetAssignments(), []);
+    assert.equal(reads, 0);
+  }
+});
+
+test("Finished keeps unrelated rows but refreshes a visible parent that is still working", async (t) => {
+  const state = uiState(3);
+  const [parent, child, other] = Object.values(state.assignments);
+  state.workers[child.ref.worker].parentAssignment = parent.ref;
+  child.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  const source = new CountedSource(state);
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  router.setFilter("finished");
+  const nodes = router.fleetNodes();
+  assert.equal(router.fleetIndex(child.ref, nodes), 1);
+  assert.deepEqual(
+    nodes.map((node) => node.assignment.ref),
+    [parent.ref, child.ref],
+  );
+
+  for (const row of [other, parent]) {
+    await source.emit(
+      source.commit({ kind: "assignment_state", ref: row.ref, execution: { phase: "preparing" } }),
+    );
+    const current = router.fleetNodes();
+    if (row === other) assert.equal(current, nodes);
+    assert.equal(current[0].assignment.execution.phase, row === parent ? "preparing" : "queued");
+    assert.deepEqual(current[1].assignment.ref, child.ref);
   }
 });
 
