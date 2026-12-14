@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SessionLaunch } from "./dependencies.ts";
@@ -10,8 +10,15 @@ import {
   type ArtifactRef,
   type SessionCheckpoint,
 } from "../contracts/index.ts";
-import { readPiSession, storeConversation } from "../storage/conversation.ts";
-import { digestBytes, syncDirectory, writeSynced } from "../storage/io.ts";
+import { readPiSession, publishConversation } from "../storage/conversation.ts";
+import { finishReplay } from "../storage/replay.ts";
+import {
+  checkpointIndex,
+  rememberIndex,
+  restoreIndex,
+  type ValidationIndex,
+} from "./session-index.ts";
+import { syncDirectory, writeSynced } from "../storage/io.ts";
 
 const entryTypes = new Set([
   "message",
@@ -41,80 +48,89 @@ const entrySchema = z.looseObject({
 });
 
 type EntryVisitor = (entry: z.infer<typeof entrySchema>) => void;
-type ValidationIndex = {
-  prefix?: { id: string; ids: Set<string>; size: number; digest: string };
-};
-const indexes = new WeakMap<object, ValidationIndex | WeakRef<ValidationIndex>>();
-// A restore can reuse the last checkpoint's entry IDs. Never keep a session
-// or its index alive for a potential follow-up.
-const published = new WeakMap<
-  ArtifactPort,
-  { worker: string; digest: string; index: WeakRef<ValidationIndex> }
->();
 
-function rememberIndex(manager: object, index: ValidationIndex): void {
-  if (!index.prefix) return;
-  // Keep the same bound on strongly retained prefixes. For larger files
-  // the collector can discard the IDs even while the session is open.
-  indexes.set(manager, index.prefix.size <= 16 * 1024 * 1024 ? index : new WeakRef(index));
-}
-
-// Pi owns the payload grammar. Validate framing/version/identity before asking its
-// supported loader to restore bytes; never silently drop malformed JSONL lines.
+// Pi owns the payload grammar. Validate framing, version and identity before
+// using its loader. A malformed JSONL record must never be silently dropped.
 export function validateConversation(
   bytes: Uint8Array,
   visit?: EntryVisitor,
 ): { id: string; entries: number } {
-  return validateRecords(Buffer.from(bytes), { visit });
+  const steps = validateRecords(Buffer.from(bytes), { visit });
+  for (;;) {
+    const next = steps.next();
+    if (next.done) return next.value;
+  }
 }
 
-function validateRecords(
+function* prefixDigest(
+  bytes: Buffer,
+  size: number,
+  verified?: ArtifactRef,
+): Generator<void, string> {
+  if (verified?.size === size) return verified.digest;
+  const hash = createHash("sha256");
+  const block = 512 * 1024;
+  for (let start = 0; start < size; start += block) {
+    hash.update(bytes.subarray(start, Math.min(start + block, size)));
+    if (start + block < size) yield;
+  }
+  return hash.digest("hex");
+}
+
+function* validateRecords(
   bytes: Buffer,
   {
     index,
     verified,
     visit,
   }: { index?: ValidationIndex; verified?: ArtifactRef; visit?: EntryVisitor },
-): { id: string; entries: number } {
+): Generator<void, { id: string; entries: number }> {
   if (bytes.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Saved Pi conversation has an incomplete record");
-  // Take exclusive ownership of the prior IDs. Failed validation must never
-  // leave a partially updated set available for a later checkpoint.
   const prior = index?.prefix;
   if (index) index.prefix = undefined;
-  const digestAt = (size: number) =>
-    verified?.size === size ? verified.digest : digestBytes(bytes.subarray(0, size));
   const prefix =
-    prior && prior.size < bytes.length && digestAt(prior.size) === prior.digest ? prior : undefined;
+    prior &&
+    prior.size < bytes.length &&
+    (yield* prefixDigest(bytes, prior.size, verified)) === prior.digest
+      ? prior
+      : undefined;
   try {
-    const lines = bytes.toString("utf8", prefix?.size ?? 0, bytes.length - 1).split("\n");
+    let start = prefix?.size ?? bytes.indexOf(10) + 1;
     let id = prefix?.id;
     if (!id) {
-      const header = headerSchema.parse(JSON.parse(lines[0]));
+      const header = headerSchema.parse(JSON.parse(bytes.toString("utf8", 0, start - 1)));
       if (header.version !== CURRENT_SESSION_VERSION)
         throw new Error(`Unsupported Pi session version ${header.version}`);
       id = header.id;
     }
     const ids = prefix?.ids ?? new Set<string>();
     let last: string | undefined;
-    for (let i = prefix ? 0 : 1; i < lines.length; i++) {
-      const entry = entrySchema.parse(JSON.parse(lines[i]));
-      if (
-        !entryTypes.has(entry.type) ||
-        ids.has(entry.id) ||
-        (entry.parentId !== null && !ids.has(entry.parentId))
-      )
-        throw new Error("Unknown entry, duplicate ID or broken session branch");
-      ids.add(entry.id);
-      last = entry.id;
-      visit?.(entry);
+    // Stop only on a record boundary. A single long record stays intact.
+    while (start < bytes.length) {
+      const end = bytes.indexOf(10, Math.min(bytes.length - 1, start + 256 * 1024));
+      for (const line of bytes.toString("utf8", start, end).split("\n")) {
+        const entry = entrySchema.parse(JSON.parse(line));
+        if (
+          !entryTypes.has(entry.type) ||
+          ids.has(entry.id) ||
+          (entry.parentId !== null && !ids.has(entry.parentId))
+        )
+          throw new Error("Unknown entry, duplicate ID or broken session branch");
+        ids.add(entry.id);
+        last = entry.id;
+        visit?.(entry);
+      }
+      start = end + 1;
+      if (start < bytes.length) yield;
     }
     const entries = ids.size;
     // Reparse the final record even when only its last byte changes.
     if (index && last && entries > 128) {
       const size = verified?.size ?? bytes.lastIndexOf(10, bytes.length - 2) + 1;
       ids.delete(last);
-      const digest = size === prefix?.size ? prefix.digest : digestAt(size);
+      const digest =
+        size === prefix?.size ? prefix.digest : yield* prefixDigest(bytes, size, verified);
       index.prefix = { id, ids, size, digest };
     }
     return { id, entries };
@@ -143,17 +159,9 @@ export async function openConversation(launch: SessionLaunch): Promise<SessionMa
       "context_unavailable",
       "The saved conversation belongs to a different worker or backend format",
     );
-  const recent = published.get(launch.artifacts);
-  const source =
-    recent?.worker === launch.worker.id && recent.digest === checkpoint.artifact.digest
-      ? recent.index.deref()
-      : undefined;
+  const index = restoreIndex(launch.artifacts, checkpoint);
   const { bytes, prefix } = await readPiSession(checkpoint.artifact, launch.artifacts);
-  // Move, never share, the set. Another restore or a save on the original
-  // manager can race this one. validateRecords checks the prefix bytes again.
-  const index: ValidationIndex = { prefix: source?.prefix };
-  if (source) source.prefix = undefined;
-  const saved = validateRecords(bytes, { index, verified: prefix });
+  const saved = await finishReplay(validateRecords(bytes, { index, verified: prefix }));
   if (saved.id !== checkpoint.id)
     throw new DomainError(
       "context_unavailable",
@@ -193,15 +201,11 @@ export async function checkpointConversation(
   }
   await syncDirectory(dirname(path));
   const bytes = await readFile(path);
-  const prior = indexes.get(manager);
-  const index = (prior instanceof WeakRef ? prior.deref() : prior) ?? {};
-  const saved = validateRecords(bytes, { index });
+  const index = await finishReplay(checkpointIndex(manager));
+  const saved = await finishReplay(validateRecords(bytes, { index }));
   if (saved.id !== manager.getSessionId())
     throw new DomainError("context_unavailable", "Saved conversation identity changed");
-  const artifact = await storeConversation(bytes, { kind: "pi", session: saved.id }, artifacts);
-  if (index.prefix) {
-    rememberIndex(manager, index);
-    published.set(artifacts, { worker, digest: artifact.digest, index: new WeakRef(index) });
-  }
+  const artifact = await publishConversation(bytes, { kind: "pi", session: saved.id }, artifacts);
+  rememberIndex(manager, index, { artifacts, worker, digest: artifact.digest });
   return { id: saved.id, worker, artifact, format: "pi", branch, producerVersion: VERSION };
 }

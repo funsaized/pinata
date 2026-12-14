@@ -235,6 +235,86 @@ test("concurrent restores and the original manager validate independent branches
   assert.deepEqual(await materializeConversation(valid.artifact, artifacts), await readFile(path));
 });
 
+test("a large checkpoint rechecks ordered IDs and file bytes after donating its index", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-id-order-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifacts = artifactPort();
+  const manager = SessionManager.create(directory, join(directory, "original"));
+  const content = "x".repeat(132_000);
+  for (let i = 0; i < 130; i++) manager.appendMessage({ role: "user", content, timestamp: i });
+  manager.appendMessage(fauxAssistantMessage("Last saved answer"));
+  const path = manager.getSessionFile()!;
+  const bytes = await readFile(path);
+  assert(bytes.length > 16 * 1024 * 1024);
+  const save = () => checkpointConversation(manager, worker.id, artifacts);
+  const continuation = await save();
+  await openConversation({
+    ref: { run: "run", worker: worker.id, assignment: 2 },
+    attemptId: "next",
+    worker,
+    cwd: directory,
+    initialMessages: [],
+    brief: { task: "Continue", context: [], dependencies: [] },
+    continuation,
+    storeDirectory: directory,
+    artifacts,
+    ownerEpoch: "epoch",
+  });
+
+  const entries = manager.getEntries();
+  const getEntries = t.mock.method(manager, "getEntries", () =>
+    entries.map((entry, i) => (i ? entry : { ...entry, id: "invented" })),
+  );
+  const extra = (id: string, parentId: string) =>
+    Buffer.from(JSON.stringify({ type: "label", timestamp: "now", id, parentId }) + "\n");
+  await writeFile(path, Buffer.concat([bytes, extra("new", "invented")]));
+  await assert.rejects(save(), /broken session branch/);
+  assert.equal(getEntries.mock.callCount(), 1);
+  await writeFile(path, Buffer.concat([bytes, extra(entries[0].id, continuation.branch)]));
+  await assert.rejects(save(), /duplicate ID/);
+  getEntries.mock.mockImplementation(() => {
+    throw new Error("Manager entries unavailable");
+  });
+  await writeFile(path, bytes);
+  assert.deepEqual(await save(), continuation);
+  assert.equal(getEntries.mock.callCount(), 3);
+  getEntries.mock.restore();
+  const edited = Buffer.from(bytes);
+  const offset = edited.indexOf('"type":"message"');
+  assert(offset > 0);
+  edited.write('"type":"unknown"', offset);
+  await writeFile(path, edited);
+  await assert.rejects(save(), /Unknown entry/);
+  const next = Buffer.concat([bytes, extra("new", entries[0].id)]);
+  await writeFile(path, next);
+  const saved = await save();
+  assert.deepEqual(await materializeConversation(saved.artifact, artifacts), next);
+});
+
+test("chunk publication isolates the input and the bytes of later batches", async () => {
+  const files = artifactPort();
+  const source = Buffer.from(
+    '{"type":"session","id":"test"}\n' + ('"' + "x".repeat(270_000) + '"\n').repeat(10),
+  );
+  const expected = Buffer.from(source);
+  const stored = storeConversation(
+    source,
+    { kind: "pi", session: "test" },
+    {
+      read: files.read,
+      async put(input) {
+        await setImmediate();
+        const ref = await files.put(input);
+        // Changing a buffer after storing it must not affect another chunk.
+        if (input.byteLength > 256 * 1024) new Uint8Array(input.buffer).fill(0);
+        return ref;
+      },
+    },
+  );
+  source.fill(0);
+  assert.deepEqual(await materializeConversation(await stored, files), expected);
+});
+
 test("chunk publication stays bounded and drains in-flight writes before reporting failure", async () => {
   const artifacts = artifactPort();
   const metadata = { kind: "pi" as const, session: "session" };

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { z } from "zod";
 import {
   artifactRefSchema,
@@ -390,7 +391,16 @@ export async function storeConversation(
   metadata: ConversationManifest["metadata"],
   artifacts: ArtifactPort,
 ): Promise<ArtifactRef> {
-  const input = Buffer.from(bytes);
+  return publishConversation(Buffer.from(bytes), metadata, artifacts);
+}
+
+// Takes ownership of a private snapshot. A session file just read for
+// validation can pass its bytes directly, without another complete copy.
+export async function publishConversation(
+  input: Buffer,
+  metadata: ConversationManifest["metadata"],
+  artifacts: ArtifactPort,
+): Promise<ArtifactRef> {
   if (input.length && input.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Saved conversation has an incomplete record");
   // A manifest only shares storage when history spans multiple chunks. Keep the
@@ -407,6 +417,7 @@ export async function storeConversation(
       );
     }
   }
+  let until = performance.now() + 2;
   const pieces: { offset: number; firstEntry: number; entries: number; bytes: Buffer }[] = [];
   let start = 0;
   let offset = 0;
@@ -421,6 +432,10 @@ export async function storeConversation(
     if (header) header = false;
     else entryCount++;
     if (entryCount < 128 && offset - start < 256 * 1024 && offset < input.length) continue;
+    if (performance.now() >= until) {
+      await setImmediate();
+      until = performance.now() + 2;
+    }
     pieces.push({
       bytes: input.subarray(start, offset),
       offset: start,
@@ -434,17 +449,24 @@ export async function storeConversation(
   // The durable writer can publish independent chunks together. Drain each
   // bounded batch in order and publish the manifest only after all succeed.
   const chunks: ConversationManifest["chunks"] = [];
+  const hash = createHash("sha256");
   for (const batch of fileBatches(pieces, { maxFiles: 8, sizeOf: (piece) => piece.bytes.length })) {
+    // Hash in file order and keep the last publication turn short.
+    for (const piece of batch) hash.update(piece.bytes);
+    if (performance.now() >= until) {
+      await setImmediate();
+      until = performance.now() + 2;
+    }
     const saved = await mapFileBatch(batch, async ({ bytes, ...position }) => ({
       ...position,
-      artifact: await artifacts.put(bytes),
+      artifact: await artifacts.put(Buffer.from(bytes)),
     }));
     chunks.push(...saved);
   }
   const manifest = manifestSchema.parse({
     schemaVersion: 1,
     metadata,
-    content: { digest: digestBytes(input), size: input.length },
+    content: { digest: hash.digest("hex"), size: input.length },
     entries: firstEntry,
     chunks,
   });

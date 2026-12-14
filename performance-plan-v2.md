@@ -10302,6 +10302,101 @@ six managers cost 193.324 → 193.355 MiB above the final
 heap with no managers. Array buffers after release were
 0.063 MiB above the starting sample on the candidate.
 
+#### Restoring, answering and saving after the changes
+
+`sv-normal` uses the exact process reader and a counted
+writer. `sv-gc` uses the counted durable store port and
+forces two collections after each answer. These are
+different protocols. Compare within each protocol. Six
+rotations, 100k entries and a 28.71 MiB starting file,
+four cycles with the same checks as `asm-files`. The
+initial save precedes all four cycles. Include the forced
+collections in the complete process measurements. The
+middle column, `asm-final`, has the first assembly change
+and earlier optimizations but no new save logic. Times
+in ms.
+
+| Process reader | Release | Initial restore | Final | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| Initial save | 784 | 795 | 758 | 1.04×, 0.97–1.26, 0.12 |
+| Four opens | 2,339 | 1,125 | 1,163 | 2.01×, 1.88–2.23, 0.12 |
+| Four saves | 1,527 | 702 | 626 | 2.50×, 2.16–2.57, 0.15 |
+| Four cycles | 3,862 | 1,856 | 1,777 | 2.16×, 2.06–2.34, 0.11 |
+| Through exit | 6,277 | 4,140 | 4,015 | 1.55×, 1.45–1.67, 0.08 |
+| CPU through exit | 9,108 | 6,452 | 5,984 | 1.51×, 1.42–1.61, 0.06 |
+
+| Durable store with forced GC | Release | Initial restore | Final | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| Initial save | 808 | 843 | 824 | 0.98×, 0.91–1.02, 0.04 |
+| Four opens | 2,204 | 1,242 | 1,242 | 1.79×, 1.51–1.81, 0.12 |
+| Four saves | 1,475 | 1,473 | 658 | 2.25×, 2.02–2.40, 0.14 |
+| Four cycles | 3,719 | 2,716 | 1,893 | 1.95×, 1.67–2.00, 0.12 |
+| Through exit | 6,417 | 5,522 | 4,513 | 1.45×, 1.30–1.48, 0.06 |
+| CPU through exit | 10,830 | 9,402 | 7,674 | 1.41×, 1.31–1.49, 0.06 |
+
+Against initial restore, normal cycles 1.05× (0.93–1.10)
+and their CPU 1.26× (1.15–1.37). Forced GC cycles 1.43×
+(1.29–1.55), CPU 1.40× (1.31–1.55). Saving alone after
+GC improved in all six pairs, 2.21× (2.11–2.53).
+Normal 1 ms timer p99 201 / 17.62 / 5.72 ms and maximum
+296 / 302 / 253. With forced GC, p99 245 / 25.73 / 6.49
+and maximum 282 / 298 / 258. A small p99 still leaves
+long synchronous work during an open.
+
+Sampled peak tree RSS, MiB, 723 / 675 / 742 normally,
+730 / 724 / 674 with collection. End heap after collection
+91.61 / 91.58 / 91.52 and 93.01 / 92.62 / 92.49.
+After the last save before collection, heap was 173 / 162 /
+223 MiB normally. Check whether this higher peak persists
+across 20 cycles. No observed descendants and up to 28 or
+29 descriptors respectively.
+
+#### Original session benchmark on the combined reader and writer
+
+`sv-10` and `sv-100` ran `bench/session.ts` unchanged,
+SHA-256 prefix `7dcce6683b10ed6a`, durable port, direct
+queries, six rotations each. First save, unchanged,
+one-byte edit, append, branch, compaction and early edit.
+Check every entry, lengths, exact materialized bytes and
+the two ends of the viewport. Each operation sum excludes
+fixture creation and assertions. Complete process time
+includes them. All arms at 100k asked for 14,472 reads,
+5,481 writes, 2,010 queries and 621,664 cursor bytes.
+Release and final matched at 558,233,478 logical bytes
+read and 211,589,608 submitted to storage. The middle arm's
+fixture path adds one character to the header, 23 extra
+bytes read and seven written.
+
+At 10k the sum was 511 / 490 / 493 ms for release, initial
+restore and final, paired 1.05× vs release (0.99–1.07).
+CPU in those operations 743 / 640 / 650 ms. Through exit
+1,586 / 1,577 / 1,580 ms (1.00×, 0.97–1.06), CPU 2,185 /
+2,235 / 2,119 ms. Sampled peak 353 / 343 / 355 MiB and
+collected heap 58.74 / 59.02 / 59.26. No clear elapsed
+gain here.
+
+| 100k operation, ms | Release | Initial restore | Final | Paired vs release, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| Save | 2,964 | 3,020 | 2,002 | 1.49×, 1.45–1.57, 0.05 |
+| Verify independently | 2,121 | 936 | 906 | 2.36×, 2.29–2.52, 0.08 |
+| Load conversation | 3,220 | 1,665 | 1,605 | 2.00×, 1.95–2.18, 0.09 |
+| Compose | 20.11 | 20.03 | 20.47 | 1.00×, 0.90–1.16, 0.10 |
+| Operation sum | 8,368 | 5,673 | 4,526 | 1.85×, 1.80–1.97, 0.06 |
+| Operation CPU | 10,658 | 9,469 | 7,876 | 1.32×, 1.30–1.51, 0.08 |
+| Through exit | 14,681 | 12,120 | 10,753 | 1.37×, 1.34–1.45, 0.04 |
+| CPU through exit | 21,268 | 19,781 | 17,513 | 1.20×, 1.15–1.30, 0.05 |
+
+Against initial restore the saves improved 1.51×
+(1.48–1.56) and through exit 1.13× (1.08–1.15).
+Peak tree RSS rose from 880 to 939 to 966 MiB. All
+six final samples exceeded their release partners.
+Collected heap was 198.94 / 200.49 / 200.40 MiB.
+Both sizes used up to 29 descriptors without observed
+descendants. Keep the CPU and responsiveness changes
+with this regression recorded. The earlier instrumented
+trials put the high point during the benchmark's edit.
+A reduction in peak memory here remains open.
+
 #### When adjacent journal records refer to overlapping histories
 
 `lab/manifest-turns.mjs` exercises `DurableStore` directly
@@ -10503,6 +10598,28 @@ Collected heap was 23.79 → 23.84 MiB with the list held,
 21 descriptors and no observed subprocesses. Finding a later
 result still takes linear time. The direct loop reduces its
 cost substantially, without a second source of authority.
+
+#### Does a tool that lists pages need to yield?
+
+`fan-gaps`, `lab/fan-yield.py` and `lab/p4-thirty-four.sh`
+chain list calls directly through the extension's registered
+tool, with no model or terminal between calls. Five rotations,
+same checks in all 30 processes. At 10k previews, 1,250
+calls took 49.14 ms on `54ff86e` with a 49.32 ms maximum
+timer gap. Yield on each continuation, 51.67 / 1.38 ms.
+Every 16th list call, 47.29 / 1.67 ms. Every 32nd,
+48.79 / 2.75. Every 64th, 49.67 / 5.95. After 1.5 ms,
+48.94 / 1.69. The 16-call variant improved the worst gap
+28.37× (25.63–35.68, SD 4.49), with wall and CPU
+inconclusive. Per-call p95 was 0.07 ms either way.
+Process 533 → 531 ms, CPU 777 → 759, peak 130 → 125 MiB.
+
+Leave this out. A real sequential caller has to issue a new
+tool request after receiving each offset. These experiments
+give no evidence of the same starvation in a live Pi loop.
+Deferring only the 16th reply could also let the next
+concurrent reply overtake it without moving the synchronous
+work off the event loop.
 
 ### Paging a result larger than the cache
 
