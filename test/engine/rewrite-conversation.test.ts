@@ -187,6 +187,64 @@ test("repeated checkpoints recheck the file, isolate failed extensions and detec
   await save(original.replace("now", "new"));
 });
 
+test("checkpoint hashes follow a shorter prefix, a longer final record and an append", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-digests-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const files = artifactPort();
+  const path = join(directory, "session.jsonl");
+  const manager = {
+    getSessionFile: () => path,
+    getLeafId: () => "leaf",
+    getSessionId: () => "session",
+  };
+  const header = JSON.stringify({
+    type: "session",
+    version: 3,
+    id: "session",
+    timestamp: "now",
+    cwd: directory,
+  });
+  const body = Array.from({ length: 300 }, (_, i) =>
+    JSON.stringify({
+      type: "custom",
+      timestamp: "now",
+      id: "m" + i,
+      parentId: i ? "m" + (i - 1) : null,
+      data: "🍬".repeat(1024),
+    }),
+  );
+  const last = (parentId: string, size: number) =>
+    JSON.stringify({
+      type: "message",
+      id: "leaf",
+      parentId,
+      timestamp: "now",
+      data: "x".repeat(size),
+    });
+  const save = async (rows: string[]) => {
+    const bytes = Buffer.from([header, ...rows].join("\n") + "\n");
+    await writeFile(path, bytes);
+    const saved = await checkpointConversation(manager, worker.id, files);
+    const expected = await storeConversation(bytes, { kind: "pi", session: "session" }, files);
+    assert.deepEqual(saved.artifact, expected);
+    assert.deepEqual(await materializeConversation(saved.artifact, files), bytes);
+  };
+  await save([...body, last("m299", 3)]);
+  // The old prefix ends inside the new final record.
+  const shorter = [...body.slice(0, 135), last("m134", 900_000)];
+  await save(shorter);
+  await save(shorter);
+  await save([
+    ...shorter,
+    JSON.stringify({ type: "label", timestamp: "now", id: "next", parentId: "leaf" }),
+  ]);
+  await assert.rejects(
+    save([...body.slice(0, 135), last("m299", 900_000)]),
+    /broken session branch/,
+  );
+  await save([...body, last("m299", 4)]);
+});
+
 test("concurrent restores and the original manager validate independent branches and edits", async (t) => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-restore-")));
   t.after(() => rm(directory, { recursive: true, force: true }));

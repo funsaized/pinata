@@ -421,11 +421,13 @@ export async function storeConversation(
 }
 
 // Takes ownership of a private snapshot. A session file just read for
-// validation can pass its bytes directly, without another complete copy.
+// validation may pass its bytes and their full digest directly. Still
+// publish every chunk through the caller's port before the manifest.
 export async function publishConversation(
   input: Buffer,
   metadata: ConversationManifest["metadata"],
   artifacts: ArtifactPort,
+  digest?: string,
 ): Promise<ArtifactRef> {
   if (input.length && input.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Saved conversation has an incomplete record");
@@ -475,10 +477,10 @@ export async function publishConversation(
   // The durable writer can publish independent chunks together. Drain each
   // bounded batch in order and publish the manifest only after all succeed.
   const chunks: ConversationManifest["chunks"] = [];
-  const hash = createHash("sha256");
+  const hash = digest === undefined ? createHash("sha256") : undefined;
   for (const batch of fileBatches(pieces, { maxFiles: 8, sizeOf: (piece) => piece.bytes.length })) {
     // Hash in file order and keep the last publication turn short.
-    for (const piece of batch) hash.update(piece.bytes);
+    if (hash) for (const piece of batch) hash.update(piece.bytes);
     if (performance.now() >= until) {
       await setImmediate();
       until = performance.now() + 2;
@@ -492,7 +494,7 @@ export async function publishConversation(
   const manifest = manifestSchema.parse({
     schemaVersion: 1,
     metadata,
-    content: { digest: hash.digest("hex"), size: input.length },
+    content: { digest: hash ? hash.digest("hex") : digest, size: input.length },
     entries: firstEntry,
     chunks,
   });

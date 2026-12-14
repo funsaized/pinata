@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SessionLaunch } from "./dependencies.ts";
@@ -62,19 +62,27 @@ export function validateConversation(
   }
 }
 
-function* prefixDigest(
-  bytes: Buffer,
-  size: number,
-  verified?: ArtifactRef,
-): Generator<void, string> {
-  if (verified?.size === size) return verified.digest;
-  const hash = createHash("sha256");
-  const block = 512 * 1024;
-  for (let start = 0; start < size; start += block) {
-    hash.update(bytes.subarray(start, Math.min(start + block, size)));
-    if (start + block < size) yield;
-  }
-  return hash.digest("hex");
+// All three digests refer to one private read. An append can extend the
+// previous prefix through the new prefix and then the complete file.
+// An edit can also move the final record backwards.
+function sessionHashes(bytes: Buffer, verified?: ArtifactRef) {
+  let hash: Hash | undefined;
+  let offset = 0;
+  return function* digestAt(size: number): Generator<void, string> {
+    if (verified?.size === size) return verified.digest;
+    if (!hash || size < offset) {
+      hash = createHash("sha256");
+      offset = 0;
+    }
+    const block = 512 * 1024;
+    while (offset < size) {
+      const end = Math.min(offset + block, size);
+      hash.update(bytes.subarray(offset, end));
+      offset = end;
+      if (end < size) yield;
+    }
+    return hash.copy().digest("hex");
+  };
 }
 
 function* validateRecords(
@@ -82,17 +90,21 @@ function* validateRecords(
   {
     index,
     verified,
+    digestAt = sessionHashes(bytes, verified),
     visit,
-  }: { index?: ValidationIndex; verified?: ArtifactRef; visit?: EntryVisitor },
+  }: {
+    index?: ValidationIndex;
+    verified?: ArtifactRef;
+    digestAt?: ReturnType<typeof sessionHashes>;
+    visit?: EntryVisitor;
+  },
 ): Generator<void, { id: string; entries: number }> {
   if (bytes.at(-1) !== 10)
     throw new DomainError("context_unavailable", "Saved Pi conversation has an incomplete record");
   const prior = index?.prefix;
   if (index) index.prefix = undefined;
   const prefix =
-    prior &&
-    prior.size < bytes.length &&
-    (yield* prefixDigest(bytes, prior.size, verified)) === prior.digest
+    prior && prior.size < bytes.length && (yield* digestAt(prior.size)) === prior.digest
       ? prior
       : undefined;
   try {
@@ -129,8 +141,7 @@ function* validateRecords(
     if (index && last && entries > 128) {
       const size = verified?.size ?? bytes.lastIndexOf(10, bytes.length - 2) + 1;
       ids.delete(last);
-      const digest =
-        size === prefix?.size ? prefix.digest : yield* prefixDigest(bytes, size, verified);
+      const digest = size === prefix?.size ? prefix.digest : yield* digestAt(size);
       index.prefix = { id, ids, size, digest };
     }
     return { id, entries };
@@ -202,10 +213,17 @@ export async function checkpointConversation(
   await syncDirectory(dirname(path));
   const bytes = await readFile(path);
   const index = await finishReplay(checkpointIndex(manager));
-  const saved = await finishReplay(validateRecords(bytes, { index }));
+  const digestAt = sessionHashes(bytes);
+  const saved = await finishReplay(validateRecords(bytes, { index, digestAt }));
   if (saved.id !== manager.getSessionId())
     throw new DomainError("context_unavailable", "Saved conversation identity changed");
-  const artifact = await publishConversation(bytes, { kind: "pi", session: saved.id }, artifacts);
+  const digest = index.prefix ? await finishReplay(digestAt(bytes.length)) : undefined;
+  const artifact = await publishConversation(
+    bytes,
+    { kind: "pi", session: saved.id },
+    artifacts,
+    digest,
+  );
   rememberIndex(manager, index, { artifacts, worker, digest: artifact.digest });
   return { id: saved.id, worker, artifact, format: "pi", branch, producerVersion: VERSION };
 }
