@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ArtifactPort } from "../contracts/backend.ts";
@@ -6,7 +7,11 @@ import { digestBytes, StorageError } from "./io.ts";
 
 // Only a reader created here can hand raw file bytes directly to a verifier.
 // Custom ports, including wrappers, must still perform their own read.
-export type FileVerifier = (ref: ArtifactRef, previous?: FileComparison) => Promise<Buffer>;
+export type ByteWindow = { start: number; end: number };
+export type FileVerifier = {
+  read(ref: ArtifactRef, previous?: FileComparison): Promise<Buffer>;
+  verifiedWindow(ref: ArtifactRef, window?: ByteWindow): Promise<Buffer>;
+};
 const fileReaders = new WeakMap<
   ArtifactPort["read"],
   { directory: string; verify: FileVerifier }
@@ -16,7 +21,10 @@ export function artifactReader(directory: string): ArtifactPort["read"] {
   const read = (ref: ArtifactRef) => verifyArtifactBytes(directory, ref);
   fileReaders.set(read, {
     directory,
-    verify: (ref, previous) => readBytes(directory, ref, previous),
+    verify: {
+      read: (ref, previous) => readBytes(directory, ref, previous),
+      verifiedWindow: (ref, window) => readWindow(directory, ref, window),
+    },
   });
   return read;
 }
@@ -64,6 +72,61 @@ export class FileComparison {
       this.block = block;
       await file.close();
     }
+  }
+}
+
+// A file larger than the page cache still needs a fresh hash through EOF.
+// Keep only the requested bytes. Read into the other block while hashing
+// this one so a large continuation doesn't block input for a whole digest.
+async function readWindow(
+  directory: string,
+  { digest, size }: ArtifactRef,
+  { start, end }: ByteWindow = { start: 0, end: size },
+): Promise<Buffer> {
+  const corrupt = () => new StorageError("conflict", `Referenced artifact is corrupt: ${digest}`);
+  try {
+    const file = await open(join(directory, "artifacts", digest), "r");
+    try {
+      const info = await file.stat();
+      if (
+        !info.isFile() ||
+        info.size !== size ||
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        end < start ||
+        end > size
+      )
+        throw corrupt();
+      const bytes = Buffer.allocUnsafe(end - start);
+      const hash = createHash("sha256");
+      const blockSize = FileComparison.blockSize;
+      const blocks = [Buffer.allocUnsafe(blockSize), Buffer.allocUnsafe(blockSize)];
+      let offset = 0;
+      let index = 0;
+      let pending = file.read(blocks[index], 0, blockSize, null);
+      for (;;) {
+        const { bytesRead } = await pending;
+        if (!bytesRead) break;
+        const next = offset + bytesRead;
+        if (next > size) throw corrupt();
+        const block = blocks[index].subarray(0, bytesRead);
+        index = 1 - index;
+        pending = file.read(blocks[index], 0, blockSize, null);
+        hash.update(block);
+        const from = Math.max(offset, start);
+        const to = Math.min(next, end);
+        if (from < to) block.copy(bytes, from - start, from - offset, to - offset);
+        offset = next;
+      }
+      if (offset !== size || hash.digest("hex") !== digest) throw corrupt();
+      return bytes;
+    } finally {
+      await file.close();
+    }
+  } catch (cause) {
+    if (cause instanceof StorageError) throw cause;
+    throw new StorageError("conflict", `Referenced artifact is unavailable: ${digest}`, { cause });
   }
 }
 

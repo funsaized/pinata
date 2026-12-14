@@ -25,7 +25,7 @@ import {
   installDependencyProvider,
 } from "./fixtures/rewrite-dependency-provider.ts";
 
-test("an index without its source rechecks the full dependency and its identity", async () => {
+test("an index without its source rechecks the full dependency and its identity", async (t) => {
   const result: AssignmentResult = {
     ref: { run: "run", worker: "base", assignment: 1 },
     summary: "é🍬" + "a".repeat(16 * 1024 * 1024) + "last",
@@ -65,6 +65,26 @@ test("an index without its source rechecks the full dependency and its identity"
   bytes[1] ^= 1;
   assert.deepEqual(await read(offset), tail);
   assert.equal(reads, 5);
+
+  const directory = await mkdtemp(join(tmpdir(), "pinata-dependency-window-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const files = processArtifacts(directory);
+  assert.deepEqual(await files.put(bytes), artifact);
+  const fromFile = (offset: number, ref = result.ref) =>
+    readDependency({ ...launch, artifacts: files }, { kind: "result", ref, offset });
+  assert.deepEqual(await fromFile(0), page);
+  assert.deepEqual(await fromFile(offset), tail);
+  assert.deepEqual(await Promise.all([fromFile(offset), fromFile(0)]), [tail, page]);
+  await assert.rejects(fromFile(page.text.indexOf("🍬") + 1), { code: "invalid_input" });
+  await assert.rejects(fromFile(page.total + 1, other), /different assignment identity/);
+  await assert.rejects(fromFile(page.total + 1), { code: "invalid_input" });
+  const end = await fromFile(page.total);
+  assert(end.kind === "result");
+  assert.equal(end.text, "");
+  assert.equal(end.next, undefined);
+  bytes[1] ^= 1;
+  await writeFile(join(directory, "artifacts", artifact.digest), bytes);
+  await assert.rejects(fromFile(offset), { code: "conflict" });
 });
 
 test("large results retain exact offsets across split pairs, escaped pages and edits", async () => {

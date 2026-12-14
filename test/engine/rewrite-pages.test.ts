@@ -240,6 +240,71 @@ test("file-backed cursors verify short reads through EOF with independent, reusa
   assert.deepEqual(await pages.read(cursor), second);
 });
 
+test("oversized tool continuations preserve byte offsets and verify short reads through EOF", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-tool-window-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pages = new ToolPages({ artifacts: processArtifacts(directory), scope: "large" });
+  const input = { text: '🍬"é'.repeat(30000) + "x".repeat(16 * 1024 * 1024) };
+  const first = toolPageSchema.parse(JSON.parse(await pages.format(input)));
+  const cursor = first.nextCursor;
+  assert(cursor);
+  const second = await pages.read(cursor);
+  const next = second.nextCursor;
+  assert(next);
+  const path = join(directory, "artifacts", first.digest);
+  const bytes = await readFile(path);
+  const probe = await open(path, "r");
+  const prototype = Object.getPrototypeOf(probe);
+  const read = probe.read;
+  await probe.close();
+  let total = 0;
+  let eof = 0;
+  const short = t.mock.method(
+    prototype,
+    "read",
+    async function (
+      this: FileHandle,
+      block: Buffer,
+      offset: number,
+      length: number,
+      position: null,
+    ) {
+      const result = await Reflect.apply(read, this, [
+        block,
+        offset,
+        Math.min(length, 65537),
+        position,
+      ]);
+      total += result.bytesRead;
+      if (!result.bytesRead) eof++;
+      return result;
+    },
+  );
+  try {
+    const [third, repeated] = await Promise.all([pages.read(next), pages.read(next)]);
+    assert.deepEqual(third, repeated);
+    assert.equal(total, bytes.length);
+    assert.equal(eof, 1);
+    assert.equal(third.offset, second.nextOffset);
+    assert.equal(third.totalBytes, bytes.length);
+    assert.equal(third.text, bytes.toString("utf8", third.offset, third.nextOffset));
+    assert(!third.text.includes("�"));
+    assert.deepEqual(await Promise.all([pages.read(cursor), pages.read(next)]), [second, third]);
+    assert.equal(total, bytes.length * 2);
+    assert.equal(eof, 2);
+  } finally {
+    short.mock.restore();
+  }
+  bytes[bytes.length - 1] ^= 1;
+  await writeFile(path, bytes);
+  await assert.rejects(pages.read(cursor), { code: "context_unavailable" });
+  await truncate(path, bytes.length - 1);
+  await assert.rejects(pages.read(next), { code: "context_unavailable" });
+  bytes[bytes.length - 1] ^= 1;
+  await writeFile(path, bytes);
+  assert.deepEqual(await pages.read(cursor), second);
+});
+
 test("paging failures provide bounded recovery queries for receipts, results and unknown output", async (t) => {
   const stored = artifacts();
   const pages = new ToolPages({

@@ -20,6 +20,7 @@ const contentBytes = 32_768;
 
 type IndexedResult = {
   bytes: Buffer;
+  origin: number;
   length: number;
   units: Uint32Array;
   offsets: Uint32Array;
@@ -28,7 +29,16 @@ type IndexedResult = {
 // Capture only the index. A page must never keep a whole oversized
 // dependency alive after its reader has dropped the original bytes.
 function indexedReader(key: string, length: number, units: Uint32Array, offsets: Uint32Array) {
-  return (bytes: Buffer) => ({ key, source: { bytes, length, units, offsets } });
+  return {
+    window(offset: number, size: number) {
+      if (offset > length) return;
+      const block = Math.floor(offset / resultPageLength);
+      return { start: offsets[block], end: offsets[block + 2] ?? size };
+    },
+    reopen(bytes: Buffer, origin = 0) {
+      return { key, source: { bytes, origin, length, units, offsets } };
+    },
+  };
 }
 
 const verified = new VerifiedPages<{
@@ -52,8 +62,8 @@ const verified = new VerifiedPages<{
     units[i] = endOfPage(text, 0, i * resultPageLength);
     offsets[i] = offsets[i - 1] + Buffer.byteLength(text.slice(units[i - 1], units[i]));
   }
-  const reopen = indexedReader(key, text.length, units, offsets);
-  return { value: reopen(bytes), decodedBytes: cost, reopen };
+  const index = indexedReader(key, text.length, units, offsets);
+  return { value: index.reopen(bytes), decodedBytes: cost, index };
 });
 
 function endOfPage(text: string, offset: number, length: number): number {
@@ -151,7 +161,11 @@ async function readPage(
       "capability_denied",
       "Only this assignment's frozen dependency results are available",
     );
-  const { source, key, detach } = await verified.read(launch.artifacts, dependency.artifact);
+  const { source, key, detach } = await verified.read(
+    launch.artifacts,
+    dependency.artifact,
+    query.offset,
+  );
   if (key !== assignmentKey(query.ref))
     throw new DomainError(
       "context_unavailable",
@@ -163,10 +177,16 @@ async function readPage(
   // two blocks, including boundaries moved back to keep a pair together.
   const block = Math.floor(query.offset / resultPageLength);
   const start = typeof source === "string" ? 0 : source.units[block];
-  const text =
-    typeof source === "string"
-      ? source
-      : source.bytes.toString("utf8", source.offsets[block], source.offsets[block + 2]);
+  let text: string;
+  if (typeof source === "string") text = source;
+  else {
+    const end = source.offsets[block + 2];
+    text = source.bytes.toString(
+      "utf8",
+      source.offsets[block] - source.origin,
+      end === undefined ? undefined : end - source.origin,
+    );
+  }
   const offset = query.offset - start;
   if (/[\uDC00-\uDFFF]/.test(text[offset] ?? ""))
     throw new DomainError("invalid_input", "Use a returned dependency page offset");

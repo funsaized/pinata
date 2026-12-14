@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { type FileHandle, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -72,4 +72,69 @@ test("a failed cold read rejects the group and never masks a repair or a later e
   assert.equal(await pages.read(port, ref), "trusted");
   writeFileSync(path, "altered");
   await assert.rejects(pages.read(port, ref), { code: "conflict" });
+});
+
+test("oversized windows share only requests waiting before open and follow replacements", async (t) => {
+  const { port, directory } = await fixture(t);
+  const bytes = Buffer.alloc(16 * 1024 * 1024 + 1, 42);
+  const ref = await port.put(bytes);
+  const index = {
+    window: (start: number) => ({ start, end: start + 4 }),
+    reopen: (part: Buffer, start = 0) => ({ start, size: part.length }),
+  };
+  const pages = new VerifiedPages((part) => ({
+    value: index.reopen(part),
+    decodedBytes: 0,
+    index,
+  }));
+  const whole = { start: 0, size: bytes.length };
+  const start = bytes.length - 4;
+  const last = { start, size: 4 };
+  const read = (offset = start) => pages.read(port, ref, offset);
+  assert.deepEqual(await read(), whole);
+  const wide = { start: 2, size: bytes.length - 2 };
+  assert.deepEqual(await Promise.all([read(), read(2)]), [wide, wide]);
+  const near = { start: 31, size: 17 };
+  assert.deepEqual(await Promise.all([read(44), read(31), read(32)]), [near, near, near]);
+  const path = join(directory, "artifacts", ref.digest);
+  const probe = await open(path, "r");
+  const prototype = Object.getPrototypeOf(probe);
+  const original = probe.read;
+  await probe.close();
+  let started = () => {};
+  let resume = () => {};
+  const opening = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const pauseUntilReplaced = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  let first = true;
+  const pause = t.mock.method(
+    prototype,
+    "read",
+    async function (this: FileHandle, ...args: unknown[]) {
+      if (first) {
+        first = false;
+        started();
+        await pauseUntilReplaced;
+      }
+      return Reflect.apply(original, this, args);
+    },
+  );
+  const before = Promise.all([read(), read()]);
+  try {
+    await Promise.race([opening, before]);
+    assert(!first);
+    await rename(path, path + ".saved");
+    bytes[0] ^= 1;
+    await writeFile(path, bytes);
+    await assert.rejects(read(), { code: "conflict" });
+  } finally {
+    resume();
+    pause.mock.restore();
+  }
+  assert.deepEqual(await before, [last, last]);
+  await rename(path + ".saved", path);
+  assert.deepEqual(await read(), last);
 });
