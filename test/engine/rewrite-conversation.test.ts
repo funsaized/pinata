@@ -589,6 +589,36 @@ test("conversation reads trust only private bytes for the requested file and ref
   await assert.rejects(materializeConversation(first, port), /corrupt/);
 });
 
+test("a short borrowed Pi chunk cannot use the zero-filled end of the restore buffer", async () => {
+  const artifacts = artifactPort();
+  const content = Buffer.from('{"type":"session","id":"one"}\n\0');
+  const chunk = await artifacts.put(content);
+  const manifest: ConversationManifest = {
+    schemaVersion: 1,
+    metadata: { kind: "pi", session: "one" },
+    content: chunk,
+    entries: 0,
+    chunks: [{ artifact: chunk, offset: 0, firstEntry: 0, entries: 0 }],
+  };
+  const artifact = await artifacts.put(
+    Buffer.from("pinata.conversation.chunks.v1\n" + JSON.stringify(manifest)),
+  );
+  const short = new Uint8Array(content.subarray(0, -1));
+  Object.defineProperties(short, {
+    length: { value: content.length },
+    byteLength: { value: content.length },
+  });
+  await assert.rejects(
+    readPiSession(artifact, {
+      async read(ref) {
+        if (ref.digest === chunk.digest) return short;
+        return artifacts.read(ref);
+      },
+    }),
+    /content changed/,
+  );
+});
+
 test("large conversation pages reuse checked IDs but recheck every file and external parent", async (t) => {
   const artifacts = artifactPort();
   const metadata = { kind: "pi" as const, session: "large" };

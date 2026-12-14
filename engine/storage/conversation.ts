@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
+import { types } from "node:util";
 import { z } from "zod";
 import {
   artifactRefSchema,
@@ -11,7 +12,7 @@ import {
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { fileBatches, mapFileBatch } from "./file-batches.ts";
-import { digestBytes } from "./io.ts";
+import { digestFileBytes } from "./io.ts";
 import { fileVerifier } from "./artifact-reader.ts";
 
 // A byte prefix distinguishes storage manifests from arbitrary user JSON and Pi
@@ -81,32 +82,37 @@ export function parseConversationManifest(input: Uint8Array): ConversationManife
   return manifestSchema.parse(JSON.parse(bytes.subarray(marker.length).toString("utf8")));
 }
 
+export function readConversationBytes(reference: ArtifactRef, artifacts: Reader): Promise<Buffer> {
+  return readBytes(reference, artifacts);
+}
+
 async function readBytes(
   reference: ArtifactRef,
   artifacts: Reader,
   read = artifacts.read,
   slot?: Buffer,
 ): Promise<Buffer> {
-  const expected = { ...reference };
-  const input = await Reflect.apply(read, artifacts, [expected]);
-  // Only the exact built-in file reader returns a private buffer already
-  // verified against this reference. Wrappers can share or change the bytes.
-  if (
-    fileVerifier(read) &&
-    Buffer.isBuffer(input) &&
-    reference.digest === expected.digest &&
-    reference.size === expected.size
-  )
-    return input;
-  // Snapshot shared or reusable bytes before validation. A restore can
-  // use its private destination for the snapshot.
+  const { digest, size } = reference;
+  const input = await Reflect.apply(read, artifacts, [{ digest, size }]);
+  const mismatch = () =>
+    new DomainError("context_unavailable", "Conversation artifact content changed");
   let bytes: Buffer;
-  if (slot && input instanceof Uint8Array && input.length === slot.length) {
-    slot.set(input);
-    bytes = slot;
-  } else bytes = Buffer.copyBytesFrom(input);
-  if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
-    throw new DomainError("context_unavailable", "Conversation artifact content changed");
+  if (fileVerifier(read) && Buffer.isBuffer(input)) {
+    // Only this exact file reader verifies a private buffer through EOF.
+    bytes = input;
+  } else {
+    // Read the intrinsic view length before copying into a restore slot.
+    // A short view with a shadowed length would leave a zero-filled suffix.
+    if (
+      !types.isUint8Array(input) ||
+      Reflect.get(Uint8Array.prototype, "byteLength", input) !== size
+    )
+      throw mismatch();
+    if (slot) slot.set(input);
+    bytes = slot ?? Buffer.copyBytesFrom(input);
+    if (bytes.length !== size || (await digestFileBytes(bytes)) !== digest) throw mismatch();
+  }
+  if (reference.digest !== digest || reference.size !== size) throw mismatch();
   return bytes;
 }
 

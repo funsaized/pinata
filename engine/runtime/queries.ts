@@ -13,6 +13,7 @@ import {
 } from "../contracts/common.ts";
 import {
   parseConversationManifest,
+  readConversationBytes,
   readConversationPage,
   verifyConversation,
   type ConversationManifest,
@@ -24,7 +25,6 @@ import {
   resumeSchema,
   tailSchema,
 } from "../contracts/conversation-cursor.ts";
-import { digestBytes } from "../storage/io.ts";
 import {
   conversationQueryResultSchema,
   type ConversationPreview,
@@ -153,11 +153,11 @@ export function savedConversation(
 }
 
 function readEntries(
-  bytes: Uint8Array,
+  bytes: Buffer,
   snapshot: ConversationSnapshot,
   ref: AssignmentRef,
 ): ConversationQueryResult["entries"] {
-  const text = Buffer.from(bytes).toString("utf8");
+  const text = bytes.toString("utf8");
   if (snapshot.source === "assignment") {
     const transcript = transcriptSchema.parse(JSON.parse(text));
     if (assignmentKey(transcript.ref) !== assignmentKey(ref))
@@ -324,15 +324,10 @@ export class ConversationQueries {
     // already validated snapshot, even when a newer checkpoint is available.
     this.evict(key);
     const loading = (async () => {
-      const bytes = await this.artifacts.read({ ...cursor.artifact });
+      const bytes = await readConversationBytes(cursor.artifact, this.artifacts);
       const manifest = parseConversationManifest(bytes);
       let snapshot: CachedConversation;
       if (manifest) {
-        if (
-          bytes.byteLength !== cursor.artifact.size ||
-          digestBytes(bytes) !== cursor.artifact.digest
-        )
-          throw new DomainError("context_unavailable", "Conversation manifest content changed");
         if (
           manifest.metadata.kind !== cursor.source &&
           !(manifest.metadata.kind === "pi" && cursor.source === "checkpoint")

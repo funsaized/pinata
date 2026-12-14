@@ -931,6 +931,70 @@ test("chunked first pages validate Pi parent links beyond the requested page", a
   );
 });
 
+test("conversation pages and previews decode the exact bytes checked for a custom reader", async () => {
+  const ref = { run: "read", worker: "worker", assignment: 1 };
+  const entry = (content: string) => ({ type: "message", message: { role: "assistant", content } });
+  const encode = (text: string) =>
+    Buffer.from(JSON.stringify({ schemaVersion: 1, ref, entries: [entry(text)] }));
+  const original = encode("right");
+  const wrong = encode("wrong");
+  const artifact = { digest: digestBytes(original), size: original.length };
+  const snapshot = { source: "assignment" as const, artifact };
+  const view = new Uint8Array(original);
+  Object.defineProperty(view, "valueOf", { value: () => wrong });
+  const queries = new ConversationQueries({
+    async read() {
+      return view;
+    },
+  });
+  const request = { kind: "conversation" as const, ref };
+  assert.deepEqual((await queries.query(request, snapshot)).entries, [entry("right")]);
+  assert.equal((await queries.preview(ref, snapshot)).message?.text, "right");
+
+  view.set(wrong);
+  await assert.rejects(queries.query(request, snapshot), { code: "context_unavailable" });
+  queries.clear();
+  await assert.rejects(queries.preview(ref, snapshot), { code: "context_unavailable" });
+});
+
+test("a custom conversation reader cannot substitute the requested artifact", async () => {
+  const ref = { run: "read", worker: "worker", assignment: 1 };
+  const bytes = (text: string) =>
+    Buffer.from(JSON.stringify({ schemaVersion: 1, ref, entries: [text] }));
+  const { artifacts } = conversationArtifacts();
+  const original = await artifacts.put(bytes("initial"));
+  const other = await artifacts.put(bytes("changed"));
+  const snapshot = { source: "assignment" as const, artifact: { ...original } };
+  const queries = new ConversationQueries({
+    async read(target) {
+      Object.assign(target, other);
+      return artifacts.read(target);
+    },
+  });
+  await assert.rejects(queries.query({ kind: "conversation", ref }, snapshot), {
+    code: "context_unavailable",
+  });
+  await assert.rejects(queries.preview(ref, snapshot), { code: "context_unavailable" });
+  assert.deepEqual(snapshot.artifact, original);
+});
+
+test("a preview retains its requested assignment and reference across a delayed read", async () => {
+  const ref = { run: "read", worker: "worker", assignment: 1 };
+  const { artifacts } = conversationArtifacts();
+  const bytes = Buffer.from(JSON.stringify({ schemaVersion: 1, ref, entries: [] }));
+  const artifact = await artifacts.put(bytes);
+  const snapshot = { source: "assignment" as const, artifact: { ...artifact } };
+  const queries = new ConversationQueries(artifacts);
+  const target = { ...ref };
+  const pending = queries.preview(target, snapshot);
+  target.worker = "other";
+  snapshot.artifact.digest = "a".repeat(64);
+  const preview = await pending;
+  assert.deepEqual(preview.ref, ref);
+  assert.deepEqual(preview.artifact, artifact);
+  assert(preview.complete);
+});
+
 test("assistant previews exclude thinking, tool data and other assignments and cache immutable excerpts", async () => {
   const { artifacts, reads } = conversationArtifacts();
   const ref: AssignmentRef = { run: "preview", worker: "reader", assignment: 2 };

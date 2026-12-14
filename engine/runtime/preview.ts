@@ -7,8 +7,11 @@ import {
   type ConversationPreview,
 } from "../contracts/index.ts";
 import type { ArtifactPort } from "../contracts/backend.ts";
-import { parseConversationManifest, readConversationPage } from "../storage/conversation.ts";
-import { digestBytes } from "../storage/io.ts";
+import {
+  parseConversationManifest,
+  readConversationBytes,
+  readConversationPage,
+} from "../storage/conversation.ts";
 import type { ConversationSnapshot } from "./queries.ts";
 
 const byteLimit = 2 * 1024 * 1024;
@@ -62,24 +65,19 @@ export async function readConversationPreview(
 ): Promise<ConversationPreview> {
   const result: ConversationPreview = {
     kind: "conversation_preview",
-    ref,
+    ref: { ...ref },
     source: snapshot?.source ?? "unavailable",
-    ...(snapshot ? { artifact: snapshot.artifact } : {}),
+    ...(snapshot ? { artifact: { ...snapshot.artifact } } : {}),
     complete: false,
   };
   // Whole-worker checkpoints may contain other assignments or inherited context.
-  if (!snapshot || snapshot.source !== "assignment" || snapshot.artifact.size > byteLimit)
+  if (!result.artifact || result.source !== "assignment" || result.artifact.size > byteLimit)
     return result;
-  const bytes = await artifacts.read(snapshot.artifact);
-  if (
-    bytes.byteLength !== snapshot.artifact.size ||
-    digestBytes(bytes) !== snapshot.artifact.digest
-  )
-    throw new DomainError("context_unavailable", "Conversation preview artifact changed");
+  const bytes = await readConversationBytes(result.artifact, artifacts);
   const manifest = parseConversationManifest(bytes);
   if (!manifest) {
-    const transcript = transcriptSchema.parse(JSON.parse(Buffer.from(bytes).toString("utf8")));
-    if (assignmentKey(transcript.ref) !== assignmentKey(ref))
+    const transcript = transcriptSchema.parse(JSON.parse(bytes.toString("utf8")));
+    if (assignmentKey(transcript.ref) !== assignmentKey(result.ref))
       throw new DomainError(
         "context_unavailable",
         "Conversation preview belongs to another assignment",
@@ -93,7 +91,7 @@ export async function readConversationPreview(
   }
   if (
     manifest.metadata.kind !== "assignment" ||
-    assignmentKey(manifest.metadata.ref) !== assignmentKey(ref)
+    assignmentKey(manifest.metadata.ref) !== assignmentKey(result.ref)
   )
     throw new DomainError(
       "context_unavailable",

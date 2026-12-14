@@ -12189,6 +12189,39 @@ Include first page, repeat, refresh, release and
 an evicted cursor in total cost. Check the common
 small and chunked paths separately.
 
+#### What a custom reader can change
+
+Before adding a page index, test what the reader
+actually verifies. All four new cases failed on
+the previous code (`logs/li-red`). A monolithic
+page could use a same-sized replacement from an
+external port. A preview could verify the returned
+view but decode a different buffer through its
+`valueOf`. The preview also shared the request and
+artifact references across storage I/O. On restore,
+a short view with a shadowed length could leave
+zeros at the end of a private chunk destination,
+even passing a digest if those were the expected
+bytes. The fixture tests byte restoration separately
+from Pi's later grammar check.
+
+Bind the requested identity before the read. Use
+the same private byte reader for pages, previews
+and restore. Only a known file reader already
+verified its own returned buffer. For other ports,
+check the intrinsic view length and take an immediate
+copy before hashing. A custom port now pays for
+verification even on a legacy transcript. Hash
+large private copies in slices. Keep the preview
+limits and full conversation checks separate.
+
+`logs/li-safe.*` and `lab/p4-verify-bytes.sh`
+show check and 272 focused tests on Node 24.19.0.
+All 25 selected cases passed on each of 22.19.0
+and 26.14.0. The borrowed-view experiments on
+all three also reproduced the difference between
+`Buffer.from` and `Buffer.copyBytesFrom`.
+
 ## Large checkouts from capture through patch handoff
 
 Return to the 10,000-file case. Use v0.2.2 as control,
