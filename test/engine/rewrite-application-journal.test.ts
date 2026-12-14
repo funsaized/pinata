@@ -93,6 +93,40 @@ test("large application journals preserve exact bytes, alternate encodings and e
   });
 });
 
+test("journal blocks match canonical bytes across both workspace sources and legacy keys", async (t) => {
+  const { fixture, path } = await history(t);
+  const worktree = await fixture.worktree();
+  await writeFile(join(worktree.path, "file.txt"), "another change\n");
+  const result = await fixture.store.applyWorktree({
+    ref: { run: "application-fixture", worker: "worker", assignment: 1 },
+    worktree,
+  });
+  await fixture.store.rollback(result.operationId);
+  const journal = await fixture.store.inspect();
+  assert.equal(await readFile(path, "utf8"), canonicalJson(journal));
+  const applied = journal.operations.at(-2);
+  assert(applied?.worktree && applied.tree);
+  const cursor = Object.values(applied.afterCursors)[0];
+
+  // Exercise serialization separately from the reader's authority checks.
+  applied.mode = "input";
+  applied.repository.branch = null;
+  applied.changes.push({
+    path: 'odd/"x\n🍬\ud800',
+    before: null,
+    after: { blob: { digest: "a".repeat(64), size: -0 }, mode: "100755" },
+  });
+  for (const keys of [
+    ['["second","worker"]', '["first","worker"]'],
+    ["2", "11", "constructor", "__proto__"],
+  ]) {
+    applied.beforeCursors = Object.fromEntries(keys.map((key) => [key, cursor]));
+    const { bytes } = await finishReplay(encodeApplicationJournal(journal));
+    assert(Array.isArray(bytes));
+    assert.equal(Buffer.concat(bytes).toString(), canonicalJson(journal));
+  }
+});
+
 async function filePrototype(path: string): Promise<FileHandle> {
   const file = await open(path);
   try {

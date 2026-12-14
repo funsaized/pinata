@@ -5,6 +5,7 @@ import {
 } from "../contracts/application.ts";
 import { DomainError } from "../contracts/common.ts";
 import { canonicalJson } from "../contracts/digest.ts";
+import { encodeOperations } from "./operation-json.ts";
 import { decodeRecordArray } from "../storage/record-array.ts";
 
 export function* decodeApplicationJournal(bytes: Buffer): Generator<void, ApplicationJournal> {
@@ -75,7 +76,7 @@ export function* encodeApplicationJournal(
     const blocks: Buffer[] = [];
     for (let index = 0; index < operations.length; index += 8) {
       const group = operations.slice(index, index + 8);
-      blocks.push(Buffer.from(canonicalJson(group).slice(1, -1) + ","));
+      blocks.push(Buffer.from(encodeOperations(group).slice(1, -1) + ","));
       yield;
     }
     history = { operations, blocks };

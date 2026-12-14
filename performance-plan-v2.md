@@ -12987,6 +12987,163 @@ graph. Charge every byte read and hashed to the caller.
 Reject any difference in authorization, corruption checks,
 canonical output, errors or cleanup.
 
+##### What is left in application journal publication?
+
+`lab/je-scan.mjs`, `lab/je-a.mjs` and `lab/je-order.ts`
+time the prefix encoding by itself. Rotate six methods
+inside each of six fresh processes. Check the digest of
+every complete byte stream against the original, except
+for the deliberately unordered control. Use real snapshot
+and rollback records. Extend IDs, changes and cursors to
+adjust the size, without changing the serializer. The
+first column has 6,144 records. The others have 1,536.
+Medians from `je-scan`, ms.
+
+| Method | One path | 32 paths | Eight cursors |
+| --- | ---: | ---: | ---: |
+| Canonical | 76.5 | 128.8 | 43.1 |
+| Existing batch encoder | 49.3 | 92.7 | 23.7 |
+| Cache key order by first field | 57.6 | 72.5 | 26.7 |
+| Cache key strings | 78.6 | 99.1 | 38.1 |
+| Project validated fields in order | 17.4 | 41.8 | 8.4 |
+| Unordered JSON, invalid control | 13.5 | 34.4 | 7.1 |
+
+`lab/je-proof.py` generated an invalid duplicate import in
+`jp-pass` and `jp-jump`. Keep both errors. `lab/je-retry.py`
+corrects the harness. `lab/je-shapes.py` adds the projection
+and shared batch encoder. An alternative records a digest
+and size for the terminal document. Hash all the bytes again
+on the next read, including for a retry, before reusing
+earlier encoded operation bytes. The shape experiment also
+bypasses part of schema validation after a digest match.
+It serves as a cost bound only.
+
+`jq-pairs` rotates twice at 512 and 10k operations.
+`jq-full` rotates once at 100k. Same apply, retry and
+rollback as `jv-proof`. Compare against the branch
+immediately before this experiment. Last five columns
+use 100k. Time in ms.
+
+| Design | 10k | 100k | Read | Intent | Terminal | CPU | Worst gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Branch | 1,162 | 9,279 | 5,533 | 3,121 | 179 | 13,805 | 33 |
+| Hash only | 1,195 | 9,822 | 5,758 | 3,185 | 396 | 14,482 | 36 |
+| Reuse bytes | 1,060 | 8,285 | 5,681 | 1,742 | 378 | 11,731 | 39 |
+| Skip shape check | 1,001 | 7,826 | 4,023 | 2,974 | 380 | 11,397 | 37 |
+| Both | 862 | 6,709 | 4,139 | 1,665 | 384 | 9,594 | 34 |
+| Both and generic encoder | 896 | 6,370 | 4,213 | 1,258 | 391 | 9,227 | 34 |
+| Generic encoder alone | 1,078 | 8,154 | 5,417 | 2,119 | 171 | 12,423 | 34 |
+| Field projection alone | 916 | 6,866 | 5,243 | 1,004 | 167 | 10,150 | 33 |
+| Projection and byte reuse | 909 | 7,075 | 5,578 | 624 | 384 | 9,921 | 33 |
+| Projection, byte reuse and skip | 788 | 5,782 | 4,219 | 669 | 382 | 8,254 | 35 |
+
+Reject the cache. With the field projection it bought
+little at 10k and cost time at 100k. The fastest further
+variant would need a new correctness argument to bypass
+schema checks. Keep those checks. `lab/jp-dirty.mjs` and
+`jq-invalid` compare v0.2.2 with seven variants across
+87 checks. These include worktree and snapshot records,
+31/32/33 boundaries, reordered and numeric keys, defaults,
+broken leases and cursors, altered retained files and a
+valid replacement journal of the same size and timestamp.
+All eight agreed, digest `93fb7cdcbd90`. The probe includes
+serialization cases separate from valid replay histories.
+
+An isolated typecheck of `trees/jq-typed` failed in the
+copied instrumented versions of `bench/work-loose.ts` and
+`bench/work-metered.ts`. Both attach timing methods to
+globalThis in the harness without TypeScript declarations.
+`jq-typed-eq` matched all 87 cases. Keep instrumentation
+out of the production source and check the actual checkout.
+
+##### Field projection with validation intact
+
+`engine/application/operation-json.ts` uses a type that
+requires listing even optional fields. For unfamiliar
+cursor keys use the canonical encoder for that whole
+group. This avoids numeric key enumeration and assigning
+a prototype. Only earlier operations from the private
+validated reader use projection. The live tail, legacy
+defaults, schema checks, authority comparisons, artifact
+reads, intent publication and recovery retain their
+existing boundaries. There is no new disk format or
+cache between commands.
+
+`logs/record-keys-*` passed the repository check, 353
+focused tests, API, reference, docs and installed package
+with scripted Pi 1.10.0. Ten targeted journal tests passed
+on Node 22.19, 24.19 and 26.14. These include real worktree
+and historical snapshot rows in the same journal, unusual
+keys, interrupted writes, sync failures and recovery.
+`jr-check-<version>` passed 361 parser and encoding checks
+each. `jr-uneven-<version>` repeated the 87 checks against
+the release on each runtime.
+
+`jr-sizes` rotates v0.2.2, the branch before projection
+(`ms-good`) and the candidate (`jr-good`) six times.
+Time in ms. The first three rows include apply, retry
+and rollback. The last two columns show paired median
+ratios, range, SD and wins.
+
+| Case | Release | Before | After | Release / after | Before / after |
+| --- | ---: | ---: | ---: | --- | --- |
+| 32 | 185 | 133 | 132 | 1.39 (1.36–1.50, 0.054) 6 | 0.99 (0.97–1.04, 0.024) 3 |
+| 512 | 415 | 209 | 195 | 2.11 (2.02–2.19, 0.064) 6 | 1.06 (1.05–1.12, 0.028) 6 |
+| 10k | 4,703 | 1,136 | 911 | 5.14 (5.01–5.25, 0.086) 6 | 1.25 (1.18–1.29, 0.044) 6 |
+| 10k CPU | 6,245 | 1,420 | 1,197 | 5.24 (5.11–5.29, 0.066) 6 | 1.19 (1.16–1.25, 0.033) 6 |
+| 10k intent writes | 662 | 291 | 104 | 6.39 (6.08–6.70, 0.262) 6 | 2.79 (2.63–2.98, 0.124) 6 |
+| All sizes through exit | 6,063 | 2,214 | 1,991 | 3.05 (2.89–3.08, 0.072) 6 | 1.11 (1.08–1.13, 0.018) 6 |
+| All CPU | 7,948 | 2,778 | 2,534 | 3.14 (2.91–3.15, 0.094) 6 | 1.09 (1.08–1.12, 0.014) 6 |
+| Peak tree MiB | 474 | 257 | 273 | 1.75 (1.63–1.98, 0.131) 6 | 0.95 (0.93–1.16, 0.090) 2 |
+
+At 10k the maximum timer gap stayed near 8 ms on both
+branch versions, down from 334. P99 was mixed. Release
+to candidate, apply 4.94 → 4.88, retry 2.40 → 5.16,
+rollback 4.54 → 5.86 ms. Array buffers right after
+apply went 22.88 → 26.30 → 48.98 MiB, falling back
+to 0.26 on all three after collection. Collected heap
+13.26 → 13.98 → 14.01 MiB. Peak descriptors 32, no
+observed survivors. Recheck memory at the largest size.
+
+##### Does the projection hold up at 100k?
+
+`jr-large` repeats the same six rotations with 100,000
+prior checkout operations. All 18 runs agreed on the
+three replies, revision numbers and file checks. A
+fresh apply, exact retry and rollback read about 713 MB
+in total. Time in ms. Both ratios use the last arm as
+denominator. Ranges, SD and wins are across matched
+trials.
+
+| Metric | Release | Before | After | Release / after | Before / after |
+| --- | ---: | ---: | ---: | --- | --- |
+| Apply | 27,926 | 3,478 | 2,537 | 11.04 (10.78–11.33, 0.201) 6 | 1.37 (1.36–1.44, 0.033) 6 |
+| Exact retry | 19,654 | 1,843 | 1,864 | 10.57 (10.27–11.19, 0.350) 6 | 0.99 (0.96–1.20, 0.088) 2 |
+| Rollback | 27,339 | 3,334 | 2,384 | 11.54 (10.30–11.71, 0.537) 6 | 1.39 (1.31–1.43, 0.044) 6 |
+| All three | 75,003 | 8,626 | 6,787 | **11.06 (10.84–11.16, 0.127) 6** | 1.27 (1.25–1.37, 0.044) 6 |
+| Journal reads | 59,040 | 5,129 | 5,190 | 11.38 (11.13–11.60, 0.166) 6 | 0.99 (0.98–1.10, 0.045) 1 |
+| Intent writes | 7,908 | 2,948 | 1,039 | 7.46 (7.26–7.91, 0.270) 6 | 2.83 (2.70–2.89, 0.065) 6 |
+| Final writes | 7,536 | 163 | 159 | 47.18 (44.39–49.63, 1.751) 6 | 1.00 (0.94–1.12, 0.065) 3 |
+| Maximum timer gap | 3,994 | 32.3 | 31.9 | 125.49 (114.79–132.85, 6.393) 6 | 0.98 (0.98–1.09, 0.048) 2 |
+| Through exit | 77,698 | 11,206 | 9,351 | 8.30 (8.12–8.39, 0.111) 6 | 1.20 (1.18–1.28, 0.036) 6 |
+| Tree CPU | 93,233 | 15,197 | 12,650 | 7.34 (7.04–7.46, 0.175) 6 | 1.20 (1.15–1.31, 0.053) 6 |
+| Peak tree MiB | 2,298 | 1,044 | 1,001 | 2.29 (2.28–2.33, 0.019) 6 | 1.05 (1.03–1.05, 0.007) 6 |
+
+The projection accounts for most of the last reduction
+in intent cost. An exact retry writes no intent. Reading
+and validating the journal still takes about three
+quarters of elapsed time. This fixture uses synthetic
+history and a real edit, durable handoff and rollback.
+
+P99 event-loop delay rose in **every** pair against
+release. Apply went from 1.43 to 2.99 ms, retry 1.38 to
+2.69 and rollback 1.41 to 2.61. The worst stalls fell
+sharply. Neither statistic measures a visible frame.
+Array buffers just after apply went from 227 to 261 MiB,
+then 0.26 on all three after collection. Collected heap
+12.94 → 13.49 → 13.62 MiB, RSS 1,609 → 814 → 770.
+Peak descriptors 32. No observed survivors.
+
 ##### Preview under buffer pressure
 
 `w-spill-first` adds a 16 MiB minus 1 KiB file sorting before
@@ -13472,3 +13629,49 @@ both new regressions, as expected (`logs/ms-negatives`).
 The end-to-end test confirms the stop, preserves the
 unrelated file and refuses to rebuild an incomplete
 destination. Keep this fix independently of timing.
+
+##### Does the extra check cost time?
+
+`ms-prove` runs six rotations of `lab/mat-stage.mjs`.
+Use v0.2.2, `ms-good` with the guards on this branch
+and the shared initial checks prototype `ms-init`.
+Each cell materializes 2,048 new files per layout.
+Time and CPU are in ms. The last column compares the
+guarded branch to the prototype only.
+
+| Layout | Release | Guard | Shared | CPU for all three | Guard / shared (range, SD) wins |
+| --- | ---: | ---: | ---: | --- | --- |
+| Basic | 597 | 710 | 666 | 785 → 827 → 714 | 0.98 (0.26–1.43, 0.397) 3 |
+| Split | 981 | 1,139 | 1,146 | 1,031 → 1,001 → 955 | 0.93 (0.39–1.13, 0.271) 3 |
+| Deep | 778 | 879 | 708 | 1,062 → 1,095 → 783 | 1.20 (1.04–1.63, 0.216) 6 |
+| Memory | 582 | 630 | 624 | 690 → 752 → 643 | 1.00 (0.74–1.24, 0.181) 3 |
+| Through exit | 3,612 | 4,037 | 3,743 | 4,863 → 4,960 → 4,390 | 1.03 (0.54–1.13, 0.219) 3 |
+
+Against release, total elapsed on the guarded branch
+was worse in five pairs (0.91, 0.85–1.08, SD 0.084).
+The prototype used less CPU in all six pairs against
+both other arms, but peak RSS went 118 → 129 → 140
+MiB. Peak descriptors 52, no observed survivors.
+Medians of maximum timer gaps stayed within 2.9–3.4
+ms across layouts. Seek a cheaper way to do the checks.
+
+##### A real package manager
+
+`lab/npm-fresh.py` creates a local lockfile and 128
+deterministic package archives with six files each.
+`lab/npm-work.py` adds these to an instrumented copy of
+the workspace probe. Start with an empty home directory
+and a workspace-local cache. The project selects offline
+mode, disables install scripts and specifies an unused
+loopback registry. Use the existing lockfile detection
+and setup command, check all 128 installed entry points
+after resuming and verify that none exists in the source.
+Keep the setup grant, included file and other assertions.
+
+`dep-seen` first tries 512 dirty files and one run per
+tree. Setup ran exactly once on each. On v0.2.2 the
+1,975 ms preparation included 701 ms between durable
+intent and command return, then 82 ms until the outcome.
+`m-final` took 1,968, 648 and 111 ms. Resume took 309
+and 322. The command interval includes dispatch. It
+does not estimate a network install.
