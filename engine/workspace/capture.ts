@@ -4,7 +4,6 @@ import { mkdir, readdir, readlink, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
-  canonicalJson,
   digestValue,
   DomainError,
   workspaceManifestSchema,
@@ -15,8 +14,9 @@ import {
   type WorkspaceManifest,
 } from "../contracts/index.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { digestBytes, isMissing, publishImmutable } from "../storage/io.ts";
+import { digestBytes, isMissing } from "../storage/io.ts";
 import { GitCommands, gitLine, nulPaths } from "./git.ts";
+import { writeTreeBlobs } from "./git-blobs.ts";
 import { repository } from "./location.ts";
 import {
   inspectWorkspaceFiles,
@@ -337,43 +337,6 @@ export async function captureManifest(
   });
 }
 
-type CapturedFile = Exclude<WorkspaceEntry, { mode: "160000" }>;
-
-// Git already owns most blobs in a typical checkout. Ask which ones need
-// staging. This never substitutes for reading and verifying the artifact.
-async function missingBlobs(
-  root: string,
-  files: CapturedFile[],
-  git: GitCommands,
-  signal?: AbortSignal,
-): Promise<Map<string, CapturedFile>> {
-  const missing = new Map<string, CapturedFile>();
-  for (const entry of files) {
-    if (!entry.objectId)
-      throw new DomainError("conflict", `Git blob does not match its manifest: ${entry.path}`);
-    if (!missing.has(entry.objectId)) missing.set(entry.objectId, entry);
-  }
-  // Starting another Git command costs more than staging a few small files.
-  if (missing.size < 32) return missing;
-  for (const batch of fileBatches(missing, { maxFiles: 2048 })) {
-    const input = batch.map(([id]) => id + "\n").join("");
-    const { stdout } = await git.run(root, ["cat-file", "--batch-check", "--buffer"], {
-      input,
-      signal,
-    });
-    const lines = stdout.toString("utf8").split("\n");
-    if (lines.length !== batch.length + 1 || lines.at(-1) !== "")
-      throw new DomainError("conflict", "Incomplete Git object inventory");
-    for (const [index, [id, entry]] of batch.entries()) {
-      if (lines[index] === `${id} missing`) continue;
-      if (lines[index] !== `${id} blob ${entry.blob.size}`)
-        throw new DomainError("conflict", `Unexpected Git object inventory: ${id}`);
-      missing.delete(id);
-    }
-  }
-  return missing;
-}
-
 export async function writeTree(
   root: string,
   input: WorkspaceManifest,
@@ -389,39 +352,14 @@ export async function writeTree(
       "unsupported",
       "Isolated tree capture requires the repository root as the selected workspace",
     );
-  const directory = join(git.directory, `tree-${randomUUID()}`);
+  const stage = randomUUID();
+  const directory = join(git.directory, `tree-${stage}`);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const index = join(directory, "index");
   const env = { GIT_INDEX_FILE: index };
   const { objectFormat } = manifest.repository;
   const files = manifest.entries.filter((entry) => entry.mode !== "160000");
-  const missing = await missingBlobs(root, files, git, signal);
-  for (const batch of fileBatches(files, { maxFiles: 32, sizeOf: (entry) => entry.blob.size })) {
-    await mapFileBatch(batch, async (entry) => {
-      signal?.throwIfAborted();
-      const bytes = await artifacts.read(entry.blob);
-      const objectId = createHash(objectFormat)
-        .update(`blob ${bytes.length}\0`)
-        .update(bytes)
-        .digest("hex");
-      if (entry.objectId !== objectId || bytes.length !== entry.blob.size)
-        throw new DomainError("conflict", `Git blob does not match its manifest: ${entry.path}`);
-      if (missing.get(objectId) === entry)
-        await publishImmutable(join(directory, entry.blob.digest), bytes, "tree-blob");
-    });
-  }
-  if (missing.size) {
-    const written = await git.run(root, ["hash-object", "-w", "--no-filters", "--stdin-paths"], {
-      input:
-        [...missing.values()]
-          .map((entry) => JSON.stringify(join(directory, entry.blob.digest)))
-          .join("\n") + "\n",
-      signal,
-    });
-    const identities = written.stdout.toString("utf8").trimEnd().split("\n");
-    if (canonicalJson(identities) !== canonicalJson([...missing.keys()]))
-      throw new DomainError("conflict", "Git wrote unexpected immutable blob identities");
-  }
+  await writeTreeBlobs({ root, stage, files, objectFormat, git, artifacts, signal });
   await git.run(root, ["read-tree", "--empty"], { env, signal });
   await git.run(root, ["update-index", "-z", "--index-info"], {
     env,

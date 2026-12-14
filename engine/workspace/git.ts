@@ -19,7 +19,7 @@ import {
 import { bootstrapSchema, supervisorIdentitySchema } from "../backends/supervision/contracts.ts";
 import { readEvidence } from "../backends/supervision/evidence.ts";
 import { digestBytes, isMissing, publishImmutable } from "../storage/io.ts";
-import { gitCommandResultSchema, gitRequestSchema } from "./git-protocol.ts";
+import { gitCommandResultSchema, gitRequestSchema, type BlobInput } from "./git-protocol.ts";
 
 export type GitReply = {
   code: number | null;
@@ -113,6 +113,7 @@ export class GitCommands {
     args: readonly string[],
     options: {
       input?: string;
+      blobs?: BlobInput;
       env?: Record<string, string>;
       signal?: AbortSignal;
       allowFailure?: boolean;
@@ -153,6 +154,7 @@ export class GitCommands {
     args: readonly string[],
     options: {
       input?: string;
+      blobs?: BlobInput;
       env?: Record<string, string>;
       signal?: AbortSignal;
       allowFailure?: boolean;
@@ -196,6 +198,7 @@ export class GitCommands {
             ],
         env: options.env ?? {},
         ...(options.input !== undefined ? { input: options.input } : {}),
+        ...(options.blobs ? { blobs: options.blobs } : {}),
       });
       await publishImmutable(
         join(this.directory, "requests", `${id}.json`),
@@ -207,7 +210,9 @@ export class GitCommands {
       const completed = new Promise<void>((resolve) => {
         this.pending.set(id, resolve);
       });
-      await handle.writeInput(JSON.stringify(id) + "\n");
+      const requestDigest = digestValue(request);
+      const notice = request.blobs ? { id, requestDigest } : id;
+      await handle.writeInput(JSON.stringify(notice) + "\n");
       await Promise.race([
         completed,
         handle.closed.then(() => {
@@ -221,7 +226,7 @@ export class GitCommands {
       const result = gitCommandResultSchema.parse(
         JSON.parse(await readFile(join(resultDirectory, "result.json"), "utf8")),
       );
-      if (result.id !== id || result.requestDigest !== digestValue(request))
+      if (result.id !== id || result.requestDigest !== requestDigest)
         throw new Error("Git result belongs to a different immutable request");
       const [stdout, stderr] = await Promise.all([
         readFile(join(resultDirectory, "stdout.bin")),
@@ -248,7 +253,7 @@ export class GitCommands {
       if (result.error) throw new Error(result.error);
       if (reply.code !== 0 && !options.allowFailure)
         throw new Error(
-          `${program?.executable ?? "git"} ${args[0]} failed (${reply.code}): ${reply.stderr.trim()}`,
+          `${program?.executable ?? "git"} ${request.blobs ? "fast-import" : args[0]} failed (${reply.code}): ${reply.stderr.trim()}`,
         );
       return reply;
     } catch (cause) {

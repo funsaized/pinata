@@ -20,6 +20,9 @@ import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import {
   canonicalJson,
+  digestValue,
+  type WorkspaceEntry,
+  type WorkspaceManifest,
   workspacePlanSchema,
   type ArtifactPort,
 } from "../../engine/contracts/index.ts";
@@ -27,6 +30,7 @@ import { digestBytes } from "../../engine/storage/io.ts";
 import { SupervisedProcess } from "../../engine/backends/supervision/index.ts";
 import { verifyArtifact } from "../../engine/storage/journal.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
+import { gitNoticeSchema, gitRequestSchema } from "../../engine/workspace/git-protocol.ts";
 import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
 import { captureManifest, readManifest, writeTree } from "../../engine/workspace/capture.ts";
 import { manifestAtTree } from "../../engine/workspace/tree.ts";
@@ -905,3 +909,133 @@ test(
     assert.equal(Buffer.from(await world.artifacts.read(entry.blob)).toString(), "same size B");
   },
 );
+
+async function untrackedBlobs(t: TestContext) {
+  const world = await fixture(t);
+  const { root, git, artifacts } = world;
+  const repo = await repository(root, git);
+  assert(repo?.head);
+  const entries: WorkspaceEntry[] = [];
+  const marker = "reset refs/heads/forbidden";
+  for (let i = 0; i < 288; i++) {
+    const payload = Buffer.from(
+      "file " + i + " π\0\n" + marker + "\nfrom " + repo.head + "\n\ndone\n",
+    );
+    const bytes =
+      i === 0 ? Buffer.alloc(0) : Buffer.concat([payload, Buffer.alloc(i === 1 ? 20000 : 1, 255)]);
+    const blob = await artifacts.put(bytes);
+    const objectId = createHash(repo.objectFormat)
+      .update("blob " + bytes.length + "\0")
+      .update(bytes)
+      .digest("hex");
+    entries.push({ path: "file-" + String(i).padStart(3, "0"), mode: "100644", objectId, blob });
+  }
+  const stamp = new Date().toISOString();
+  const manifest: WorkspaceManifest = {
+    schemaVersion: 1,
+    repository: repo,
+    entries,
+    observation: {
+      startedAt: stamp,
+      endedAt: stamp,
+      status: "stable",
+      scope: ["."],
+      fingerprint: digestValue({ entries, repository: repo }),
+    },
+  };
+  return { ...world, manifest, marker };
+}
+
+test(
+  "Git imports binary files as data and keeps their contents out of command requests",
+  { timeout: 30000 },
+  async (t) => {
+    const { root, git, artifacts, setup, manifest, marker } = await untrackedBlobs(t);
+    const before = await setup("show-ref");
+    const index = await readFile(join(root, ".git", "index"));
+    const tree = await writeTree(root, manifest, git, artifacts);
+    assert.equal(
+      await setup("ls-tree", "-r", tree),
+      manifest.entries.map((e) => e.mode + " blob " + e.objectId + "\t" + e.path).join("\n"),
+    );
+    assert.equal(await setup("show-ref"), before);
+    assert.deepEqual(await readFile(join(root, ".git", "index")), index);
+    assert.equal(await writeTree(root, manifest, git, artifacts), tree);
+    const requests = join(git.directory, "requests");
+    let imports = 0,
+      individual = 0;
+    for (const name of await readdir(requests)) {
+      const text = await readFile(join(requests, name), "utf8");
+      assert(!text.includes(marker));
+      const request = gitRequestSchema.parse(JSON.parse(text));
+      if (request.blobs) imports++;
+      if (request.args.includes("hash-object")) individual++;
+    }
+    const help = await git.run(root, ["fast-import", "-h"], { allowFailure: true });
+    const supports =
+      (help.code === 0 || help.code === 129) &&
+      (help.stdout.includes("--done") || help.stderr.includes("--done"));
+    assert.equal(imports, supports ? 1 : 0);
+    assert.equal(individual, 1);
+    assert(!(await readdir(git.directory)).some((name) => name.startsWith("tree-")));
+  },
+);
+
+for (const damage of ["stream", "request"]) {
+  test(
+    "Git rejects a changed blob " + damage + " before dispatch and retains the failed stage",
+    async (t) => {
+      const { root, git, artifacts, setup, manifest } = await untrackedBlobs(t);
+      const before = await setup("show-ref");
+      // Force the staged path even on a minimal Git installation. The
+      // damaged request must fail before the helper invokes fast-import.
+      const run = GitCommands.prototype.run;
+      t.mock.method(
+        GitCommands.prototype,
+        "run",
+        function (this: GitCommands, ...args: Parameters<typeof run>) {
+          if (args[1][0] === "fast-import" && args[1].includes("-h"))
+            return Promise.resolve({ code: 0, stderr: "", stdout: Buffer.from("--done") });
+          return run.apply(this, args);
+        },
+      );
+      const write = SupervisedProcess.prototype.writeInput;
+      let damaged = false;
+      t.mock.method(
+        SupervisedProcess.prototype,
+        "writeInput",
+        async function (this: SupervisedProcess, line: string) {
+          const notice = gitNoticeSchema.parse(JSON.parse(line));
+          if (typeof notice !== "string") {
+            const path = join(git.directory, "requests", notice.id + ".json");
+            const request = gitRequestSchema.parse(JSON.parse(await readFile(path, "utf8")));
+            assert(request.blobs);
+            const { stage, digest } = request.blobs;
+            const body = join(git.directory, "tree-" + stage, "blobs-" + digest);
+            const bytes = await readFile(body);
+            bytes[0] ^= 1;
+            if (damage === "stream") await writeFile(body, bytes);
+            else
+              await writeFile(
+                path,
+                canonicalJson({ ...request, args: [...request.args, "--force"] }),
+              );
+            damaged = true;
+          }
+          await write.call(this, line);
+        },
+      );
+      await assert.rejects(writeTree(root, manifest, git, artifacts), /before command completion/);
+      assert(damaged);
+      assert.equal((await git.close()).status, "stopped");
+      assert.equal(
+        (await readdir(git.directory)).filter((name) => name.startsWith("tree-")).length,
+        1,
+      );
+      assert.equal(await setup("show-ref"), before);
+      const object = manifest.entries[3].objectId;
+      assert(object);
+      await assert.rejects(setup("cat-file", "-t", object));
+    },
+  );
+}

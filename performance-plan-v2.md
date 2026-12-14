@@ -12972,3 +12972,101 @@ tests, targeted reruns on Node 22.19, 24.19 and 26.14,
 the repository check, API, reference and installed package
 passed. The package smoke used scripted Pi 1.10.0 on Node
 24.19. No launch scheduler change.
+
+##### Full Git import with an authenticated input
+
+In two rotations of the prototypes, `ut-threshold` took
+2,437 → 710 ms to write eight trees of 512 new blobs each.
+`ut-ceiling` took 9,774 → 1,021 ms to write two SHA-256
+trees of 10k new blobs each. Smaller groups of 2,048 or
+1 MiB took 1,265 ms for the latter. Yielding every 512
+frames took 1,070. Keep larger groups. Let other work
+run between blocks when a millisecond has elapsed.
+`ut-import` tested padded binary contents in a dirty
+4,096-file checkout. Freeze went from 5,341 to 2,795 ms
+and exit from 14.40 to 12.09 s, but the worst timer gap
+during freeze rose from 45 to 59 ms and peak tree memory
+from 405 to 407 MiB. Retest after splitting manifest work.
+
+`lab/git-ready.py` and `trees/ut-go` include both stop guards.
+Stage verified copies in manifest order. The helper reads
+the stream once from the checked file into a bounded private
+buffer. Only a live request digest can authorize this input.
+Git gets the verified buffer. The retained request records
+the stage ID, length and digest. Check every output object
+ID in order. Unchanged blobs still need verification.
+
+`logs/import-git-*` passed the repository check, 432 focused
+cases, public API, reference, documentation and installed
+package smoke with scripted Pi 1.10.0. New tests cover a
+mixture of binary, empty, duplicate and large blobs, file
+content resembling Git commands, modified bytes and changed
+request metadata. Targeted tests and all 23 stop and
+integrity cases passed on Node 22.19, 24.19 and 26.14
+(`ut-go-<version>`). `ut-go256` repeats the latter on SHA-256.
+
+`lab/git-bursts.mjs` times a sequence of tree writes on a
+single supervised service. Its source reads from memory.
+Git uses real files. Compare identical tree IDs, sampled
+object queries, index and ref checks, full Git verification,
+confirmed stop and process exit. Six alternating pairs on
+Node 26.14. Times in ms.
+
+| Fixture | Write time | Paired ratio | Range | SD | Wins | Process elapsed | CPU | Peak tree MiB |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `ut-bench128` SHA-1, 16 × 128 | 1,685 → 1,756 | 1.00 | 0.91–1.41 | 0.181 | 3 | 2,307 → 2,371 | 2,925 → 2,968 | 293 → 292 |
+| `ut-bench512` SHA-1, 8 × 512 | 2,239 → 700 | 3.19 | 2.74–3.74 | 0.359 | 6 | 2,906 → 1,354 | 4,050 → 1,595 | 309 → 292 |
+| `ut-bench256` SHA-256, 2 × 10,000 | 9,350 → 1,085 | 8.62 | 7.59–11.90 | 1.490 | 6 | 10,338 → 1,861 | 16,881 → 2,671 | 473 → 421 |
+
+The first case never tried an import. The second ended
+with eight packs, 16 loose objects and sampled p95 query
+time 11.1 → 9.8 ms. The third used four packs, four loose
+objects and sampled p95 38.2 → 11.9 ms. Very few queries
+here. Use the longer sequence above to assess accumulation.
+The largest case improved 5.48× through exit (5.11–7.42,
+SD 0.855), 6.14× in CPU (5.71–6.52, SD 0.280). Peak
+descriptors 107 → 88. No observed survivors. These
+measurements do not include source capture or preparation.
+
+##### Does that help a full checkout?
+
+`lab/work-loose.py` changes the initial index in the
+workspace harness. Keep the first two files and metadata
+tracked. Fill the remaining numbered files with distinct
+binary data, NULs and text that resembles Git commands.
+Read them all again in the prepared checkout and original
+source. Require Git verification, unchanged refs, the
+original index and the usual inspection, edit, application
+and rollback checks. Six alternating pairs with identical
+fixtures on Btrfs, setup and the durable owner. This
+compares the cumulative branch to v0.2.2. `u-old` has the
+release engine. Only the preceding burst test isolates the
+Git path from source capture and materialization.
+
+| Phase, ms | `ut-raw` SHA-1 10k | Paired ratio (range, SD) | `ut-raw256` SHA-256 4,096 padded | Paired ratio (range, SD) |
+| --- | ---: | --- | ---: | --- |
+| Freeze | 10,236 → 5,542 | 1.72 (1.21–2.37, 0.420) | 4,304 → 2,991 | 1.45 (1.34–1.61, 0.091) |
+| Repeat | 1,788 → 1,537 | 1.17 (1.08–1.22, 0.049) | 1,088 → 986 | 1.10 (1.00–1.23, 0.074) |
+| Prepare | 5,002 → 4,793 | 1.03 (0.76–1.46, 0.236) | 2,988 → 3,019 | 1.02 (0.91–1.46, 0.207) |
+| Both inspections | 3,360 → 2,943 | 1.15 (0.98–1.26, 0.104) | 2,184 → 1,942 | 1.16 (1.07–1.21, 0.052) |
+| Apply, retry, rollback | 3,497 → 2,990 | 1.20 (0.93–1.35, 0.158) | 2,436 → 2,073 | 1.18 (1.12–1.21, 0.040) |
+| Through exit | 24,805 → 19,702 | 1.27 (1.09–1.60, 0.194) | 13,767 → 11,804 | 1.17 (1.14–1.35, 0.081) |
+| CPU through exit | 39,480 → 30,065 | 1.32 (1.28–1.35, 0.027) | 20,292 → 16,858 | 1.21 (1.19–1.24, 0.018) |
+
+First and repeat freezes, elapsed and CPU won all six
+pairs in both cases. Preparation won three each. No
+claim for that phase. Peak RSS went 458 → 436 MiB and
+400 → 420 MiB respectively. Peak descriptors 112 → 108
+and 108 → 108, no observed survivors. First freeze p99
+loop delay went 1.89 → 1.94 ms and 1.87 → 2.02 ms.
+Worst gaps 95 → 92 and 51 → 60 ms. Keep the throughput
+change and address those gaps in the manifest work.
+
+`logs/ut-bytes-proof` counts retained workspace helper
+requests. For instance, the first 10k pair used 2,650,908
+bytes to name individual staged files. Three fast-import
+requests including help took 2,230 bytes. Across all
+workspace requests, 6,204,631 → 3,555,953 bytes. The
+source marker never appeared in these import requests.
+These sizes exclude the temporary input and Git output
+records. Process measurements include both.
