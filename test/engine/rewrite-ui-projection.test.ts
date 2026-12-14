@@ -10,7 +10,9 @@ import {
 } from "../../engine/contracts/index.ts";
 import { reduce } from "../../engine/core/state.ts";
 import { prepareCommand } from "../../engine/core/accept.ts";
+import { prepareControl } from "../../engine/core/control.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
+import { assignmentDecisions } from "../../engine/ui/projection.ts";
 import { renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { tick, UiSource, uiState } from "./rewrite-ui-fixture.ts";
@@ -215,6 +217,95 @@ function runningSource(workers = 2) {
   }
   return source;
 }
+
+test("Attention follows each new sender, batched answers and cancellation on a live cursor", async (t) => {
+  const source = runningSource(3);
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  router.setFilter("attention");
+  const refs = Object.values(source.state.assignments).map(({ ref }) => ref);
+  const caller = {
+    kind: "coordinator" as const,
+    id: "coordinator",
+    run: source.run,
+    grants: source.state.workers["worker-1"].grants,
+  };
+  const paint = createPaint("terminal-default");
+  function expectAttention(...workers: number[]) {
+    const rows = renderScreen(router, { width: 160, height: 30, paint });
+    assert.match(
+      stripTerminalSequences(rows[1]),
+      new RegExp("Attention " + workers.length + "\\b"),
+    );
+    assert.deepEqual(
+      router.fleetAssignments().map(({ ref }) => ref),
+      workers.map((i) => refs[i - 1]),
+    );
+  }
+  const send = (worker: number, id: string, decision?: "wait" | "continue") =>
+    source.emit(
+      source.commit({
+        kind: "message_sent",
+        message: {
+          from: refs[worker - 1],
+          id,
+          decision,
+          requestDigest: "a".repeat(64),
+          to: "coordinator",
+          revision: source.state.revision + 1,
+          text: "Check " + id,
+        },
+      }),
+    );
+
+  expectAttention();
+  await send(3, "note");
+  await send(2, "later", "continue");
+  expectAttention(2);
+  await send(1, "10", "continue");
+  await send(1, "2", "wait");
+  expectAttention(1, 2);
+  const held = router.state;
+  await send(3, "確認", "wait");
+  expectAttention(1, 2, 3);
+  const answers = ["10", "2"].map((decisionId) => ({ decisionId, text: "yes" }));
+  await source.emit(
+    source.commit(
+      prepareCommand(
+        source.state,
+        { requestId: "answer", command: { kind: "answer_decisions", answers } },
+        caller,
+      ),
+    ),
+  );
+  expectAttention(2, 3);
+  await source.emit(
+    source.commit(
+      prepareControl(
+        source.state,
+        {
+          requestId: "stop",
+          command: { kind: "cancel", scope: "worker", worker: "worker-2", descendants: true },
+        },
+        caller,
+      ),
+    ),
+  );
+  expectAttention(3);
+  assert.deepEqual(
+    assignmentDecisions(held, refs[0])?.open.map(({ id }) => id),
+    ["2", "10"],
+  );
+  assert.deepEqual(
+    assignmentDecisions(router.viewState, refs[0])?.closed.map(({ id }) => id),
+    ["2", "10"],
+  );
+  source.epoch = "another-owner";
+  await source.emit(source.snapshot());
+  expectAttention(3);
+});
 
 test("private response batches fork tables only across retained viewer revisions", async (t) => {
   const source = runningSource();

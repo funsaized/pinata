@@ -22,6 +22,7 @@ the branch at that point.
 | Cold processes | [First supervised tool](#repeat-the-first-supervised-tool), [idle writes](#keep-the-process-observations-reduce-idle-writes), [installed CLI](#generate-exact-cli-replies-with-the-package) |
 | Long sessions | [First open](#recovery-without-three-copies-of-the-run), [large results](#paging-a-result-larger-than-the-cache), [128 rounds](#recheck-128-rounds-on-eight-live-sessions) |
 | Workspaces | [10k baseline](#the-unchanged-10000-file-benchmark), [handing off a patch](#applying-after-100000-checkout-operations), [preparation](#preparing-independent-files), [non-Git capture](#discovery-outside-git) |
+| Terminal | [Goals](#terminal-responsiveness), [missing decisions](#when-the-second-request-never-appears), [older assignments](#profile-the-active-view-with-older-assignments) |
 
 ## What to review first
 
@@ -14834,3 +14835,695 @@ worse than `26449bc` in all three. Through exit
 9,895 ms and peak 326 → 324 → 323 MiB. At most 108
 descriptors, no observed survivors. The earlier
 repository check explains most of the time saving.
+
+### Where the service time went
+
+`lab/gi-variants.py` reverses each of the two changes
+independently. Keep the same output, read the evidence
+and hash every retained file after close. Leave collection
+to V8 and observe it. The spot check passed. Medians in
+ms, including all four variants. The columns are the
+previous branch, queue change alone, lifetime observation
+alone and both. All 112 main samples agreed on the files
+and evidence. No surviving helpers observed.
+
+| Series and operation | Before | Queue | Observe | Both |
+| --- | ---: | ---: | ---: | ---: |
+| `gj-factor` 4 × 8 MiB, service including warmup and close | 606 | 592 | 589 | 637 |
+| Read evidence | 49 | 48 | 50 | 49 |
+| Read retained stdout | 47 | 43 | 67 | 68 |
+| Collection during run | 10.6 | 9.6 | 13.7 | 15.9 |
+| Through exit | 877 | 857 | 890 | 921 |
+| `gj-small` 1 × 1 MiB, service | 425 | 378 | 407 | 491 |
+| Read retained stdout | 2.32 | 2.26 | 2.22 | 2.29 |
+| Through exit | 583 | 504 | 568 | 648 |
+| `gj-repeat` 16 × 4 × 2 MiB, service | 1,065 | 1,067 | 1,129 | 991 |
+| Read retained stdout | 132 | 129 | 125 | 108 |
+| Collection during run | 29.8 | 30.0 | 27.2 | 22.5 |
+| Through exit | 1,371 | 1,384 | 1,425 | 1,296 |
+
+With the big replies, service 0.99× (0.79–1.18, SD
+0.107, six of 12 wins). Close 112.8 → 113.0 ms.
+The subsequent check of stdout slowed down every
+time, 0.69× (0.62–0.86, 0.059). The difference
+tracks the change in lifetime observation. The timing
+of collection and reuse of freed buffers could explain
+some of it. We cannot attribute it all to GC. Delay p99
+7.85 → 7.72 ms. Through exit 0.98× (0.83–1.08, 0.072,
+three wins), CPU 2,641 → 2,674 ms, peak 1,121 → 1,120 MiB.
+
+In eight smaller rotations the service got faster in
+six, despite a worse median. CPU 625 → 635 ms, peak
+315 → 309 MiB, p99 2.74 → 2.71 ms. In eight repeated
+batches, Git 550 → 504 ms (1.05×, 0.91–1.80, 0.282,
+six wins). Through exit 1.01× (0.93–1.39, 0.148,
+five wins), CPU 4,423 → 3,932 ms, peak 1,069 →
+1,067 MiB, p99 3.85 → 3.73 ms. Retain both fixes for
+bounded ownership. Neither this nor the lifetime
+probe establishes a throughput improvement.
+
+### Input while inspecting two large patches
+
+The preview change raised the tail on binary inputs.
+`lab/pk-input.mjs` adds a separate process writing
+numbered lines every 2 ms. Start at its timestamp and
+end at the parent's line handler. Drain after the
+boundary, check every sequence number and require
+clean exit. Use the 13 MiB leading asset and 768
+8 KiB binary files with two overlapping calls. Include
+the earlier single and edited calls in process totals.
+
+`pk-wide` has six rotations of release, `a87b021` and
+`c2f5c86`. All 18 matched. Parallel inspection 1,339 →
+1,266 → 869 ms. Paired against release 1.51× (0.85–1.61,
+SD 0.287, five wins). Through exit 3,953 → 3,704 →
+3,015 ms (1.33×, 1.30–2.09, 0.308, six wins). CPU
+6,149 → 5,703 → 4,605 ms, peak 594 → 600 → 597 MiB.
+At most 216 descriptors and no surviving subprocesses.
+
+Input p95 5.54 → 4.67 → 8.14 ms, p99 11.87 →
+13.10 → 14.63, worst 16.51 → 17.32 → 17.74.
+The last branch lost to release at p99 in every pair.
+The median sum of waits stayed around 448 ms on
+both branch builds, across 614 → 420 lines. The same
+pauses occupied more of a shorter window. In
+`pk-focus`, parallel profiles at 250 µs had 376
+and 384 self samples in hash update. Check incremental
+hashing of private bytes, a single yield, Web Crypto
+and reuse of an existing digest. Require the same
+Git object IDs, content digests, guards, cancellation,
+recovery and cleanup.
+
+### Large checkouts with all workspace changes
+
+Use `c2f5c86` as the combined source. Return to
+the original 10k fixture, repeated admission with
+128 plans, a local package install, real workers in
+both workspace modes and the copy controls. Keep
+CPU, ownership and resource accounting through exit.
+
+#### Queueing 128 worktrees
+
+`lab/team-replay.mjs` invokes the real `bench/worktree-team.ts`
+from each tree and adds whole-process sampling. Hold one
+slot with a gate worker. Queue 128 others, edit the source,
+restore its mtime and repeat the exact command. Admit
+one more worker before cancelling. In a separate case
+allow two slots after admitting eight and the late
+arrival. Run all the workers. Check each resulting
+worktree and confirmed cleanup, then close and inspect.
+
+Six pairs in each series. Times in ms, against v0.2.2.
+Ratios with range, SD and wins. Dispatch is run
+cancellation for the first two rows, a capacity change
+for the last.
+
+| Series | Admission | Retry | Later | Dispatch | Settlement | Close | Inspect | Through exit | Paired exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `team-128` committed | 968 → 944 | 1.06 → 1.40 | 498 → 488 | 15.11 → 7.95 | 175 → 175 | 18.93 → 18.28 | 24.17 → 21.01 | 2,489 → 2,470 | 1.01 (0.94–1.15, 0.068) 5 |
+| `team-dirty` | 880 → 863 | 0.70 → 0.76 | 469 → 465 | 8.35 → 8.28 | 165 → 157 | 19.57 → 13.35 | 16.98 → 22.15 | 2,274 → 2,235 | 0.98 (0.92–1.12, 0.075) 2 |
+| `team-live` dirty | 653 → 621 | 0.25 → 0.25 | 486 → 484 | 2.85 → 2.57 | 4,911 → 5,041 | 10.92 → 11.11 | 12.78 → 13.92 | 6,869 → 7,118 | 1.00 (0.87–1.06, 0.069) 4 |
+
+Admission ratios 1.02 (0.94–1.44, 0.180) five wins,
+0.99 (0.87–1.16, 0.113) three and 1.02 (1.01–1.11,
+0.040) six respectively. CPU 2,900 → 2,978, 2,508 →
+2,580 and 11,061 → 11,129 ms. Peaks 377 → 378,
+378 → 379 and 551 → 560 MiB. Up to 108 descriptors
+on cancellation, 143 → 155 on completion. Dirty
+inspection CPU rose from 23 to 38 ms in all six
+cancellations, about the time saved on closing.
+All 36 agreed on the number of calls, revisions,
+common bases and independent destinations. No survivors.
+The large speedup for 128 queued plans belongs to the
+release. This comparison finds little change overall.
+
+#### Installing local dependencies
+
+`dep-final` repeats the 512-file dirty checkout with
+the npm setup from `lab/npm-work.py`. Each checkout
+has a separate home and cache, 128 local packages,
+an offline lockfile and scripts disabled. Confirm the
+install ran once, read every module after resuming,
+check the source tree and do the full patch exercise.
+These checks extend `dep-run` and the first process
+worker in `wh-each`, which both passed.
+
+Six pairs. Setup command 635 → 623 ms, cleanup
+83 → 102 ms. Other preparation work 1,351 → 1,269 ms.
+Full prepare 2,075 → 1,973 ms, 1.05× (0.89–1.14,
+SD 0.101, four wins), CPU 530 → 466 ms, 1.13×
+(1.08–1.21, 0.055, six wins). Prepare delay p99
+1.73 → 1.71 ms. Resume 315 → 333 ms. First freeze
+924 → 878 ms, worst timer gap 12.98 → 4.57 ms.
+Through exit 6,848 → 6,694 ms, 1.02× (0.95–1.11,
+0.059, four wins). Total CPU 8,341 → 8,088 ms,
+1.03× (1.02–1.04, 0.008, six wins). Peak RSS rose
+from 413 to 416 MiB, all six. At most 487 → 481
+descriptors. No survivors. Little change in installed
+wall time. Skipping or sharing mutable installations
+would change the setup contract.
+
+#### Independent destinations and wrapped readers
+
+`lab/copy-pairs.sh` reuses the earlier copy fixture.
+Select the process artifact port in both builds since
+the internal file reader moved. Run six alternating
+pairs for each size and medium. Initialize once with
+random files. Each trial creates a fresh destination,
+checks inode, link count, modes and every digest, edits
+all the copies, rechecks all the sources, then exits.
+For a wrapped reader always call the port, even though
+this particular wrapper returns its result unchanged.
+`summary` in each directory has raw medians and population
+SD. `copy-pairs` adds sample SD, ranges and wins.
+
+Wall, CPU and longest loop delay in ms, peak in MiB
+at the end of copying. Wall through exit includes the
+extra independent check, including its full file reads.
+The pairs compare v0.2.2 with `c2f5c86`.
+
+| Files, MiB unless marked | Copy | Paired (range, SD) wins | CPU | Peak | Max delay | Through exit |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `copy-final`, Btrfs 512 × 64 KiB | 449 → 334 | 0.96 (0.54–1.79, 0.451) 3 | 311 → 287 | 96 → 99 | 4.75 → 3.93 | 729 → 616 |
+| 64 × 2 | 378 → 179 | 1.97 (1.27–3.32, 0.738) 6 | 478 → 278 | 116 → 105 | 6.74 → 4.60 | 736 → 583 |
+| 64 × 4 | 497 → 294 | 1.69 (1.53–1.84, 0.119) 6 | 769 → 403 | 131 → 102 | 8.50 → 4.35 | 1,004 → 884 |
+| 4 × 64 | 1,338 → 288 | 4.79 (1.95–8.77, 2.217) 6 | 565 → 278 | 151 → 86 | 61.00 → 3.63 | 2,107 → 1,054 |
+| `copy-tmp`, tmpfs 64 × 2 | 177 → 113 | 1.56 (1.52–1.71, 0.073) 6 | 405 → 276 | 118 → 102 | 8.14 → 4.08 | 555 → 519 |
+| 4 × 64 | 529 → 336 | 1.57 (1.49–1.62, 0.047) 6 | 600 → 338 | 151 → 86 | 60.93 → 3.84 | 1,336 → 1,146 |
+| `copy-fallback`, Btrfs wrapped 64 × 4 | 845 → 1,094 | 0.50 (0.41–1.67, 0.503) 2 | 804 → 949 | 120 → 159 | 8.39 → 10.04 | 1,394 → 1,671 |
+| 4 × 64 | 1,272 → 1,200 | 0.98 (0.55–1.60, 0.406) 3 | 571 → 787 | 151 → 212 | 60.24 → 89.55 | 2,065 → 1,970 |
+
+All 96 finished. With the built-in reader, all 30
+large-copy pairs won. The four biggest files cut
+the maximum loop delay by 16.53× on disk
+(13.55–19.69, SD 2.08), 15.91× on tmpfs
+(13.18–16.69, 1.28). The p99 on disk rose from
+1.31 to 1.90 ms. On tmpfs it fell from 57.51 to
+1.57. The disk control was particularly variable,
+including a full-process time ratio between 1.22
+and 3.10, median 1.98×. On tmpfs, median 1.16×
+(1.12–1.20). The separate verification work pushed
+the whole-process peak up from 215 to 278 MiB on
+disk, 214 to 278 on tmpfs. All 12 pairs lost at
+that boundary. This repeats the native copy design
+measured earlier in this study. No claim that all
+filesystems share extents or that a large copy
+predicts a large worktree win.
+
+With the wrapper, CPU, peak at the end of copying
+and worst loop delay regressed in all 12 pairs.
+The library has to own the returned bytes before
+another caller can reuse them. It also has to verify
+them even if a custom port happens to delegate to
+a built-in reader. Investigate the time spent on
+each copy and each verification separately. Test
+whether the input delay can fall below that on
+release without relying on a cooperative reader.
+
+#### Back to the original 10,000-file workload
+
+`ws-final` is the unaltered durable benchmark, dirty
+checkout with setup. Six interleaved pairs. Node 26.14.
+Times in ms. Compare the same release, storage and
+fixture on each side. A cold freeze is the first
+one on that fixture, with no OS cache flush. Paired
+median ratios can differ from the ratio of medians.
+
+| Step | Release | c2f5c86 | Ratio (range, SD) wins |
+| --- | ---: | ---: | --- |
+| First freeze | 5,318 | 5,489 | 1.04 (0.63–1.51, 0.298) 4 |
+| Second freeze | 1,681 | 1,382 | 1.23 (1.07–1.37, 0.100) 6 |
+| Prepare | 4,853 | 4,477 | 1.08 (0.98–1.41, 0.164) 5 |
+| Release | 2.15 | 2.11 | 1.02 (0.82–1.12, 0.122) 4 |
+| Resume | 344 | 317 | 1.07 (1.02–1.26, 0.086) 6 |
+| Preview | 1,645 | 1,283 | 1.25 (1.13–1.36, 0.089) 6 |
+| Preview after edit | 1,611 | 1,379 | 1.20 (1.12–1.30, 0.085) 6 |
+| Apply | 2,379 | 2,072 | 1.18 (0.95–1.56, 0.196) 5 |
+| Retry | 313 | 300 | 1.05 (0.86–1.19, 0.113) 4 |
+| Roll back | 415 | 356 | 1.18 (0.93–1.35, 0.153) 5 |
+| Through exit | 20,328 | 18,672 | 1.15 (0.93–1.25, 0.130) 4 |
+| Family CPU | 30,027 | 27,694 | 1.09 (1.03–1.10, 0.028) 6 |
+| Peak MiB | 443 | 403 | 1.08 (1.03–1.12, 0.038) 6 |
+
+Preparation CPU fell in all six from 4,518 to 4,008.
+First freeze CPU 8,633 → 8,355. Combined inspection
+3,258 → 2,652, 1.22× (1.12–1.32, 0.086), six wins.
+Patch with retry and rollback 3,120 → 2,732, 1.18×
+(0.94–1.43, 0.158), five wins. At most 117 descriptors,
+no survivors. Clear savings on subsequent freeze,
+inspection and total CPU. No consistent reduction in
+cold freeze latency.
+
+In a separate six pairs with a 2 ms timer, GC and
+I/O sampling (`ws-final-io`), first freeze went in
+the other direction, 5,735 → 5,167 ms. Preparation
+was slower in four, 4,574 → 5,123, 0.86 (0.71–1.08,
+SD 0.159), though CPU fell in every pair. The largest
+timer gaps on freeze, repeat and preparation fell from
+97.80, 75.90 and 47.03 to 10.28, 9.13 and 5.62 ms.
+Ratios 9.45, 9.53 and 8.43, all 18 lower. Loop p99
+was 2.00 → 1.95, 3.51 → 2.63 and 1.84 → 1.87.
+Through exit 19,964 → 18,575, CPU 30,338 → 28,334,
+peak 436 → 408 MiB. This probe did not wrap individual
+filesystem calls. Use `COUNT_IO=yes` separately to
+locate the long waits.
+
+`ws-final-example` adds an almost 16 MiB asset to
+3,000 files with setup. Edit one file and change
+another between inspections, restoring the mtime.
+Six pairs. Inspection 3,996 → 1,824 ms, 2.17×
+(1.83–2.86, SD 0.344), patch 2,278 → 2,070, 1.10×
+(1.00–1.16, 0.054). The worst timer gaps on the two
+previews fell from 34.32 and 32.25 to 22.40 and
+20.46 ms. First freeze 2,100 → 2,005, prepare 2,370
+→ 2,361. Through exit 12,614 → 10,018, 1.25×
+(1.03–1.46, 0.141), CPU 18,215 → 14,177, peak
+429 → 412 MiB. All six faster through exit.
+
+#### The same checkout with a real worker
+
+`wh-stream` and `wh-loop` repeat the worker protocol
+above, using the SDK faux provider in-process and
+loopback in a supervised process. Each has one worker,
+three requests, the same five successful tools, a
+checked session and confirmed cleanup. Six pairs
+per backend. Repeat with the default shared checkout,
+no setup or patch, in `wh-shared` and `wh-external`.
+Medians in ms. The first two gaps and the time from
+first request through outcome include provider work.
+
+| Boundary | Worktree, in-process | Worktree, process | Shared, in-process | Shared, process |
+| --- | --- | --- | --- | --- |
+| Freeze | 5,404 → 5,909 | 5,827 → 5,730 | 3 → 3 | 3 → 3 |
+| Materialization | 2,954 → 3,466 | 2,835 → 2,783 | — | — |
+| Setup intent to outcome | 327 → 343 | 319 → 334 | — | — |
+| Prepare incl. setup | 4,534 → 5,123 | 4,455 → 4,312 | 5 → 5 | 5 → 5 |
+| Command to first request | 10,075 → 11,216 | 11,058 → 10,945 | 92 → 84 | 839 → 854 |
+| First gap | 28 → 27 | 41 → 41 | 28 → 27 | 41 → 41 |
+| Second gap | 53 → 40 | 74 → 63 | 49 → 38 | 75 → 63 |
+| First request to outcome | 119 → 108 | 165 → 154 | 111 → 100 | 164 → 150 |
+| Cleanup | 4 → 4 | 185 → 185 | 3 → 3 | 193 → 185 |
+| Outcome to settlement | 21 → 24 | 200 → 202 | 17 → 17 | 208 → 200 |
+| Command to settlement | 10,213 → 11,438 | 11,429 → 11,304 | 222 → 199 | 1,203 → 1,204 |
+| Notice after settlement | 2.9 → 2.9 | 2.8 → 2.7 | 2.9 → 2.6 | 2.6 → 2.7 |
+| Loop p99 | 2.36 → 1.98 | 1.98 → 1.94 | 7.12 → 7.00 | 2.67 → 2.49 |
+| Maximum loop delay | 96.6 → 14.8 | 98.6 → 13.5 | 12.3 → 8.3 | 7.8 → 7.3 |
+| Preview | 1,675 → 1,376 | 1,615 → 1,319 | — | — |
+| Apply | 4,021 → 3,847 | 4,009 → 3,287 | — | — |
+| Roll back | 431 → 366 | 433 → 358 | — | — |
+| Through exit | 20,069 → 18,242 | 19,209 → 19,370 | 1,717 → 1,681 | 2,668 → 2,607 |
+| CPU | 25,984 → 24,720 | 27,169 → 25,793 | 2,245 → 2,222 | 3,579 → 3,438 |
+| Peak MiB | 514 → 492 | 548 → 531 | 204 → 204 | 479 → 481 |
+
+In-process worktree materialization lost four times.
+Paired 0.91 (0.71–1.12, SD 0.175). First request
+0.97 (0.79–1.35, 0.203), three wins. Through exit
+1.03 (0.95–1.20, 0.107), three wins. In a process
+1.02 (0.77–1.07, 0.110), five wins to first request,
+1.01 (0.83–1.19, 0.133), three through exit. Shared
+checkout through exit 1.02 and 1.01, four wins each.
+A faster clock after the first call doesn't get back
+the time spent on the checkout.
+
+Across the 12 worktree pairs, lower peak, lower CPU,
+shorter preview and smaller maximum loop delay every
+time. Delay ratios 6.59 (1.04–6.90, SD 2.307) and
+7.41 (1.19–10.92, 3.153). Every check matched within
+each series. At most 116 descriptors, no survivors.
+
+#### Separate the cost of hashing large files
+
+`lab/pl-hash.py` tests where to yield between 1 MiB
+blocks on owned inputs of at least 2 MiB. Keep Git
+prefixes and both object formats. Pairs here are
+exploratory. `pl-shape` checks smaller trees and
+`pl-comparison` uses the 768-file, two-reader input
+probe. Three rotations, medians in ms on the
+overlapping calls. CPU belongs to the host.
+
+| Change from c2f5c86 | Time | CPU | Input p95 | p99 | Worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 1,057 | 845 | 7.45 | 13.70 | 17.93 |
+| Yield once per digest | 864 | 843 | 5.25 | 10.17 | 14.93 |
+| Slice capture | 1,070 | 923 | 4.12 | 10.53 | 16.01 |
+| Carry digest into spill | 1,046 | 859 | 7.08 | 13.70 | 18.94 |
+| Both and slice preview | 935 | 851 | 1.88 | 10.38 | 16.66 |
+| Also slice artifact reads | 1,027 | 846 | 1.35 | 6.13 | 9.81 |
+| Also slice Git blobs | 1,021 | 874 | 1.24 | 4.96 | 10.15 |
+| All except digest reuse | 1,082 | 926 | 1.61 | 5.78 | 9.99 |
+| All with 512 KiB slices | 1,001 | 935 | 1.04 | 5.69 | 10.82 |
+| All with 2 MiB slices | 1,083 | 953 | 1.71 | 6.00 | 8.82 |
+| Web Crypto | 1,144 | 1,032 | 9.46 | 17.78 | 21.81 |
+
+In `pl-again`, two rotations with only 64 files
+and a nearly 16 MiB asset, adding Git slicing cut
+p99 from 9.39 to 6.52 but increased inspection time
+699 → 821. Web Crypto again had the highest p99
+(21.55). `pl-integrity` matched on six variants,
+including loss of ownership and corruption. Continue
+with the reader and the wrapped materialization case
+before deciding. Avoid borrowing mutable buffers
+over an await.
+
+## Terminal responsiveness
+
+Start with the last stop's open issue. Running arrived
+later relative to its transition in all seven live Pi
+pairs, even though composition took less CPU. Repeat
+the exact eight-worker trace before changing the UI.
+Extend it to 32 and 64 in separate, named scenarios.
+Keep the original workload, budgets and profiles.
+
+1. Separate injection to handler, handler to render
+   request, composition, and receipt of the last byte
+   of the corresponding terminal update. Retain the
+   **100 ms p95** input-to-request gate. Aim for a full
+   update within 50 ms at p95 on navigation and within
+   100 ms on visible activity. Check every selected row.
+   Count coalesced changes and missed frames separately.
+   The terminal emulator and physical monitor add delay.
+2. Look for history-dependent work while fresh events
+   arrive. Profile input on live and saved runs with
+   1k, 10k, 50k and 100k older assignments. Try a local
+   change and a different way of projecting the visible
+   rows. Seek 10× on a real interaction beyond 10 ms.
+   Include the first view, closing, retained memory and
+   the cost of invalidating any index.
+3. Exercise conversation switching, wheel and keyboard
+   scrolling, editing, dependency navigation, messages,
+   inspector updates, recent runs, disconnects and
+   recovery. Compare the real Pi overlay to the
+   standalone viewer. Test regular and reduced motion
+   at 120, 60 and 30 columns. Check saved and live
+   access, exact identity, percentages and tool colors
+   with both native theme polarities.
+4. Keep an optimization only after comparing complete
+   output and state. That includes drafts, selection,
+   focus, all entries and controls, completion effects
+   and candy. Repeat bad cases with fault injection.
+   Keep visible changes supported by direct inspection
+   of terminal frames.
+
+### The next Fleet update in a real terminal
+
+`ui-eight` repeats the seven interleaved pairs of
+`ux-8` on v0.2.2 and `c2f5c86`. Same trace and input
+schedule as `ship-v2-interactive`, Node 26.14, native
+Pi 1.10, repository SDK 1.5, scripted streams. Include
+the warmup and idle period in the host totals. Match
+each of 943 composed frames to all 40 rows as of the
+corresponding synchronized update in the PTY. In each
+process connect each worker to its three actual calls.
+Observe one snapshot, 273 committed revisions in order,
+160 progress events and 3,000 activity updates.
+Verify Down, Down, Up, Up against the selected worker
+and the visible row each time.
+
+`requests.txt` gives pooled p95 for 28 keys per side.
+Handler to request 0.355 → 0.345 ms. From the PTY write
+to the corresponding output bytes 9.12 → 3.92 ms.
+The worst key took 12.71 → 8.94 ms. A committed event
+to the first frame covering it, pooled over 1,911
+events, took 32.65 → 27.38 ms at p95. Median 249
+revisions per session shared a frame with later work.
+
+`lab/ui-pair.py`, `ui-series.json` and `ui-pairs`
+keep whole processes as the units of comparison.
+For a p95 of four keys or eight workers, each session
+contributes its worst value. Times in ms. Ratios are
+paired medians with range, sample SD and wins.
+
+| Measurement | Release | Branch | Paired |
+| --- | ---: | ---: | --- |
+| Injection to handler p95 | 4.34 | 2.43 | 1.78 (1.14–3.14, 0.680) 7 |
+| Handler to request p95 | 0.324 | 0.303 | 1.07 (0.78–1.28, 0.180) 4 |
+| Injection through request p95 | 4.64 | 2.72 | 1.68 (1.12–2.94, 0.622) 7 |
+| Injection through output p95 | 5.72 | 3.58 | 1.54 (1.03–2.56, 0.524) 7 |
+| Commit to covering update p95 | 34.27 | 23.71 | 1.36 (0.82–2.41, 0.578) 5 |
+| Running to visible p95 | 15.75 | 16.99 | 0.90 (0.76–1.77, 0.341) 3 |
+| Settled to visible p95 | 14.80 | 13.73 | 1.08 (0.79–2.69, 0.667) 4 |
+| Command to visible Running p95 | 171 | 151 | 1.15 (0.54–2.33, 0.543) 6 |
+| Command to visible Completed p95 | 2,034 | 1,927 | 1.04 (0.99–1.12, 0.042) 6 |
+| Total composition | 27.00 | 25.09 | 1.11 (0.92–1.30, 0.131) 6 |
+| Workload | 2,035 | 1,959 | 1.04 (0.97–1.13, 0.050) 6 |
+| Runtime CPU | 1,147 | 1,006 | 1.13 (1.09–1.17, 0.026) 7 |
+| Loop p99 | 7.55 | 4.68 | 1.59 (0.93–1.98, 0.381) 6 |
+| Through host exit | 10,591 | 10,486 | 1.01 (1.00–1.07, 0.027) 7 |
+| Process tree CPU | 5,718 | 5,509 | 1.04 (0.99–1.05, 0.019) 6 |
+| Peak MiB | 606 | 608 | 1.00 (0.98–1.00, 0.008) 3 |
+
+Running to event delivery 0.64 → 0.67, delivery to
+composition 14.14 → 15.48 at p95. The latter accounts
+for most of the remaining wait. Settled to event
+delivery was also slower, 0.94 → 1.18 in all seven.
+Frames 66 → 67, rows written 504 → 496 and bytes
+96,004 → 94,389. All controls stayed within budget.
+No execution or cleanup failures. Up to 156 descriptors
+and no observed survivors. These times stop at the
+terminal stream. The monitor can show a change later.
+
+### Did the activity itself appear?
+
+`lab/ui-audit.py` follows the worker and assignment
+on each row, checking that even shortened IDs have
+only one possible match. Join each progress ordinal
+to the first synchronized frame that actually shows
+that action on that row, before the next ordinal.
+Count updates replaced before composition, off screen,
+visible without a label and visible with a label
+separately. Keep per-session counts and distributions
+in `row-check.json`, `row-status` and `row-pairs`.
+The time starts at the session's millisecond progress
+stamp, which can precede delivery to the viewer.
+
+Same seven `ui-eight` pairs. Medians of per-process
+p95, ms. Eight workers contribute to the queue column.
+A visible time requires an actual label. Do not add
+the percentiles.
+
+| Model turn | Start to event | Event to bytes | Start to bytes | Paired start to bytes |
+| --- | --- | --- | --- | --- |
+| First | 2.55 → 2.70 | 35.50 → 27.66 | 36.49 → 28.61 | Different coverage |
+| Second | 34.02 → 69.97 | 13.36 → 10.57 | 40.01 → 74.22 | 0.52 (0.44–1.29, SD 0.349) 2 wins |
+| Third | 22.73 → 70.94 | 10.75 → 11.49 | 26.95 → 82.69 | 0.33 (0.26–1.28, SD 0.364) 1 win |
+
+The first label was absent in 8 of 56 cases on the
+release, 16 on the branch. Fleet could have live
+progress while the last committed phase still said
+Preparing. All second and third labels appeared.
+The branch spent longer waiting upstream, particularly
+on turn three. The short tool actions changed again
+before drawing in all 616 cases per side. A covering
+frame cannot tell us which activities were visible.
+
+`lab/ui-loaded.py` keeps the scripted provider and
+per-worker workload. Add a separate scenario for each
+team. Send arrows from the PTY on a fixed clock starting
+55 ms after the first worker appears. In `ui-width-*`,
+send four at 108 ms spacing per width and resize
+120 → 60 → 30 → 120 with real terminal size changes.
+In `ui-pressure-64` keep 120 columns and send 32 keys
+45 ms apart. These four pilot pairs check the method,
+with one observation per build and case. All keys
+reached the intended row. Times in ms at p95.
+
+| Workers | Key through request | Key through bytes | Resize through bytes | Running shown | Completed shown |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 11.98 → 6.89 | 12.97 → 8.05 | 15.66 → 2.68 | 8 → 8 | 8 → 8 |
+| 32 | 17.44 → 3.86 | 18.18 → 7.86 | 19.43 → 10.34 | 32 → 32 | 32 → 32 |
+| 64 | 18.76 → 8.73 | 19.46 → 9.56 | 22.77 → 22.24 | 34 → 34 | 50 → 48 |
+| 64 fixed | 28.59 → 16.61 | 30.51 → 17.82 | — | 33 → 33 | 58 → 51 |
+
+At fixed width, 33 third turns per side appeared.
+Start to event for all 64 was 801 → 571, event
+to bytes for visible actions 25 → 13 and start to
+bytes 812 → 578. Output grew from 389 to 415 kB.
+In the resize run, waiting to see an action includes
+waiting to return to a wider layout. The 33 visible
+third turns took 933 → 892. Inspected the 64-worker
+frames at all three widths, including after restoring
+the width. The selection, status, candy and row range
+survived. At 30 columns the short ID in the list
+matched the full worker name in the header.
+
+Test showing the latest action during Preparing while
+retaining the assignment phase. Compare immediate,
+deferred, batched and ordinary display requests under
+the same key schedule. Trace the operations that
+precede each observation. A shorter render interval
+alone cannot recover the time before the viewer
+receives the event.
+
+### When the second request never appears
+
+The first probe found a regression in the branch.
+`lab/uf-count.mjs` shows four running workers. Have
+each send a request for a decision or start with one
+normal note. Exercise Unfinished and Attention, with
+and without retaining each revision. Compare what the
+filter and active tab show to the current messages and
+the filter definition on the current rows.
+
+In `uf-first` v0.2.2 showed all four. Both the earlier
+performance branch (`cc0350f`) and `c2f5c86` missed 12
+of 32 updates. Three stale counts in each case where
+we did not ask for a retained revision. Six of those
+also omitted newly waiting workers from Attention.
+The stored requests were intact. The first event forked
+the message table. Later events could edit that private
+table in place. Both the counts and the visible tree
+used the identity of the table to decide whether the
+open questions could have changed. Retaining the
+revision forced a fresh copy and hid the bug.
+
+### Profile the active view with older assignments
+
+`lab/uf-work.mjs` extends the Fleet navigation fixture.
+Use 16 current workers, 140 columns, 38 rows. Include
+an older failed assignment every 487 rows and a truncated
+one every 1,337. Use a controlled presentation clock.
+At each of eight steps emit a committed transition,
+compose a frame, move through the list with arrows and
+repaint, then repaint again. For Attention, wait for
+three questions before moving. Let completion effects
+expire at the end. Include structured cloning, opening
+and subscription in the initial view. Measure handler
+through request and composition separately. Keep raw
+samples, selection and frame hashes. This is an in-memory
+fixture including the real cursor and reducer. It does
+not perform provider work or measure the terminal.
+
+`uf-try-*` starts with 1,000 older assignments and
+125 messages. Complete, spare, finished and message
+match on both sides. Question and pick show the stale
+counts. `uf-prof-*` takes one CPU profile per side
+and case. These diagnose work and are too few for speed
+claims. Timings on `c2f5c86`, in ms. The two counts
+give older assignments and messages in thousands.
+
+| Profile | History | First view | Event p50 / max | Key p50 / max | All steps | Worst 2 ms gap |
+| --- | --- | ---: | --- | --- | ---: | ---: |
+| Visible finishes | 50 / 0 | 364 | 24.68 / 57.99 | 20.26 / 24.04 | 575 | 164 |
+| Switch to finalizing | 50 / 0 | 374 | 0.51 / 23.10 | 0.42 / 2.12 | 38 | 29 |
+| Same, Finished tab | 50 / 0 | 431 | 28.89 / 61.17 | 0.47 / 2.04 | 271 | 98 |
+| New notes | 1 / 50 | 236 | 13.40 / 31.74 | 0.54 / 2.26 | 138 | 50 |
+| New decisions | 1 / 50 | 251 | 15.18 / 40.56 | 0.57 / 2.19 | 165 | 64 |
+| Same on Attention | 50 / 50 | 610 | 14.18 / 42.58 | 0.55 / 2.00 | 155 | 59 |
+
+During completion, checking finished status, membership
+of the animation and assignment keys took about 80%
+of self samples together. Navigating uses rows that can
+receive a key, drawing adds the finishing ones. Switching
+back and forth involved all assignments. On Finished,
+rebuilding the lookup for the selected row alone took
+17%. With 50,000 older messages, grouping decisions
+took 62–67% of self samples even for a new note.
+The first table copy explains much of the initial
+20 ms pause on finalizing.
+
+Compare changing just the invalidation key with keeping
+a decision index across commits. Also test discarding
+layout on each question and forcing copy-on-write before
+every message. Require correct decisions even for a
+cursor with no retained readers. Aim for under 2 ms
+median work per new note, completion and arrow at
+50,000, with the original rows, ordering, details
+and animation.
+
+### Keep questions current without rereading old notes
+
+`lab/uf-build.py`, `uf-repro`, `uf-eval-{message,question,pick}`.
+All six alternatives pass the four-worker check.
+Three rotations. Median of eight-step totals in ms.
+All three start with 50,000 messages, including older
+answered questions. Notes and questions use Unfinished
+with 1,000 older assignments. Attention has 50,000.
+
+| Change | Note | Question | Attention |
+| --- | ---: | ---: | ---: |
+| v0.2.2 | 337 | 291 | 322 |
+| c2f5c86, stale | 171 | 192 | 193 |
+| Force a retained revision | 323 | 263 | 354 |
+| Discard tree and counts | 205 | 169 | 274 |
+| Check revision | 206 | 165 | 256 |
+| Carry groups until next decision | 44 | 179 | 238 |
+| Add new decisions eagerly | 44 | 39 | 122 |
+| Keep IDs and resolve as needed | 36 | 36 | 110 |
+
+Use the group identity in both caches. Carry groups
+only after a successful cursor advance. Append the
+stored message to a fresh sender list on a question.
+Use a fresh view per state for open versus closed,
+since phase and cancellation can change without a
+message. Rebuild on answers, which can change several
+questions and require table enumeration order to break
+ties. Reset on a snapshot or owner change. No viewer
+references from the writer. No changes to the wire
+format or the reducer.
+
+`uf-time-*` compares this implementation (`uf-new`)
+to the release and `pf-good` (the preceding branch).
+Six rotations, fresh Node 26.14 processes. A step is
+the event through composition, with nearest-rank p50
+or p95 within each trial. Eight steps include navigation,
+repaints and expiry, starting after the first view.
+Through exit includes the fixture, open, forced GC,
+view, disposal and saving the report. Times in ms.
+
+| Metric | Notes | Questions | Attention |
+| --- | --- | --- | --- |
+| First view | 226 → 223 | 239 → 243 | 681 → 738 |
+| Step p50 | 27.42 → 0.42 | 28.91 → 0.56 | 42.08 → 8.51 |
+| Step p95 | 32.66 → 19.58 | 35.13 → 21.45 | 50.06 → 33.14 |
+| Event to request p95 | 17.46 → 18.59 | 19.77 → 19.72 | 47.53 → 30.35 |
+| Arrow p50 | 0.56 → 0.42 | 0.48 → 0.36 | 0.50 → 0.47 |
+| Eight steps | 232 → 32 | 260 → 35 | 359 → 107 |
+| Eight steps CPU | 255 → 38 | 289 → 41 | 412 → 130 |
+| Loop p99 | 32.83 → 1.67 | 35.52 → 1.79 | 49.32 → 11.77 |
+| Worst 2 ms gap | 63.78 → 24.06 | 68.90 → 25.89 | 97.73 → 47.12 |
+| Through exit | 873 → 638 | 907 → 698 | 1,798 → 1,571 |
+| CPU through exit | 1,556 → 1,280 | 1,580 → 1,420 | 3,557 → 3,188 |
+| Peak MiB | 243 → 207 | 244 → 206 | 319 → 308 |
+
+Paired median speedups from release (range, SD) wins.
+
+| Metric | Notes | Questions | Attention |
+| --- | --- | --- | --- |
+| Step p50 | 64.50 (42–87, 14.37) 6 | 50.61 (34–64, 10.22) 6 | 4.70 (2.40–8.38, 2.074) 6 |
+| Eight steps | 7.69 (5.53–9.43, 1.372) 6 | 7.23 (6.04–9.25, 1.238) 6 | 3.14 (1.98–5.04, 1.054) 6 |
+| Through exit | 1.38 (0.98–1.49, 0.184) 5 | 1.29 (1.23–1.40, 0.061) 6 | 1.13 (0.99–1.40, 0.141) 5 |
+
+Against the preceding branch, eight steps took
+139 → 32, 159 → 35 and 184 → 107. Its question
+counts were wrong. The first edit still pays for a
+private message table. Opening Attention lost five
+of six against the release, 0.96 (0.83–1.12, SD 0.097).
+Opening retained 37.46 → 37.28 MiB of viewer heap in
+that case. No observed survivor and at most 21 open
+descriptors. The next question on Attention still
+traverses older assignments.
+
+`logs/uf-red` reproduces the missed worker,
+`uf-green` verifies the fix. The test covers earlier
+notes, integer IDs, answer ordering, a retained view,
+cancellation and an owner change. `uf-snapshot`
+checks all 32 counts, `logs/uf-suite` passes 181 tests.
+
+#### Check the two different inspector frames
+
+In `uf-time-message` and `uf-time-question`, one of
+six candidate hashes in each differed from all six
+release runs. Each also appeared once in the release
+profile. `lab/uf-timers.py` controls only the timeout.
+Use `uf-timers-<case>-{pending,early,follow}` to leave
+it pending, fire it 75 ms after opening, or advance
+it in 44 ms increments through the arrows.
+
+Both exceptions reproduce exactly with early delivery.
+The preview of the selected assignment had already
+arrived, shifting the prompt in the inspector. With
+the same schedule, all 156 raw frames, selected refs,
+counts and preview requests match the release. See
+`lab/uf-audit.py`, `logs/uf-timer-comparison` and
+the raw rows in each report. Keep real timers in
+the elapsed comparison.

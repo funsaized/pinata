@@ -39,10 +39,12 @@ import {
 import { ProjectionCursor } from "../core/state.ts";
 import { type RuntimeSource, surfaceError } from "../sources/runtime.ts";
 import {
+  decisionGroups,
   fleetFilters,
   matchesFleetFilter,
   isFinished,
   needsAttention,
+  projectDecisions,
   steerTarget,
   type FleetFilter,
 } from "./projection.ts";
@@ -131,7 +133,7 @@ export class ScreenRouter {
   private openRows?: Assignment[];
   private finishedAlerts?: Set<Assignment>;
   private fleetCache?: {
-    messages: CoreState["messages"];
+    decisions: ReturnType<typeof decisionGroups>;
     cancelled: CoreState["cancelled"];
     latest: CoreState["latest"];
     matched: Assignment[];
@@ -416,6 +418,7 @@ export class ScreenRouter {
           .map((row) => row.ref);
       }
       this.cursor.advance(transition, event.revision);
+      projectDecisions(previous, this.viewState, transition);
     } else {
       // A gap or a new owner requires an authoritative reset. Ordinary commits
       // use the shared reducer without copying the full retained run state.
@@ -1000,11 +1003,12 @@ export class ScreenRouter {
       this.beforeSearch = undefined;
     }
     const cached = this.fleetCache;
-    const { messages, cancelled, latest } = this.viewState;
+    const decisions = decisionGroups(this.viewState);
+    const { cancelled, latest } = this.viewState;
     if (
       cached?.matched === matched &&
       (this.filter !== "attention" ||
-        (cached.messages === messages &&
+        (cached.decisions === decisions &&
           cached.cancelled === cancelled &&
           cached.latest === latest)) &&
       cached.completing === completing &&
@@ -1029,7 +1033,7 @@ export class ScreenRouter {
       cached.nodes.length === include.length &&
       include.every((row, index) => row === cached.nodes[index].assignment)
     ) {
-      this.fleetCache = { ...cached, messages, cancelled, latest, matched, completing };
+      this.fleetCache = { ...cached, decisions, cancelled, latest, matched, completing };
       return cached.nodes;
     }
     const revealedPath = new Set<string>();
@@ -1065,7 +1069,7 @@ export class ScreenRouter {
       : nodes;
     this.fleetCache = {
       completing,
-      messages,
+      decisions,
       cancelled,
       latest,
       matched,

@@ -11,6 +11,7 @@ import {
   assignmentDecisions,
   assignmentDetails,
   executionLabel,
+  decisionGroups,
   fleetFilters,
   matchesFleetFilter,
   queueLabel,
@@ -352,18 +353,19 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
 const countsByMatch = new WeakMap<
   Assignment[],
   {
-    messages: CoreState["messages"];
+    decisions: ReturnType<typeof decisionGroups>;
     cancelled: CoreState["cancelled"];
     latest: CoreState["latest"];
     counts: Record<FleetFilter, number>;
   }
 >();
 function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilter, number> {
-  const { messages, cancelled, latest } = state;
+  const decisions = decisionGroups(state);
+  const { cancelled, latest } = state;
   const cached = countsByMatch.get(matched);
   if (
     cached &&
-    cached.messages === messages &&
+    cached.decisions === decisions &&
     cached.cancelled === cancelled &&
     cached.latest === latest
   )
@@ -377,7 +379,7 @@ function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilt
     if (matchesFleetFilter(state, assignment, "attention")) counts.attention++;
   }
 
-  countsByMatch.set(matched, { messages, cancelled, latest, counts });
+  countsByMatch.set(matched, { decisions, cancelled, latest, counts });
   return counts;
 }
 function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): string {

@@ -9,6 +9,7 @@ import {
   type FrozenWorker,
   type ModelRef,
   type StoredWorkerMessage,
+  type Transition,
 } from "../contracts/index.ts";
 import { steerTarget } from "../core/accept.ts";
 import { assignmentAttempts, dependentAssignments } from "../core/indexes.ts";
@@ -181,35 +182,76 @@ type FleetDecisions = {
   open: StoredWorkerMessage[];
   closed: StoredWorkerMessage[];
 };
+type DecisionGroups = ReadonlyMap<string, readonly StoredWorkerMessage[]>;
+const questionsByState = new WeakMap<CoreState, DecisionGroups>();
 const decisionViews = new WeakMap<CoreState, Map<string, FleetDecisions>>();
+
+// The cursor can append to a private message table without replacing it.
+// Give the questions their own identity so a new sender invalidates both
+// the Attention rows and the tab counts, even after an ordinary note.
+export function decisionGroups(state: CoreState): DecisionGroups {
+  const prior = questionsByState.get(state);
+  if (prior) return prior;
+  const groups = new Map<string, StoredWorkerMessage[]>();
+  for (const message of Object.values(state.messages)) {
+    if (!message.decision) continue;
+    const key = assignmentKey(message.from);
+    const group = groups.get(key) ?? [];
+    group.push(message);
+    groups.set(key, group);
+  }
+  questionsByState.set(state, groups);
+  return groups;
+}
+
+export function projectDecisions(previous: CoreState, state: CoreState, change: Transition): void {
+  const prior = questionsByState.get(previous);
+  if (!prior) return;
+  if (change.kind === "message_sent" && change.message.decision) {
+    const question = state.messages[change.message.id];
+    const key = assignmentKey(question.from);
+    const groups = new Map(prior);
+    groups.set(key, [...(prior.get(key) ?? []), question]);
+    questionsByState.set(state, groups);
+  } else if (change.kind === "message_sent" || previous.messages === state.messages) {
+    questionsByState.set(state, prior);
+  }
+  // Answers replace the table. Rebuild on demand in table order to keep
+  // the tie break for several questions answered at the same revision.
+}
 
 export function assignmentDecisions(
   state: CoreState,
   ref: AssignmentRef,
 ): FleetDecisions | undefined {
-  let byAssignment = decisionViews.get(state);
-  if (!byAssignment) {
-    byAssignment = new Map<string, FleetDecisions>();
-    for (const message of Object.values(state.messages)) {
-      if (!message.decision) continue;
-      const key = assignmentKey(message.from);
-      const group = byAssignment.get(key) ?? { open: [], closed: [] };
-      if (isOpenDecision(state, message)) group.open.push(message);
-      else group.closed.push(message);
-      byAssignment.set(key, group);
-    }
-    for (const { open, closed } of byAssignment.values()) {
-      open.sort(
-        (a, b) =>
-          Number(b.decision === "wait") - Number(a.decision === "wait") || a.revision - b.revision,
-      );
-      closed.sort(
-        (a, b) => (b.answer?.revision ?? b.revision) - (a.answer?.revision ?? a.revision),
-      );
-    }
-    decisionViews.set(state, byAssignment);
+  const groups = decisionGroups(state);
+  if (!groups.size) return;
+  const key = assignmentKey(ref);
+  const questions = groups.get(key);
+  if (!questions) return;
+
+  // An assignment can stop or be cancelled without changing its messages.
+  let views = decisionViews.get(state);
+  if (!views) {
+    views = new Map();
+    decisionViews.set(state, views);
   }
-  return byAssignment.size ? byAssignment.get(assignmentKey(ref)) : undefined;
+  const cached = views.get(key);
+  if (cached) return cached;
+  const open: StoredWorkerMessage[] = [];
+  const closed: StoredWorkerMessage[] = [];
+  for (const message of questions) {
+    if (isOpenDecision(state, message)) open.push(message);
+    else closed.push(message);
+  }
+  open.sort(
+    (a, b) =>
+      Number(b.decision === "wait") - Number(a.decision === "wait") || a.revision - b.revision,
+  );
+  closed.sort((a, b) => (b.answer?.revision ?? b.revision) - (a.answer?.revision ?? a.revision));
+  const group = { open, closed };
+  views.set(key, group);
+  return group;
 }
 
 export function needsAttention(state: CoreState, assignment: Assignment): boolean {
