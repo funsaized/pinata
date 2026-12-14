@@ -12916,3 +12916,59 @@ next trial. Preserve evidence if Git fails and verify all
 source artifacts before importing the first group. Keep
 the installed Git's choice about unpacking. Test missing
 commands and old flags before attempting any import.
+
+##### Check cancellation on both sides of Git dispatch
+
+`lab/ut-gen.py` and `lab/ut0.ts` through `lab/ut4.ts`
+assemble a candidate with one capability query, a single
+private file per import, one request digest supplied over
+the supervised connection and complete verification before
+dispatch. Group up to roughly 4 MiB or 8,192 small blobs.
+Keep larger files and custom Git adapters on the old path.
+Use the installed Git's object format. The candidate
+requires an affirmative help response for the required
+end marker, requests file synchronization and checks every
+mark. It never retries a real import failure as a different
+command.
+
+`ut-bad` and `ut-bad256` failed the cancellation assertion.
+Aborting inside the write to the control connection still
+allowed a Git object to appear. No branch, index or checkout
+changed. The service stopped, retaining its failed stage.
+The handler requested closure synchronously but then waited
+on an already resolved startup promise before stopping the
+live service.
+
+`lab/ut-guard.py` and `lab/git-stops.mjs` distinguish abort
+during publication, at dispatch and after sending. The
+control `ut-original` observed dispatch after abort during
+request publication. Checking again immediately before the
+send fixed that case in `ut-boundary`. Reversing only the
+synchronous stop still allowed a blob during reentrant
+cancellation inside dispatch. Keep both guards. If a command
+has already reached Git, expect a possible unreferenced
+object. Require unchanged workspace, refs and index, and
+confirmed stop in every case.
+
+`ut-stops-22.19.0`, `ut-stops-24.19.0`,
+`ut-stops-26.14.0` and `ut-stops256` passed all 23 cases
+each. They include arbitrary binary content, empty and
+repeated files, old and absent commands, a custom executor,
+a corrupt last artifact after staging, lost or changed
+staged input, a symlink, changed proof and request, missing
+proof, an inconsistent command, simulated failure and
+wrong or short Git replies. A hook would have rejected
+a ref update. The checks compare unchanged refs, index
+and source, full post-run Git verification, failed stage
+retention, success cleanup and the stop receipt. Preserve
+the failing controls above. The cancellation guards apply
+also to the existing commands.
+
+`logs/git-cancel-*` tests the stop fix independently on
+the branch. The dispatch regression requires that a
+cancelled Git write retain its request, accept no input,
+produce no results and confirm the stop. All 199 focused
+tests, targeted reruns on Node 22.19, 24.19 and 26.14,
+the repository check, API, reference and installed package
+passed. The package smoke used scripted Pi 1.10.0 on Node
+24.19. No launch scheduler change.

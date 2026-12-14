@@ -5,6 +5,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -23,6 +24,7 @@ import {
   type ArtifactPort,
 } from "../../engine/contracts/index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { SupervisedProcess } from "../../engine/backends/supervision/index.ts";
 import { verifyArtifact } from "../../engine/storage/journal.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
@@ -81,6 +83,33 @@ async function fixture(t: TestContext, gitRepository = true) {
   }
   return { directory, root, artifacts, git, setup };
 }
+
+test("aborting at Git dispatch stops the live service before it can accept input", async (t) => {
+  const { root, git } = await fixture(t);
+  const controller = new AbortController();
+  const write = SupervisedProcess.prototype.writeInput;
+  let accepted = false;
+  t.mock.method(
+    SupervisedProcess.prototype,
+    "writeInput",
+    async function (this: SupervisedProcess, text: string) {
+      controller.abort(new Error("Cancelled at dispatch"));
+      await write.call(this, text);
+      accepted = true;
+    },
+  );
+  await assert.rejects(
+    git.run(root, ["hash-object", "-w", "--stdin"], {
+      input: "never accepted",
+      signal: controller.signal,
+    }),
+    /Supervisor is stopping/,
+  );
+  assert.equal(accepted, false);
+  assert.equal((await git.close()).status, "stopped");
+  assert.equal((await readdir(join(git.directory, "requests"))).length, 1);
+  assert.deepEqual(await readdir(join(git.directory, "results")), []);
+});
 
 test("checkout observation combines repository facts and falls back for ambiguous records", async (t) => {
   const { root, directory, git, setup } = await fixture(t);

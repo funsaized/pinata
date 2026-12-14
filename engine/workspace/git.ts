@@ -49,6 +49,7 @@ export class GitCommands {
   readonly evidence: ArtifactRef[] = [];
   private readonly nodeCommand?: string;
   private handle?: Promise<SupervisedProcess>;
+  private service?: SupervisedProcess;
   private queue: Promise<unknown> = Promise.resolve();
   private closing?: Promise<CleanupReceipt>;
   private buffer = "";
@@ -169,6 +170,7 @@ export class GitCommands {
     options.signal?.addEventListener("abort", aborted, { once: true });
     try {
       const handle = await this.start();
+      this.service = handle;
       options.signal?.throwIfAborted();
       const request = gitRequestSchema.parse({
         id,
@@ -200,6 +202,8 @@ export class GitCommands {
         Buffer.from(canonicalJson(request)),
         "git-request",
       );
+      options.signal?.throwIfAborted();
+      if (this.closing) throw new Error("Git command scope is closed");
       const completed = new Promise<void>((resolve) => {
         this.pending.set(id, resolve);
       });
@@ -269,9 +273,10 @@ export class GitCommands {
           evidence: this.evidence,
         };
       try {
-        cleanup = await (
-          await this.handle
-        ).stop({ reason: "Git operation scope finished", graceMs: 0 });
+        // Begin stopping a live service before the abort listener returns.
+        // Awaiting even a resolved promise would still permit dispatch.
+        const service = this.service ?? (await this.handle);
+        cleanup = await service.stop({ reason: "Git operation scope finished", graceMs: 0 });
       } catch (error) {
         cleanup =
           error instanceof SupervisorLaunchError
