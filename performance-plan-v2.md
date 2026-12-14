@@ -10,6 +10,10 @@ The CI wrapper retains its own batches one directory higher. The original
 evidence remains in `bench/results/perf-20261212/`. All providers in this
 study are scripted or local loopbacks.
 
+The [follow-up on priorities 2–6](#continuing-priorities-2-to-6)
+starts at `ee04ead`. The time limit applied to launch work.
+The first set of results below describes the branch at that point.
+
 ## What to review first
 
 The biggest improvement is in cancelling and reopening large queued
@@ -5929,8 +5933,8 @@ Treat only a full repeat on stable source as release evidence.
 
 ## Final verification
 
-The coordinator capped the remaining work at about one hour.
-I stopped prototyping and froze the source at `cc0350f` for
+I initially applied the one-hour launch limit to the whole study
+and froze the source at `cc0350f` for
 verification. The clean comparison trees are `before/` for
 `d5175bc` and `verify-cc0350f/` for this branch. Both use
 the same locked dependencies. The first study, its original
@@ -6415,3 +6419,81 @@ The local branch keeps the original tests, performance profiles, budgets
 and tolerances. No live model quality or remote provider latency was
 measured. All comparisons above are with v0.2.2 unless explicitly
 identified as an experiment against another local revision.
+
+## Continuing priorities 2 to 6
+
+The release remains the primary control. `ee04ead` adds documentation
+to the source at `cc0350f`. Use that source as a second control when
+isolating a change made here. Keep launch work capped. Paths in this
+section start at `bench/results/perf-v2-followup-20261214/`. The
+earlier [review decision](#review-decision) records the first stop.
+
+### What to measure next
+
+1. **Finishing.** Repeat the original scale profile in eight alternating
+   pairs on Btrfs and sample system I/O pressure. Trace calls after
+   the last provider response. Look for a factor of two in finishing
+   and ten in any serial stop path. Include evidence publication, lost
+   receipts, simultaneous stops and actual process exit. Check whether
+   retaining a subscription handle can retain a closed host. Compare
+   idle hosts after five large queues with one run kept open.
+2. **Cold processes.** Measure a complete tool round, recovery, idle
+   costs and exit. Compare narrower dependency boundaries with a
+   different way of preparing the immutable runtime. Keep the goal
+   of halving cold latency. Reject state sharing or deferred cleanup.
+3. **Long runs.** Separate verification, replay, subscription and
+   continuation at 1k, 10k and 100k revisions. Seek a factor of ten
+   on repeated work. Reject any shortcut that misses a changed byte,
+   reuses authority or changes historical events.
+4. **Workspaces.** Compare cold and repeated setup with a real worker
+   on the dirty 10k fixture. Seek a factor of two on cold preparation.
+   Count all destination checks, patch operations and disposal.
+5. **Terminal.** Check the delay before the input handler as well as
+   the 100 ms p95 request budget. Verify visible output, selection and
+   drafts during a busy resize and reconnect. Inspect all three widths.
+
+The original [acceptance criteria](#how-a-change-earns-its-place)
+apply throughout, including at least five pairs for headline results.
+
+### Repeat the scale profile before changing settlement
+
+`lab/scale.sh settlement-reproduction 8 big` ran eight fresh alternating
+pairs on Node 26.14 and Btrfs. Same scripted in-process provider,
+SDK 1.5.0, detached observer, lean mode and separate initially empty
+compile caches as the [earlier four pairs](#fan-in-batch-release-and-queue-throughput).
+Compare d5175bc with cc0350f. The 48 cells covered 28,304 assignments.
+All accounted for usage, closed and released their leases. No child
+observed by the sampler remained at exit.
+
+| Scenario | Wall medians in s | Paired median (range) | Faster | CPU in s | Loop p99 in ms | Settled heap growth in MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fan-in, 256 roots | 4.73 → 4.93 | 1.06× (0.51–1.51) | 5/8 | 6.24 → 5.99 | 14.15 → 14.58 | 10.34 → 9.06 |
+| Eight batches | 11.34 → 10.30 | 1.10× (0.88–1.37) | 6/8 | 14.79 → 13.80 | 21.61 → 21.13 | 25.72 → 24.07 |
+| Queue of 1,000 | 29.06 → 28.39 | 1.01× (0.94–1.17) | 4/8 | 36.22 → 35.50 | 14.33 → 13.15 | 39.46 → 28.46 |
+| All three through process exit | 77.37 → 75.11 | 1.03× (0.93–1.04) | 6/8 | 87.92 → 86.18 | — | — |
+
+The earlier four pairs all took longer through exit. Keep both series.
+The new queue elapsed SD was 1.51 → 1.91 s. Peak cell RSS fell
+379 → 362 MiB and the heap and loop metrics improved in every pair.
+Sampled family peak for all three scenarios stayed near 697 MiB,
+161 descriptors. Fan-in readiness to launch p99 rose 2.32 → 3.26 ms
+and got worse in seven pairs. Batch readiness to launch fell
+688 → 609 ms. The queue's notification p95 went 25.71 → 25.01 ms
+and cleanup p95 23.89 → 24.15 ms. No general throughput win.
+
+Across the queue, the sum of launch-to-settlement intervals divided
+by wall time from first command through last settlement was
+7.54 → 7.49 of eight slots. Matching ordered settlements to the
+next available slot gave a p95 gap of 14.6 → 16.6 ms. At that
+occupancy even immediate replacement would save only about 6% of
+elapsed time with the same service cost. The median assignment spent
+62 ms from outcome to settlement in both versions. The p95 went
+98 → 96 ms. Across 16 cells, elapsed time correlated with that p95
+(r = 0.91), artifact sync busy time (0.83), journal sync busy time
+(0.74), system I/O pressure (0.51) and CPU (0.32). Longer runs also
+allow more unrelated device work. These intervals overlap.
+
+See `settlement-reproduction/{big.stats,big.detail.json,big.table,load}`,
+the cell files and `lab/scale-load.py`. The load report gives minimum,
+median, maximum and sample SD. Its half-second system samples bracket
+the command and last settlement, so they include other processes.
