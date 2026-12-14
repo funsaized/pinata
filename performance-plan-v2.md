@@ -14422,3 +14422,238 @@ in the two cold writes. Sharing the descriptor also
 makes it harder to reason about directory replacement
 between two links. Keep the per-file barriers. The
 original cold freeze remains dominated by file work.
+
+### Cost of supervising each Git command
+
+`lab/gt-round.mjs` alternates an explicit rev-parse
+with a full repository recheck through a live service.
+Compare the returned identity to the fixture. After
+close, reopen every retained request and result, compare
+canonical bytes and hashes, then compare the same rev-parse
+with a bare child process. That last measurement lacks
+enrollment, recovery and durable records. Use it only
+as a floor.
+
+`gt-check` passed 18 commands per arm. In `gt-profile`,
+three rotations of 192 calls on `ng-good` took 1,656 ms.
+Command p50 8.52, p95 9.27. The explicit command alone
+took 8.34 at p50, direct child 2.50. Close 64.6 ms.
+Instrumentation took the loop to 1,693 ms. Its 195
+records, including initial observation and one sample,
+still took 236,950 bytes. See `lab/gt-timing.py`,
+`lab/gt-summary.py` and `gt-profile/phases`. Median
+spans in ms, overlapping where indicated.
+
+| Span | p50 | p95 |
+| --- | ---: | ---: |
+| Start through request encoding | 0.03 | 0.06 |
+| Publish request | 1.68 | 1.85 |
+| Notify helper | 0.13 | 0.18 |
+| Validate | 0.10 | 0.14 |
+| Directory and environment | 0.50 | 0.59 |
+| Open both output files | 0.10 | 0.14 |
+| Spawn to child close | 2.73 | 2.99 |
+| Finish draining and syncing | 1.11 | 1.19 |
+| Publish result | 1.57 | 1.71 |
+| Notify caller | 0.32 | 0.42 |
+| Result metadata | 0.07 | 0.10 |
+| Verify both outputs | 0.06 | 0.09 |
+
+Spawn accounted for 1.85 of the 2.73. Stdout sync
+typically began 0.03 ms before child close and took
+1.12 ms. The caller's own write completed in 0.19 ms,
+overlapping receipt and validation. In `gt-long`,
+one SHA-256 run of 1,200 alternating operations went
+from 15,973 to 10,508 ms against v0.2.2. Recheck p50
+17.61 → 8.87, 1,803 → 1,203 total commands. The earlier
+branch check accounts for most of this gain.
+
+`lab/gx-gen.py` and `gx-smoke` try reusing immutable Git
+environment defaults within this operation only, overlapping
+preparation of the result with output syncs, reading the
+three files together, or writing one self-contained record
+of framed stdout and stderr plus digests and status for
+this particular observation. Setup programs stay on the
+normal path. `gx-checkout` rotates three times with SHA-1,
+`gx-other` twice with SHA-256. Totals and p95 in ms.
+
+| Method | 128 calls | p95 | 96 calls | p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 1,108 | 9.42 | 843 | 9.65 |
+| Scope defaults | 1,103 | 9.43 | 831 | 9.67 |
+| Overlap result | 1,021 | 8.73 | 757 | 8.60 |
+| Single record | 961 | 8.26 | 720 | 8.31 |
+| Parallel reads | 1,130 | 9.48 | 856 | 9.73 |
+| Overlap mkdir | 1,143 | 10.00 | 859 | 9.70 |
+| Combined with early result | 975 | 8.27 | 722 | 8.46 |
+| Single record plus defaults and mkdir | 903 | 7.64 | 688 | 8.27 |
+
+Returned data and retained output checks agreed within
+each run. The fastest design increased stored bytes from
+159,585 to 172,485 in the first shape and needed another
+recovery format. Even the smaller change to overlap syncs
+adds failure paths between writing and publishing the
+result for a saving under 1 ms per command. Leave the
+format and publication order intact.
+
+#### Retention between commands
+
+`lab/gh-count.mjs` holds the same live service, sends 12
+warmup hash-object commands, then checks every response
+against the Git hash. Count observers registered on the
+two lifetime promises, weakly track inputs and outputs,
+and collect three times over separate event-loop turns
+at each checkpoint. Check all records again after close.
+
+In `gh-inputs`, 640 further commands left 652 reactions
+on each promise. `lab/gh-life.py` replaces a race per
+call with one observer on each promise for this service.
+Keep one pending ID, since the command queue is serial.
+Record a failure if the service dies between requests.
+An already delivered reply still passes through output
+verification. An input failure cannot leave a rejected
+promise behind.
+
+`gh-steady` alternates the prior branch and this change
+alone six times. Collected heap above warm, in MiB.
+
+| Point | Before | After | Paired ratio (range, SD) wins |
+| --- | ---: | ---: | --- |
+| 128 commands | 0.38 | 0.29 | 1.32 (0.80–2.10, 0.433) 5 |
+| 512 | 1.09 | 0.71 | 1.52 (1.52–1.52, 0.001) 6 |
+| 1,280 | 1.69 | 0.87 | 1.95 (1.95–1.97, 0.006) 6 |
+| Closed | 0.86 | 0.88 | 0.98 (0.98–0.99, 0.005) 0 |
+
+Registrations before close 1,292 → 1 per promise.
+Close took 89 → 62 ms, 1.24× (0.69–1.47, SD 0.315),
+four wins. Through exit 11,679 → 11,688 ms, 1.00×
+(0.97–1.04, 0.027), three wins. CPU 9,518 → 9,411,
+peak tree 338 → 335 MiB. No observed survivor. In
+`gh-long`, one 4,096-command run, open delta 4.11 →
+1.14 MiB. After close, 1.22 → 1.21. The control drops
+these reactions once the process exits.
+
+One weak reference survived even on the new code.
+The queue retained the last successful result. A
+`catch` on a fulfilled promise forwards that result.
+`lab/gh-queue.py` keeps only a completion signal while
+returning the full promise to the caller. `gh-held`
+runs four independent services, each returning an
+8 MiB Git blob, then an 8 MiB setup output. Hold the
+service objects after close but drop all replies.
+Check all retained evidence and read each output back
+from disk. Three rotations.
+
+| Treatment | Live Git buffers | Live setup buffers | After close |
+| --- | ---: | ---: | ---: |
+| v0.2.2 | 32 MiB | 32 MiB | 32 MiB |
+| Prior branch | 32 | 32 | 32 |
+| Observe once | 32 | 32 | 32 |
+| Completion only | 0 | 0 | 0 |
+| Both | 0 | 0 | 0 |
+
+All 15 runs agreed on content. A caller that releases
+the entire service on successful cleanup need not retain
+those bytes even on the release. A caller still holding
+the reply should retain them. `gh-repeat` separately
+checks that discarding the last output leaves 492
+lifetime reactions after 480 commands and warmup unless
+we also change the observer.
+
+`gh-switch` failed on v0.2.2 after five good commands.
+Cancellation at dispatch still left a sixth result
+directory with both outputs and result metadata. The
+earlier dispatch fix already addressed this. Keep that
+failure. `gh-history` records the release separately,
+including a count of complete results. Both release
+repeats did it again. On both branch arms the supervisor
+refused the input and left only five results.
+
+`gh-controlled`, `gh-actions` and `gi-races` use the
+original strict assertion. All 18 cases passed on
+each variant. Exit, disconnect, completion immediately
+before exit, abort before and after delivery, failed
+delivery and tampering with result metadata, stdout or
+stderr. Run each on a fresh service and after five good
+commands. Check both queued rejections, removal of abort
+listeners, identical simultaneous close receipts and
+every evidence reference.
+
+`gi-verify-<version>` runs the same strict comparison
+against `26449bc` on 22.19, 24.19 and 26.14. All 18
+passed on both arms in all three. `gi-check-<version>`
+repeats the Git and setup output check with three
+services returning 4 MiB each. Both controls kept
+12 MiB after close. The new queue let all three buffers
+go on every runtime. Checks on disk matched across all
+three arms. See `logs/scope-replies-*` for check, 452
+focused tests, five direct cases per runtime, API,
+reference, prose and the installed scripted package
+on native Pi 1.10.
+
+#### Check both Git changes together
+
+`gi-repeat` rotates the release, `26449bc` and both
+changes six times. Each scope does 12 warmups and 640
+more commands with an eight-digit ID and
+512 more characters. All 18
+sets of checks matched. Medians and paired ratios.
+
+| Measurement | Release | Before | After | Release ratio (range, SD) wins | Before ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- | --- |
+| Open heap delta MiB | 1.13 | 1.13 | 0.65 | 1.74 (1.73–1.74, 0.004) 6 | 1.74 (1.73–1.77, 0.016) 6 |
+| Closed heap delta MiB | 0.77 | 0.78 | 0.77 | 1.00 (1.00–1.03, 0.013) 3 | 1.01 (1.01–1.03, 0.012) 6 |
+| Close ms | 71 | 75 | 63 | 1.15 (1.09–1.68, 0.225) 6 | 1.20 (0.97–1.53, 0.274) 3 |
+| Through exit ms | 6,061 | 6,039 | 5,993 | 1.01 (1.00–1.02, 0.007) 5 | 1.00 (0.98–1.02, 0.013) 4 |
+| Tree CPU ms | 5,155 | 5,164 | 5,105 | 1.01 (0.99–1.03, 0.013) 5 | 1.00 (0.99–1.04, 0.016) 4 |
+| Peak MiB | 305 | 307 | 306 | 1.00 (0.99–1.04, 0.018) 2 | 1.00 (0.99–1.05, 0.022) 3 |
+
+Both lifetime counters stayed at one up to close
+instead of 652. Shutdown added one disconnect observer
+on both branch builds. No surviving helper observed.
+Up to 88 descriptors. In `gi-long` with 4,096 further
+commands the counters still read one each, the last
+output was collectible and heap increased by 1.13 MiB
+before close and 1.21 after.
+
+`gi-live` repeats four services returning 8 MiB Git and
+setup responses, holding the services through close.
+All six rotations preserved the output and cleanup
+evidence. Both controls retained about 32 MiB above
+warmup in array buffers. All four released on the new
+code at each of the three checkpoints. Peak RSS 1,117
+→ 1,119 → 1,088 MiB, CPU 2,714 → 2,733 → 2,774 ms.
+Through exit 859 → 862 → 903 ms, 0.95× against the
+release (0.92–1.32, SD 0.162, two wins), 0.97× against
+the prior branch (0.94–0.97, SD 0.012, zero wins).
+
+`gi-hold-again` reverses the order. `gi-dozen/sources.json`
+maps all 12 rotations back to their samples. Retention
+agreed throughout. Peak 1,127 → 1,119 → 1,089 MiB,
+11 wins against each control. Through exit 866 → 891 →
+918 ms, 0.95× (0.92–1.32, SD 0.118, two wins) and 0.97×
+(0.93–1.09, SD 0.042, two wins). Close 89 → 106 → 108 ms.
+Most of that difference against v0.2.2 already existed.
+
+`gi-unforced` repeats without forced collections. Nine
+rotations, 27 matches. The services themselves from
+warmup to close took 536 → 541 → 553 ms. Paired 0.99×
+(0.85–1.06, SD 0.058, four wins) and 0.98× (0.89–1.05,
+0.048, three wins). Through verification and exit
+817 → 817 → 848 ms, 0.98× (0.89–1.02, 0.040, three wins)
+and 0.96× (0.90–1.02, 0.037, two wins). CPU 2,594 →
+2,525 → 2,612 ms. Peak 1,127 → 1,115 → 1,119 MiB.
+Both probes reached 337 descriptors, no survivors.
+Keep investigating the small slowdown with large
+outputs. The change bounds ownership even when
+callers keep closed services around.
+
+`gi-many` runs three rotations on 256 files with
+96 edits. All nine checks matched. Apply 4,472 →
+2,900 → 2,864 ms. Rollback 4,069 → 2,512 → 2,456.
+Worst gap during apply 3.78 → 3.70 → 3.74, slightly
+worse than `26449bc` in all three. Through exit
+12,894 → 9,697 → 9,575 ms, CPU 12,311 → 10,034 →
+9,895 ms and peak 326 → 324 → 323 MiB. At most 108
+descriptors, no observed survivors. The earlier
+repository check explains most of the time saving.

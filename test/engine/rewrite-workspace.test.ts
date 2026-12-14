@@ -32,7 +32,7 @@ import { SupervisedProcess } from "../../engine/backends/supervision/index.ts";
 import { verifyArtifact } from "../../engine/storage/journal.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { gitNoticeSchema, gitRequestSchema } from "../../engine/workspace/git-protocol.ts";
-import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
+import { GitCommands, GitFailure, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
 import { captureManifest, readManifest, writeTree } from "../../engine/workspace/capture.ts";
 import { manifestAtTree } from "../../engine/workspace/tree.ts";
 import {
@@ -115,6 +115,73 @@ test("aborting at Git dispatch stops the live service before it can accept input
   assert.equal((await readdir(join(git.directory, "requests"))).length, 1);
   assert.deepEqual(await readdir(join(git.directory, "results")), []);
 });
+
+test(
+  "a Git service exit fails the pending command and stops queued work",
+  { timeout: 30_000 },
+  async (t) => {
+    const { root, git, artifacts, setup } = await fixture(t);
+    const head = await git.run(root, ["rev-parse", "HEAD"]);
+    const write = t.mock.method(
+      SupervisedProcess.prototype,
+      "writeInput",
+      async function (this: SupervisedProcess) {
+        await this.closeInput();
+      },
+    );
+    const [current, queued] = await Promise.allSettled([
+      git.run(root, ["rev-parse", "HEAD"]),
+      git.run(root, ["rev-parse", "HEAD"]),
+    ]);
+    assert(current.status === "rejected" && current.reason instanceof GitFailure);
+    assert.match(current.reason.message, /before command completion/);
+    assert.equal(current.reason.cleanup.status, "stopped");
+    assert(queued.status === "rejected");
+    assert.match(String(queued.reason), /Git command scope is closed/);
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal((await readdir(join(git.directory, "requests"))).length, 2);
+    assert.equal((await readdir(join(git.directory, "results"))).length, 1);
+    const receipt = await git.close();
+    assert.equal(receipt.status, "stopped");
+    assert(receipt.evidence.length > 0);
+    for (const ref of receipt.evidence) await artifacts.read(ref);
+    assert.equal(gitLine(head.stdout), await setup("rev-parse", "HEAD"));
+  },
+);
+
+test(
+  "a Git reply delivered before service exit still gets verified",
+  { timeout: 30_000 },
+  async (t) => {
+    const { root, git, setup } = await fixture(t);
+    const head = await setup("rev-parse", "HEAD");
+    const send = SupervisedProcess.prototype.writeInput;
+    t.mock.method(
+      SupervisedProcess.prototype,
+      "writeInput",
+      async function (this: SupervisedProcess, text: string) {
+        let output = "";
+        const notice = new Promise<void>((resolve) => {
+          const remove = this.events((event) => {
+            if (event.kind !== "output" || event.stream !== "stdout") return;
+            output += Buffer.from(event.data, "base64").toString("utf8");
+            if (!output.endsWith("\n")) return;
+            remove();
+            resolve();
+          });
+        });
+        await send.call(this, text);
+        await notice;
+        assert.equal(output, text);
+        await this.closeInput();
+        await this.exit;
+      },
+    );
+    const result = await git.run(root, ["rev-parse", "HEAD"]);
+    assert.equal(gitLine(result.stdout), head);
+    assert.equal((await git.close()).status, "stopped");
+  },
+);
 
 test("checkout observation combines repository facts and falls back for ambiguous records", async (t) => {
   const { root, directory, git, setup } = await fixture(t);

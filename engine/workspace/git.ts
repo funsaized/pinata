@@ -50,10 +50,11 @@ export class GitCommands {
   private readonly nodeCommand?: string;
   private handle?: Promise<SupervisedProcess>;
   private service?: SupervisedProcess;
-  private queue: Promise<unknown> = Promise.resolve();
+  private queue: Promise<void> = Promise.resolve();
   private closing?: Promise<CleanupReceipt>;
   private buffer = "";
-  private readonly pending = new Map<string, () => void>();
+  private serviceFailure?: string;
+  private pending?: { id: string; finish: (failure?: string) => void };
 
   constructor(options: {
     directory: string;
@@ -100,12 +101,23 @@ export class GitCommands {
             const line = this.buffer.slice(0, index);
             this.buffer = this.buffer.slice(index + 1);
             const id: unknown = JSON.parse(line);
-            if (typeof id === "string") this.pending.get(id)?.();
+            if (typeof id === "string" && this.pending?.id === id) this.pending.finish();
           }
         },
       });
     })();
     return this.handle;
+  }
+
+  // Only completion belongs to the queue. Holding the reply here would
+  // also hold the last Git or setup output after the caller dropped it.
+  private enqueue(command: () => Promise<GitReply>): Promise<GitReply> {
+    const reply = this.queue.then(command);
+    this.queue = reply.then(
+      () => undefined,
+      () => undefined,
+    );
+    return reply;
   }
 
   run(
@@ -119,9 +131,7 @@ export class GitCommands {
       allowFailure?: boolean;
     } = {},
   ): Promise<GitReply> {
-    const operation = this.queue.then(() => this.command(cwd, args, options));
-    this.queue = operation.catch(() => undefined);
-    return operation;
+    return this.enqueue(() => this.command(cwd, args, options));
   }
 
   // Host-only setup execution shares this operation's guardian. The persisted
@@ -138,15 +148,25 @@ export class GitCommands {
       allowFailure?: boolean;
     },
   ): Promise<GitReply> {
-    const operation = this.queue.then(() =>
+    return this.enqueue(() =>
       this.command(cwd, args, options, {
         executable,
         passEnv: [...options.passEnv],
         sourceRoot: options.sourceRoot,
       }),
     );
-    this.queue = operation.catch(() => undefined);
-    return operation;
+  }
+
+  // A promise race per command leaves reactions attached until the whole
+  // service exits. Either exit or disconnect can end a pending command.
+  private watch(handle: SupervisedProcess): void {
+    this.service = handle;
+    const fail = (message: string) => {
+      this.serviceFailure ??= message;
+      this.pending?.finish(message);
+    };
+    void handle.closed.then(() => fail("Git guardian disconnected before command completion"));
+    void handle.exit.then(() => fail("Git command service exited before command completion"));
   }
 
   private async command(
@@ -172,7 +192,7 @@ export class GitCommands {
     options.signal?.addEventListener("abort", aborted, { once: true });
     try {
       const handle = await this.start();
-      this.service = handle;
+      if (!this.service) this.watch(handle);
       options.signal?.throwIfAborted();
       const request = gitRequestSchema.parse({
         id,
@@ -207,21 +227,15 @@ export class GitCommands {
       );
       options.signal?.throwIfAborted();
       if (this.closing) throw new Error("Git command scope is closed");
-      const completed = new Promise<void>((resolve) => {
-        this.pending.set(id, resolve);
+      if (this.serviceFailure) throw new Error(this.serviceFailure);
+      const completed = new Promise<string | undefined>((finish) => {
+        this.pending = { id, finish };
       });
       const requestDigest = digestValue(request);
       const notice = request.blobs ? { id, requestDigest } : id;
       await handle.writeInput(JSON.stringify(notice) + "\n");
-      await Promise.race([
-        completed,
-        handle.closed.then(() => {
-          throw new Error("Git guardian disconnected before command completion");
-        }),
-        handle.exit.then(() => {
-          throw new Error("Git command service exited before command completion");
-        }),
-      ]);
+      const failure = await completed;
+      if (failure) throw new Error(failure);
       const resultDirectory = join(this.directory, "results", id);
       const result = gitCommandResultSchema.parse(
         JSON.parse(await readFile(join(resultDirectory, "result.json"), "utf8")),
@@ -262,7 +276,7 @@ export class GitCommands {
         cause,
       });
     } finally {
-      this.pending.delete(id);
+      this.pending = undefined;
       options.signal?.removeEventListener("abort", aborted);
     }
   }
