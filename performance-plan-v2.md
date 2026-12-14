@@ -13354,3 +13354,121 @@ to 1.93 ms and 1.87 to 1.96. On second freeze p99 went
 no observed survivors. No clear effect on preparation time
 or on the retry alone. The gain on the full script came
 mostly from importing new objects more efficiently.
+
+#### Preparing independent files
+
+The old measurements identified roughly three seconds
+in materialization. Separate it from setup, Git work and
+the cost of checking results. `lab/mat-stage.mjs` calls
+the same method on a fresh destination with the process
+artifact reader. Validate digests, types, permissions
+under this umask, unique inodes and preserved source
+bytes after editing the destination. Also check symbolic
+links, executable files, submodule directories and
+hooks in `mt-test`. All nine variants passed the 128-file
+screen. `lab/mat-proto.py` records the changes.
+
+`mt-compare` uses 2,048 small files on Btrfs and two
+rotations, ms. Split distributes each 32 over as many
+directories. Deep uses seven levels. Memory supplies the
+bytes directly, keeping the destination writes and syncs.
+The last column is CPU on the first fixture only. Results
+on a single scenario exclude fixture creation and checks.
+
+| Design | Basic | Split | Deep | Memory | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 654 | 1,055 | 839 | 623 | 805 |
+| Move second path check to publication | 590 | 966 | 794 | 603 | 796 |
+| Also request mkdir once per directory | 583 | 1,026 | 698 | 539 | 784 |
+| Share initial parent check and mkdir | 518 | 988 | 596 | 528 | 643 |
+| Group directory sync only | 621 | 989 | 859 | 609 | 773 |
+| Share parent checks and group directory sync | 590 | 945 | 607 | 519 | 636 |
+| Share parent checks and group same-turn sync | 551 | 1,031 | 593 | 490 | 616 |
+| Combined with flush-on-close callback | 529 | 951 | 635 | 506 | 572 |
+| Combined with 64 files instead of 32 | 526 | 711 | 606 | 472 | 569 |
+
+Retain 32 as the limit. Moving to 64 doubled simultaneous
+reads. Grouped directory sync delays completion callbacks
+behind slower siblings and changes which files report a
+successful sync when another fails. Sharing the first
+parent observation seems worth exploring, provided each
+leaf still passes its own check before a read and again
+before a write.
+
+`mt-pools` changes only the global libuv pool in a fresh
+diagnostic child. Three rotations, 2,048 files, ms.
+
+| Pool | Basic | CPU | Memory | Deep | Padded |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 701 | 793 | 692 | 951 | 927 |
+| 8 | 633 | 1,011 | 484 | 669 | 556 |
+| 16 | 388 | 1,178 | 345 | 490 | 403 |
+| 32 | 340 | 1,293 | 335 | 468 | 336 |
+| 64 | 429 | 1,353 | 321 | 460 | 343 |
+
+Doubling throughput here costs 63% more CPU on basic.
+Do not impose a global thread pool or require anyone to
+change their environment. These trials isolate file IO,
+without any competing application work.
+
+##### Destination changes while preparing
+
+`lab/mt-change.mjs` exercises stop, read and sync failures
+at the materializer itself. A controlled hook moves a
+parent directory and puts a link in its place. All paths
+in the experiment stay in its private scratch tree.
+In `mt-adv` both the before-write and the custom-read
+variants wrote one file through that link on v0.2.2.
+Checking immediately before writing refused both. A
+new leaf still failed without overwriting the file.
+A failed file sync let 31 siblings finish as before.
+Grouping directory syncs changed completion notices on
+a failed directory sync from 31 to 0. The 64-file arm
+failed the group assertion with 63 instead of 31.
+Keep both the limit and the per-file barriers.
+
+`lab/ms-gen.py`, `lab/ms-adversary.py`, `ms-guard`
+and `ms-compare` add root replacement before a group,
+during a write and reuse of a reader's byte buffer
+inside a hook. The release and `m-final` could write
+changed bytes. A private copy before verification fixes
+that. A built-in file reader already returns a private
+verified buffer. For each write, check the resolved
+path against the original planned destination, including
+on a fallback from cloning. Recheck cancellation before
+creation. The new check narrows a race. It cannot make
+path lookup and file creation one atomic operation.
+
+All five guarded variants passed the 15-case screen.
+The flat variant touches the reader before rejecting
+an existing leaf link. Reject it. Two rotations at
+2,048 files, in ms.
+
+| Variant | Basic | CPU | Split | Deep | Deep CPU | Memory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier branch | 626 | 787 | 1,064 | 834 | 1,042 | 599 |
+| Guard | 634 | 842 | 1,068 | 891 | 1,077 | 615 |
+| Share only mkdir | 722 | 824 | 1,042 | 695 | 960 | 580 |
+| Share initial parent checks and mkdir | 581 | 738 | 1,006 | 709 | 880 | 539 |
+| Also group syncs | 1,301 | 679 | 1,598 | 611 | 735 | 523 |
+| Also try callback writes instead of grouped syncs | 552 | 684 | 1,028 | 625 | 776 | 547 |
+
+`ms-full` rotates twice on 3,072 dirty tracked files
+with setup. Preparing took 2,415, 2,504 and 2,408 ms
+respectively for control, guard and sharing initial
+parent checks. The latter cut preparation CPU by
+about 85 ms against control. Too little evidence for
+a throughput claim. `ms-safe` also saw an unusually
+slow first freeze, before any materialization.
+
+`logs/fresh-write-*` verifies the guarded production change
+without combining writes. The repository check, 442 focused
+cases, API, generated reference, documentation command and
+installed package smoke passed. Scripted Pi 1.10.0 on
+Node 24.19. Eight targeted tests and all 15 materialization
+checks in `ms-safe-<version>` passed on Node 22.19, 24.19
+and 26.14. Reversing just the change in `ms-prev` failed
+both new regressions, as expected (`logs/ms-negatives`).
+The end-to-end test confirms the stop, preserves the
+unrelated file and refuses to rebuild an incomplete
+destination. Keep this fix independently of timing.

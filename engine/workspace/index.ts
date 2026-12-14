@@ -33,6 +33,7 @@ import {
   type FaultHook,
 } from "../storage/io.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
+import { fileVerifier } from "../storage/artifact-reader.ts";
 import { manifestBytes, readManifest } from "./manifest.ts";
 import { captureManifest, writeTree } from "./capture.ts";
 import { GitCommands, gitLine } from "./git.ts";
@@ -90,6 +91,21 @@ async function saveManifest(
   const bytes = await manifestBytes(manifest);
   signal?.throwIfAborted();
   return artifacts.put(bytes);
+}
+
+async function materializationBytes(
+  artifacts: ArtifactPort,
+  blob: ArtifactRef,
+  path: string,
+): Promise<Uint8Array> {
+  const read = artifacts.read;
+  // Built-in readers already return a private verified buffer. A custom
+  // reader can reuse its storage while a hook or path check is pending.
+  if (fileVerifier(read)) return read({ ...blob });
+  const bytes = Buffer.from(await read.call(artifacts, { ...blob }));
+  if (bytes.length !== blob.size || digestBytes(bytes) !== blob.digest)
+    throw new DomainError("conflict", `Captured file bytes do not match ${path}`);
+  return bytes;
 }
 
 function emptyManifest(current: WorkspaceManifest): WorkspaceManifest {
@@ -871,37 +887,43 @@ export class WorkspaceLayer implements WorkspacePort {
     })) {
       await mapFileBatch(batch, async (entry) => {
         signal.throwIfAborted();
-        const path = await workspacePath(root, entry.path);
+        const path = join(root, entry.path);
+        const checkPath = async () => {
+          if ((await workspacePath(root, entry.path)) !== path)
+            throw new DomainError("conflict", "Workspace moved during preparation");
+          signal.throwIfAborted();
+        };
+        await checkPath();
         await mkdir(dirname(path), { recursive: true });
-        await workspacePath(root, entry.path);
         if (entry.mode === "160000") {
+          await checkPath();
           await mkdir(path);
           return;
         }
         const mode = entry.mode === "100755" ? 0o755 : 0o644;
-        let checked = false;
+        // A failed clone can fall back to a normal write. Notify once but
+        // recheck the destination after every read and before each attempt.
+        let notified = false;
+        const beforeWrite = async () => {
+          if (!notified) await this.options.fault?.(`workspace.file.${entry.path}.before`);
+          notified = true;
+          await checkPath();
+        };
         let copied = false;
         if (entry.mode !== "120000" && entry.blob.size >= 2 * 1024 * 1024) {
+          await checkPath();
           copied = await copyLargeFile({
             read: artifacts.read,
             blob: entry.blob,
             path,
             mode,
             signal,
-            beforeWrite: async () => {
-              await this.options.fault?.(`workspace.file.${entry.path}.before`);
-              if ((await workspacePath(root, entry.path)) !== path)
-                throw new DomainError("conflict", "Workspace moved while copying a file");
-              checked = true;
-            },
+            beforeWrite,
           });
         }
         if (!copied) {
-          const bytes = await artifacts.read({ ...entry.blob });
-          if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
-            throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
-          if (!checked) await this.options.fault?.(`workspace.file.${entry.path}.before`);
-          signal.throwIfAborted();
+          const bytes = await materializationBytes(artifacts, entry.blob, entry.path);
+          await beforeWrite();
           if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
           else {
             const file = await open(

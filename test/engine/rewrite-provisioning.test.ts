@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -13,6 +22,7 @@ import {
   frozenWorkerSchema,
   PreparationFailure,
   resultSchema,
+  workspacePlanSchema,
   workspaceSnapshotSchema,
   type ArtifactPort,
   type CleanupReceipt,
@@ -1006,6 +1016,85 @@ test(
       world.layer.prepare({ ...request, ref: { ...request.ref, assignment: 2 } }, signal),
       /incomplete/,
     );
+  },
+);
+
+test(
+  "worktree preparation refuses a parent link installed just before a small file write",
+  { skip: process.platform === "win32", timeout: 30_000 },
+  async (t) => {
+    let replaced = false;
+    const world = await fixture(t, {
+      async fault(point) {
+        if (point !== "workspace.file.src/value.txt.before") return;
+        await rename(parent, join(world.directory, "saved"));
+        await symlink(other, parent, "dir");
+        replaced = true;
+      },
+    });
+    const other = join(world.directory, "other");
+    await mkdir(other);
+    await writeFile(join(other, "user.txt"), "user\n");
+    await mkdir(join(world.root, "src"));
+    await writeFile(join(world.root, "src", "value.txt"), "new\n");
+    const request = await world.request("replace-parent", "worktree");
+    assert(request.worker.workspacePlan);
+    const plan = workspacePlanSchema.parse(
+      JSON.parse(Buffer.from(await world.artifacts.read(request.worker.workspacePlan)).toString()),
+    );
+    const parent = join(plan.destination, "src");
+    const signal = new AbortController().signal;
+    const error = await world.layer.prepare(request, signal).catch((error: unknown) => error);
+    assert(replaced);
+    assert(error instanceof PreparationFailure && error.prepared);
+    assert.match(error.message, /traverses a link/);
+    assert.equal(error.cleanup.status, "stopped");
+    await assert.rejects(readFile(join(other, "value.txt")), { code: "ENOENT" });
+    assert.equal(await readFile(join(other, "user.txt"), "utf8"), "user\n");
+    await world.layer.release({
+      ref: request.ref,
+      prepared: error.prepared,
+      cleanup: error.cleanup,
+      artifacts: world.artifacts,
+    });
+    await assert.rejects(
+      world.layer.prepare({ ...request, ref: { ...request.ref, assignment: 2 } }, signal),
+      /incomplete/,
+    );
+  },
+);
+
+test(
+  "worktree preparation owns the verified bytes across a delayed write",
+  { timeout: 30_000 },
+  async (t) => {
+    const returned = Buffer.from("base\n");
+    let provided = false;
+    const world = await fixture(t, {
+      fault(point) {
+        if (point === "workspace.file.file.txt.before") {
+          assert(provided);
+          returned.fill(0);
+        }
+      },
+    });
+    const request = await world.request("reader-reuse", "worktree");
+    const artifacts: ArtifactPort = {
+      put: world.artifacts.put.bind(world.artifacts),
+      async read(ref) {
+        const bytes = await world.artifacts.read(ref);
+        if (!returned.equals(bytes)) return bytes;
+        provided = true;
+        return returned;
+      },
+    };
+    const prepared = await world.layer.prepare(
+      { ...request, artifacts },
+      new AbortController().signal,
+    );
+    await world.layer.release({ ref: request.ref, prepared, cleanup: world.cleanup, artifacts });
+    assert.deepEqual(returned, Buffer.alloc(5));
+    assert.equal(await readFile(join(prepared.cwd, "file.txt"), "utf8"), "base\n");
   },
 );
 
