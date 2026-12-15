@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   chmod,
   mkdir,
@@ -750,6 +752,36 @@ test(
     );
   },
 );
+
+test("two identical short reads cannot make a workspace capture stable", async (t) => {
+  const { root, git, artifacts } = await fixture(t, false);
+  await writeFile(join(root, "plain.txt"), "complete");
+  const original = fs.readFile;
+  let reads = 0;
+  const short = t.mock.method(fs, "readFile", (...args: unknown[]) => {
+    const [fd, done] = args;
+    if (typeof fd !== "number" || typeof done !== "function")
+      return Reflect.apply(original, fs, args);
+    reads++;
+    queueMicrotask(() => done(null, Buffer.from("comp")));
+  });
+  try {
+    // Capture binds the descriptor reader once when the module loads.
+    syncBuiltinESMExports();
+    const source = new URL("../../engine/workspace/capture.ts?short", import.meta.url);
+    const isolated: typeof import("../../engine/workspace/capture.ts") = await import(source.href);
+    const observed = await isolated.captureManifest(root, git, artifacts);
+    assert.equal(reads, 2);
+    assert.equal(observed.observation.status, "unstable");
+    assert.deepEqual(observed.entries, []);
+  } finally {
+    short.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const complete = await captureManifest(root, git, artifacts);
+  assert.equal(complete.observation.status, "stable");
+  assert.equal(complete.entries.length, 1);
+});
 
 test(
   "replacement capture marks disappearance after file inspection as unstable",

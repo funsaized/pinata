@@ -94,7 +94,11 @@ async function readEntry(
     const bytes = await readContents(fd);
     const after = await inspectFile(fd, { bigint: true });
     const current = await inspectPath(path, { bigint: true });
-    return { bytes, changed: !sameFileState(before, after) || !sameFileState(before, current) };
+    const changed =
+      BigInt(bytes.length) !== opened.size ||
+      !sameFileState(before, after) ||
+      !sameFileState(before, current);
+    return { bytes, changed };
   } finally {
     await closeFile(fd);
   }
