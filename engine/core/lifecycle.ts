@@ -77,23 +77,19 @@ export function reduceLifecycle(
       });
       if (!receiptMatches(resolved, transition.receipt.resolved))
         throw new DomainError("conflict", "Control receipt settings disagree");
-      next.receipts = {
-        ...state.receipts,
-        [transition.requestId]: {
-          payloadDigest: transition.payloadDigest,
-          receipt: transition.receipt,
-        },
-      };
+      next.receipts = update(state.receipts, transition.requestId, {
+        payloadDigest: transition.payloadDigest,
+        receipt: transition.receipt,
+      });
       if (transition.action.kind === "background") next.attachment = "background";
       else if (transition.action.kind === "capacity")
         next.maxConcurrent = transition.action.maxConcurrent;
-      else
-        next.cancelled = {
-          ...state.cancelled,
-          ...Object.fromEntries(
-            targets.map((ref) => [assignmentKey(ref), { requestId: transition.requestId }]),
-          ),
-        };
+      else {
+        for (const ref of targets)
+          next.cancelled = update(next.cancelled, assignmentKey(ref), {
+            requestId: transition.requestId,
+          });
+      }
       return next;
     }
     case "attempt_started": {

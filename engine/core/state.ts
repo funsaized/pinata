@@ -150,7 +150,7 @@ export function replayForOwner(
 
 // The starting projection may still have readers. Copy each table only
 // on its first change, including response tables nested inside attempts.
-function tailUpdates(): UpdateEntry {
+function copyOnWrite(): UpdateEntry {
   const owned = new WeakSet<object>();
   return <T>(table: Record<string, T>, key: string, value: T) => {
     const next = owned.has(table) ? table : { ...table };
@@ -160,7 +160,7 @@ function tailUpdates(): UpdateEntry {
 }
 
 export function replayTail(previous: CoreState, frames: readonly ReplayFrame[]): CoreState {
-  const update = tailUpdates();
+  const update = copyOnWrite();
   let state = previous;
   for (const { record } of frames) state = replayRecord(state, record, update, "copy");
   return state;
@@ -180,7 +180,7 @@ export function* replaySaved(
     start: 0,
     through: frames.length,
     input: "consume",
-    update: previous ? tailUpdates() : setOwned,
+    update: previous ? copyOnWrite() : setOwned,
   });
 }
 
@@ -320,7 +320,9 @@ export class ProjectionWriter {
 
 // Transition validation happens once at the journal boundary. The reducer never performs IO.
 export function reduce(state: CoreState, value: Transition, revision: number): CoreState {
-  return indexTransition(state, value, () => reduceTransition(state, value, revision, copyAndSet));
+  // A single cancellation can mark thousands of assignments in one table.
+  const update = value.kind === "control_accepted" ? copyOnWrite() : copyAndSet;
+  return indexTransition(state, value, () => reduceTransition(state, value, revision, update));
 }
 
 function reduceTransition(

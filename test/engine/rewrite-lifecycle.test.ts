@@ -1923,6 +1923,68 @@ test("message cursors preserve wide answers and restored key order at the histor
   }
 });
 
+test("a staged control group publishes each receipt and cancellation at its own revision", () => {
+  const world = fixture([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  world.command("follow", { kind: "follow_up", worker: "a", messageId: "more", text: "Later" });
+  const before = world.state;
+  const base = structuredClone(before);
+  const snapshots = new StateSnapshots(base);
+  const writer = new ProjectionWriter(base, snapshots);
+  const original = snapshots.capture(base);
+  const cursor = new ProjectionCursor(before);
+  const pending = [];
+  for (const [requestId, command] of [
+    ["__proto__", { kind: "cancel", scope: "worker", worker: "a" }],
+    ["0", { kind: "capacity", maxConcurrent: 2 }],
+    ["constructor", { kind: "cancel", scope: "assignment", worker: "b", assignment: 1 }],
+    ["back", { kind: "background" }],
+    ["all", { kind: "cancel", scope: "run" }],
+    ["repeat", { kind: "cancel", scope: "worker", worker: "a" }],
+  ] as const) {
+    const envelope = commandEnvelopeSchema.parse({ requestId, command });
+    const transition = prepareControl(world.state, envelope, caller);
+    world.commit(transition);
+    const publish = writer.stage(validatedTransition(transition));
+    assert.deepEqual(base, before);
+    assert.deepEqual(snapshots.capture(base), original);
+    assert.deepEqual(writer.current, world.state);
+    cursor.advance(transition, world.state.revision);
+    pending.push({ publish, view: cursor.retain(), expected: world.state });
+  }
+  const invalid = structuredClone(world.history.at(-1));
+  assert(invalid?.kind === "control_accepted");
+  invalid.requestId = "wrong";
+  invalid.receipt.requestId = "wrong";
+  invalid.receipt.revision++;
+  invalid.receipt.resolved.reverse();
+  assert.throws(() => cursor.advance(invalid, world.state.revision + 1), /settings disagree/);
+  const views = [];
+  for (const { publish, view, expected } of pending) {
+    const state = publish();
+    assert.deepEqual(state, expected);
+    assert.deepEqual(view, expected);
+    assert.deepEqual(readiness(state), readiness(expected));
+    assert.deepEqual(queuedAssignments(state, true), queuedAssignments(expected, true));
+    views.push(snapshots.capture(state));
+  }
+  assert.equal(views[0].cancelled[assignmentKey(ref("a", 2))].requestId, "__proto__");
+  assert.equal(views[4].cancelled[assignmentKey(ref("a", 2))].requestId, "all");
+  assert.equal(views[5].cancelled[assignmentKey(ref("a", 2))].requestId, "repeat");
+  assert(Object.hasOwn(views[0].receipts, "__proto__"));
+  for (const [i, view] of views.entries()) {
+    assert.deepEqual(view, pending[i].expected);
+    assert(Object.isFrozen(view.cancelled));
+    assert(Object.isFrozen(view.receipts));
+  }
+  const frames = world.history.map((transition, index) => ({
+    record: { revision: index + 1, transition },
+  }));
+  assert.deepEqual(replayTransitions(before.run, frames), world.state);
+  assert.deepEqual(replayTail(before, frames.slice(before.revision)), world.state);
+  assert.deepEqual(before, original);
+  assert.deepEqual(cursor.retain(), world.state);
+});
+
 test("staging messages leaves committed tables untouched and preserves inbox and receipt order", () => {
   const world = fixture([{ id: "listener" }, { id: "peer" }]);
   const committed = structuredClone(world.state);
