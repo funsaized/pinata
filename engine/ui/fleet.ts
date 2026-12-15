@@ -33,6 +33,7 @@ import {
   padded,
   productName,
   workerLabel,
+  searchTail,
   uiText,
   asciiMode,
 } from "./text.ts";
@@ -570,6 +571,20 @@ function widestName(nodes: FleetNodes): number {
   widths.set(nodes, width);
   return width;
 }
+
+function emptyList(router: ScreenRouter, width: number): string {
+  if (router.search) {
+    const message = "No matching assignments.";
+    if (!router.searching) return message + (width < 40 ? "\n" : " ") + "/ change search";
+    // At 30 columns only Apply and Cancel fit in the footer.
+    return width < "Ctrl+U clear Enter apply Esc cancel".length
+      ? message + "\nCtrl+U clear"
+      : message;
+  }
+  if (router.filter === "unfinished") return "No unfinished work. h show finished";
+  return `No ${filterLabels[router.filter].toLowerCase()} work. Tab for next status`;
+}
+
 function list(
   router: ScreenRouter,
   pane: Pane,
@@ -730,14 +745,7 @@ function list(
   }
   if (!nodes.length)
     output.push(
-      ...lines(
-        router.search
-          ? "No matching assignments. / change search"
-          : router.filter === "unfinished"
-            ? "No unfinished work. h show finished"
-            : `No ${filterLabels[router.filter].toLowerCase()} work. Tab for next status`,
-        width,
-      )
+      ...lines(emptyList(router, width), width)
         .slice(0, available)
         .map((line) => paint("muted", line)),
     );
@@ -800,13 +808,16 @@ export function renderFleet(router: ScreenRouter, settings: FleetOptions): strin
     );
   }
   if (height >= 3) output.push(filterStrip(router, options, output.length));
-  if (router.search || router.searching)
-    output.push(
-      fit(
-        paint("accent.cyan", `Search: ${displayText(router.search)}${router.searching ? "_" : ""}`),
-        width,
-      ),
+  if (router.search || router.searching) {
+    const label = width < 12 ? "" : "Search: ";
+    const cursor = router.searching ? "_" : "";
+    const query = searchTail(
+      displayText(router.search),
+      width - label.length - cursor.length,
+      ascii,
     );
+    output.push(fit(paint("accent.cyan", label + query + cursor), width));
+  }
   if (height >= 5) output.push(paint("border", (ascii ? "-" : "─").repeat(width)));
   const available = Math.max(0, height - output.length);
   const outerWidth = options.outerWidth ?? width;

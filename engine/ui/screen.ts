@@ -20,7 +20,7 @@ import type { ConversationPresentation } from "./conversation.ts";
 import { agentActions } from "./panels.ts";
 import { availableCommand, inputAction } from "./actions.ts";
 import { composerHint } from "./projection.ts";
-import { lines, padded, asciiMode } from "./text.ts";
+import { lines, padded, asciiMode, withoutLastGrapheme } from "./text.ts";
 import type { FleetRegions, Pane } from "./fleet.ts";
 import type { ProjectRunCatalog } from "../sources/project.ts";
 import type { RuntimeSource } from "../sources/runtime.ts";
@@ -299,12 +299,7 @@ export class PinataScreen implements Component, Focusable {
       } else if (matchesKey(data, "enter")) this.router.searching = false;
       else if (matchesKey(data, "ctrl+u")) this.router.search = "";
       else if (matchesKey(data, "backspace"))
-        this.router.search = Array.from(
-          new Intl.Segmenter().segment(this.router.search),
-          (part) => part.segment,
-        )
-          .slice(0, -1)
-          .join("");
+        this.router.search = withoutLastGrapheme(this.router.search);
       else if (
         [...data].every(
           (character) => character.codePointAt(0)! >= 32 && character.codePointAt(0)! !== 127,

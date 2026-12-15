@@ -15,7 +15,7 @@ import {
 } from "../../engine/contracts/index.ts";
 import { composerAction, needsAttention } from "../../engine/ui/projection.ts";
 import { deliveryFeedback, recoverySummary } from "../../engine/ui/feedback.ts";
-import { workerLabel } from "../../engine/ui/text.ts";
+import { searchTail, withoutLastGrapheme, workerLabel } from "../../engine/ui/text.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { MemoryTerminal, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
@@ -413,6 +413,15 @@ test("details, dependency links and compact search keep a single visible input t
   screen.handleInput("/");
   screen.handleInput("w");
   assert.match(screen.render(80).join("\n"), /Search: w_/);
+  screen.handleInput("/👩🏽‍💻e\u0301");
+  assert.equal(router.search, "w/👩🏽‍💻e\u0301");
+  for (const query of ["w/👩🏽‍💻", "w/", "w", "", ""]) {
+    screen.handleInput("\x7f");
+    assert.equal(router.search, query);
+  }
+  screen.handleInput("unknown");
+  screen.handleInput("\x15");
+  assert.equal(router.search, "");
 });
 
 test("an inspection reply cannot open over a newly opened conversation with the same worker", async (t) => {
@@ -460,6 +469,22 @@ test("a narrow fleet keeps attention counts and wide query text within the viewp
   const narrow = render(30);
   assert(narrow.every((row) => visibleWidth(row) <= 28 && !row.includes("\ufffd")));
   assert.match(narrow.join("\n"), /No matching/);
+  assert.match(narrow[2], /Search: [~…]界?(?:👩🏽‍💻界)*👩🏽‍💻界_/);
+  assert.doesNotMatch(narrow.join("\n"), /change search/);
+  assert.match(narrow.join("\n"), /Ctrl\+U clear/);
+  router.searching = false;
+  assert.match(render(30).join("\n"), /\/ change search/);
+});
+
+test("search clips at grapheme boundaries and leaves exact fits alone", () => {
+  const text = "alphabet界👩🏽‍💻e\u0301";
+  assert.equal(searchTail(text, visibleWidth(text), false), text);
+  assert.equal(searchTail(text, 6, true), "~界👩🏽‍💻e\u0301");
+  assert.equal(searchTail(text, 5, false), "…👩🏽‍💻e\u0301");
+  assert.equal(searchTail(text, 1, false), "…");
+  assert.equal(searchTail(text, 0, true), "");
+  assert.equal(searchTail("\u0301界", 2, true), "\u0301界");
+  assert.equal(withoutLastGrapheme("flags 🇬🇷🇮🇳"), "flags 🇬🇷");
 });
 
 test("compact worker labels retain the identifying tail and exact ordinal", () => {

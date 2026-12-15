@@ -68,6 +68,34 @@ export function workerLabel(ref: AssignmentRef, width: number, ascii = asciiMode
   );
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+export function withoutLastGrapheme(text: string): string {
+  const last = graphemes.segment(text).containing(text.length - 1);
+  return last ? text.slice(0, last.index) : "";
+}
+
+// Walk back from the caret. A pasted search can be much longer than
+// the viewport. Only measure clusters that could appear on screen.
+export function searchTail(text: string, width: number, ascii = asciiMode()): string {
+  if (width < 1) return "";
+  if (text.length <= width && visibleWidth(text) <= width) return text;
+  const segments = graphemes.segment(text);
+  let start = text.length;
+  let suffix = start;
+  let remaining = width;
+  while (start > 0) {
+    const part = segments.containing(start - 1);
+    if (!part) break;
+    remaining -= visibleWidth(part.segment);
+    if (remaining < 0) return (ascii ? "~" : "…") + text.slice(suffix);
+    start = part.index;
+    // If the whole query fits we won't need a cell for the marker.
+    if (remaining > 0) suffix = start;
+  }
+  return text;
+}
+
 export function runArgument(run: string): string {
   if (/^[A-Za-z0-9._-]+$/.test(run)) return run;
   // Keep even control characters and direction marks copyable on one terminal line.
