@@ -188,6 +188,91 @@ test("Fleet measures the outer terminal once and keeps mouse targets on visible 
   }
 });
 
+test("compact Fleet rows use the free cells beside short statuses for the worker ID", async (t) => {
+  const source = new UiSource(uiState(12));
+  const [first, second, third] = Object.values(source.state.assignments);
+  first.execution = { phase: "running" };
+  second.execution = { phase: "preparing" };
+  third.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  const router = new ScreenRouter(source, { ui: { motion: "reduced" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", first.ref);
+  for (const ascii of [true, false]) {
+    const hitRows = new Map<number, AssignmentRef>();
+    const rows = renderScreen(router, {
+      width: 28,
+      outerWidth: 30,
+      height: 36,
+      paint: createPaint("terminal-default", { enabled: false }),
+      ascii,
+      hitRows,
+    });
+    const line = (worker: string) => {
+      const hit = [...hitRows].find(([, ref]) => ref.worker === worker);
+      assert(hit, rows.join("\n"));
+      return rows[hit[0]];
+    };
+    assert.match(line(first.ref.worker), /worker-1\/1 +Running$/);
+    assert.match(line(second.ref.worker), /worker-2\/1 Preparing$/);
+    assert.match(line(third.ref.worker), /3\/1 +Interrupted !$/);
+    assert.match(line("worker-10"), /worker-10\/1 +Queued$/);
+    assert(rows.every((row) => visibleWidth(row) === 28));
+  }
+});
+
+test("a narrow Fleet dependency keeps its ordinal, cleanup warning and attention count", async (t) => {
+  const source = new UiSource(uiState(3));
+  const { workers, assignments, latest } = source.state;
+  const [parent, child, sibling] = Object.values(assignments);
+  const old = child.ref.worker;
+  const id = "verification-integration-104";
+  workers[id] = { ...workers[old], id };
+  delete workers[old];
+  delete latest[old];
+  delete assignments[assignmentKey(child.ref)];
+  child.ref = { ...child.ref, worker: id, assignment: 12 };
+  latest[id] = child.ref.assignment;
+  assignments[assignmentKey(child.ref)] = child;
+  child.after = [parent.ref];
+  child.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  sibling.after = [parent.ref];
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", parent.ref);
+  router.moveFleetSelection(1);
+  router.moveFleetSelection(1);
+  assert.deepEqual(router.fleetEnterRef, child.ref);
+  for (const ascii of [true, false]) {
+    for (const outerWidth of [30, 60, 120, 30]) {
+      const fleetRegions: FleetRegions = {};
+      const rows = renderScreen(router, {
+        width: outerWidth - 2,
+        outerWidth,
+        height: 32,
+        paint: createPaint("terminal-default", { enabled: false }),
+        fleetRegions,
+        ascii,
+      });
+      const output = rows.join("\n");
+      const links = [...(fleetRegions.dependencyRows ?? [])];
+      const group = links.find(([, row]) => row.kind === "group");
+      const target = links.find(([, row]) => row.key === assignmentKey(child.ref));
+      assert(group && target, output);
+      assert(rows.every((row) => visibleWidth(row) === outerWidth - 2));
+      const line = rows[target[0]];
+      if (outerWidth === 30) {
+        assert.match(rows[group[0]], /Needed by 0\/2 ! 1/);
+        assert(line.includes(ascii ? "ver~104/12 Cleanup !" : "ver…104/12 Cleanup !"), line);
+      } else {
+        assert.match(line, /104\/12 +Cleanup unconfirmed/);
+      }
+      assert.equal(router.focusedDependency, assignmentKey(child.ref));
+    }
+  }
+});
+
 test("short Fleet windows can focus details and page recovery evidence without leaving Fleet", async (t) => {
   const source = new UiSource();
   const router = new ScreenRouter(source);

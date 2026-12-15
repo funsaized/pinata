@@ -467,18 +467,22 @@ function renderDependencyRow(
 ): string {
   const { paint, width, selected, ascii } = options;
   const prefix = cursor(paint, selected, ascii);
+  const connector = paint("border", width < 50 ? branch.slice(-3) : branch);
   let text: string;
   if (row.kind === "group") {
     const disclosure = row.expanded ? (ascii ? "-" : "▾") : ascii ? "+" : "▸";
     const title = row.group === "prerequisites" ? "Depends on" : "Needed by";
     const complete = row.completed === row.total ? row.total : `${row.completed}/${row.total}`;
-    const attention = row.attention
-      ? `${uiText(" · ", ascii)}${row.attention} ${row.attention === 1 ? "needs" : "need"} attention`
-      : "";
+    let attention = "";
+    if (row.attention)
+      attention =
+        width < 50
+          ? ` ! ${row.attention}`
+          : `${uiText(" · ", ascii)}${row.attention} ${row.attention === 1 ? "needs" : "need"} attention`;
     text =
       prefix +
       (width < 50 ? " " : "       ") +
-      paint("border", branch) +
+      connector +
       paint("strong", disclosure + " " + title) +
       paint("muted", width < 40 ? ` ${complete}` : `   ${complete} complete`) +
       paint("warning", attention);
@@ -487,21 +491,17 @@ function renderDependencyRow(
     const question = assignmentDecisions(state, assignment.ref)?.open[0];
     const style = question && questionStyle(question);
     const color = statusColor(assignment);
-    const label =
-      assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed"
-        ? "Cleanup unconfirmed"
-        : status(assignment);
-    const name = paint(
-      "text",
-      `${displayText(assignment.ref.worker)}/${assignment.ref.assignment}`,
-    );
+    const lead = prefix + (options.track ?? "") + (width < 50 ? "" : "  ") + connector;
+    const gap = width < 50 ? " " : "   ";
+    const room = width - visibleWidth(lead) - gap.length;
+    let label = status(assignment);
+    if (assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed")
+      label = room >= "Cleanup unconfirmed".length + 6 ? "Cleanup unconfirmed" : "Cleanup !";
+    const name = paint("text", workerLabel(assignment.ref, room - label.length, ascii));
     text =
-      prefix +
-      (options.track ?? "") +
-      (width < 50 ? "" : "  ") +
-      paint("border", width < 50 ? branch.slice(-3) : branch) +
+      lead +
       (selected ? paint("strong", name) : name) +
-      "   " +
+      gap +
       paint(color, label) +
       (style ? paint(style.color, uiText(" · ? ", ascii) + style.label) : "");
   }
@@ -571,23 +571,25 @@ function list(
   const { width, height } = pane;
   if (!height) return [];
   const compact = (options.outerWidth ?? options.width) < 60;
-  const statusWidth = compact ? Math.min(12, Math.floor(width * 0.4)) : 13;
+  const statusWidth = 13;
   // Two cells for focus, five for motion, two for the gutter and two for disclosure.
   const nameColumn = 11;
   const identityWidth = compact
-    ? Math.max(1, width - statusWidth - 1)
+    ? 0
     : Math.min(
         nameColumn + widestName(nodes),
         Math.min(40, Math.max(nameColumn + 6, Math.floor(width * 0.45))),
       );
-  const infoWidth = width - identityWidth - statusWidth - 3;
-  const heading =
-    padded(" ".repeat(nameColumn) + "Worker", identityWidth) +
-    " " +
-    padded("Status", statusWidth) +
-    (infoWidth >= 8 ? "  Activity" : "");
-  const output =
-    !nodes.length || compact || height < 3 ? [] : [fit(paint("muted", heading), width)];
+  const infoWidth = compact ? 0 : width - identityWidth - statusWidth - 3;
+  const output: string[] = [];
+  if (nodes.length && !compact && height >= 3) {
+    const heading =
+      padded(" ".repeat(nameColumn) + "Worker", identityWidth) +
+      " " +
+      padded("Status", statusWidth) +
+      (infoWidth >= 8 ? "  Activity" : "");
+    output.push(fit(paint("muted", heading), width));
+  }
   const selection = router.selected && assignmentKey(router.selected);
   const anchor = router.fleetIndex(router.selected, nodes);
   const dependencyCount = anchor < 0 ? 0 : dependencies.length;
@@ -668,7 +670,7 @@ function list(
     const key = assignmentKey(assignment.ref);
     const worker = router.viewState.workers[assignment.ref.worker];
     const color = worker.color ?? agentAccent(worker.agent);
-    const selected = assignmentKey(assignment.ref) === selection;
+    const selected = key === selection;
     const question = assignmentDecisions(router.viewState, assignment.ref)?.open[0];
     const questionColor = question && questionStyle(question).color;
     const marker = track(assignment);
@@ -682,14 +684,21 @@ function list(
       marker +
       (compact ? "" : "  ") +
       paint("border", compact ? disclosure.trim() || " " : branch + disclosure);
-    const nameWidth = Math.max(1, identityWidth - visibleWidth(identity));
-    const name = paint(color, workerLabel(assignment.ref, nameWidth, ascii));
-    const context = activityLabel(router, assignment, options.now, question, ascii);
+    // In compact mode, align statuses at the right edge. Give each
+    // identity the space left by its own status and keep the ordinal.
     const rowStatus = question?.decision === "wait" ? "Waiting" : status(assignment);
+    const statusCells = compact ? Math.min(rowStatus.length, Math.floor(width / 2)) : statusWidth;
+    const nameCells = compact ? Math.max(1, width - statusCells - 1) : identityWidth;
+    const nameWidth = Math.max(1, nameCells - visibleWidth(identity));
+    const name = paint(color, workerLabel(assignment.ref, nameWidth, ascii));
+    const context =
+      double || infoWidth >= 8
+        ? activityLabel(router, assignment, options.now, question, ascii)
+        : "";
     const text =
-      padded(identity + (selected ? paint("strong", name) : name), identityWidth, router) +
+      padded(identity + (selected ? paint("strong", name) : name), nameCells, router) +
       " " +
-      paint(questionColor ?? statusColor(assignment), padded(rowStatus, statusWidth)) +
+      paint(questionColor ?? statusColor(assignment), padded(rowStatus, statusCells)) +
       (infoWidth >= 8
         ? "  " + paint(questionColor ?? "text", ellipsis(context, infoWidth, ascii))
         : "");
