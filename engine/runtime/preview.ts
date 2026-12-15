@@ -1,7 +1,5 @@
-import { z } from "zod";
 import {
   assignmentKey,
-  assignmentRefSchema,
   DomainError,
   type AssignmentRef,
   type ConversationPreview,
@@ -12,16 +10,11 @@ import {
   readConversationBytes,
   readConversationPage,
 } from "../storage/conversation.ts";
-import type { ConversationSnapshot } from "./queries.ts";
+import { transcriptSchema, type ConversationSnapshot } from "./conversation-file.ts";
 
 const byteLimit = 2 * 1024 * 1024;
 const entryLimit = 512;
 const textLimit = 4096;
-const transcriptSchema = z.looseObject({
-  schemaVersion: z.literal(1),
-  ref: assignmentRefSchema,
-  entries: z.array(z.json()),
-});
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)

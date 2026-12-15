@@ -8,7 +8,6 @@ import {
   digestSchema,
   DomainError,
   revisionSchema,
-  type ArtifactRef,
   type AssignmentRef,
 } from "../contracts/common.ts";
 import {
@@ -35,12 +34,17 @@ import {
 import type { CoreState } from "../contracts/lifecycle.ts";
 import { freezeOwned } from "./immutable.ts";
 import { readConversationPreview } from "./preview.ts";
+import {
+  openConversationFile,
+  pageSize,
+  readIndexedPage,
+  recheckConversationFile,
+  type ConversationFile,
+  type ConversationSnapshot,
+} from "./conversation-file.ts";
 
+export type { ConversationSnapshot };
 type ConversationRequest = Extract<RuntimeQuery, { kind: "conversation" }>;
-export type ConversationSnapshot = {
-  source: "assignment" | "checkpoint";
-  artifact: ArtifactRef;
-};
 const cursorSchema = z.strictObject({
   ref: assignmentRefSchema,
   source: z.enum(["assignment", "checkpoint"]),
@@ -53,12 +57,26 @@ const signedCursorSchema = cursorSchema.extend({
   resume: resumeSchema.optional(),
   tail: tailSchema.optional(),
 });
-const pageSize = 100;
-type CachedConversation = { bytes: number } & (
-  | { kind: "entries"; entries: ConversationQueryResult["entries"] }
-  | { kind: "chunks"; manifest: ConversationManifest; verified?: { key: string; digest: string } }
-);
+type CachedConversation =
+  | ConversationFile
+  | {
+      kind: "chunks";
+      manifest: ConversationManifest;
+      verified?: { key: string; digest: string };
+      bytes: number;
+    };
 type Chunk = ConversationManifest["chunks"][number];
+
+function entryCount(saved: CachedConversation): number {
+  switch (saved.kind) {
+    case "chunks":
+      return saved.manifest.entries;
+    case "entries":
+      return saved.entries.length;
+    case "indexed":
+      return saved.length;
+  }
+}
 
 function sameChunk(chunk: Chunk, old?: Chunk): boolean {
   return (
@@ -101,8 +119,7 @@ function sharedTail(
 
 const cachedSnapshotLimit = 8;
 const cachedSourceByteLimit = 16 * 1024 * 1024;
-const jsonValueSchema = z.json();
-type Entry = z.infer<typeof jsonValueSchema>;
+type Entry = ConversationQueryResult["entries"][number];
 const published = new WeakSet<QueryResult>();
 
 function copyEntry(value: Entry): Entry {
@@ -125,21 +142,6 @@ export function copyPublishedConversation(value: QueryResult): ConversationQuery
   return page;
 }
 
-const transcriptSchema = z.looseObject({
-  schemaVersion: z.literal(1),
-  ref: assignmentRefSchema,
-  entries: z.array(jsonValueSchema),
-});
-const checkpointHeaderSchema = z.looseObject({
-  type: z.literal("session"),
-  id: z.string().min(1),
-});
-const checkpointEntrySchema = z.looseObject({
-  type: z.string().min(1),
-  id: z.string().min(1),
-  parentId: z.string().nullable(),
-});
-
 export function savedConversation(
   state: CoreState,
   ref: AssignmentRef,
@@ -152,42 +154,12 @@ export function savedConversation(
   return undefined;
 }
 
-function readEntries(
-  bytes: Buffer,
-  snapshot: ConversationSnapshot,
-  ref: AssignmentRef,
-): ConversationQueryResult["entries"] {
-  const text = bytes.toString("utf8");
-  if (snapshot.source === "assignment") {
-    const transcript = transcriptSchema.parse(JSON.parse(text));
-    if (assignmentKey(transcript.ref) !== assignmentKey(ref))
-      throw new DomainError(
-        "context_unavailable",
-        "Saved transcript belongs to another assignment",
-      );
-    return transcript.entries;
-  }
-  if (!text.endsWith("\n"))
-    throw new DomainError("context_unavailable", "Saved conversation has an incomplete record");
-  const lines = text.slice(0, -1).split("\n");
-  checkpointHeaderSchema.parse(JSON.parse(lines[0]));
-  const ids = new Set<string>();
-  return lines.slice(1).map((line) => {
-    const value: unknown = JSON.parse(line);
-    const entry = checkpointEntrySchema.parse(value);
-    if (ids.has(entry.id) || (entry.parentId !== null && !ids.has(entry.parentId)))
-      throw new DomainError("context_unavailable", "Saved conversation has a broken entry chain");
-    ids.add(entry.id);
-    return jsonValueSchema.parse(value);
-  });
-}
-
 // Cursors bind pages to immutable artifacts and the requested assignment. A
 // runtime-local signature prevents callers from turning a cursor into an
 // arbitrary artifact reader. Reopening a runtime requires a fresh first page.
 export class ConversationQueries {
   private readonly artifacts: Pick<ArtifactPort, "read">;
-  private readonly chunks: Pick<ArtifactPort, "read">;
+  private readonly previewReader: Pick<ArtifactPort, "read">;
   private readonly secret = randomBytes(32);
   private readonly snapshots = new Map<string, CachedConversation>();
   private readonly loading = new Map<
@@ -199,9 +171,9 @@ export class ConversationQueries {
   private generation = 0;
   private readonly previews = new Map<string, Promise<ConversationPreview>>();
 
-  constructor(artifacts: Pick<ArtifactPort, "read">, chunks = artifacts) {
+  constructor(artifacts: Pick<ArtifactPort, "read">, previewReader = artifacts) {
     this.artifacts = artifacts;
-    this.chunks = chunks;
+    this.previewReader = previewReader;
   }
 
   // A live checkpoint and its first page verify the same files. They
@@ -215,7 +187,7 @@ export class ConversationQueries {
     let pending = this.previews.get(key);
     if (!pending) {
       if (this.previews.size >= 32) this.previews.delete(this.previews.keys().next().value ?? "");
-      pending = readConversationPreview(ref, snapshot, this.artifacts);
+      pending = readConversationPreview(ref, snapshot, this.previewReader);
       this.previews.set(key, pending);
     }
     try {
@@ -257,23 +229,31 @@ export class ConversationQueries {
       };
     try {
       const saved = await this.readSnapshot(cursor, !request.cursor);
-      const length = saved.kind === "entries" ? saved.entries.length : saved.manifest.entries;
+      const length = entryCount(saved);
       if (cursor.offset > length)
         throw new DomainError(
           "invalid_input",
           "Conversation cursor exceeds its snapshot",
           "cursor",
         );
-      const entries =
-        saved.kind === "entries"
-          ? structuredClone(saved.entries.slice(cursor.offset, cursor.offset + pageSize))
-          : await readConversationPage(
-              saved.manifest,
-              this.chunks,
-              cursor.offset,
-              pageSize,
-              this.verification,
-            );
+      let entries: ConversationQueryResult["entries"];
+      switch (saved.kind) {
+        case "entries":
+          entries = saved.entries.slice(cursor.offset, cursor.offset + pageSize).map(copyEntry);
+          break;
+        case "indexed":
+          entries = await readIndexedPage(saved, cursor, this.artifacts);
+          break;
+        case "chunks":
+          entries = await readConversationPage(
+            saved.manifest,
+            this.artifacts,
+            cursor.offset,
+            pageSize,
+            this.verification,
+          );
+          break;
+      }
       const offset = cursor.offset + entries.length;
       return {
         kind: "conversation",
@@ -307,7 +287,9 @@ export class ConversationQueries {
       cursor.artifact.size,
     ]);
     const cached = this.snapshots.get(key);
-    if (cached && !refresh) {
+    // An index never stands in for the evidence. Its page reader
+    // verifies the whole file again, even on a fresh first page.
+    if (cached && (!refresh || cached.kind === "indexed")) {
       this.snapshots.delete(key);
       this.snapshots.set(key, cached);
       return cached;
@@ -324,49 +306,14 @@ export class ConversationQueries {
     // already validated snapshot, even when a newer checkpoint is available.
     this.evict(key);
     const loading = (async () => {
-      const bytes = await readConversationBytes(cursor.artifact, this.artifacts);
-      const manifest = parseConversationManifest(bytes);
       let snapshot: CachedConversation;
-      if (manifest) {
-        if (
-          manifest.metadata.kind !== cursor.source &&
-          !(manifest.metadata.kind === "pi" && cursor.source === "checkpoint")
-        )
-          throw new DomainError(
-            "context_unavailable",
-            "Conversation manifest format does not match its source",
-          );
-        if (
-          manifest.metadata.kind === "assignment" &&
-          assignmentKey(manifest.metadata.ref) !== assignmentKey(cursor.ref)
-        )
-          throw new DomainError(
-            "context_unavailable",
-            "Saved transcript belongs to another assignment",
-          );
-        // A signed continuation cursor attests that this immutable manifest and
-        // its complete entry chain were checked on the first page, even if the
-        // bounded cache has since evicted it. Each requested chunk is rehashed.
-        if (refresh)
-          await verifyConversation(
-            manifest,
-            this.chunks,
-            generation === this.generation ? this.verification : {},
-          );
-        snapshot = {
-          kind: "chunks",
-          manifest,
-          bytes: bytes.byteLength,
-          verified: refresh
-            ? { key: assignmentKey(cursor.ref), digest: cursor.artifact.digest }
-            : undefined,
-        };
-      } else
-        snapshot = {
-          kind: "entries",
-          entries: readEntries(bytes, cursor, cursor.ref),
-          bytes: bytes.byteLength,
-        };
+      if (cached?.kind === "entries") {
+        await recheckConversationFile(cursor.artifact, this.artifacts);
+        snapshot = cached;
+      } else {
+        const owner = generation === this.generation ? this.verification : {};
+        snapshot = await this.loadSnapshot(cursor, refresh ? owner : undefined);
+      }
       if (generation === this.generation && snapshot.bytes <= cachedSourceByteLimit) {
         while (
           this.snapshots.size >= cachedSnapshotLimit ||
@@ -376,7 +323,12 @@ export class ConversationQueries {
           if (oldest === undefined) break;
           this.evict(oldest);
         }
-        this.snapshots.set(key, snapshot);
+        // The initial readers may use the checked buffer. A later call
+        // gets only page offsets for an oversized file.
+        this.snapshots.set(
+          key,
+          snapshot.kind === "indexed" ? { ...snapshot, input: undefined } : snapshot,
+        );
         this.cachedBytes += snapshot.bytes;
       }
       return snapshot;
@@ -387,6 +339,43 @@ export class ConversationQueries {
     } finally {
       if (this.loading.get(key)?.promise === loading) this.loading.delete(key);
     }
+  }
+
+  private async loadSnapshot(
+    cursor: ConversationCursor,
+    owner?: object,
+  ): Promise<CachedConversation> {
+    const bytes = await readConversationBytes(cursor.artifact, this.artifacts);
+    const manifest = parseConversationManifest(bytes);
+    if (!manifest) return openConversationFile(bytes, cursor, cachedSourceByteLimit);
+    if (
+      manifest.metadata.kind !== cursor.source &&
+      !(manifest.metadata.kind === "pi" && cursor.source === "checkpoint")
+    )
+      throw new DomainError(
+        "context_unavailable",
+        "Conversation manifest format does not match its source",
+      );
+    if (
+      manifest.metadata.kind === "assignment" &&
+      assignmentKey(manifest.metadata.ref) !== assignmentKey(cursor.ref)
+    )
+      throw new DomainError(
+        "context_unavailable",
+        "Saved transcript belongs to another assignment",
+      );
+    // A signed continuation cursor attests that this immutable manifest and
+    // its complete entry chain were checked on the first page, even if the
+    // bounded cache has since evicted it. Each requested chunk is rehashed.
+    if (owner) await verifyConversation(manifest, this.artifacts, owner);
+    return {
+      kind: "chunks",
+      manifest,
+      bytes: bytes.byteLength,
+      verified: owner
+        ? { key: assignmentKey(cursor.ref), digest: cursor.artifact.digest }
+        : undefined,
+    };
   }
 
   private evict(key: string): void {

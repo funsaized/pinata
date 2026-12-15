@@ -21,7 +21,7 @@ const marker = Buffer.from("pinata.conversation.chunks.v1\n");
 const jsonValueSchema = z.json();
 type JsonValue = z.infer<typeof jsonValueSchema>;
 const piHeaderSchema = z.looseObject({ type: z.literal("session"), id: z.string() });
-const piEntrySchema = z.looseObject({
+const piEntrySchema = z.object({
   type: z.string().min(1),
   id: z.string().min(1),
   parentId: z.string().nullable(),
@@ -82,8 +82,12 @@ export function parseConversationManifest(input: Uint8Array): ConversationManife
   return manifestSchema.parse(JSON.parse(bytes.subarray(marker.length).toString("utf8")));
 }
 
-export function readConversationBytes(reference: ArtifactRef, artifacts: Reader): Promise<Buffer> {
-  return readBytes(reference, artifacts);
+export function readConversationBytes(
+  reference: ArtifactRef,
+  artifacts: Reader,
+  read = artifacts.read,
+): Promise<Buffer> {
+  return readBytes(reference, artifacts, read);
 }
 
 async function readBytes(
@@ -130,7 +134,7 @@ function lines(bytes: Buffer): unknown[] {
 // Only called on private JSON.parse results. Check the tree in place so a
 // page doesn't clone each record again. Defer overflow, deep nesting and
 // keys that Zod removes to the schema for exactly its normalization/errors.
-function isPlainEntry(value: unknown, depth = 0): value is JsonValue {
+export function isPlainEntry(value: unknown, depth = 0): value is JsonValue {
   if (value === null || typeof value === "string" || typeof value === "boolean") return true;
   if (typeof value === "number") return Number.isFinite(value);
   if (typeof value !== "object" || depth > 128) return false;
@@ -196,13 +200,15 @@ function matchesOrder(manifest: ConversationManifest, previous: Verification): b
   return hash.digest("hex") === previous.order;
 }
 
+// Retain only the link, never the message or other entry fields.
+export function piEntryLink(value: unknown): EntryLink {
+  const { id, parentId } = piEntrySchema.parse(value);
+  return { id, parentId };
+}
+
 function verifyChunk(chunk: Chunk, bytes: Buffer): VerifiedChunk {
   const { entries, isPlain } = chunkEntries(chunk, bytes);
-  if (chunk.kind !== "pi") return { links: [], isPlain };
-  const links = entries.map((value) => {
-    const { id, parentId } = piEntrySchema.parse(value);
-    return { id, parentId };
-  });
+  const links = chunk.kind === "pi" ? entries.map(piEntryLink) : [];
   return { links, isPlain };
 }
 

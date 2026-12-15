@@ -12358,6 +12358,247 @@ and 26.14.0. The borrowed-view experiments on
 all three also reproduced the difference between
 `Buffer.from` and `Buffer.copyBytesFrom`.
 
+#### Two costly ways to open the same page
+
+`lab/lg-source.mjs` writes Pi session records with LF
+delimiters and two assignment layouts, entries last
+(`json`) and entries first (`sorted`). Names give entry
+count and ASCII padding per entry. All use Unicode,
+escaped delimiters and nested messages. `lab/lg-pages.mjs`
+checks every page against hashes taken before storage.
+Measure first query, next pages in order, repeated second
+page, fresh first page and a continuation after clearing
+the cache. Include checks, forced collections between
+phases and the independent input process through exit.
+Measure pipe delay for lines sent at 2 ms intervals
+during each query. No UI or provider.
+
+`lg-prior-*-100000-32` has single Node 26.14.0 CPU
+profiles on Btrfs. On release a continuation cost a
+median 631 ms on Pi and 674 ms on the assignment.
+Corresponding input p95s were 595 and 653 ms. Out
+of 4,041 sampled ms across six assignment continuations,
+976 were in GC, 783 in one schema parser and 1,010
+in two Zod memoization functions. Only 64 were in
+hash update. Each file was about 25.1 MB.
+
+`lg-try-*-100000-32` used those inputs again without
+profiling. One fresh process per arm and workload.
+First page and median of seven next pages in ms.
+See `lab/lg-build.py`, `lab/lg-module` and the
+sources under `trees` for the alternatives.
+
+| Variant | Pi first / next | Assignment first / next |
+| --- | ---: | ---: |
+| Earlier branch | 696 / 639 | 683 / 704 |
+| Check bytes on each read | 675 / 641 | 645 / 705 |
+| Also recognize ordinary JSON in place | 328 / 271 | 186 / 165 |
+| Parse in pages with full schema conversion | 584 / 12.2 | 561 / 12.3 |
+| Keep offsets and check plain entries in place | 191 / 11.5 | 214 / 11.5 |
+| Same but read back the entire file into RAM | 198 / 14.3 | 216 / 20.9 |
+
+Re-encoding every assignment page to locate it in
+the original file (`lg-emit`) cost 686 ms on open
+and only worked when the bytes matched the serializer.
+Reject it. For an 8.15 MB file that already fit in
+cache, `lg-try-sorted-10000-600` brought first load
+and p95 input delay from 132 / 117 to 72 / 4.6 ms by
+also parsing smaller inputs in pages (`lg-wide`).
+
+`lab/lh.py`, two rotations. In `lh-open-json-4000-4096`,
+jumping between possible closing quotes inside strings
+with `Buffer.indexOf` took the first read from 134 to
+67 ms. With 501 much larger messages in
+`lh-open-sorted-501-36000`, 159 to 88 ms, but input p95
+rose 14 to 18 ms. A single page can still take a long
+turn. Don't convert every LF into a comma in Pi files.
+That can turn an invalid split record into valid JSON.
+The version without recursive JSON checks also only
+estimates a lower bound.
+
+In `lh-burst-{file,memory,wrapped}` eight simultaneous
+requests advanced the same cursor six times. Charging
+all eight hashes each time gave 91, 164 and 242 ms
+per group. `lh-grain` shared the same checked read
+and got 13, 24 and 38 ms. This took the custom port
+calls from 48 to six, peak memory to that point from
+511 to 224 MiB in memory and 627 to 200 MiB on a
+wrapped file. Keep independent JSON objects for each
+caller and scope the sharing to a single query service.
+
+#### What the new path has to prove
+
+In the proposed reader, parse every record on the
+initial read. A Pi record must fit on one line and its
+parent must already exist, including on later pages.
+For an assignment, find possible boundaries in the
+UTF-8 bytes. Accept them only if each part parses
+as an array of the right length. Replacing the entire
+array with an empty array and then a single null must
+change the root entries exactly as expected. This
+excludes nested arrays and duplicate fields that
+would override these values. Verify the assignment.
+Fall back to the original whole-file parser on doubt
+or to report original error paths. Use the existing
+plain JSON check, including fallback for omitted
+keys, exceptional numbers or deep values.
+
+For oversized sources retain an array of byte offsets,
+charged against the existing limit. No entry, message,
+file handle or original buffer is needed for the next
+page. A built-in file read verifies through EOF and
+keeps the requested range. Custom ports still return
+the entire file. Both hash the full contents. Smaller
+files keep the same checked entries for the signed
+cursor. A fresh request still checks the whole file
+and a failed check evicts the entry.
+
+`lab/p4-file-test.sh`, `lm-diff-first` compared
+the first implementation and two variants with
+release and `li-safe` (94ad7e1). All 642 cases
+matched, including 299 errors. Compare entry digests,
+negative zero, order, every cursor offset, identity,
+read count, error code and message. Cases include
+repeated fields, control bytes, invalid UTF-8,
+escaped names, split records, deep nesting, one
+changed delimiter, stale parents and a mismatched
+assignment. `logs/lm-first.*` includes 276 tests.
+
+`lm-parts-*`, two rotations. Reversing the in-place
+JSON check raised first read of 100k Pi entries from
+227 to 571 ms. Checking just the link fields by hand
+reduced 227 to 200 ms. On 10k Pi entries copying with
+the existing JSON copier cut 48 small continuations
+from 17.3 to 9.3 ms. Hashing the 8.15 MB local source
+without allocating storage for its entire contents
+on a refresh cut ten refreshes from 68 to 43 ms.
+Test a narrower schema before keeping two ways to
+recognize the same Pi link.
+
+#### Delay sharing until requests are queued, end it before I/O
+
+In `logs/ln-stale-red` a second use of a signed
+cursor came in after the first reader had captured
+the old content. A one-byte edit preserved valid
+JSON. The experimental reader served the previous
+answer to both callers. That can hide corruption
+until a later query.
+
+While collecting requests for the current turn,
+merge their byte ranges. Remove that shared promise
+before dispatching the read, even if the port takes
+a long time. A later request starts another check.
+This limit applies to the new index. Existing
+first-page loads retain their own coalescing rules.
+A range can include the intervening pages when
+concurrent requests are far apart.
+
+`logs/ln-probe.*` has check and 278 passing tests
+on Node 24.19.0. They include concurrent first and
+later pages, edits away from the current page,
+short reads, append, repair, clearing, cursor
+rejection and late Pi errors. `ln-same` checks
+the 642 cases against all six new alternatives,
+with identical results.
+
+`ln-test-*`, three rotations. At 100k Pi entries
+parsing only the three required link fields reduced
+first open from 235 to 221 ms. Hand checks gave 206,
+skipping an intermediate array took 234. At 10k,
+72 / 57 / 57 / 63. Below 128 KiB applying the new
+scanner gave mixed results on 101 entries. Keep
+the whole-file fallback there. In `ln-chunks`,
+100k current entries took 326 / 285 / 259 ms
+on first open with the original, narrow and hand
+checks. Repeat 47 / 45 / 45 ms. Use one narrower
+schema in both readers. The handwritten version
+does not justify another set of link rules.
+
+#### Queries from a running owner
+
+`lab/lg-active.mjs` supplies the same files through
+a scripted backend. Start an assignment, publish
+its checkpoint or transcript and finish it. Query
+the owner before close, open a saved source and
+then resume with a new owner. Verify pages, cursor
+rejection across all three readers and owner
+release. Costs include creating the assignment,
+writing the evidence and opening both readers.
+The live runtime uses the general store method
+for whole artifacts. Its wrapper can make that
+look like an external reader and force a second
+copy and digest. Test that boundary separately.
+
+The 66 added cases in `ln-oversized` used 606 MB
+of inputs. All 47 successes and 19 errors matched
+release on both readers. `ln-host-*` exercised
+one worker on each of three sources. At 100k
+Pi entries, the median of six continuation queries
+took 655 ms on release and 40 with the new index.
+Reopening the owner gave 676 and 40 ms on repeated
+second pages. But on a saved source that last pair
+was 667 and 13 ms. Same placement on Btrfs.
+
+`lab/p4-routes.sh`, three rotations, four variants,
+identical page checks. Six live continuation queries
+and four first-page refreshes, total ms. Input p95
+is for the six queries. Node 26.14.0.
+
+| Which reads recognize the file verifier | Pi queries | Input | Pi refresh | Assignment queries | Input | Assignment refresh |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Only chunk files | 199 | 5.90 | 130 | 214 | 6.00 | 144 |
+| Also continuation pages | 70 | 0.48 | 153 | 70 | 0.47 | 147 |
+| Also refreshes | 72 | 0.54 | 48 | 72 | 0.48 | 46 |
+| All full conversation reads | 72 | 0.46 | 45 | 70 | 0.47 | 46 |
+
+The last two also cut four 10k Pi refreshes from
+56 to 16–18 ms. Use the same file reader for pages
+and manifests as for chunks. That trims first
+open of the 100k assignment from 229 to 217 ms
+and CPU from 277 to 249. Both store routes use
+`verifyArtifactBytes` with the same run directory.
+The ordinary store method stays in place for
+previews. The Pi test now checks that the preview
+actually read the assignment artifact through
+that method as well as skipping the full checkpoint.
+Keep the backend's own check and the separate
+runtime owner check. Wrapped and custom readers
+never inherit the direct reader's privileges.
+
+The implementation under `trees/lo-tested` passed
+check, API, reference and 278 focused tests on
+Node 24.19.0 and 36 cases each on 22.19.0, 24.19.0
+and 26.14.0. The install test ran 40 scripted
+commands across five assignments with Pi 1.10.0.
+See `lab/p4-page-check.sh` and `logs/lo-page-*`.
+
+### Admission and replay with a growing backlog
+
+The previous history tests included thousands of
+follow-ups, usually after earlier work finished.
+What if one or more workers receive many requests
+in sequence before they can start? The scheduler
+copies the entire ordered key list on every addition.
+It can copy most of it again to update its queue.
+The keys in both lists never change sequence.
+
+Use a single worker, many distinct workers and 64
+workers in rotation. Also try settling a cancellation
+before each new follow-up. First profile command
+preparation, validation, staging, publication and
+semantic replay with no I/O. Then measure the durable
+runtime with execution disabled, including individual
+receipts, checkpointing, retries, close and two ways
+to reopen. Expect more than linear CPU growth in
+the first case. Aim to halve the last 1,024 calls
+at 10,000 and to keep that cost nearly constant at
+larger sizes. Seek 10× in a long replay if the
+scheduling index is responsible. Include real queues
+and current UI access in the acceptance decision.
+Protect admission order, capacity, controls, narrow
+queries, frozen older views, nested work and the
+original reduction on deserialized state.
+
 ## Large checkouts from capture through patch handoff
 
 Return to the 10,000-file case. Use v0.2.2 as control,

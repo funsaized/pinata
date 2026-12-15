@@ -280,9 +280,10 @@ export class Runtime {
       put: (bytes: Uint8Array) => store.putArtifact(bytes),
       read: (artifact: ArtifactRef) => store.readArtifact(artifact),
     };
-    this.conversations = new ConversationQueries(artifacts, {
-      read: artifactReader(store.directory),
-    });
+    // Pages can use the store's file verifier directly, including for a
+    // byte range. Keep the bounded preview reads on the ordinary port.
+    const files = { read: artifactReader(store.directory) };
+    this.conversations = new ConversationQueries(files, artifacts);
     if (options.application)
       this.applications = new RuntimeApplications(
         {
@@ -304,7 +305,7 @@ export class Runtime {
         {
           directory: store.directory,
           ownerEpoch: store.owner.epoch,
-          artifacts: { ...artifacts, read: artifactReader(store.directory) },
+          artifacts: { put: artifacts.put, read: files.read },
           record: (plan, identity) =>
             this.record((state) => {
               const transition = plan(state);
