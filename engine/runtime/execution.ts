@@ -344,11 +344,20 @@ export class ExecutionCoordinator {
   }
 
   private queuedCancellations(state: CoreState): AssignmentResult[] {
-    // Give live stops and observations frequent turns at the writer. With
-    // only the queue left, more independent results can share one sync.
-    const limit = this.active.size ? 2 : 16;
+    // Give live stops, starts and input delivery frequent turns at the
+    // writer. A long-running worker alone shouldn't slow queue cleanup.
+    const queued = cancelledQueue(state, 16 + this.active.size);
+    let limit = 16;
+    if (queued.length > 4) {
+      for (const work of this.active.values()) {
+        if (!work.handle || work.delivery || work.stop || work.controller.signal.aborted) {
+          limit = 4;
+          break;
+        }
+      }
+    }
     const results: AssignmentResult[] = [];
-    for (const key of cancelledQueue(state)) {
+    for (const key of queued) {
       if (this.active.has(key)) continue;
       const { ref } = state.assignments[key];
       results.push({

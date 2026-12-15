@@ -622,6 +622,288 @@ test(
   },
 );
 
+function stopQueued(id: string, requestId = "stop-" + id) {
+  return {
+    requestId,
+    command: { kind: "cancel", scope: "assignment", worker: id, assignment: 1, descendants: false },
+  };
+}
+
+test(
+  "adjacent queued stops publish one revision at a time and respect a query boundary",
+  { timeout: 10000 },
+  async (t) => {
+    const entered = deferred<void>();
+    const proceed = deferred<void>();
+    const groups: number[] = [];
+    let armed = false,
+      writes = 0;
+    const f = await world(t, {
+      execution: false,
+      async fault(point) {
+        if (!armed) return;
+        if (point === "journal.write.after") writes++;
+        if (point !== "journal.sync.before") return;
+        groups.push(writes);
+        writes = 0;
+        if (groups.length === 1) {
+          entered.resolve();
+          await proceed.promise;
+        }
+      },
+    });
+    const ids = Array.from({ length: 13 }, (_, i) => "job-" + i);
+    accepted(
+      await f.runtime.execute(
+        { requestId: "team", command: { kind: "create", workers: ids.map((id) => worker(id)) } },
+        caller,
+      ),
+    );
+    const inputs = ids.map((id, i) => ({
+      ...stopQueued(id, i === 0 ? "__proto__" : undefined),
+      expectedRevision: i + 1,
+    }));
+    const views: CoreState[] = [];
+    const inspect = () =>
+      f.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "snapshot") views.push(event.snapshot);
+      })();
+    const unsubscribe = f.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "committed") inspect();
+    });
+    const execute = (input: (typeof inputs)[number]) => f.runtime.execute(input, caller);
+    armed = true;
+    const before = inputs.slice(0, 10).map(execute);
+    const middle = f.status();
+    const after = inputs.slice(10).map(execute);
+    try {
+      await entered.promise;
+      assert.equal(views.length, 0);
+      inspect();
+      assert.equal(views[0].revision, 1);
+      assert.deepEqual(views[0].cancelled, {});
+    } finally {
+      proceed.resolve();
+    }
+    const answers = await Promise.all([...before, ...after]);
+    armed = false;
+    unsubscribe();
+    assert.deepEqual(groups, [8, 2, 3]);
+    assert.equal((await middle).revision, 11);
+    assert.equal(views.length, ids.length + 1);
+    for (const [i, view] of views.entries()) {
+      assert.equal(view.revision, i + 1);
+      assert.equal(Object.keys(view.cancelled).length, i);
+      assert.equal(Object.hasOwn(view.receipts, "__proto__"), i > 0);
+      if (i < ids.length) assert(!Object.hasOwn(view.cancelled, assignmentKey(ref(ids[i]))));
+    }
+    for (const [i, receipt] of answers.entries()) {
+      accepted(receipt);
+      assert.deepEqual(receipt.assignments, [ref(ids[i])]);
+      assert.equal(receipt.revision, i + 2);
+    }
+    await f.reopen();
+    assert.equal((await f.runtime.wait({}, caller, AbortSignal.timeout(5000))).status, "settled");
+    const restored = await f.status();
+    assert.equal(Object.keys(restored.attempts).length, 0);
+    for (const [i, input] of inputs.entries()) {
+      assert.deepEqual(await execute(input), answers[i]);
+      assert.deepEqual(restored.results[assignmentKey(ref(ids[i]))].result.execution, {
+        phase: "ended",
+        reason: "cancelled",
+        cleanup: "confirmed",
+      });
+    }
+  },
+);
+
+test(
+  "a queued stop keeps its own turn if its target starts before the writer is free",
+  { timeout: 10000 },
+  async (t) => {
+    const reserving = deferred<void>();
+    const resume = deferred<void>();
+    let writes = 0;
+    const groups: number[] = [];
+    const f = await world(t, {
+      async fault(point) {
+        if (point === "journal.write.after") writes++;
+        if (point !== "journal.sync.before") return;
+        groups.push(writes);
+        writes = 0;
+        if (groups.length === 2) {
+          reserving.resolve();
+          await resume.promise;
+        }
+      },
+    });
+    const workers = [worker("base"), worker("child", ["base"])];
+    accepted(
+      await f.runtime.execute({ requestId: "team", command: { kind: "create", workers } }, caller),
+    );
+    await reserving.promise;
+    // During the reservation sync the public projection still shows two queued jobs.
+    const stops = ["base", "child"].map((id) => f.runtime.execute(stopQueued(id), caller));
+    resume.resolve();
+    const [first, second] = await Promise.all(stops);
+    accepted(first);
+    accepted(second);
+    assert.equal(second.revision, first.revision + 1);
+    assert.deepEqual(groups.slice(2, 4), [1, 1]);
+    const { results } = await f.runtime.wait({}, caller);
+    assert.equal(results.length, 2);
+    for (const result of results)
+      assert.deepEqual(result.execution, {
+        phase: "ended",
+        reason: "cancelled",
+        cleanup: "confirmed",
+      });
+    assert.equal(
+      f.backend.launches.some((launch) => launch.ref.worker === "child"),
+      false,
+    );
+  },
+);
+
+test("a coordinator steer can finish a group of queued stops without holding the next input", async (t) => {
+  let writes = 0;
+  const groups: number[] = [];
+  const f = await world(t, {
+    execution: false,
+    fault(point) {
+      if (point === "journal.write.after") writes++;
+      if (point === "journal.directory-sync.after") {
+        groups.push(writes);
+        writes = 0;
+      }
+    },
+  });
+  const ids = Array.from({ length: 10 }, (_, i) => "job-" + i);
+  accepted(
+    await f.runtime.execute(
+      {
+        requestId: "create",
+        command: { kind: "create", workers: ["base", ...ids].map((id) => worker(id)) },
+      },
+      caller,
+    ),
+  );
+  const steer = (id: string) => ({
+    requestId: id,
+    command: { ...sendInput(id).command, kind: "steer" },
+  });
+  const stops = ids.map((id) => stopQueued(id));
+  const requests = [
+    ...stops.slice(0, 8),
+    steer("one"),
+    steer("two"),
+    ...stops.slice(8),
+    sendInput("three"),
+    steer("four"),
+  ].map((input, i) => ({ ...input, expectedRevision: i + 1 }));
+  const responses = await Promise.all(requests.map((input) => f.runtime.execute(input, caller)));
+  for (const [i, receipt] of responses.entries()) {
+    accepted(receipt);
+    assert.equal(receipt.revision, i + 2);
+  }
+  assert.deepEqual(groups, [1, 9, 1, 2, 1, 1]);
+  const state = await f.status();
+  assert.deepEqual(
+    Object.values(state.inbox)
+      .filter((m) => m.kind === "steer")
+      .map((m) => m.id),
+    ["one", "two", "three", "four"],
+  );
+  assert.deepEqual(await f.runtime.execute(requests[8], caller), responses[8]);
+  const next = steer("five");
+  const mixed = await Promise.all([
+    f.runtime.execute(stopQueued(ids[0], "again"), caller),
+    f.runtime.execute(next, { ...caller, run: "other" }),
+    f.runtime.execute(stopQueued(ids[1], "last"), caller),
+    f.runtime.execute({ ...next, expectedRevision: state.revision + 1 }, caller),
+    f.runtime.execute(next, caller),
+  ]);
+  assert.deepEqual(
+    mixed.map((r) => [r.revision, r.status === "accepted" ? r.status : r.error.code]),
+    [
+      [16, "accepted"],
+      [16, "capability_denied"],
+      [17, "accepted"],
+      [17, "conflict"],
+      [18, "accepted"],
+    ],
+  );
+  assert.deepEqual((await f.status()).inbox.five.target, ref("base"));
+});
+
+test("a rejected queued stop cannot consume another caller's revision or reuse its request ID", async (t) => {
+  const f = await world(t, { execution: false });
+  accepted(await f.runtime.execute(createBase, caller));
+  const first = stopQueued("base", "first");
+  const second = stopQueued("base", "second");
+  const replies = await Promise.all([
+    f.runtime.execute(first, caller),
+    f.runtime.execute({ ...second, expectedRevision: 1 }, caller),
+    f.runtime.execute(second, { ...caller, run: "elsewhere" }),
+    f.runtime.execute(first, caller),
+    f.runtime.execute({ ...first, expectedRevision: 2 }, caller),
+    f.runtime.execute({ ...second, expectedRevision: 2 }, caller),
+  ]);
+  assert.deepEqual(
+    replies.map((r) => [r.revision, r.status === "accepted" ? r.status : r.error.code]),
+    [
+      [2, "accepted"],
+      [2, "conflict"],
+      [2, "capability_denied"],
+      [2, "accepted"],
+      [2, "conflict"],
+      [3, "accepted"],
+    ],
+  );
+  assert.deepEqual(replies[0], replies[3]);
+  const status = await f.status();
+  assert.equal(status.cancelled[assignmentKey(ref("base"))].requestId, "second");
+  assert.deepEqual(Object.keys(status.receipts), ["create", "first", "second"]);
+});
+
+for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
+  test("uncertain queued cancellation at " + point + " publishes no prefix", async (t) => {
+    let armed = false,
+      written = 0;
+    const f = await world(t, {
+      execution: false,
+      expectFence: true,
+      fault(at) {
+        if (!armed) return;
+        if (at === "journal.write.after") written++;
+        if (at === point && written >= 2) throw new Error("Injected cancellation failure");
+      },
+    });
+    accepted(await f.runtime.execute(createBase, caller));
+    let committed = 0;
+    f.runtime.subscribe({}, caller, (e) => {
+      if (e.kind === "committed") committed++;
+    });
+    armed = true;
+    const requests = ["one", "two", "three"].map((id) => stopQueued("base", id));
+    const replies = await Promise.all(requests.map((input) => f.runtime.execute(input, caller)));
+    for (const reply of replies) {
+      assert.equal(reply.status, "rejected");
+      assert.equal(reply.error.code, "commit_unknown");
+      assert.equal(reply.revision, 1);
+    }
+    assert.equal(committed, 0);
+    await assert.rejects(f.runtime.close(), { code: "commit_unknown" });
+    const inspection = await inspectStore(f.directory);
+    assert(inspection.owner);
+    assert.equal(written, point === "journal.write.after" ? 2 : 3);
+    assert.deepEqual(
+      inspection.frames.slice(1).map((frame) => frame.record.requestId),
+      requests.slice(0, written).map((input) => input.requestId),
+    );
+  });
+}
+
 test("large input text keeps its own turn without truncation", async (t) => {
   const batches: number[] = [];
   let writes = 0;

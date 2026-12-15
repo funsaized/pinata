@@ -15,6 +15,7 @@ import {
 import {
   commandEnvelopeSchema,
   type CommandEnvelope,
+  type RuntimeCommand,
   type FrozenWorker,
   type WorkerRequest,
 } from "../contracts/commands.ts";
@@ -31,6 +32,7 @@ import {
   notificationAcknowledgmentRequestSchema,
   type NotificationAcknowledgmentReceipt,
   type CommandReceipt,
+  type CoreState,
   type Effect,
   type Transition,
 } from "../contracts/lifecycle.ts";
@@ -56,6 +58,7 @@ import { prepareControl } from "../core/control.ts";
 import { isLargeAcceptance, StateSnapshots, validatedTransition } from "../core/snapshot.ts";
 import {
   assignmentsForWorkers,
+  nestedWorkerIds,
   outstandingAssignments,
   snapshotProjection,
 } from "../core/indexes.ts";
@@ -208,10 +211,35 @@ type Plan = (state: ReturnType<typeof initialState>) => readonly AppendRequest[]
 type WriteGroup = { plans: Plan[]; result: Promise<Map<number, unknown>> };
 type PendingInput = { request: CommandEnvelope; caller: CallerAuthority };
 type InputGroup = {
+  cancelling: boolean;
   inputs: PendingInput[];
   units: number;
   result?: Promise<CommandReceipt[] | undefined>;
 };
+
+// Live stops need their own turn. A queued target can start or gain
+// descendants while it waits, so check again at the head of the writer.
+function queuedStopTarget(
+  state: CoreState,
+  command: RuntimeCommand,
+  caller: CallerAuthority,
+): string | undefined {
+  if (command.kind !== "cancel" || command.scope !== "assignment" || caller.kind !== "coordinator")
+    return;
+  const { worker, assignment, descendants } = command;
+  if (!worker || !assignment || (descendants && nestedWorkerIds(state).length)) return;
+  const key = assignmentKey({ run: state.run, worker, assignment });
+  return state.assignments[key]?.execution.phase === "queued" ? worker : undefined;
+}
+
+// Share the sync with one explicit steer following queued stops. Seal
+// there so later stops can't delay delivery. A send may need a follow-up.
+function acceptsInput(group: InputGroup, input: PendingInput): boolean {
+  const { kind } = input.request.command;
+  if (!group.cancelling) return kind !== "cancel";
+  if (kind === "cancel") return group.inputs.length < 8;
+  return kind === "steer" && input.caller.kind === "coordinator";
+}
 
 function canSplit(error: unknown): boolean {
   return (
@@ -231,7 +259,7 @@ export class Runtime {
   private writer?: ProjectionWriter;
   private pending: Promise<void> = Promise.resolve();
   private collecting?: WriteGroup;
-  private steering?: InputGroup;
+  private pendingInputs?: InputGroup;
   private closing = false;
   private checkpointAttemptRevision = 0;
   private checkpointPending = Promise.resolve();
@@ -343,7 +371,7 @@ export class Runtime {
     // Any intervening transaction seals the preceding group. A later writer
     // must never cross a command, query, cancellation or shutdown.
     this.collecting = undefined;
-    this.steering = undefined;
+    this.pendingInputs = undefined;
     const pending = this.pending.then(operation);
     // A failed command is returned to its caller; subsequent commands still get a
     // turn so the caller can inspect the run or perform explicit reconciliation.
@@ -438,6 +466,13 @@ export class Runtime {
       }
     };
     const { command, requestId } = request;
+    const target = queuedStopTarget(this.state, command, caller);
+    if (target)
+      return this.enqueueInput(
+        { request, caller },
+        target.length + requestId.length + caller.id.length,
+        execute,
+      );
     if (command.kind !== "send" && command.kind !== "steer") {
       const response = this.serialize(execute);
       if (
@@ -463,47 +498,52 @@ export class Runtime {
     units: number,
     execute: () => Promise<CommandReceipt>,
   ): Promise<CommandReceipt> {
-    // Let the first caller proceed alone. A bounded tail of inputs already
-    // waiting at the start of that turn can share the next journal sync.
-    const group = this.steering;
-    if (!group || group.units + units > 256 * 1024) {
-      const tail: InputGroup = { inputs: [], units: 0 };
-      const first = this.serialize(() => {
-        if (this.steering === tail) this.steering = undefined;
-        return execute();
-      });
-      this.steering = tail;
-      return first;
+    const cancelling = input.request.command.kind === "cancel";
+    let group = this.pendingInputs;
+    if (!group || !acceptsInput(group, input) || group.units + units > 256 * 1024) {
+      const tail: InputGroup = { inputs: [], units: 0, cancelling };
+      // Let the first message reach its worker alone. The tail can share
+      // the next sync. A queued stop has no worker waiting for delivery.
+      if (!cancelling) {
+        const first = this.serialize(() => {
+          if (this.pendingInputs === tail) this.pendingInputs = undefined;
+          return execute();
+        });
+        this.pendingInputs = tail;
+        return first;
+      }
+      group = tail;
     }
     const index = group.inputs.push(input) - 1;
     group.units += units;
     const pending = this.serialize(async () => {
+      if (this.pendingInputs === group) this.pendingInputs = undefined;
       if (group.inputs.length === 1) return execute();
-      const receipts = await (group.result ??= this.trySteering(group.inputs));
+      const receipts = await (group.result ??= this.tryInputs(group.inputs));
       // Keep individual turns for retries, conflicts and follow-ups. An
       // earlier reply must never wait for a later conversation restore.
       return receipts ? receipts[index] : execute();
     });
-    if (group.inputs.length < 16) this.steering = group;
+    if (group.cancelling ? cancelling : group.inputs.length < 16) this.pendingInputs = group;
     return pending;
   }
 
-  private async trySteering(
-    inputs: readonly PendingInput[],
-  ): Promise<CommandReceipt[] | undefined> {
+  private async tryInputs(inputs: readonly PendingInput[]): Promise<CommandReceipt[] | undefined> {
     const before = this.state;
     try {
       const plans: Plan[] = [];
       for (const { request, caller } of inputs) {
         this.authorize(caller, true);
         if (Object.hasOwn(before.receipts, request.requestId)) return;
-        // Steering adds messages without changing the active assignment.
-        // Validate identity, grants and expected revision on each staged state.
         const command = resolveCommand(before, request);
-        if (command.kind !== "steer") return;
+        if (command.kind !== "steer" && !queuedStopTarget(before, command, caller)) return;
         await this.execution?.validateCommand(command, before);
         plans.push((state) => {
-          const transition = prepareCommand(state, request, caller);
+          // Check identity, grants and expected revision on each staged state.
+          const transition =
+            command.kind === "cancel"
+              ? prepareControl(state, request, caller)
+              : prepareCommand(state, request, caller);
           return [requestFor(transition, transition)];
         });
       }

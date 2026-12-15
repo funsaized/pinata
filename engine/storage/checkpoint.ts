@@ -157,7 +157,7 @@ export class CheckpointEncoder {
     for (;;) {
       if (snapshots && !snapshots.current(state))
         throw new StorageError("conflict", "Checkpoint projection changed during capture");
-      const until = performance.now() + 2;
+      const until = performance.now() + 0.5;
       do {
         const next = steps.next();
         if (next.done) return next.value;
