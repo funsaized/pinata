@@ -37,7 +37,12 @@ import {
   replayTail,
   replayTransitions,
 } from "../../engine/core/state.ts";
-import { StateSnapshots, validatedTransition } from "../../engine/core/snapshot.ts";
+import {
+  isValidatedTransition,
+  StateSnapshots,
+  validatedTransition,
+  validateInSteps,
+} from "../../engine/core/snapshot.ts";
 import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import {
   occupiedAssignments,
@@ -1170,6 +1175,30 @@ test("checkpoint validation applies only to the exact typed row and receipt", as
     snapshots.published(state, transition);
     await assert.rejects(encoder.captureForWrite(state, snapshots), { name: "ZodError" });
   }
+});
+
+test("validation detaches a large team before yielding and registers only the frozen result", () => {
+  const input = structuredClone(
+    fixture(Array.from({ length: 64 }, (_, i) => ({ id: "worker-" + i }))).history[0],
+  );
+  assert(input.kind === "accepted");
+  const expected = validatedTransition(input);
+  const steps = validateInSteps(input);
+  assert.equal(steps.next().done, false);
+  assert.equal(isValidatedTransition(input), false);
+  input.workers[0].grants.tools.length = 0;
+  input.assignments[0].task = "changed after validation";
+  input.receipt.resolved.pop();
+  const result = steps.next();
+  assert(result.done);
+  assert.deepEqual(result.value, expected);
+  assert(isValidatedTransition(result.value));
+  assert(result.value.kind === "accepted");
+  assert(Object.isFrozen(result.value.workers[0].grants.tools));
+  assert(Object.isFrozen(result.value.receipt.resolved));
+  const malformed = { ...input, workers: [...input.workers, null] };
+  assert.throws(() => validateInSteps(malformed).next(), { name: "ZodError" });
+  assert.equal(isValidatedTransition(malformed), false);
 });
 
 test("a settlement group publishes one notice at a time and preserves older inboxes", () => {

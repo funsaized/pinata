@@ -1,7 +1,7 @@
 import { SerialQueue } from "../storage/serial-queue.ts";
 import type { LaunchInfo } from "../contracts/runtime.ts";
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate } from "node:timers/promises";
 import { ZodError } from "zod";
 import type { BackendObservation, SessionCheckpoint } from "../contracts/backend.ts";
 import {
@@ -58,7 +58,12 @@ import type { Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
 import { messageTarget, prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
-import { isLargeAcceptance, StateSnapshots, validatedTransition } from "../core/snapshot.ts";
+import {
+  validateInSteps,
+  isLargeAcceptance,
+  StateSnapshots,
+  validatedTransition,
+} from "../core/snapshot.ts";
 import {
   assignmentsForWorkers,
   nestedWorkerIds,
@@ -143,6 +148,13 @@ type Subscriber = {
     consume: (event: RuntimeEvent) => void | Promise<void>;
   };
 };
+
+// An immediate scheduled during a timer can run in the same turn.
+// Cross a poll phase without holding input for a fixed timer.
+async function pollInput(): Promise<void> {
+  await setImmediate();
+  await setImmediate();
+}
 
 // Disposers can outlive both the view and the run. Retain only the empty
 // subscriber after removal, even when a callback fails during replay.
@@ -456,7 +468,7 @@ export class Runtime {
         const prepared = await this.prepare(request, caller, parentCheckpoint);
         // Keep the serialized turn, but let timers and input run between
         // preparing, validating and projecting a large team.
-        if (isLargeAcceptance(prepared)) await delay(0);
+        if (isLargeAcceptance(prepared)) await pollInput();
         await this.commit({
           requestId: request.requestId,
           payloadDigest,
@@ -836,8 +848,11 @@ export class Runtime {
     for (const operation of inputs) {
       const requests = typeof operation === "function" ? operation(writer.current) : [operation];
       for (const input of requests) {
-        const transition = validatedTransition(input.transition);
-        if (isLargeAcceptance(transition)) await delay(0);
+        const large = isLargeAcceptance(input.transition);
+        const transition = large
+          ? await finishReplay(validateInSteps(input.transition), 1)
+          : validatedTransition(input.transition);
+        if (large) await pollInput();
         const pending = staged.get(input.requestId);
         const previous = pending
           ? {

@@ -12,9 +12,21 @@ export function freezeOwned<T>(value: T): T {
 const validated = new WeakSet<object>();
 
 export function validatedTransition(input: unknown): Transition {
-  const transition = freezeOwned(transitionSchema.parse(input));
+  return freezeValidated(transitionSchema.parse(input));
+}
+
+function freezeValidated(transition: Transition): Transition {
+  freezeOwned(transition);
   validated.add(transition);
   return transition;
+}
+
+// Parse the complete input before yielding. Only a private, frozen
+// transition may be registered for reuse by the writer and reducer.
+export function* validateInSteps(input: unknown): Generator<void, Transition> {
+  const transition = transitionSchema.parse(input);
+  yield;
+  return freezeValidated(transition);
 }
 
 export function isValidatedTransition(value: unknown): value is Transition {
@@ -22,9 +34,13 @@ export function isValidatedTransition(value: unknown): value is Transition {
 }
 
 export function isLargeAcceptance(transition: Transition): boolean {
+  // Validating a worker also checks its frozen definition and grants.
+  // A control receipt can refer to many more existing assignments.
+  // This hint runs before validation too. Leave malformed inputs to the schema.
+  if (transition?.kind !== "accepted" && transition?.kind !== "control_accepted") return false;
   return (
-    (transition.kind === "accepted" || transition.kind === "control_accepted") &&
-    transition.receipt.resolved.length >= 256
+    (transition.kind === "accepted" && transition.workers?.length >= 64) ||
+    transition.receipt?.resolved?.length >= 256
   );
 }
 
