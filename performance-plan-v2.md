@@ -7688,6 +7688,142 @@ as did the medians of `ru-scope-repo` ending at
 disk-usage scan overlapped parts of those longer
 sets. Repeat them in isolation before attribution.
 
+#### What did grouping save on its own?
+
+`lab/p2-isolate.sh` rotated v0.2.2, `ux-checked`
+(code at 6dc236b) and `ru-scoped` (204073d) six times.
+Node 26.14.0, fresh processes. Replay the same journal
+and replace the checkpoint every 256 revisions. Keep
+state and writers reachable. Compare all final hashes
+and recheck the source for the team. Time pipe delivery
+for lines sent every 2 ms during the measured writes,
+even when received later. Exit also charges replay,
+collection, the pipe child and cleanup. All 54 final
+files matched their respective controls. No surviving
+children. Medians in ms, memory in MiB.
+
+| End / storage | Build | First / input p95 | Later writes / CPU | Later input p95 / p99 | Held heap + buffers | Exit / CPU | Peak |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 134,001 tmpfs | v0.2.2 | 1,012 / 344 | 2,659 / 6,008 | 36.10 / 48.30 | 127 + 54 | 7,371 / 13,523 | 546 |
+| 24 more after 127,857 | Earlier branch | 622 / 5.96 | 2,263 / 5,586 | 24.64 / 30.20 | 126 + 54 | 6,074 / 12,079 | 529 |
+| `ru-iso-large` | Grouped | 399 / 2.89 | 779 / 816 | 2.18 / 3.99 | 92 + 46 | 4,533 / 6,350 | 450 |
+| 80,001 Btrfs | v0.2.2 | 515 / 160 | 1,240 / 2,050 | 29.06 / 37.94 | 83 + 33 | 3,795 / 5,946 | 455 |
+| 20 more after 74,881 | Earlier branch | 388 / 4.33 | 1,040 / 2,028 | 14.04 / 16.56 | 82 + 33 | 3,459 / 5,805 | 441 |
+| `ru-iso-repo` | Grouped | 257 / 3.00 | 407 / 308 | 2.62 / 4.31 | 62 + 28 | 2,606 / 3,545 | 339 |
+| 10,022 team tmpfs | v0.2.2 | 464 / 85.13 | 1,406 / 2,493 | 34.13 / 39.90 | 97 + 36 | 41,758 / 45,183 | 683 |
+| 16 more after 5,926 | Earlier branch | 362 / 51.64 | 1,141 / 1,673 | 15.52 / 18.68 | 97 + 36 | 3,104 / 5,050 | 456 |
+| `ru-iso-children` | Grouped | 253 / 2.23 | 485 / 584 | 2.34 / 3.81 | 74 + 35 | 2,249 / 3,456 | 398 |
+
+At 134,001 the 24 later writes sped up 3.29×
+(2.36–4.49, SD 0.77). Input p95 during those writes
+improved 16.38× (12.75–21.41, SD 3.14) and exit
+1.58× (1.38–1.90, SD 0.19). First-write p95
+improved 111.36× (91.45–138.92, SD 20.33).
+Most of that first improvement predates grouping.
+Against the earlier branch alone the factors are
+2.69, 10.69, 1.34 and 2.06 respectively. Minor
+faults for the 24 writes fell from 293,943 on
+release to 1,690.
+
+On Btrfs later writes improved 2.93× (2.51–3.16,
+SD 0.25), input p95 11.10× (9.59–12.10, SD 0.95)
+and exit 1.45× (1.37–1.46, SD 0.04). On the
+10,000-child team, 2.93× (2.82–3.11, SD 0.10),
+14.57× (14.04–16.59, SD 1.02) and 18.57×
+(18.40–18.83, SD 0.18). Earlier changes to
+replay account for most of that last result.
+The incremental exit gains were 1.30× and 1.38×.
+Every pair improved on those measures. See each
+set's `paired` for all metrics, including maxima.
+Delivery after a write can wait on further replay.
+
+`ru-follow-messages` checks the same three builds on
+four real message workloads. Six rotations. The
+256 sends to a run with 10,000 peers took 1,188 →
+217 → 215 ms. The longest 1 ms timer interval during
+sends was 40.19 → 14.37 → 4.91 ms. Through verification,
+3,493 → 1,556 → 1,473 ms. At 10,001 peers with 64
+sends, 2,243 → 1,219 → 1,222 ms. No clear incremental
+gain in that case. Through exit for all four, CPU
+14.12 → 6.33 → 5.96 s, peak 528 → 410 → 441 MiB.
+The new peak is higher than the earlier branch.
+All checks matched. A local documentation check
+overlapped part of this set. Use it as a cross-check.
+
+#### Back to eight slots and 1,000 assignments
+
+`ru-scale-big`, eight alternating pairs. Clean
+d5175bc and 94ad7e1, same dependencies and
+unchanged benchmark, Node 26.14.0, Btrfs, lean
+in-process scripted provider and detached viewer.
+The first launch of the driver stopped at the
+clean-tree check on the dependency link. Excluded
+that link locally in the test clone as on the
+release tree. See `lab/p2-scale-check.sh`, `big.stats`,
+`big.summary`, `big.load-details` and the individual
+cells. The changes include earlier work on settlement,
+publication and history. Use the three-way comparisons
+above to isolate the encoder.
+
+Cell wall includes delivery and close. Memory in MiB
+is the sampled host peak and change in collected heap.
+The wrapper includes startup, warm-up, checks, all
+three workloads and exit. Paired ratios refer to wall.
+
+| Work | Wall s | Ratio (range, SD, wins) | CPU s | Loop p99 ms | Peak | Heap |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 256 parents, one child | 5.24 → 4.61 | 1.12 (0.83–1.49, 0.21, 5) | 6.46 → 5.70 | 14.52 → 14.57 | 255 → 238 | 10.42 → 10.49 |
+| Eight batches of 64 | 13.34 → 10.14 | 1.30 (0.76–1.55, 0.27, 6) | 15.58 → 13.37 | 21.86 → 21.12 | 340 → 317 | 25.78 → 24.23 |
+| 1,000 queued | 30.07 → 26.44 | 1.15 (1.02–1.32, 0.10, 8) | 38.91 → 28.40 | 14.71 → 12.07 | 380 → 306 | 39.44 → 28.34 |
+| Wrapper and descendants | 81.22 → 73.40 | 1.07 (0.98–1.18, 0.08, 6) | 93.97 → 81.87 | — | 697 → 678 | — |
+
+All 48 cells finished with complete usage, released
+leases, confirmed close and all syncs accounted for.
+Peak observed descriptors across each process tree
+were 161 on both sides. No observed survivor. For
+the queue, 26,001 committed revisions, 24,610,043
+journal bytes and 8,007 artifact syncs in every cell.
+The checkpoint sync count had median 101 on both.
+Its busy time was 302 → 296 ms. Journal sync p95
+was 1.25 → 1.20 ms, paired ratios 0.40–2.44.
+Machine-wide I/O pressure during work varied from
+459 to 763 ms on release and 462 to 719 ms here.
+
+For the following attribution use each worker's
+first committed Preparing event to first request
+and committed outcome to settlement. Exclude everything between request and
+outcome, including the effects of coordinator load.
+Those two coordination intervals made up 62–64% of
+summed occupied time for the queue, at least 58%
+in both dependency tests. This measures overlapping
+worker time. It cannot explain individual seconds
+of wall by addition.
+
+- Queue, p95 in ms. Preparing to request 102 → 80,
+  request to outcome 115 → 90, outcome to settlement
+  108 → 82, cleanup 25 → 21 and notification 26 → 21.
+  The full committed subscription and disposal took
+  221 → 7 ms. CPU improved 1.32× (1.14–1.42, SD 0.10)
+  and loop p99 1.23× (1.09–1.42, SD 0.11).
+- Capacity wait p95 fell 24.73 → 21.07 s. The estimated
+  occupied slots, summed Preparing to settlement time
+  divided by command to final settlement time, went
+  from 7.57 to 7.48. All 16 cells reached eight
+  concurrent assignments. Pair the first settlement
+  with the ninth launch and continue in time order.
+  Median refill gap rose 5.55 → 6.14 ms. The p95 fell
+  16.76 → 13.32 ms with four wins.
+- **First results remain a risk.** Queue admission median
+  rose 767 → 854 ms. The first request took 835 → 924 ms,
+  first settlement 977 → 1,049 ms (0.93×, 0.33–1.69,
+  SD 0.40, three wins). The last settlement improved
+  29.79 → 26.32 s, all eight wins. The spread of the
+  first times was large relative to the difference.
+- Dependency release to request p95 for eight batches
+  fell 1,183 → 854 ms (1.30×, 0.72–2.11, SD 0.42,
+  seven wins). For the sole join, 44 → 38 ms with
+  four wins. The fan-in wall gain is uncertain.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
