@@ -8070,6 +8070,71 @@ Test fixed group sizes, separate the changes to receipts,
 results and checkpoints and check result references in bounded
 batches before adding adaptive rules.
 
+#### When preparing results early costs more
+
+`lab/p2-je.sh` separates the changes to controls,
+results, checkpoint capture and the lookup of an exact
+assignment. `je-separate` uses eight calls at once.
+At p95 in two rotations, shorter checkpoint slices
+alone changed receipt / result from 5.41 / 541 ms
+to 4.98 / 524. Also look up exact stops directly and
+publish up to eight results per turn, 6.07 / 307.
+Instead share the control sync, 4.99 / 433.
+Together, 6.24 / 176. Without direct lookup, 6.30 /
+172. The lookup matters more on a worker with
+thousands of follow-ups than on different workers.
+
+Taking up to 16 results at once gave 9.38 / 25.
+Using four through a backlog of 16 and then taking
+16 gave 6.79 / 20. Verifying the known small
+references in parallel gave 5.50 / 177 with eight
+results. This had little effect on the mixed workload
+in `je-reverse`. Keep verification unchanged.
+`je-times` includes the individual spans. See
+`lab/it-report.py`, `je-four` for fewer pending calls
+and `je-order` for the receipt and replay checks.
+
+The first `je-64` stopped on the control build.
+It requested steering every 32 commands but
+submitted 64 commands at once. The driver emitted
+one input at the start of each group and counted
+16 against 32 expected. Use `je-interval` and
+`jg-more` with an interval of 64. Keep the same
+assertions. The failed store is in
+`je-64/ix-good-1/captured`.
+
+`lab/p2-jg.sh` tests a different way to reduce
+waiting. Once a queued cancellation is durable,
+the single pump can prepare the next set directly
+from committed state. It can even start publishing
+the files for the next set before the current result
+records finish. The store serializes publication
+and append, so calls can overlap without any disk
+parallelism. Drain siblings on failure.
+
+Two rotations, Node 26.14 on /dev/shm, 1,024
+stops. The first three numbers are p95 in ms with
+eight at once and one live worker (`jg-run`).
+The next three are p95 at 16 with eight live stops
+(`jg-stop`). The last is p95 at 64 with 16 live
+stops (`jg-more`). The timed result includes
+journal sync and delivery to the subscriber.
+
+| Build | Receipt | Result | Steer | Live abort | Live result | Steer | Live result at 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1efd9c1 | 5.50 | 557 | 18.12 | 23.04 | 75.75 | 84.41 | 242 |
+| Eight results | 6.62 | 198 | 14.62 | 4.17 | 43.70 | 48.96 | 124 |
+| Four or sixteen | 7.57 | 22 | 17.38 | 10.28 | 48.73 | 61.25 | 141 |
+| Next eight from committed state | 8.41 | 16 | 13.95 | 9.83 | 49.16 | 55.69 | 137 |
+| Overlap with next eight | 7.84 | 21 | 14.21 | 10.22 | 48.29 | 57.99 | 142 |
+
+Drop the overlap. Compare sizes as the input
+and result rates change. Separate fast receipts
+from progress on the queue. Require checks on
+disk, retries, live targets, stale revisions,
+nested workers and interruption at each barrier
+before adopting a design.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -13519,6 +13584,165 @@ new worker has an initial inbox record. Even a
 root without dependencies normally needs a slot.
 Measure a production candidate first with just
 the writer change, then with the indexes.
+
+#### Stage repeated admissions without copying the whole run
+
+In `jf-pairs`, the private writer, cursor and
+replay code used point updates at every size.
+A real runtime accepted 1,024 commands with two
+workers each. One Node 26.14 process per build.
+On v0.2.2, 1efd9c1 and this prototype, writing
+took 3,345, 3,635 and 2,422 ms. Opening a saved
+view took 1,071, 1,013 and 192 ms. Recovering
+the owner took 1,169, 1,051 and 238 ms.
+`jf-live` omitted the parser that supplies an
+empty dependency list. Pass every command through
+the schema in `jf-live-fixed`.
+
+`lab/p4-jh.sh` found a drawback. For an initial
+4,096 assignments the writer went from 320 to
+396 ms across ten repetitions. Median publication
+rose from 0.84 to 5.17 ms. Each change needed
+its own edit at the barrier. Copying each
+affected table once for a batch at least as
+large as the existing run gave 329 and 0.83 ms
+(`jh-all`, two rotations). Two batches of
+1,024 assignments repeated 12 times took 226,
+270 and 227 ms (`jh-wide`).
+
+Use that rule in the writer and the cursor.
+Count both assignments and revisions. A second
+worker can arrive after thousands of messages.
+Keep single edits on the usual path and replay
+into the private tables directly. The public
+reducer still returns an independent revision.
+Test late rejection, earlier subscribers, inboxes,
+dependencies and prototype names as keys.
+
+`0a14bec` is `jl-checked`. `logs/jl-accept-*`
+covers check, 274 tests, API, references, package,
+prose and focused tests on 22.19, 24.19 and
+26.14. `jl-order`, `jl-two` and `jl-views-*`
+matched prior behavior, including both successive
+controls on the Attention screen.
+
+`jl-hundred` repeats the 128-assignment cursor
+64 times. The six pairs against 1efd9c1 all got
+slower, 65.72 to 68.25 ms. Reversing the first
+pair and running 12 more gave 65.91 to 66.41 ms,
+slower in ten. On disk (`jl-128runtime`) the write
+took 38.69 to 39.12 ms and reopening took 24.38
+to 25.81. The release took 40.13 and 28.11.
+Input p99 over the short write was worse against
+release, 19.74 to 23.04 ms. Keep that cost in
+view when changing the index.
+
+#### Add a few workers at a time, then read and reopen
+
+`lab/p4-jl.sh` and `lab/p4-jl-long.sh`, six
+fresh rotations on Btrfs. Each arm uses the
+same scripted resolver and no execution adapter.
+The second fixture makes every worker added
+after the first batch depend on the first worker.
+Hold four status views across appends. Check the
+checkpoint, saved source and recovered owner
+independently, retry three receipts, and compare
+the entire unchanged checkpoint and journal size
+after close. Times in ms. Write p95 covers one
+command, input p99 covers 2 ms lines during writes.
+Exit includes the checks and both closes.
+
+| Commands × workers | Build | All writes | Write p95 | Input p99 | Saved | Reopen | Exit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 × 2 | Release | 8,922 | 7.26 | 6.16 | 3,889 | 4,339 | 18,289 |
+| | 1efd9c1 | 8,339 | 6.46 | 3.90 | 3,751 | 3,860 | 16,966 |
+| | 0a14bec | 4,433 | 3.19 | 1.80 | 332 | 442 | 6,215 |
+| 768 × 8 | Release | 4,657 | 9.46 | 7.59 | 2,503 | 3,084 | 11,804 |
+| | 1efd9c1 | 4,227 | 8.64 | 6.47 | 2,357 | 2,556 | 10,539 |
+| | 0a14bec | 2,089 | 3.99 | 2.79 | 348 | 521 | 4,330 |
+
+`jl-history/paired`, release to 0a14bec. Saved
+open improved 11.79× (11.46–12.36, SD 0.36),
+owner open 9.88× and the whole process 2.91×
+(2.61–3.38, SD 0.32). CPU fell from 17.77 to
+5.50 seconds, observed peak from 417 to 256 MiB.
+The last fifth of write latencies at p95 fell
+from 7.87 to 3.04 ms. Loop p99 fell from 4.67
+to 1.89 ms. Heap with live snapshots went from
+33.89 to 32.85 MiB.
+
+`jl-root/paired`, 7.19× on saved open and
+2.75× through exit (2.35–3.07, SD 0.27). CPU
+13.08 to 5.06 seconds, peak 483 to 337 MiB,
+loop p99 7.23 to 2.21 ms. All six wins on
+each of these elapsed times in both workloads.
+No active resources remained at first close.
+The disk receipts and restored projections matched.
+
+On smaller teams the savings mostly predate this
+change. In `jl-large` two quick batches of 1,024
+wrote in 240 / 205 / 204 ms. In `jl-ordinary`,
+48 batches of eight took 164 / 150 / 152.
+`jl-48repeat` reversed the order and repeated
+12 times, 157 / 160 / 152. Peak RSS was about
+2 MiB higher than release in the first set of
+48 and in the 128-worker test. At 128 workers
+the input p99 regression occurred in all 12
+pairs. Those writes fit below the existing
+256-row threshold for yielding between admission
+steps.
+
+### Taking one parent branch into a fresh Pi session
+
+Measure parent capture, inheritance and actual SDK import
+separately. `lab/p4-parent-first.sh` builds a file,
+opens it with Pi 1.5.0, then calls `parentBranchArtifact`,
+`freezeConversationSeed` and `initializeConversationSeed`.
+`ig-parent.mjs` checks the complete parent content against
+an independent digest calculated during setup. It checks the
+selected branch, tool calls and results, redaction, omissions,
+child identities and continuation. Children get separate
+managers and files. No provider runs. `ig-check-*` repeats
+the parent and freeze steps. `ig-track-*` records CPU
+profiles. See each report for fixture, SDK loading, post-run
+checks and the next append outside the three steps.
+
+One profile per case. Node 26.14, Btrfs. Milliseconds.
+Each pair in the last column gives the p99 delay of
+independent input lines sent every 2 ms during the three
+stages, v0.2.2 / 87cf329. The event loop monitor can
+miss the entire first synchronous turn of a stage.
+
+| Fixture | Parent | Freeze | Import | Input p99 by stage |
+| --- | ---: | ---: | ---: | --- |
+| 4,096 entries with tools, four children | 159 / 176 | 77 / 84 | 167 / 195 | 51 / 56, 65 / 74, 50 / 54 |
+| 4,096 long entries, one child | 223 / 266 | 335 / 197 | 146 / 126 | 136 / 107, 183 / 156, 134 / 113 |
+| 100k, child takes three entries | 2,263 / 2,984 | 727 / 677 | 4 / 4 | 991 / 936, 597 / 524, 2.57 / 2.15 |
+| 100k, child takes all | 1,993 / 2,661 | 1,388 / 1,169 | 1,435 / 1,357 | 956 / 954, 1,138 / 1,064, 1,416 / 1,334 |
+
+For the last row, `ig-track-straight-100000-1`,
+87cf329 spent 325 ms in GC during parent capture.
+In freeze, validation took 195 ms of self time.
+The SDK parser took another 140 reading the same
+records. The 16,290,571-byte child seed exceeds the
+8 MiB staging cutoff. Import spent 692 ms in
+`writeFileUtf8` and 126 ms in Pi's persistence
+method. The time to get the child's first tool call
+would include these costs.
+
+Try to bring input p99 below 100 ms at each step,
+ideally 10 ms. Preserve the exact artifact and the
+SDK's own projection and session identities. Compare
+slicing the existing operations with parsing into the
+SDK index as part of validation. Measure the cost of
+capturing a stable copy before yielding. Compare the
+ordinary Pi append path with a private in-memory
+manager, exclusive creation, sync, reopen and a full
+record comparison. A smaller stall at the cost of
+a large peak with simultaneous children is a reason
+to keep the existing cutoff. Recheck malformed and
+unpaired tools, injected edits, conflicts, repeated
+imports, compaction and mixed versions.
 
 ## Large checkouts from capture through patch handoff
 
