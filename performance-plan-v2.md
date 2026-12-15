@@ -12572,6 +12572,179 @@ and 26.14.0. The install test ran 40 scripted
 commands across five assignments with Pi 1.10.0.
 See `lab/p4-page-check.sh` and `logs/lo-page-*`.
 
+#### How far paging a single file gets us
+
+`lab/p4-file-final.sh`, `lo-running-*-100000-32`.
+Six alternating fresh-process pairs on Node 26.14.0,
+Btrfs, warm files, one compile cache per version.
+The driver uses the same 100,000 entries for both
+formats. Each file is 25.09 MB. A scripted worker
+reads an existing file into the run and settles.
+On the live owner, query the first 100 entries,
+advance six times, query the second page three more
+times and refresh the first three times. Close.
+Open a saved source, read the first page and ask
+for the second three times. Repeat after resuming
+ownership. Both new readers must refuse the old
+cursor. Compare every page to an independent hash.
+Include forced collections, a child sending lines
+every 2 ms, page checks, ownership changes,
+shutdown and exit in the process totals.
+
+| Operation, median ms | Pi session file | Assignment JSON |
+| --- | ---: | ---: |
+| Create through settlement | 138 → 137 | 145 → 143 |
+| First query on owner | 786 → 243 | 776 → 207 |
+| Next page, median within six | 682 → 11.64 | 801 → 11.76 |
+| Slowest of six | 721 → 12.97 | 877 → 12.47 |
+| Repeat second | 714 → 11.63 | 903 → 11.90 |
+| Refresh first | 676 → 11.38 | 854 → 11.30 |
+| First query on saved source | 700 → 231 | 793 → 212 |
+| Repeat second, saved | 751 → 11.93 | 884 → 11.80 |
+| First query after resuming | 710 → 224 | 931 → 209 |
+| Repeat second, resumed | 686 → 11.73 | 846 → 11.75 |
+| Through exit | 15,320 → 1,314 | 18,629 → 1,304 |
+| Total CPU | 18,937 → 1,675 | 22,235 → 1,679 |
+| Sampled peak MiB, including child | 482 → 226 | 639 → 237 |
+
+Paired through exit, 11.62× (10.06–13.65, SD
+1.20) and 14.52× (13.00–15.49, SD 0.96). Next
+page 59.88× (54.11–78.18, SD 10.00) and 68.99×
+(58.66–82.31, SD 8.57). Input p95 during the six
+advances fell from 643 and 773 ms to 0.47 for
+both. The pipe measures host delay only. It
+doesn't measure a visible frame. All pairs improved
+on each of those timings. At most 46 descriptors,
+one child, none left. In the Pi case the first
+page and cursor stayed in scope after close.
+Collected heap plus buffers went from 13.69 to
+14.78 MiB then, 14.20 to 14.01 after both readers
+and pages were dropped. In the assignment case
+25.75 → 14.74 then 26.57 → 14.07. These files
+exercise older and custom writers. Current Pi
+uses chunks, measured separately.
+
+`lo-lm-{diff,large}-*` repeats the 642 and 66
+differential cases against v0.2.2. On 22.19.0,
+24.19.0 and 26.14.0 the answer digests agreed
+across versions and builds (`e8cc2bdf…` and
+`4d18934e…`).
+
+#### Keep the small and the concurrent cases in view
+
+`lo-serial-*` and `lo-multi-*` call the query
+object directly. Six alternating pairs, same
+host. Unlike the owner case, clear it before
+reusing the signed second-page cursor. Advance
+once for tiny files, to the end for 10k Pi and
+501 assignment entries, and six times for 100k.
+Repeat second and first 50, eight, five and three
+times respectively. The simultaneous case requests
+each page eight times together, with four advances
+and two repetitions. Its assignment port supplies
+the whole file from memory and owns the bytes.
+Every entry check matched. Times in ms.
+
+| File and number of entries | First | Next | After clear | Through exit |
+| --- | ---: | ---: | ---: | ---: |
+| Pi 101 | 7.76 → 4.71 | 1.53 → 1.52 | 1.10 → 0.65 | 273 → 207 |
+| Assignment 101 | 6.32 → 6.59 | 1.36 → 1.22 | 0.70 → 1.52 | 246 → 211 |
+| Pi 10k | 160 → 63 | 0.26 → 0.13 | 114 → 52 | 1,305 → 383 |
+| Assignment 501, 18.14 MB | 94 → 93 | 58 → 14 | 51 → 65 | 1,323 → 718 |
+| Pi 100k | 711 → 236 | 667 → 11.98 | 713 → 233 | 9,959 → 812 |
+| Assignment 100k | 653 → 203 | 684 → 11.75 | 692 → 197 | 9,985 → 709 |
+| Pi 100k, eight at once | 690 → 212 | 615 → 12.80 | 619 → 224 | 6,484 → 709 |
+| Assignment 100k, eight at once | 633 → 201 | 668 → 22.91 | 671 → 195 | 7,168 → 757 |
+
+After clear the 101-entry assignment regressed
+in every pair. At 501 the split was even. Both
+can be cheaper on release when the reader has
+to start from scratch. Collected heap plus
+buffers with the first page retained rose by
+0.14–1.12 MiB except for 100k assignment
+entries, where it fell by about 11–12 MiB.
+All six pairs of each complete workflow were
+faster. In the two simultaneous cases the
+through-exit ratios were 9.13× (8.25–9.22,
+SD 0.38) and 9.43× (8.35–10.19, SD 0.65).
+On the custom port four advances still required
+four full reads in both versions.
+
+#### Advance to the final entry of a file larger than the cache
+
+`lo-every-{pi,sorted}-10001-2400` gives each entry a
+longer message. Both files now occupy 26.15 MB.
+One caller reads all 101 pages, repeats the second
+and first three times each and requests the second
+after clearing the cache. Six alternating pairs,
+same direct query protocol. All hashes matched,
+one pipe process, at most 45 descriptors and no
+observed survivors.
+
+| Median, ms | Pi session file | Assignment JSON |
+| --- | ---: | ---: |
+| First | 217 → 86 | 191 → 74 |
+| All 100 continuations | 15,278 → 1,224 | 12,625 → 1,223 |
+| Continuation p95 | 165 → 13.20 | 133 → 13.31 |
+| Host pipe delay p95 during continuations | 136 → 0.62 | 117 → 0.48 |
+| Through exit | 16,854 → 1,687 | 14,030 → 1,659 |
+| CPU through exit | 24,185 → 2,219 | 17,253 → 2,210 |
+| Sampled peak MiB | 441 → 229 | 511 → 208 |
+
+Paired continuations improved by 12.48×
+(12.20–12.63, SD 0.14) and 10.38× (10.16–10.92,
+SD 0.30). Through exit, 10.01× (9.60–10.08,
+SD 0.18) and 8.47× (8.09–8.96, SD 0.31). Every
+pair improved on all four measures. The main
+remaining cost follows file size. The cursor
+gives the reader an authenticated offset. It
+still has to digest every byte on a cache miss.
+
+#### Repeat both 100k chunked comparisons
+
+`lo-durable` runs the same direct durable
+`bench/session.ts` and the same independent
+assertions as `chain-final`. Six alternating pairs
+on Node 26.14.0. The seven measured steps totalled
+8,227 → 3,650 ms (2.24×, 2.21–2.32, SD 0.04).
+Save 2,986 → 1,899, verify 2,080 → 688, query
+3,141 → 1,014. Composition slowed 19.19 → 19.92.
+CPU across all steps 10,495 → 6,372. Through exit
+14,492 → 9,912 (1.46×, 1.45–1.50, SD 0.02),
+CPU 20,715 → 15,996 ms. The first step including
+save was only 1.10× faster.
+
+The sampled peak again **rose in all six pairs**,
+894 → 1,000 MiB, as did the kernel high water
+mark, 890 → 996. Heap after collection 198.92 →
+199.90. One process, up to 29 descriptors.
+This increase recurs with the independent
+100k parse, render and rewrite. Keep it open
+even if a viewer alone uses less memory.
+
+`lo-wire`, six alternating pairs on the
+`chain-edits` protocol. Each load crosses
+the UI schemas and JSON boundary in memory.
+All 120 transcripts matched the expected hashes.
+An early edit took 1,842 → 56 ms, 32.32×
+(29.49–37.11, SD 2.53), a middle edit 1,076 →
+51, 21.17× (18.08–24.48, SD 2.30). The first
+load improved by 1.16×. The largest timer gap
+during the early edit fell from 6.88 to 3.97 ms
+but p99 rose in every pair from a median 2.47
+to 3.51 ms.
+
+All ten loads per run took 11,719 → 4,020 ms
+(2.90×, 2.86–2.93, SD 0.03) and 5,590 → 2,523
+queries. Through exit, 13,105 → 5,475 (2.39×,
+2.37–2.42, SD 0.02), CPU 16,038 → 6,800. All
+six improved. Peak RSS fell in four of six,
+479 → 385 MiB, while held heap rose 74.74 →
+76.19. At most 24 descriptors, no children.
+These two workloads use different checkpoints
+and different assertions. Don't subtract their
+peaks to estimate viewer memory.
+
 ### Admission and replay with a growing backlog
 
 The previous history tests included thousands of
@@ -12598,6 +12771,140 @@ and current UI access in the acceptance decision.
 Protect admission order, capacity, controls, narrow
 queries, frozen older views, nested work and the
 original reduction on deserialized state.
+
+#### One slow index and two even slower tables
+
+`lab/p4-queue-original.sh`, Node 26.14, Btrfs.
+`ia-{follow,add,rounds,ended,runtime-test}` exercised
+the checks at 512 assignments. Retain old views,
+compare scheduler queries with a new index rebuilt
+from rows, check every accepted task and compare
+state digests after replay. The first four stage
+real validated transitions through the writer in
+memory. The fifth uses the runtime with a real
+store and no execution backend. All checks agreed.
+
+`ia-durable` gave no reason to expect a large
+gain at 4,096 queued follow-ups. A receipt took
+a median 1.42 ms near the beginning and 1.35 ms
+near the end on release. At 94ad7e1, 1.36 and
+1.36. Admission took 6.06 → 5.73 s, saved open
+479 → 344 ms, owner open 766 → 436 ms. No further
+revisions after retrying the first, middle and
+last commands on the reopened owner. One pair.
+
+`ia-track-*` took profiles at 10,000. No storage.
+Treat as diagnostics. In the absence of cancellation
+the scheduler dominated the new branch's replay.
+For one worker, 36% of samples in `updateBuckets`,
+15% in `membership` and 13% in `indexTransition`
+itself. For 10,000 workers, 28%, 29% and 11%.
+Wall, write / replay in seconds.
+
+| One operation per assignment | v0.2.2 | 94ad7e1 |
+| --- | ---: | ---: |
+| Follow up on a single worker | 1.23 / 0.68 | 1.25 / 0.69 |
+| Add another worker | 1.57 / 1.15 | 1.95 / 1.07 |
+| Follow up, cancel, settle | 78.56 / 48.67 | 75.88 / 45.30 |
+
+The last row includes creating and cancelling the
+initial assignment. On release one cycle rose from
+0.97 ms in the first 1,024 to 16.13 ms in the last.
+On the branch it went from 0.79 to 14.07. The
+script yields after each 64 cycles. A 1 ms timer
+reported p99 gaps of 1,308 and 1,042 ms. Don't use
+the timer in the synchronous replay. It can miss
+that whole operation.
+
+In that case about 55% of writing samples in both
+versions were in the lifecycle reducer, another
+38% in the writer's table update. The reducer
+alone accounted for 95–96% on replay. A control
+copies the entire receipts table, so the writer
+forks the new one again on the next admission.
+A cancellation also copies every previous mark.
+
+#### Reverse each copy separately
+
+`lab/ib-build.py` keeps all validation. Compare
+using the writer's existing per-entry updates
+for receipts, for a single cancellation mark,
+for both and for every mark even on wide requests.
+Public reductions still need a private copy of
+each affected table. For comparison, `ib-tight`
+puts groups of 256 or more back on the bulk path.
+
+`ib-stages` at 2,000 cycles, `ib-cancel-*-2048`
+and `ib-capacity-1-2048`. One run per cell, ms.
+No file I/O in the measured loops. Cancel one
+worker at a time, same total number of assignments,
+changing the number of follow-ups per worker.
+The separate capacity case has 2,048 controls.
+
+| Updated one entry at a time | Cycles / replay | Single | Two | Eight | Capacity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Neither (94ad7e1) | 2,860 / 1,436 | 990 | 633 | 224 | 599 |
+| Receipt | 974 / 579 | 498 | 325 | 104 | 38 |
+| Single mark | 2,344 / 1,001 | 578 | 658 | 204 | 480 |
+| Receipt and single mark | 469 / 153 | 130 | 309 | 133 | 47 |
+| Receipt and all marks | 468 / 158 | 137 | 83 | 66 | 46 |
+
+At 512 marks on one request, 15 → 16 ms. Little
+to distinguish the two paths. In `ib-long` on
+the profiled 10k cycle, both changes together took
+2.02 s to write and 0.83 s for replay. All checks
+matched across alternatives. Check large one-shot
+cancellations as well as repeated requests before
+choosing a cutoff.
+
+`lab/ib-live.mjs` uses a real store, subscriber,
+scripted execution, every receipt and every result.
+Hold one busy worker at capacity one, submit 1,000
+cancellations, wait for every queued result and
+confirm cleanup of the one worker that ran. Compare
+old views and all results before and after reopening
+and retry accepted and conflicting requests. A
+second process measures pipe delivery while controls
+arrive. The idle case uses 2,048 assignments with
+execution disabled. The capacity variant updates
+the limit instead of sending cancellations.
+
+First comparisons in `ib-rt-*` and `ib-disk-*`.
+All matched. With eight requests at a time the
+controls took 2,156 → 1,772 ms. Time from request
+to result was still 1,884 ms at p95. With a single
+caller the corresponding times were 4,125 →
+3,428 and 15.7 → 13.5 ms. Idle, groups of 16,
+4,789 → 2,908 ms. Reopening the owner for the
+idle case took 2,446 → 580 ms. With capacity
+changes only, one of the two point-update
+implementations regressed from 3,250 to 4,041 ms
+despite lower CPU. Repeat with fresh processes.
+
+#### Stage receipt and mark changes in the existing writer
+
+`trees/ic-tested` on the single-file implementation
+uses the same per-entry updates that carry ordinary
+admissions. This keeps each revision's cancellation
+marks and receipt together. The public reducer forks
+each table on its first edit. The writer and cursor
+keep their existing commit and undo rules. There is
+no change to the records, receipts, order of validation,
+sync boundary or command scheduling.
+
+`lab/p4-controls-check.sh` passed check, API,
+reference, package smoke, 273 focused tests on
+Node 24.19.0 and 59 cases each on Node 22.19.0,
+24.19.0 and 26.14.0. The new test retains earlier
+views across a group of overlapping cancellations,
+a capacity change and a background request. It
+checks receipt order, invalid settings, special
+request IDs and reconstruction from the journal.
+`ic-group-*`, `ic-small` and `ic-sanity` agreed
+across release, cb84f1d and the new writer on
+512-assignment cases and a 128-assignment live
+queue. Next compare six pairs through exit
+including 10,000 marks on one request.
 
 ## Large checkouts from capture through patch handoff
 
