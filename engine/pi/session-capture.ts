@@ -3,98 +3,166 @@ import { canonicalJson } from "../contracts/digest.ts";
 import { finishReplay } from "../storage/replay.ts";
 import { joinBlocks } from "../storage/io.ts";
 
-type Layout = { order: string[]; sorted: string[]; labels?: string[] };
-type Captured =
+type Layout = { kind: "object"; keys: string[]; labels?: string[] };
+type ArrayLayout = { kind: "array"; length: number };
+type Cell =
   | null
   | boolean
   | number
   | string
-  | Captured[]
-  | { encoded: string }
-  | { layout: Layout; fields: (Captured | undefined)[] };
+  | undefined
+  | Layout
+  | ArrayLayout
+  | { kind: "encoded"; json: string };
 
 // Reuse the sorted keys and encoded labels of common entry shapes.
 // Keep only a bounded number, all local to this capture.
 function layouts() {
-  const byCount: Layout[][] = [];
+  const byCount: { order: string[]; layout: Layout }[][] = [];
   return (value: object): Layout => {
     const order = Object.keys(value);
     const known = order.length > 24 ? [] : (byCount[order.length] ??= []);
-    for (const layout of known) if (order.every((key, i) => key === layout.order[i])) return layout;
-    const layout = { order, sorted: order.toSorted() };
-    if (known.length < 8) known.push(layout);
+    for (const { order: expected, layout } of known) {
+      let i = 0;
+      while (i < order.length && order[i] === expected[i]) i++;
+      if (i === order.length) return layout;
+    }
+    if (known.length >= 8 || order.length > 24) return { kind: "object", keys: order.sort() };
+    const layout: Layout = { kind: "object", keys: order.toSorted() };
+    known.push({ order, layout });
     return layout;
   };
 }
 
-// Pi exposes live entries. Read every value before the first yield,
-// including getters, in exactly the order canonicalJson visits them.
-function captureEntries(entries: readonly unknown[]): Captured[] {
+// Pi exposes live entries. Read every value before yielding, including
+// getters in canonical order. Record the layout before its children in
+// one flat block so the second pass doesn't need a copy of every object.
+function captureEntries(entries: readonly unknown[]): Cell[][] {
   const layoutOf = layouts();
-  function capture(value: unknown): Captured {
+  const arrays: ArrayLayout[] = [];
+  const hole: Cell = { kind: "encoded", json: "" };
+  let cells: Cell[] = [];
+  let used = 0;
+
+  function capture(value: unknown): void {
     if (
       value === null ||
       typeof value === "string" ||
       typeof value === "number" ||
       typeof value === "boolean"
-    )
-      return value;
-    if (typeof value !== "object") return { encoded: canonicalJson(value) };
+    ) {
+      cells[used++] = value;
+      return;
+    }
+    if (typeof value !== "object") {
+      cells[used++] = { kind: "encoded", json: canonicalJson(value) };
+      return;
+    }
     if (Array.isArray(value)) {
-      // A custom map or array constructor can observe the string results.
+      // A custom map or constructor can observe the string results.
       if (
         types.isProxy(value) ||
         Object.getPrototypeOf(value) !== Array.prototype ||
         Object.hasOwn(value, "map") ||
         Object.hasOwn(value, "constructor")
-      )
-        return { encoded: canonicalJson(value) };
-      return value.map(capture);
+      ) {
+        cells[used++] = { kind: "encoded", json: canonicalJson(value) };
+        return;
+      }
+      const length = value.length;
+      cells[used++] =
+        length > 128 ? { kind: "array", length } : (arrays[length] ??= { kind: "array", length });
+      for (let i = 0; i < length; i++) {
+        if (i in value) capture(value[i]);
+        else cells[used++] = hole;
+      }
+      return;
     }
     const layout = layoutOf(value);
+    cells[used++] = layout;
     const source = value as Record<string, unknown>;
-    const fields: (Captured | undefined)[] = [];
-    fields.length = layout.sorted.length;
-    for (let i = 0; i < fields.length; i++) {
-      const field = source[layout.sorted[i]];
-      fields[i] = field === undefined ? undefined : capture(field);
+    for (const key of layout.keys) {
+      const field = source[key];
+      if (field === undefined) cells[used++] = undefined;
+      else capture(field);
     }
-    return { layout, fields };
   }
-  return entries.map(capture);
+
+  const blocks: Cell[][] = [];
+  let capacity = 2048;
+  for (let i = 0; i < entries.length; i += 128) {
+    cells = [];
+    cells.length = capacity;
+    used = 0;
+    const end = Math.min(i + 128, entries.length);
+    for (let j = i; j < end; j++) capture(entries[j]);
+    cells.length = used;
+    blocks.push(cells);
+    // Predict the next block without retaining a large outlier.
+    capacity = Math.min(32768, used);
+  }
+  return blocks;
 }
 
-function encode(value: Captured): string {
-  if (value === null || typeof value !== "object") return canonicalJson(value);
-  if (Array.isArray(value)) return "[" + value.map(encode).join(",") + "]";
-  if ("encoded" in value) return value.encoded;
-  const { layout, fields } = value;
-  const labels = (layout.labels ??= layout.sorted.map((key) => JSON.stringify(key) + ":"));
-  let json = "{";
-  let separator = "";
-  for (let i = 0; i < fields.length; i++) {
-    const field = fields[i];
-    if (field === undefined) continue;
-    json += separator + labels[i] + encode(field);
-    separator = ",";
+function* encodeBlock(cells: Cell[]): Generator<Buffer> {
+  let offset = 0;
+  let json = "";
+  function write(): void {
+    const value = cells[offset++];
+    if (value === null || typeof value !== "object") {
+      json += canonicalJson(value);
+      return;
+    }
+    switch (value.kind) {
+      case "encoded":
+        json += value.json;
+        return;
+      case "array":
+        json += "[";
+        for (let i = 0; i < value.length; i++) {
+          if (i) json += ",";
+          write();
+        }
+        json += "]";
+        return;
+      case "object": {
+        const labels = (value.labels ??= value.keys.map((key) => JSON.stringify(key) + ":"));
+        let separator = "";
+        json += "{";
+        for (const label of labels) {
+          if (cells[offset] === undefined) {
+            offset++;
+            continue;
+          }
+          json += separator + label;
+          separator = ",";
+          write();
+        }
+        json += "}";
+      }
+    }
   }
-  return json + "}";
+  while (offset < cells.length) {
+    write();
+    json += "\n";
+    if (json.length >= 128 * 1024) {
+      yield Buffer.from(json);
+      json = "";
+    }
+  }
+  if (json) yield Buffer.from(json);
 }
 
-// Consume the private tree one block at a time, releasing the entries as we go.
-function* sessionBytes(records: Captured[]): Generator<void, Buffer> {
+// Release each private block as soon as its last record has been encoded.
+function* sessionBytes(blocks: Cell[][]): Generator<void, Buffer> {
   const parts: Buffer[] = [];
-  let block = "";
-  for (let i = 0; i < records.length; i++) {
-    block += encode(records[i]) + "\n";
-    records[i] = null;
-    if ((i + 1) % 128 === 0 || block.length >= 128 * 1024) {
-      parts.push(Buffer.from(block));
-      block = "";
+  for (const [i, cells] of blocks.entries()) {
+    for (const part of encodeBlock(cells)) {
+      parts.push(part);
       yield;
     }
+    blocks[i] = [];
   }
-  if (block) parts.push(Buffer.from(block));
   return yield* joinBlocks(parts);
 }
 

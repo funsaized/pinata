@@ -19,9 +19,12 @@ import {
 import {
   canonicalJson,
   type ArtifactPort,
+  type CallerAuthority,
   type SessionCheckpoint,
 } from "../../engine/contracts/index.ts";
-import { parentBranchArtifact } from "../../engine/pi/notifications.ts";
+import { captureSession } from "../../engine/pi/session-capture.ts";
+import { parentBranchArtifact, coordinatorSeeds } from "../../engine/pi/parent.ts";
+import { processArtifacts } from "../../engine/backends/process-transport.ts";
 import { materializeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 
@@ -567,6 +570,87 @@ test("parent compaction projection preserves summary provenance and fails missin
     freezeConversationSeed({ checkpoint: { ...saved, artifact: corrupt }, artifacts: f.artifacts }),
     { code: "context_unavailable" },
   );
+});
+
+test("coordinator inheritance verifies the live branch and republishes the exact seed", async (t) => {
+  const { directory, workspace } = await fixture(t);
+  const sessionManager = SessionManager.inMemory(workspace);
+  const context = { sessionManager };
+  const caller: CallerAuthority = {
+    id: "test",
+    kind: "coordinator",
+    run: "test",
+    grants: {
+      access: "read",
+      tools: ["read"],
+      workspaces: ["shared"],
+      inheritContext: true,
+      memory: { scope: "none", access: "read" },
+      delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
+    },
+  };
+  const first = sessionManager.appendMessage({ role: "user", content: "keep", timestamp: 1 });
+  for (let i = 0; i < 256; i++) sessionManager.appendCustomEntry("history", i);
+  const branch = sessionManager.appendMessage({ role: "user", content: "original", timestamp: 2 });
+  const inherit = coordinatorSeeds();
+  const reference = await inherit(context, caller, directory);
+  const path = join(directory, "artifacts", reference.digest);
+  const seed = await readConversationSeed(reference, processArtifacts(directory));
+  assert.equal(seed.source.branch, branch);
+  const parent = join(directory, "artifacts", seed.source.artifact.digest);
+  const prior = await readFile(parent);
+  const again = await inherit(context, caller, directory);
+  assert.deepEqual(again, reference);
+  again.digest = "0".repeat(64);
+  await rm(path);
+  await rm(parent);
+  assert.deepEqual(await inherit(context, caller, directory), reference);
+  assert.deepEqual(await readFile(parent), prior);
+  assert.equal(digestBytes(await readFile(path)), reference.digest);
+  const current = sessionManager.getEntries().at(-1);
+  assert(current?.type === "message" && current.message.role === "user");
+  current.message.content = "modified";
+  const changed = await inherit(context, caller, directory);
+  assert.notEqual(changed.digest, reference.digest);
+  const updated = await readConversationSeed(changed, processArtifacts(directory));
+  assert.equal(updated.source.branch, branch);
+  assert.deepEqual(updated.messages.at(-1)?.content, [{ type: "text", text: "modified" }]);
+  sessionManager.branch(first);
+  const switched = await inherit(context, caller, directory);
+  const selected = await readConversationSeed(switched, processArtifacts(directory));
+  assert.equal(selected.source.branch, first);
+  assert.equal(selected.messages.length, 1);
+  const conflict = join(directory, "artifacts", switched.digest);
+  const broken = Buffer.alloc(switched.size, 0);
+  await writeFile(conflict, broken);
+  await assert.rejects(inherit(context, caller, directory), { code: "context_unavailable" });
+  assert.deepEqual(await readFile(conflict), broken);
+});
+
+test("parent capture preserves field order, array holes and line boundaries across blocks", async () => {
+  const entries = Array.from({ length: 257 }, (_, n) => ({
+    n,
+    extra: n === 126 ? "x".repeat(134_000) : null,
+    data: {
+      nested: [{ b: "π", a: n / -2, unused: undefined }],
+      primitive: [-0, NaN, Infinity, undefined] as unknown[],
+    },
+  }));
+  await assert.rejects(captureSession(entries), /Value is not JSON data/);
+  for (const row of entries) {
+    const { primitive } = row.data;
+    delete primitive[3];
+    primitive[4] = row.n % 2 === 0 ? ["😀", "\ud800"] : [];
+  }
+  const expected = Buffer.from(entries.map(canonicalJson).join("\n") + "\n");
+  const captured = captureSession(entries);
+  for (const row of entries) {
+    row.data.primitive[3] = "changed";
+    row.data.nested[0].b = "changed";
+  }
+  assert.deepEqual(await captured, expected);
+  const invalid = [...entries, { bad: BigInt(1) }];
+  await assert.rejects(captureSession(invalid), TypeError);
 });
 
 test("parent capture keeps the exact live branch even if Pi edits it before publication", async (t) => {

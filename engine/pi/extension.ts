@@ -6,7 +6,6 @@ import { join } from "node:path";
 import {
   getAgentDir,
   ModelRuntime,
-  VERSION,
   type ExtensionAPI,
   type ExtensionContext,
   type ExtensionFactory,
@@ -17,8 +16,8 @@ import { z } from "zod";
 import { canonicalJson, grantsSchema } from "../contracts/index.ts";
 import { openHost, type Host, type HostOptions } from "../host/index.ts";
 import { processArtifacts } from "../backends/process-transport.ts";
-import { freezeConversationSeed } from "../context/conversation.ts";
-import { consumedNoticeIds, parentBranchArtifact, piNotifications } from "./notifications.ts";
+import { coordinatorSeeds, parentBranchArtifact } from "./parent.ts";
+import { consumedNoticeIds, piNotifications } from "./notifications.ts";
 import { registerCoordinatorTools } from "./tools.ts";
 import { parseMention, routeMention, sendMention, type MentionResult } from "./mentions.ts";
 import { mentionAutocomplete } from "./mention-autocomplete.ts";
@@ -137,6 +136,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
               .at(-1);
         const agentDir = options.host?.agentDir ?? getAgentDir();
         let active: Binding | undefined;
+        const inheritContext = coordinatorSeeds();
         let host: Host | undefined;
         const created = await (options.open ?? openHost)({
           ...options.host,
@@ -158,21 +158,9 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
             const parent = active?.context ?? context;
             return parent.sessionManager.getSessionId() === session ? parent : undefined;
           }),
-          parentContext: async () => {
+          parentContext: async (_request, caller) => {
             if (!host) throw new Error("Parent context requested before the host was ready");
-            const artifacts = processArtifacts(host.directory);
-            const parent = await parentBranchArtifact(active?.context ?? context, artifacts);
-            return (
-              await freezeConversationSeed({
-                checkpoint: {
-                  ...parent,
-                  worker: "coordinator",
-                  format: "pi",
-                  producerVersion: VERSION,
-                },
-                artifacts,
-              })
-            ).artifact;
+            return inheritContext(active?.context ?? context, caller, host.directory);
           },
         });
         host = created;

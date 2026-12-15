@@ -8,10 +8,8 @@ import {
   type CoreState,
 } from "../contracts/index.ts";
 import type { NotificationNotice, NotificationPort } from "../runtime/delivery.ts";
-import { publishConversation } from "../storage/conversation.ts";
-import { validateConversation, validateSessionBytes } from "../agent/conversation.ts";
+import { validateConversation } from "../agent/conversation.ts";
 import { isMissing } from "../storage/io.ts";
-import { captureSession } from "./session-capture.ts";
 import { resultCard } from "./receipts.ts";
 import { resultStatus } from "../ui/projection.ts";
 
@@ -324,29 +322,4 @@ export function piNotifications(
   };
 }
 
-export async function parentBranchArtifact(
-  context: {
-    sessionManager: Pick<
-      ExtensionContext["sessionManager"],
-      "getHeader" | "getLeafId" | "getEntries"
-    >;
-  },
-  artifacts: ArtifactPort,
-): Promise<{
-  branch: string;
-  id: string;
-  artifact: Awaited<ReturnType<ArtifactPort["put"]>>;
-}> {
-  const branch = context.sessionManager.getLeafId();
-  if (!branch) throw new Error("The parent has no saved conversation branch yet");
-  const bytes = await captureSession([
-    context.sessionManager.getHeader(),
-    ...context.sessionManager.getEntries(),
-  ]);
-  const saved = await validateSessionBytes(bytes);
-  return {
-    id: saved.id,
-    branch,
-    artifact: await publishConversation(bytes, { kind: "pi", session: saved.id }, artifacts),
-  };
-}
+export { parentBranchArtifact } from "./parent.ts";
