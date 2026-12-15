@@ -78,7 +78,12 @@ export function prepareControl(
       );
     if (command.scope === "run" && command.worker !== undefined)
       throw new DomainError("invalid_input", "worker is not valid with run scope", "worker");
-    for (const { ref } of cancellationCandidates(state, command.worker, command.descendants))
+    for (const { ref } of cancellationCandidates(
+      state,
+      command.worker,
+      command.descendants,
+      command.assignment,
+    ))
       if (inScope(state, command, ref)) targets.push(ref);
   } else if (command.kind !== "background" && command.kind !== "capacity")
     throw new DomainError("unsupported", `${command.kind} is not a lifecycle control`);

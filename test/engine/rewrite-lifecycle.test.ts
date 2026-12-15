@@ -1708,6 +1708,40 @@ test("cancellation follows the exact parent assignment through a settled ancesto
   );
 });
 
+test("an exact stop skips other assignments of the same worker when there are no descendants", () => {
+  const world = fixture([{ id: "base" }]);
+  for (const id of ["second", "third"])
+    world.command(id, { kind: "follow_up", worker: "base", text: id, messageId: id });
+  const first = ref("base");
+  world.start(first);
+  world.outcome(first);
+  world.cleanup(first, "unconfirmed");
+  world.settle(first, "interrupted", "unconfirmed");
+  const uncertain = world.state;
+  world.cleanup(first);
+
+  for (const state of [uncertain, world.state]) {
+    const indexed = indexSnapshot(structuredClone(state));
+    Object.defineProperty(indexed.assignments, assignmentKey(ref("base", 2)), {
+      get() {
+        assert.fail("A different ordinal cannot match this exact cancellation");
+      },
+    });
+    for (const descendants of [true, false]) {
+      for (const assignment of [1, 3]) {
+        const request = commandEnvelopeSchema.parse({
+          requestId: "stop",
+          command: { kind: "cancel", scope: "assignment", worker: "base", assignment, descendants },
+        });
+        const transition = prepareControl(indexed, request, caller);
+        assert.deepEqual(transition, prepareControl(state, request, caller));
+        const expected = assignment === 1 && state !== uncertain ? [] : [ref("base", assignment)];
+        assert.deepEqual(transition.receipt.assignments, expected);
+      }
+    }
+  }
+});
+
 test("a targeted cancellation skips unrelated roots and checks each candidate's exact parent", () => {
   const world = fixture(Array.from({ length: 192 }, (_, index) => ({ id: "w" + index })));
   world.command("next", { kind: "follow_up", worker: "w0", messageId: "next", text: "again" });

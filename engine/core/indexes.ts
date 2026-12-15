@@ -569,8 +569,13 @@ export function cancellationCandidates(
   state: CoreState,
   worker: string | undefined,
   descendants: boolean,
+  assignment?: number,
 ): Assignment[] {
   const known = attached(state) ?? published.get(state);
+  if (worker && assignment !== undefined && (!descendants || known?.nested.length === 0)) {
+    const row = state.assignments[assignmentKey({ run: state.run, worker, assignment })];
+    return !row || completed(row) ? [] : [row];
+  }
   if (known && worker) {
     const nested = descendants ? known.nested : [];
     if (nested.length + 1 <= outstandingLookupLimit(known))
