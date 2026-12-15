@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { definitionSchema, type AgentDefinition } from "../contracts/definition.ts";
 import { DomainError, idSchema } from "../contracts/common.ts";
+import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
 import { digestBytes, isMissing } from "../storage/io.ts";
 
 export type DefinitionSource = {
@@ -63,9 +64,13 @@ export function parseDefinitionMarkdown(
   };
 }
 
-export async function readDefinition(path: string): Promise<DefinitionSource> {
+async function readMarkdown(path: string) {
   const canonical = await realpath(path);
-  const bytes = await readFile(canonical);
+  return { canonical, bytes: await readFile(canonical) };
+}
+
+export async function readDefinition(path: string): Promise<DefinitionSource> {
+  const { canonical, bytes } = await readMarkdown(path);
   return {
     ...parseDefinitionMarkdown(bytes.toString("utf8"), canonical),
     bytes,
@@ -79,6 +84,18 @@ export async function findDefinition(
   name: string,
   directories: readonly string[],
 ): Promise<DefinitionSource> {
+  const path = await definitionPath(name, directories);
+  const source = await readDefinition(path);
+  checkName(name, path, source.definition.name);
+  return source;
+}
+
+function checkName(name: string, path: string, declared: string): void {
+  if (declared !== name)
+    throw new DomainError("invalid_input", `${path}: name must match ${name}`, "name");
+}
+
+async function definitionPath(name: string, directories: readonly string[]): Promise<string> {
   idSchema.parse(name);
   for (const directory of [...directories].reverse()) {
     const path = join(directory, `${name}.md`);
@@ -88,10 +105,7 @@ export async function findDefinition(
       if (!isMissing(error)) throw error;
       continue;
     }
-    const source = await readDefinition(path);
-    if (source.definition.name !== name)
-      throw new DomainError("invalid_input", `${path}: name must match ${name}`, "name");
-    return source;
+    return path;
   }
   throw new DomainError("invalid_input", `No definition found for ${name}`, "agent");
 }
@@ -101,10 +115,10 @@ export type DefinitionScan = {
   onInvalid?(error: DomainError): void;
 };
 
-export async function discoverDefinitions(
+async function definitionNames(
   directories: readonly string[],
-  options: DefinitionScan = {},
-): Promise<DefinitionSource[]> {
+  options: DefinitionScan,
+): Promise<string[]> {
   const names = new Set<string>();
   for (const directory of directories) {
     let entries: string[];
@@ -132,10 +146,51 @@ export async function discoverDefinitions(
         );
     }
   }
+  return [...names].sort();
+}
+
+// Model and workspace hooks can edit the catalog between typed workers.
+// Discover the names and resolve overrides again. Only skip parsing when
+// the selected path and all its bytes still match, within this command.
+export function createDefinitionNameCheck(): (directories: readonly string[]) => Promise<string[]> {
+  type Checked = { path: string; bytes: Buffer };
+  let previous = new Map<string, Checked>();
+  return async (directories) => {
+    const names = await definitionNames(directories, {});
+    const next = new Map<string, Checked>();
+    let availableBytes = 8 * 1024 * 1024;
+    for (const batch of fileBatches(names, { maxFiles: 32 })) {
+      const checked = await mapFileBatch(batch, async (name) => {
+        const path = await definitionPath(name, directories);
+        const { canonical, bytes } = await readMarkdown(path);
+        const last = previous.get(name);
+        if (last?.path !== canonical || !bytes.equals(last.bytes)) {
+          const source = parseDefinitionMarkdown(bytes.toString("utf8"), canonical);
+          checkName(name, path, source.definition.name);
+        }
+        return { name, path: canonical, bytes };
+      });
+      for (const file of checked) {
+        previous.delete(file.name);
+        if (file.bytes.length > availableBytes) continue;
+        next.set(file.name, file);
+        availableBytes -= file.bytes.length;
+      }
+    }
+    previous = next;
+    return names;
+  };
+}
+
+export async function discoverDefinitions(
+  directories: readonly string[],
+  options: DefinitionScan = {},
+): Promise<DefinitionSource[]> {
+  const names = await definitionNames(directories, options);
   if (!options.onInvalid)
-    return Promise.all([...names].sort().map((name) => findDefinition(name, directories)));
+    return Promise.all(names.map((name) => findDefinition(name, directories)));
   const sources: DefinitionSource[] = [];
-  for (const name of [...names].sort()) {
+  for (const name of names) {
     try {
       sources.push(await findDefinition(name, directories));
     } catch (error) {

@@ -26,6 +26,7 @@ import { schemaRegistry } from "../contracts/schemas.ts";
 import type { WorkerResolver } from "../runtime/index.ts";
 import {
   findDefinition,
+  createDefinitionNameCheck,
   discoverDefinitions,
   type DefinitionScan,
   type DefinitionSource,
@@ -108,6 +109,7 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
     };
     // Capture each definition once per command; later commands still see user edits.
     const definitions = new Map<string, DefinitionSource>();
+    const checkNames = createDefinitionNameCheck();
     for (const request of requests) {
       // Only independent shared plans from the same definition overlap. Finish
       // them before discovery, parent capture or worktree inspection can start.
@@ -126,6 +128,7 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
             request.agent,
             options.definitionDirectories,
             options.bootstrap,
+            checkNames,
           );
           definitions.set(request.agent, source);
         }
@@ -396,28 +399,35 @@ export async function availableDefinitions(
 ): Promise<DefinitionSource[]> {
   const markdown = await discoverDefinitions(directories, options);
   if (!bootstrap) return markdown;
+  const names = markdown.map((source) => source.definition.name);
+  const typed = await checkedBootstrap(names, bootstrap);
+  return [...markdown, ...typed];
+}
+
+async function checkedBootstrap(
+  names: readonly string[],
+  bootstrap: TrustedBootstrap,
+): Promise<DefinitionSource[]> {
   await verifyBootstrap(bootstrap);
-  for (const source of markdown)
-    if (bootstrap.agents.has(source.definition.name))
+  for (const name of names)
+    if (bootstrap.agents.has(name))
       throw new DomainError(
         "invalid_input",
-        `Trusted and Markdown definitions share the name ${source.definition.name}`,
+        `Trusted and Markdown definitions share the name ${name}`,
         "agent",
       );
-  return [
-    ...markdown,
-    ...[...bootstrap.agents.values()].map((agent) => trustedSource(bootstrap, agent)),
-  ];
+  return [...bootstrap.agents.values()].map((agent) => trustedSource(bootstrap, agent));
 }
 
 async function resolveDefinition(
   name: string,
   directories: readonly string[],
-  bootstrap?: TrustedBootstrap,
+  bootstrap: TrustedBootstrap | undefined,
+  checkNames: ReturnType<typeof createDefinitionNameCheck>,
 ): Promise<DefinitionSource> {
-  const agent = bootstrap?.agents.get(name);
-  if (!agent || !bootstrap) return findDefinition(name, directories);
-  const sources = await availableDefinitions(directories, bootstrap);
+  if (!bootstrap?.agents.get(name)) return findDefinition(name, directories);
+  const names = await checkNames(directories);
+  const sources = await checkedBootstrap(names, bootstrap);
   const selected = sources.find((source) => source.definition.name === name);
   if (!selected) throw new DomainError("invalid_input", `No definition found for ${name}`, "agent");
   return selected;

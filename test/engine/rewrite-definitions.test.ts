@@ -6,7 +6,9 @@ import {
   readFile,
   realpath,
   rm,
+  stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,6 +31,7 @@ import {
   type BackendCapabilities,
   type CallerAuthority,
 } from "../../engine/contracts/index.ts";
+import { defineAgent } from "../../engine/definitions/typed.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 import { checkResolvedWorker } from "../../engine/core/accept.ts";
 import { surfaceError } from "../../engine/sources/runtime.ts";
@@ -127,6 +130,61 @@ test("definition Markdown uses a strict closed header and rejects invalid select
   await rm(join(f.project, "reader.md"));
   await symlink(join(f.directory, "absent.md"), join(f.project, "reader.md"));
   await assert.rejects(findDefinition("reader", [f.personal, f.project]));
+});
+
+test("typed workers recheck collisions and same-size edits between model lookups", async (t) => {
+  const world = await fixture(t);
+  const path = join(world.directory, "trusted.mjs");
+  const bytes = Buffer.from("trusted fixture");
+  await writeFile(path, bytes);
+  const agents = new Map(
+    ["first", "second", "third"].map((name) => [
+      name,
+      defineAgent({
+        name,
+        handoffDescription: "Review",
+        instructions: "Follow the task.",
+        tools: ["read"],
+      }),
+    ]),
+  );
+  const requests = [...agents.keys()].map((agent) =>
+    workerRequestSchema.parse({ agent, id: agent, task: "Read" }),
+  );
+  const file = join(world.personal, "reader.md");
+  const override = join(world.project, "second.md");
+  const run = async (edit: () => Promise<void>, message: RegExp) => {
+    let calls = 0;
+    const resolver = createWorkerResolver({
+      ...world.options,
+      bootstrap: { path, bytes, digest: digestBytes(bytes), agents },
+      async modelAvailable() {
+        if (++calls === 2) await edit();
+        return true;
+      },
+    });
+    await assert.rejects(resolver(requests, caller, { putArtifact: world.artifacts.put }), message);
+    assert.equal(calls, 2);
+  };
+  const initial = await stat(file);
+  await run(async () => {
+    await writeFile(
+      join(world.project, "reader.md"),
+      markdown().replace("name: reader", "name: writer"),
+    );
+  }, /Worker third: .*name must match reader/);
+  await rm(join(world.project, "reader.md"));
+  await run(async () => {
+    await writeFile(file, markdown().replace("name: reader", "name: writer"));
+    await utimes(file, initial.atime, initial.mtime);
+  }, /Worker third: .*name must match reader/);
+  await writeFile(file, markdown());
+  await run(
+    () => writeFile(override, markdown().replace("name: reader", "name: second")),
+    /Worker third: .*share the name second/,
+  );
+  await rm(override);
+  await run(() => writeFile(path, "other bootstrap"), /Worker third: .*bootstrap changed/);
 });
 
 test("definition resolution freezes only the explicitly requested replacement origin", async (t) => {
