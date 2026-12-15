@@ -62,6 +62,11 @@ export function validateConversation(
   }
 }
 
+// Only for a private buffer that cannot change while validating it.
+export function validateSessionBytes(bytes: Buffer): Promise<{ id: string; entries: number }> {
+  return finishReplay(validateRecords(bytes, {}));
+}
+
 // All three digests refer to one private read. An append can extend the
 // previous prefix through the new prefix and then the complete file.
 // An edit can also move the final record backwards.

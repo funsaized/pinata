@@ -21,6 +21,8 @@ import {
   type ArtifactPort,
   type SessionCheckpoint,
 } from "../../engine/contracts/index.ts";
+import { parentBranchArtifact } from "../../engine/pi/notifications.ts";
+import { materializeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 
 async function fixture(t: TestContext) {
@@ -489,4 +491,73 @@ test("parent compaction projection preserves summary provenance and fails missin
     freezeConversationSeed({ checkpoint: { ...saved, artifact: corrupt }, artifacts: f.artifacts }),
     { code: "context_unavailable" },
   );
+});
+
+test("parent capture keeps the exact live branch even if Pi edits it before publication", async (t) => {
+  const { artifacts, workspace } = await fixture(t);
+  const sessionManager = SessionManager.inMemory(workspace);
+  const context = { sessionManager };
+  await assert.rejects(parentBranchArtifact(context, artifacts), /no saved conversation/);
+  for (let i = 0; i < 256; i++) sessionManager.appendCustomEntry("history", { index: i });
+  let reads = 0;
+  const data = {
+    words: ["old", "🪅", "\ud800"],
+    metadata: JSON.parse('{"2":"two","11":"eleven","__proto__":true}'),
+    mapped: new Proxy([1, 2], {
+      get(target, key, receiver) {
+        if (key === "map") return (encode: (value: number) => string) => [encode(target[1]) + "0"];
+        return Reflect.get(target, key, receiver);
+      },
+      getPrototypeOf() {
+        throw new Error("canonical encoding doesn't inspect the prototype");
+      },
+    }),
+    get z() {
+      return ++reads;
+    },
+    get a() {
+      return ++reads;
+    },
+    omitted: undefined,
+  };
+  const branch = sessionManager.appendCustomEntry("current", data);
+  function expected() {
+    reads = 0;
+    const records = [sessionManager.getHeader(), ...sessionManager.getEntries()];
+    const bytes = Buffer.from(records.map(canonicalJson).join("\n") + "\n");
+    reads = 0;
+    return bytes;
+  }
+  const original = expected();
+  const pending = parentBranchArtifact(context, artifacts);
+  data.words[0] = "edited";
+  data.mapped[1] = 3;
+  const next = sessionManager.appendCustomEntry("next", null);
+  const captured = await pending;
+  assert.equal(reads, 2);
+  assert.equal(captured.branch, branch);
+  assert.equal(captured.id, sessionManager.getSessionId());
+  assert.deepEqual(await materializeConversation(captured.artifact, artifacts), original);
+  const later = expected();
+  const checkpoint = await parentBranchArtifact(context, artifacts);
+  assert.equal(checkpoint.branch, next);
+  assert.deepEqual(await materializeConversation(checkpoint.artifact, artifacts), later);
+});
+
+test("parent capture rejects malformed entries before publishing even the first chunk", async (t) => {
+  const { artifacts, workspace } = await fixture(t);
+  const sessionManager = SessionManager.inMemory(workspace);
+  for (let i = 0; i < 256; i++) sessionManager.appendCustomEntry("history", i);
+  const last = sessionManager.getEntries().at(-1);
+  assert(last);
+  last.id = "";
+  const port: ArtifactPort = {
+    ...artifacts,
+    async put() {
+      assert.fail("unexpected publication");
+    },
+  };
+  await assert.rejects(parentBranchArtifact({ sessionManager }, port), {
+    code: "context_unavailable",
+  });
 });
