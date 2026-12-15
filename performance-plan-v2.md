@@ -7884,6 +7884,98 @@ verified the result count, revision 134,001 and last
 three events. Usage complete and leases released in
 every run.
 
+### A cancellation receipt can arrive two seconds before its result
+
+`ic-runtime-live-1000-8` in the [control trials](#control-receipts-results-and-inspection-on-disk)
+still needed 1.91 s after the last acknowledgment.
+One worker was waiting on the coordinator. The
+pump takes two cancelled assignments at a time
+when any worker is active. It publishes their
+result artifacts, then appends their settlements.
+That leaves up to 500 separate writer turns for
+1,000 results, even when many cancellations are
+already durable.
+
+Try three changes separately. Find an exact
+target without scanning every follow-up. Let
+adjacent coordinator cancellations for queued
+assignments share one sync, as steering already
+can. Vary just how many cancelled assignments can
+finish per turn. Keep reservations, execution
+capacity and concurrency unchanged. Aim to cut
+the tail below 500 ms without delaying single
+requests, steering, or the first signal to a
+running worker. Measure the full run with an
+independent producer writing every 2 ms.
+
+#### Separating control cost from publication cost
+
+`lab/if-build.py`, Node 26.14, one process
+per variant. The reference for isolating these
+changes is 87cf329 (`ic-tested`). In
+`if-existing-{children,leaf}`, one worker has
+4,096 queued assignments. No nested workers.
+The children case requests descendant cancellation.
+The in-memory writer took 8,270 ms on release,
+1,036 on the reference and 198 with direct
+assignment lookup. Without descendants the three
+times were 8,307, 989 and 195. Keep the general
+search for actual descendants. Retain the rule
+that an ended assignment with unconfirmed cleanup
+can still receive a cancellation.
+
+`if-bursty` uses Btrfs, 1,000 distinct queued
+assignments and one live worker. Await each eight
+command replies. Every 32 assignments, steer the
+live worker and time delivery to the scripted
+backend and its durable consumption checkpoint.
+Result time starts at each cancellation. Wall
+here starts at the first request and ends after
+the live worker settles. Times in ms, single
+trials to select further experiments.
+
+| Control sync | Results per turn | Ack p95 | Result p95 | Input to backend p95 | Consumption p95 | Pipe p99 during requests | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reference | 2 | 14.96 | 1,813 | 37.32 | 56.77 | 1.77 | 3,653 |
+| Separate | 16 | 20.83 | 68 | 37.64 | 76.72 | 1.95 | 2,336 |
+| Share after first | 2 | 12.16 | 1,819 | 26.46 | 37.36 | 2.19 | 3,094 |
+| Share all eligible | 2 | 11.71 | 1,806 | 23.26 | 52.64 | 2.33 | 2,949 |
+| Share all eligible | 4 | 10.10 | 917 | 14.29 | 31.34 | 2.31 | 1,785 |
+| Share all eligible | 8 | 18.97 | 692 | 36.95 | 54.39 | 2.50 | 2,053 |
+| Share all eligible | 16 | 23.09 | 62 | 34.91 | 67.06 | 2.42 | 1,802 |
+
+The last row gave fast results but lost on
+acknowledgment and consumption. `if-ones` with
+one outstanding request gave 5.80 → 7.92 ms
+ack p95, wall 3.76 → 4.41 s. With 32 at once
+(`if-heavy`) it gave 70.51 → 22.23 and
+6.30 → 1.13 s. With eight live cancellations
+interspersed in 1,024 at width 16
+(`if-stop-live`), the signal p95 fell from
+34.41 to 31.25 and live settlement from
+185 to 101. Stop position cycles through
+the first, middle and last request of a group.
+Test explicit boundaries around a live request,
+one owner check for an atomic group before the
+normal append checks, and smaller publications
+while a stop or delivery is pending.
+
+`if-order` compared release, the reference,
+`if-tail8` and `if-all8`. Each matched on
+372 replies and reads, including 20 rejections,
+34 retained views, replay, 18 retries after
+reopening and the original journal bytes after
+retry. All wrote 323 frames. The number of
+journal syncs was 319, 319, 171 and 143.
+`if-crash` tested all four with throws and
+abrupt exits at both sides of write, sync and
+directory sync after at least 1, 4 and 9
+control writes. All 144 cases recovered a
+contiguous prefix, preserved the owner evidence,
+refused premature takeover and gave the same
+ten revisions after retry. A throw exposed
+only acknowledged revisions in memory.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -13126,6 +13218,120 @@ Reject a new representation if its gains vanish
 at the runtime boundary or it adds material cost
 to smaller queues.
 
+#### Competing designs for ordered assignments
+
+`lab/id-group.py`, `ie-order.py` and
+`il-layout.py`, one trial per prototype.
+`ia-scan.mjs` times the in-memory writer,
+including command preparation, validation, staging,
+publication and a readiness check after each call.
+It yields to the loop every 64 commands. Replay
+starts with decoded transitions. Process startup,
+the oracle and disposal are outside both timers.
+
+In `id-screen-add`, 10,000 additions on 87cf329
+took 1,328 ms to write and 607 to replay. Replacing
+spread with concat and slice took 4,371 and 3,527.
+Filling a preallocated array by hand took 1,962
+and 1,245. Using concat only when appending took
+1,765 and 937. Splitting each ordered set into
+immutable pages of 128 took 1,010 and 306. Widening
+only the hash directory took 1,245 and 505.
+Both together took 937 and 221. Widths 32 and
+512 took 936 and 991 to write.
+
+A full list now costs more to read the first time.
+`id-screen-live` cycles over 64 workers, reads
+the first key after every addition and asks for
+the first ready assignment every 32. Reference
+1,070 ms including 19 ms of queries. Pages
+with the wider directory 1,334 including 365 ms
+of queries. Check how often the real terminal
+needs the first key, count or complete list.
+
+`id-track-follow` used 32,768 assignments on
+one worker. The array append prototype took
+11,870 ms to write and 9,408 to replay, pages
+with the wider directory 2,412 and 822.
+Deferring index creation through consecutive
+top-level admissions replayed this particular
+sequence in 343. This treats some transitions
+differently and can still require a full rebuild
+before a dependent command. It does nothing for
+the incremental writer. Prefer a common path.
+
+`ie-large-follow` replaces the hash buckets
+with pages of entries addressed by assignment
+sequence. Write 2,401 → 1,943 ms, replay
+831 → 429. A second level of indirection
+gave 1,911 and 419. With 32,768 distinct
+workers (`ie-large-add`) the same three
+write times were 2,971, 2,519, 2,512.
+The sequence alone is a poor key for arbitrary
+external snapshots. Gaps can grow a sparse
+array, duplicate numbers can alias entries,
+and references can name a missing assignment.
+Keep testing the original keys and a two-level
+hash directory. In `il-queue-{follow,add,ended}`
+on 16,384 assignments, shorter page headers
+and sparse directories gave no consistent gain.
+`il-check-*`, `il-mixed` and `il-qcheck`
+matched on scheduling, cancellation and replay.
+
+#### Why two additions at once can cost more than one
+
+The reducer used to copy the workers, assignments,
+latest sequence and inbox tables once per batch
+when inserting multiple rows. A writer accepting
+one assignment can reuse its draft. At two
+assignments every new command copies the previous
+history again. The independent reader also paid
+for those copies during full replay.
+
+`lab/ik-batch.py`, `ij-order.mjs`. Every new
+worker depends on one root. At 4,096 workers,
+`ik-write-*` varied the number added in each
+call. One Node 26.14 process per cell, time
+in ms for admission / replay. The last two
+rows use pages for both ordering and entries.
+The last row also seals a full tail of the
+root's dependent list instead of copying the
+prefix on every new link.
+
+| Design | One | Two | All 4,096 |
+| --- | ---: | ---: | ---: |
+| 87cf329 | 512 / 157 | 3,963 / 3,577 | 225 / 46 |
+| Writer updates throughout | 520 / 166 | 394 / 113 | 236 / 46 |
+| Bulk copy at least as many rows as the next sequence | 524 / 161 | 443 / 118 | 222 / 46 |
+| Same, plus pages | 429 / 97 | 356 / 80 | 238 / 52 |
+| Same, plus sealed lists | 419 / 89 | 345 / 71 | 238 / 45 |
+
+`ik-root-1` at 32,768 workers, one at a time.
+Paging just the sets and entries took 6,535 / 4,213.
+Concat on the root's dependent list gave 6,195 / 3,952.
+Sealing that list gave 2,429 / 463. Minor faults
+during replay fell from 1,888,566 to 2,446.
+At eight per request, `ik-root-8` gave
+2,175 / 945, 2,080 / 844 and 1,523 / 312.
+The dependency usually has only one successor.
+Check the cost of keeping short lists simple
+before taking the extra indexing code.
+
+The first `ij-fixture` tried a new internal saved
+replay entry point on release. It was absent.
+`ij-check` uses the release reducer on the same
+frames there. The comparison includes an independent
+readiness calculation, capacity changes, shuffled
+release, a join, cancellation, old views and restored
+indexes. `ik-check-*`, `ik-mixed-*`, `ik-write-*`
+and `ik-root-*` agree within each fixture.
+`in-check-after` and `in-check-free` repeat
+admissions through the durable runtime. All four
+arms matched on 140 three-worker commands, retained
+views, both kinds of reopen and exact retries.
+Extend this to larger histories with the cost of
+checkpointing and external input included.
+
 ## Large checkouts from capture through patch handoff
 
 Return to the 10,000-file case. Use v0.2.2 as control,
@@ -16760,6 +16966,96 @@ expected behavior, including conservative refusals
 of a valid view. These counts cover repeated cases
 at different boundaries.
 
+#### Which copy pays for the hash?
+
+`wl-profile-files/ic-tested-1`, Node 26.14 on
+Btrfs. Four changes to one file, 16 MiB plus one
+byte, alternating two different artifacts. The
+timer here covers `writeApplicationFile`, including
+syncs. There is no Git command or journal transition
+in this probe. The CPU profile attributes 107 ms
+to SHA updates. Existing checkout bytes account
+for 47 ms. Verifying the new contents takes 30 ms
+in the caller and 30 ms in the artifact reader.
+They both hash the same bytes.
+
+Compare three ways to avoid blocking input.
+
+1. Take the verified result of the checkout
+   reader directly. Identify the precise function
+   by identity, as for the run's file reader. No
+   new capability for a wrapped or replaced read.
+2. Yield between parts of the hash on the already
+   allocated file. The temporary and final buffers
+   still have to be allocated and filled.
+3. Verify while reading. A check of the existing
+   checkout only needs its length and digest, so
+   keep two blocks and reuse them. Start the next
+   read before hashing the current block. Keep
+   the final length, identity, path, mode and
+   change checks on the open destination.
+
+`wm-stress` repeats the probe with 64 MiB plus
+seven bytes. Four reads of retained artifacts,
+then four writes as above. An independent process
+sends numbered lines every 2 ms. Tail is p99
+from sending a line to receiving it during the
+write phase. One process per prototype, ms.
+
+| Change from 87cf329 | Reads | Writes | CPU for writes | Tail |
+| --- | ---: | ---: | ---: | ---: |
+| None | 419 | 974 | 1,161 | 54.32 |
+| Private copies at remaining boundaries | 541 | 1,135 | 1,424 | 59.21 |
+| Plus exact checkout reader | 295 | 947 | 1,154 | 29.77 |
+| Instead slice both retained and destination hashes | 538 | 1,094 | 1,370 | 27.92 |
+| Both | 300 | 868 | 1,070 | 0.54 |
+| Both, verify retained contents while reading | 214 | 772 | 988 | 0.90 |
+
+`lab/wm-build.py` and `wm-verify-*` cover
+all 53 adapter checks for each design on Node
+22.19, 24.19 and 26.14. `wm-wide-*` includes
+profiles with file, wrapped and reused views.
+`wm-narrow` keeps 4 KiB reads in the comparison.
+
+#### Do we need a whole buffer to check a destination?
+
+`wn-wide`, same large fixture, three trials.
+Medians, ms for four writes. All designs check
+the full SHA and read through EOF.
+
+| How to read the files | Wall | CPU | Input p99 |
+| --- | ---: | ---: | ---: |
+| Previous best, full destination | 784 | 984 | 0.94 |
+| One 512 KiB block for destination | 544 | 636 | 0.98 |
+| Two alternating blocks | 527 | 613 | 0.92 |
+| Two blocks and read directly into result for full artifacts | 541 | 723 | 0.60 |
+| Same with one shared file loop | 491 | 709 | 0.61 |
+| Same with 2 MiB blocks | 485 | 720 | 2.38 |
+
+A separate request into each slice of the
+output saved some wall time and cost at least
+96 ms more CPU. Keep the alternating blocks
+for both paths. In `wn-wrapped`, using the
+same reader behind a wrapper still caused a
+pause while copying the borrowed view. Preparing
+the pages of the private destination in 1 MiB
+slices *before* requesting the view took p99
+from 16.47 to 2.52 ms during five 32 MiB reads.
+Wall 286 → 282 ms, CPU 490 → 485. The copy
+after receiving the bytes must remain immediate.
+Retain the checkout buffer's 64 MiB ceiling on
+advance allocation. `wn-reuse-view` also reads
+successive artifacts through one recycled view.
+
+Test this combination separately. Check busy
+input as well as CPU, peak memory, close and
+exit on both small and large files. Repeat with
+the actual store, its Git helper and recovery
+journal. In particular, change the staged file
+after the write, after sync and before rename.
+Check the first bytes that reach the user's
+checkout as well as the state after recovery.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -17772,3 +18068,68 @@ All 78 → 66 Running labels over 100 ms at that
 size were outside the first viewport. For 110
 workers in view on both builds, Running took
 26.48 → 19.73 ms.
+
+### When Fleet has to follow a long admission burst
+
+The [ordered assignment experiments](#competing-designs-for-ordered-assignments)
+showed a cost to reading a full list when we only
+want the first key or the count. Check that in the
+router. `im-screen-{rounds,add,follow}` builds a
+stream of 8,192 committed admissions and passes
+them to `ScreenRouter` with a `PinataScreen`,
+reduced motion and a fixed clock. Yield every 64
+events. Draw 37 times across 120, 60 and 30
+columns, including at page boundaries. Read back
+revision, count and selection after each event.
+Retain three older views and check them at the end.
+The timer includes render requests, composition
+and selection checks. It excludes building the
+input, terminal I/O and verification of old views.
+
+One profile per arm, Node 26.14. Time in seconds.
+Round robin uses 64 workers. Add uses a distinct
+worker each time. Follow keeps one worker.
+
+| Reader | Round robin | Add | Follow |
+| --- | ---: | ---: | ---: |
+| Release | 6.41 | 6.55 | 5.87 |
+| 87cf329 | 5.92 | 6.24 | 5.45 |
+| Paged keys and entries | 6.20 | 6.44 | 5.61 |
+| Same, direct first key and count | 5.80 | 6.05 | 5.29 |
+
+All six variants produced the same selected
+assignments and frame hashes in each scenario.
+The number of requested renders can vary with
+asynchronous previews. In the fourth row,
+`selectVisible` alone accounts for 5,001 ms
+of a 5,842 ms round-robin profile. It spends
+3,150 building the visible rows and another
+1,839 finding positions, even if the current
+selection still belongs in the list. The count
+getter costs 1.2 ms. `lab/inclusive.py` counts
+every sample with the function on the stack
+once. Nested times overlap.
+
+`im-compare-{follow,add}` draws just eight times
+in 32,768 additions. The frames still matched.
+Follow took 146, 133 and 126 s on the last three
+designs. Add took 187, 170 and 160. With distinct
+workers, the last design spent a median 0.17 ms
+per event over the first 1,024 events and 12.70
+over the last 1,024. Maximum event-loop delay
+1,088 ms. These are traces with a synthetic source
+and deliberate bursts of 64. Actual typing needs
+a separate PTY and input clock.
+
+Before building any tree, can the router show
+that the selection still belongs? Compare a
+linear scan, an admission-only check, a positive
+test for a visible assignment and a version that
+also covers search. Use the full layout whenever
+a collapsed group, context row, reveal, change
+of owner or filter could change the answer. Aim
+to remove 90% of the work in a long burst without
+making the first draw, navigation or collapse
+slower. Exercise the memory terminal and then the
+standalone viewer in a PTY with arrivals and
+keyboard input scheduled independently.
