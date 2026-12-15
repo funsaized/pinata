@@ -9662,6 +9662,89 @@ RSS then was 354 → 309. Both had 22 descriptors and
 zero active resources. Neither the speedup nor this
 last RSS sample predicts what happens at 5,000 results.
 
+#### Compare both reducers on exactly the same journal
+
+`lab/p2-lpa.sh`. Each fresh process reads the
+134,001 revisions of `kqj-many/kwy-ok-1`. Keep the
+starting snapshot, replay the specified range with
+the one-revision reducer, then replay from the
+beginning into a private projection. Check the
+starting snapshot again, compare the final digest,
+readiness and graph, and compare with the original
+checkpoint. Only the one-revision replay is timed
+in the reducer column.
+
+The last 2,000 revisions in `lpa-tail` used 3.86 s
+on release, 3.88 on `kwy-ok`. CPU samples included
+3.76 and 3.78 s directly in `copyAndSet`. Effect
+intent and observation alone account for 455
+revisions and about 1.83 s. A worker can replace one
+entry on an owned table. The reference reducer has
+to return a new table and keep the old one intact.
+
+Last 8,000 revisions, three rotations per case.
+Force two collections just before reduction in
+`lpa-collect`. Times in seconds except for GC, the
+sum of observed collection durations in ms. The
+first replay to establish the starting state is
+outside these columns.
+
+| Run | Reduce | CPU reducing | GC | Full private replay |
+| --- | ---: | ---: | ---: | ---: |
+| `lpa-nogc` | 14.80 → 14.83 | 14.95 → 15.01 | 188 → 222 | 1.53 → 1.25 |
+| `lpa-collect` | 14.82 → 15.02 | 15.16 → 15.25 | 227 → 223 | 1.63 → 1.40 |
+
+Without forced collection, elapsed through exit was
+22.84 → 22.19 s, CPU 26.02 → 25.37 s and sampled
+peak family RSS 925 → 844 MiB. The tail alone
+doesn't reproduce a 59 s difference. Keep the
+independent check and its cost in the comparison.
+
+One full comparison in `lpa-full`. Release first in
+the table, branch first in the execution order.
+Reduction alone took 133.65 → 129.64 s and the private
+replay 1.58 → 1.38 s. At 10,000 revisions the first
+block on the branch took 1.11 s, compared with 17.99
+for revisions 120,001–130,000. Copying effect tables
+took much of that time. Processing the 15,000 intents
+and their 15,000 outcomes took 56.82 s overall.
+Through exit took 139.91 → 135.64 s, CPU 143.85 →
+139.45 s and peak 1,374 → 1,394 MiB. Right after the
+loop RSS was 721 → 1,382 MiB, after both checks and
+collection 679 → 653. No sampled survivors.
+The long-lived process and a fresh process with
+the same file have different collection histories.
+The reason for the earlier increase remains open.
+
+#### How expensive is a separate table for every revision?
+
+`lab/p2-lpj.sh` keeps the same journal and checks.
+Change only the one-entry copy used by the
+immutable reducer and on the first edit after a
+viewer retains a revision. Compare with a spread
+and computed key on the branch. Times in ms for
+the loop. One initial and two late measurements.
+
+| Method | First 4,000 | Last 2,000 |
+| --- | ---: | ---: |
+| Branch | 337 | 3,885 |
+| Spread then define | 356 | 3,752 |
+| Assign to a dictionary without a prototype | 353 | 4,049 |
+| Loop over keys into that dictionary | 196 | 1,915 |
+| Loop over own names with for-in | 212 | 2,048 |
+| Rebuild from entries | 340 | 4,935 |
+| Loop over keys into an ordinary object | 441 | 2,528 |
+| Spread then assign ordinary fields | 374 | 3,784 |
+
+The fast dictionary gets the ordinary prototype
+back after population. These loops can skip symbol
+properties. Some alternatives can also invoke a
+setter or copy a property that a getter removed.
+Before considering a change, measure an equivalent
+copy that handles those cases. Include the viewer
+retaining snapshots at different frequencies and a
+reader incrementally extending a prior state.
+
 #### Could the previous checkpoint supply most of the next one?
 
 `lab/p4-krs.sh`. Replay both `kqj-many` journals with
@@ -9691,6 +9774,21 @@ the tables after them. A whole-file clone followed by
 edits has little to save here. Measure a layout that
 lets each table grow without moving the next. Include
 copy, comparison, verification, sync and first write.
+
+The first run of `lab/p4-krt.sh` supplied the
+parent directory in place of the retained run and
+failed before reading a journal. Keep the error in
+`logs/p4-krt`. The retry in `lab/p4-lqb.sh` uses
+`kqj-many/kwy-ok-1/runs/retention-1000-5`. Compare
+ordinary publication with an exact clone and
+incremental writes. Separately test padding between
+tables at 256 KiB and 1 MiB. Read and compare reused
+blocks, replace the file and sync the directory.
+The arm that omits the comparison is a lower bound.
+Check parsed data against a full schema pass and
+re-encode to compare with the original file. Padded
+files must also pay for the extra bytes and recovery
+would need to handle the new layout.
 
 #### Lose 64 acknowledgments after 100,000 prior entries
 
@@ -10943,6 +11041,22 @@ a subscription while the host was closing. Check that
 it is rejected and read the current snapshot directly.
 The three-version comparisons above use the corrected
 driver.
+
+#### Rechecking the import cost in an isolated process
+
+`lab/p3-lqd.sh` builds a file with the same static
+imports as the process worker. Compare a direct
+import with loading the SDK before or alongside
+the entry, a synchronous file hook and synchronously
+loading the resolved ES modules. Test both the SDK
+and the entry. Keep the exported model constructor
+identical to the public import and include process
+exit and compile cache publication. Treat incompatible
+graphs as failures. Use the warm and empty compile
+cache results to decide whether to try any of these
+on a supervised process. A 20% saving in module load
+would still leave enrollment, local model refresh and
+the first tool round.
 
 ### Preparing skill resources for independent workers
 
@@ -13819,6 +13933,75 @@ For the 512-entry sessions, elapsed 1,677 / 1,663 /
 278 MiB. Check whether a single weak index design,
 varying size and capacity independently, can protect
 the small cases and keep the 10k gain.
+
+#### Drop the old manager between saves
+
+`lab/p4-lpi.sh` removes the benchmark's reference to the
+manager at each of the five handoffs in `krh-natural`.
+Use a weak reference to see whether collection has already
+cleared it. Three rotations per condition at 100,000 entries
+with the durable store. Sum the five save and five restore
+intervals, in ms. They omit the deliberate pauses. Through
+exit includes them. The control is `kwy-ok`. `kre-proof`
+stores validation for only the last published worker.
+
+| Condition | Release / control / proof | Restore sum | Input p99, first restore | Release → proof through exit | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 384 MiB old space, wait 75 ms | 5,026 / 3,290 / 2,927 | 2,713 / 1,886 / 1,493 | 265 / 205 / 215 | 8,353 → 6,208 | 715 → 701 |
+| Ordinary, wait 450 ms | 4,903 / 3,051 / 2,919 | 2,667 / 1,721 / 1,488 | 260 / 202 / 193 | 10,168 → 8,138 | 800 → 770 |
+
+Only two of 45 handoffs at the lower limit found a
+collected manager, both on the proof variant. None
+at the longer pause did. A weak reference surviving
+a short wait tells us little about long-term retention.
+The weak index can disappear independently of the
+manager. The CPU for ten operations with the ordinary
+heap was 7,167 / 4,498 / 4,535 ms. With the limit it
+was 7,550 / 5,498 / 5,131.
+
+#### Distinguish the number of retained workers from the size of a session
+
+`lab/p4-lpm.sh`. Keep ID sets weak regardless of size.
+A cacheable save supplies a session ID, ordered ID
+signature, prefix size and digest, entry count, content
+size and digest. Bound publication records to the latest
+per worker for up to 64 workers on one artifact port.
+Allow a restore to reuse validation only after verifying
+the actual chunks, full content and prefix. Count the
+last entry only for that whole-file match. A later save
+still has to check the final entry and verify any reused
+prefix. The existing manager, branch and entry checks
+remain. No manager or writable ID set belongs to the port.
+
+Three rotations, two on the last row. Node 26, Btrfs.
+Use the same driver and boundaries as `kri-peers`.
+Times in ms, median of sums over the rounds. `lpm-short`
+reduces the number of workers to 16, `lpm-threshold`
+limits proofs to prefixes over 1 MiB and `lpm-all`
+uses the existing entry limit for every indexed session.
+
+| Workers × entries, rounds | Release | Control | 16 slots | Over 1 MiB | All | Control → all input p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 × 600, four serial | 416 | 383 | 351 | 369 | 330 | 2.00 → 1.29 |
+| 32 × 1k, three parallel | 1,101 | 911 | 861 | 1,032 | 731 | 77.56 → 57.47 |
+| 8 × 4,096, four parallel | 1,250 | 920 | 656 | 637 | 617 | 36.98 → 45.30 |
+| 8 × 10k, three parallel | 2,126 | 1,434 | 1,110 | 1,042 | 984 | 68.07 → 78.78 |
+| 8 × 10k, three serial | 2,272 | 1,667 | 1,108 | 1,101 | 1,074 | 19.11 → 19.23 |
+| 64 × 1,024, four parallel | 3,090 | 2,631 | 2,947 | 3,559 | 1,924 | 128 → 107 |
+
+Reducing to one slot took 1,462 ms on the parallel
+10k test and lifting the threshold to 4 MiB took 1,518.
+All proofs reduced median open to 123 from 281 ms,
+median save 160 → 157, CPU 2,205 → 1,744. In the 32-worker
+case save took 124 → 137. In the serial 10k case
+collected heap was 38.7–38.8 MiB but idle RSS went
+270 / 295 / 331 MiB for release / control / all.
+
+All arms agreed on retained data and `lpm-alias`
+(14 cases). Up to 109 descriptors, no observed
+survivors in 122 processes. Repeat with sustained
+traffic. Measure allocator retention and input around
+the SDK open before adopting this change.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -22181,6 +22364,65 @@ to work for supervisors, old readers, application, repair
 and recovery before any speedup could count. Reject this
 adapter. Leave individual immutable blob paths intact.
 
+#### Would a synchronous write avoid the file sync queue?
+
+`lab/p5-lpg.sh`, Linux, Node 26.14, Btrfs. Use the
+`kxc` fixture with 2,048 files. Compare the ordinary
+path, a direct small write that finishes any short
+write with `writeFile`, opening with `O_SYNC`, and
+both changes. Keep directory syncs. The last row
+omits the file sync with no substitute and is only a
+diagnostic. Three rotations in ms. The first three
+columns time materialization, the last two the first
+publication of each distinct blob in a new store.
+
+| Write / flush | One directory | Padded | Split | Small blobs | Padded blobs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 633 | 575 | 926 | 905 | 744 |
+| Direct | 635 | 667 | 954 | 739 | 686 |
+| O_SYNC | 589 | 727 | 1,195 | 913 | 933 |
+| O_SYNC plus explicit flush | 597 | 676 | 958 | 1,179 | 876 |
+| Direct O_SYNC | 703 | 733 | 1,121 | 941 | 939 |
+| Direct O_SYNC plus explicit flush | 586 | 610 | 917 | 879 | 909 |
+| No file flush | 321 | 299 | 702 | 324 | 356 |
+
+Direct writes to small blobs look faster by comparing
+medians, but the paired median was 0.96× with only one
+win. The padded checkout got slower in all three pairs.
+CPU for both blob shapes through exit with direct writes
+took 2,806 vs 2,987 ms. Through exit for the checkout,
+3,566 vs 3,456. `lpg-guard` and `lpg-owner` checked
+the fixtures, including empty files and links. Reopening
+a store with the same kernel cache doesn't establish
+durability after a crash. Reject the shortcuts and keep
+the portable file and directory flushes.
+
+#### What changes when several workers use one frozen tree?
+
+The 128-plan benchmark leaves the destinations
+unprepared. The dirty checkout benchmark prepares a
+single destination. Neither measures concurrent Git
+command scopes against the same source. In
+`lab/p5-lqe.sh` take the dirty fixture, freeze once
+through the durable owner and prepare one, four
+or eight independent worktrees with the setup command.
+Trace the commands, their supervisors and file
+materialization. Include committed and dirty inputs.
+Charge setup, release and the next use separately.
+Check every file, the ignored selection and the link
+where supported. Leave different edits in each checkout
+and verify them after reopening each workspace. Compare
+the source and destination indexes and original HEAD.
+No provider runs here.
+
+If preparing eight destinations costs over four times
+as much as one, look for repeated work on the shared
+input. Seek at least a 20% reduction in preparation
+time without sharing any supervisor, bypassing blob
+checks or assuming a prior Git object is still available.
+Check command and aggregate process CPU, input delay,
+open descriptors, peak memory and cleanup together.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -24571,3 +24813,60 @@ rows are still unfinished (`lpk-skip`) gave 14.64 and
 (`lpk-erase`) gave 14.43 and 272. Repeat at both
 512 and 24,576 assignments before choosing. Measure
 the initial query and unrelated searches separately.
+
+#### Replacing rows in search results between frames
+
+`lab/p6-lph.sh`. An execution update leaves the
+searchable text intact. `lph-plain` finds the old row
+by identity, copies the result on the first edit after
+a read and updates that private copy on subsequent
+edits. Seven variants explored testing membership,
+replacing the append buffer with the same scheme
+and retaining fewer prefixes. The full-scan
+differential, including previously returned arrays,
+agreed across all eleven builds in `lph-diff`.
+
+Three rotations in `lph-changes-24576`. Total query
+time inside the viewer in ms, excluding the event
+between queries. For searches that matched some rows,
+`kwy-ok` took 291, the four-query `kfz-base` 155 and
+`lph-plain` 103. During admission in `lph-active-24576`
+these took 235, 24 and 23. Copying a list of matches
+can pay off for repeated queries. It also adds a scan
+on edits that never lead to a search.
+
+Two rotations with the PTY in `lph-prepare-mixed`,
+`lph-settle-mixed` and `lph-settle-nohit`. Each cell
+is key to visible output p95 / CPU during the work in ms.
+
+| Build | Preparing | Settling | Settling, no hits |
+| --- | ---: | ---: | ---: |
+| Branch control | 15.32 / 462 | 17.62 / 465 | 35.52 / 1,354 |
+| Four queries | 13.39 / 218 | 13.35 / 232 | 3.16 / 66 |
+| Update private results | 14.19 / 208 | 14.62 / 231 | 3.19 / 63 |
+| Keep just two | 13.72 / 201 | 15.30 / 229 | 14.26 / 94 |
+
+The more complicated update doesn't improve on keeping
+four queries at the terminal. Reject it. The big
+difference on misses is also available with just
+the current prefix.
+
+#### Deleting the last character in a narrow search
+
+A manual check of
+`lpk-settle-nohit/lpk-short-1/trace.json` at 30 columns
+found a misleading shortcut. The prompt said to use
+`/` while editing. That inserts a literal slash. A
+longer query also hid the cursor, as the view clipped
+the end. Backspace segmented the entire query, built
+an array, removed the last cluster and joined the rest.
+
+`lab/p6-lqc.sh` compares deleting one cluster directly
+with two ways to show the end. One measures the full
+query with Pi's width and column functions. The other
+starts at the caret and measures only clusters that
+could fit. Keep the text filter and control character
+handling. Check a short search, pasted text, a joined
+emoji, a combining accent and a flag. Require a visible
+caret on overflow, unchanged query contents, a complete
+shortcut and bounded rows at all three widths.
