@@ -156,6 +156,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
               ref: launch.worker.context,
               artifacts: launch.artifacts,
               model,
+              signal,
             })
           : opened;
       const initialEntryCount = manager.getEntryCount();

@@ -280,3 +280,16 @@ export async function replaceProjection(
   await syncDirectory(dirname(path));
   await fault?.(`${phase}.directory-sync.after`);
 }
+
+// Copy only fully encoded private blocks, leaving a turn between large slices.
+export function* joinBlocks(parts: Buffer[]): Generator<void, Buffer> {
+  if (parts.length === 1) return parts[0];
+  const joined = Buffer.alloc(parts.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+    yield;
+  }
+  return joined;
+}

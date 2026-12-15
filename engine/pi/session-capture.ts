@@ -1,6 +1,7 @@
 import { types } from "node:util";
 import { canonicalJson } from "../contracts/digest.ts";
 import { finishReplay } from "../storage/replay.ts";
+import { joinBlocks } from "../storage/io.ts";
 
 type Layout = { order: string[]; sorted: string[]; labels?: string[] };
 type Captured =
@@ -94,15 +95,7 @@ function* sessionBytes(records: Captured[]): Generator<void, Buffer> {
     }
   }
   if (block) parts.push(Buffer.from(block));
-  if (parts.length === 1) return parts[0];
-  const joined = Buffer.alloc(parts.reduce((sum, part) => sum + part.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    joined.set(part, offset);
-    offset += part.length;
-    yield;
-  }
-  return joined;
+  return yield* joinBlocks(parts);
 }
 
 export async function captureSession(entries: readonly unknown[]): Promise<Buffer> {

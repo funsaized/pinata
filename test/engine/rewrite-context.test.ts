@@ -200,6 +200,82 @@ test("a parent seed reader receives a private copy of the requested reference", 
   assert.deepEqual(requested, first.artifact);
 });
 
+test("parent projection snapshots redactions, branch and publisher before the first read", async (t) => {
+  const f = await fixture(t);
+  const source = SessionManager.inMemory(f.workspace);
+  const first = source.appendMessage({ role: "user", content: "secret", timestamp: 1 });
+  source.appendMessage({ role: "user", content: "second", timestamp: 2 });
+  const checkpoint = await f.checkpoint(source);
+  const original = structuredClone(checkpoint);
+  const options = { checkpoint, artifacts: f.artifacts, redactValues: ["secret"] };
+  const pending = freezeConversationSeed(options);
+  checkpoint.branch = first;
+  checkpoint.artifact.size++;
+  options.redactValues.length = 0;
+  options.artifacts = {
+    ...f.artifacts,
+    async put() {
+      throw new Error("replaced");
+    },
+  };
+  const { artifact, seed } = await pending;
+  assert.deepEqual(seed.source, original);
+  assert.equal(seed.messages.length, 2);
+  assert.deepEqual(seed.messages[0].content, [{ type: "text", text: "[redacted]" }]);
+  assert.equal(Buffer.from(await f.artifacts.read(artifact)).toString(), canonicalJson(seed));
+});
+
+test("large parent imports stop before another append after cancellation or a file edit", async (t) => {
+  const f = await fixture(t);
+  const parent = SessionManager.inMemory(f.workspace);
+  parent.appendMessage({ role: "user", content: "large", timestamp: 1 });
+  const source = await f.checkpoint(parent);
+  const part = { type: "text", text: "x".repeat(24 * 1024) };
+  const messages = Array.from({ length: 384 }, (_, i) => ({
+    role: "user",
+    source: "item-" + i,
+    content: [part],
+  }));
+  const ref = await f.artifacts.put(
+    Buffer.from(
+      canonicalJson({ schemaVersion: 1, source, messages, summaries: [], omissions: [] }),
+    ),
+  );
+  assert(ref.size > 8 * 1024 * 1024);
+  let clock = performance.now();
+  t.mock.method(performance, "now", () => (clock += 10));
+  for (const action of ["edit", "cancel"]) {
+    const manager = SessionManager.create(f.workspace, join(f.directory, "sessions"));
+    const path = manager.getSessionFile();
+    assert(path);
+    const controller = new AbortController();
+    let interruptedAt = 0;
+    const append = manager.appendMessage.bind(manager);
+    t.mock.method(manager, "appendMessage", (message: Parameters<typeof append>[0]) => {
+      const id = append(message);
+      if (manager.getEntryCount() === 1)
+        setImmediate(() => {
+          interruptedAt = manager.getEntryCount();
+          if (action === "cancel") controller.abort();
+          else writeFileSync(path, "keep my edit");
+        });
+      return id;
+    });
+    await assert.rejects(
+      initializeConversationSeed(manager, {
+        ref,
+        artifacts: f.artifacts,
+        model: { api: "openai-responses", provider: "local", id: "child" },
+        signal: controller.signal,
+      }),
+      action === "cancel" ? { name: "AbortError" } : { code: "context_unavailable" },
+    );
+    assert(interruptedAt > 0 && interruptedAt < messages.length);
+    assert.equal(manager.getEntryCount(), interruptedAt);
+    if (action === "edit") assert.equal(await readFile(path, "utf8"), "keep my edit");
+  }
+});
+
 test("siblings project one parent checkpoint per command and verify the seed on every import", async (t) => {
   const f = await fixture(t);
   const manager = SessionManager.inMemory(f.workspace);
