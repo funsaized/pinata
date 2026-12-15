@@ -26,6 +26,7 @@ import {
   type Worktree,
 } from "../contracts/index.ts";
 import { ApplicationStore } from "../application/index.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
 import { isMissing, replaceProjection, syncDirectory, type FaultHook } from "../storage/io.ts";
 import { fileBatches } from "../storage/file-batches.ts";
 import { manifestBytes, readManifest } from "./manifest.ts";
@@ -75,6 +76,15 @@ async function plannedPath(path: string): Promise<string> {
     if (!isMissing(error)) throw error;
     return join(await plannedPath(dirname(path)), path.slice(dirname(path).length + 1));
   }
+}
+
+async function readPlan(ref: ArtifactRef, artifacts: ArtifactPort): Promise<WorkspacePlan> {
+  const bytes = await readVerifiedBytes(
+    ref,
+    artifacts,
+    () => new DomainError("conflict", "Workspace plan artifact content changed"),
+  );
+  return workspacePlanSchema.parse(JSON.parse(bytes.toString("utf8")));
 }
 
 async function saveManifest(
@@ -234,9 +244,7 @@ export class WorkspaceLayer implements WorkspacePort {
     const artifact = request.worker.workspacePlan;
     if (!artifact)
       throw new DomainError("context_unavailable", "Worker has no frozen workspace plan");
-    const plan = workspacePlanSchema.parse(
-      JSON.parse(Buffer.from(await request.artifacts.read(artifact)).toString("utf8")),
-    );
+    const plan = await readPlan(artifact, request.artifacts);
     const root = await canonicalWorkspace(this.options.root);
     if (
       plan.run !== request.ref.run ||
@@ -559,13 +567,14 @@ export class WorkspaceLayer implements WorkspacePort {
         }
       }
       if (plan.mode === "worktree" && request.worker.access === "write") {
-        const config = request.worker.config
-          ? configSchema.parse(
-              JSON.parse(
-                Buffer.from(await request.artifacts.read(request.worker.config)).toString("utf8"),
-              ),
+        const bytes = request.worker.config
+          ? await readVerifiedBytes(
+              request.worker.config,
+              request.artifacts,
+              () => new DomainError("conflict", "Workspace configuration artifact content changed"),
             )
-          : configSchema.parse({});
+          : undefined;
+        const config = configSchema.parse(bytes ? JSON.parse(bytes.toString("utf8")) : {});
         let selection = await resolveSetup(config.setup, plan.destination);
         const shellTool = process.platform === "win32" ? "powershell" : "bash";
         if (selection.command && !request.worker.grants.tools.includes(shellTool)) {
@@ -965,9 +974,7 @@ export class WorkspaceLayer implements WorkspacePort {
       const operation = await operations.read();
       if (!operation)
         throw new DomainError("context_unavailable", "Capture has no retained workspace plan");
-      const plan = workspacePlanSchema.parse(
-        JSON.parse(Buffer.from(await artifacts.read(operation.plan)).toString()),
-      );
+      const plan = await readPlan(operation.plan, artifacts);
       if (plan.destination !== prepared.cwd || plan.run !== ref.run || plan.worker !== ref.worker)
         throw new DomainError(
           "capability_denied",

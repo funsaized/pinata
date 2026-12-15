@@ -14,6 +14,7 @@ import {
   type ArtifactRef,
   type AssignmentRef,
 } from "../contracts/index.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
 import {
   digestBytes,
   isExisting,
@@ -173,11 +174,12 @@ export async function freezeIncluded(
   return artifacts.put(Buffer.from(canonicalJson(observation)));
 }
 
-async function readArtifact(reference: ArtifactRef, artifacts: ArtifactPort): Promise<Buffer> {
-  const bytes = Buffer.copyBytesFrom(await artifacts.read({ ...reference }));
-  if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
-    throw new DomainError("conflict", "Included-file evidence integrity failure");
-  return bytes;
+function readArtifact(reference: ArtifactRef, artifacts: ArtifactPort): Promise<Buffer> {
+  return readVerifiedBytes(
+    reference,
+    artifacts,
+    () => new DomainError("conflict", "Included-file evidence integrity failure"),
+  );
 }
 
 export async function readIncluded(

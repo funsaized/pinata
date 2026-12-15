@@ -31,7 +31,7 @@ import {
 import { ApplicationLock } from "./lock.ts";
 import { applicationLeaseSchema, type ApplicationLease } from "../contracts/application.ts";
 import { ApplicationHelpers, type ApplicationHelperOptions } from "./helpers.ts";
-import { applicationArtifacts, type ApplicationArtifacts } from "./artifacts.ts";
+import { applicationArtifacts, verifiedArtifact, type ApplicationArtifacts } from "./artifacts.ts";
 import { repository } from "../workspace/location.ts";
 import { decodeManifest } from "../workspace/manifest.ts";
 import { manifestAtTree } from "../workspace/tree.ts";
@@ -47,7 +47,6 @@ import {
   readApplicationFile,
   sameFile,
   validateApplicationPath,
-  verifiedArtifact,
   writeApplicationFile,
 } from "./files.ts";
 
@@ -305,7 +304,7 @@ export class ApplicationStore {
 
   private async manifest(ref: ArtifactRef, signal?: AbortSignal): Promise<WorkspaceManifest> {
     signal?.throwIfAborted();
-    const bytes = Buffer.from(await verifiedArtifact(this.artifacts, ref));
+    const bytes = await verifiedArtifact(this.artifacts, ref);
     const manifest = await finishReplay(decodeManifest(bytes), journalSliceMs);
     if (manifest.observation.status !== "stable")
       throw new DomainError("conflict", "Application requires a stable saved workspace snapshot");
@@ -387,7 +386,7 @@ export class ApplicationStore {
     destinationRepository: RepositoryObservation;
   }> {
     const snapshot = workspaceSnapshotSchema.parse(
-      JSON.parse(Buffer.from(await verifiedArtifact(this.artifacts, ref)).toString("utf8")),
+      JSON.parse((await verifiedArtifact(this.artifacts, ref)).toString("utf8")),
     );
     if (snapshot.mode !== "worktree" || !snapshot.baseTree || !snapshot.tree)
       throw new DomainError(

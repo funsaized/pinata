@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { applicationArtifacts } from "../../engine/application/artifacts.ts";
+import { readApplicationFile, writeApplicationFile } from "../../engine/application/files.ts";
+import { applicationArtifacts, verifiedArtifact } from "../../engine/application/artifacts.ts";
 import type { ArtifactPort } from "../../engine/contracts/backend.ts";
 import { digestBytes, type FaultHook } from "../../engine/storage/io.ts";
 import { applicationFixture } from "./rewrite-application-fixture.ts";
@@ -22,13 +23,115 @@ async function checkout(t: TestContext, read: ArtifactPort["read"], fault?: Faul
     },
     fault,
   );
-  return { artifacts, files: join(directory, "artifacts") };
+  return { root: directory, artifacts, files: join(directory, "artifacts") };
 }
 
 function reference(value: number) {
   const bytes = Buffer.alloc(16, value);
   return { digest: digestBytes(bytes), size: bytes.length };
 }
+
+test("staging writes the verified bytes even if a reader reuses its array", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pinata-apply-reader-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, ".pinata"));
+  const bytes = new Uint8Array(16).fill(77);
+  const after = { mode: "100644" as const, blob: reference(77) };
+  const path = "entry.txt";
+  await writeApplicationFile({
+    root,
+    operationId: "write",
+    change: { path, before: null, after },
+    artifacts: {
+      async read() {
+        return bytes;
+      },
+      async put() {
+        throw new Error("Unexpected write");
+      },
+    },
+    async assertRepository() {},
+    fault(point) {
+      if (point === "application.file.entry.txt.write.before") bytes.fill(33);
+    },
+  });
+  assert.equal(bytes[0], 33);
+  assert.deepEqual(await readFile(join(root, path)), Buffer.alloc(16, 77));
+});
+
+test("only the original checkout reader can supply verified bytes directly", async (t) => {
+  const { artifacts } = await checkout(t, async () => Buffer.alloc(16, 1));
+  const ref = reference(1);
+  const original = artifacts.read;
+  await artifacts.retainAll([ref]);
+  let calls = 0;
+  artifacts.read = async function (input) {
+    assert.equal(this, artifacts);
+    const bytes = await original(input);
+    Object.assign(input, reference(2));
+    calls++;
+    return Uint8Array.from(bytes).fill(2);
+  };
+  await assert.rejects(verifiedArtifact(artifacts, ref), { code: "conflict" });
+  assert.equal(calls, 1);
+  assert.deepEqual(ref, reference(1));
+});
+
+test("checking a repeated selection cannot change the identity returned to the caller", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pinata-select-reader-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bytes = Buffer.alloc(16, 1);
+  let reads = 0;
+  const selected = applicationArtifacts(root, {
+    async put() {
+      return reference(1);
+    },
+    async read(ref) {
+      Object.assign(ref, reference(2));
+      reads++;
+      return bytes;
+    },
+  }).selection();
+  assert.deepEqual(await selected.put(bytes), reference(1));
+  assert.deepEqual(await selected.put(bytes), reference(1));
+  assert.equal(reads, 1);
+});
+
+test("checkout reads check the final byte of large artifacts and edited destinations", async (t) => {
+  const bytes = Buffer.alloc(2 * 1024 * 1024 + 1, 3);
+  const ref = { digest: digestBytes(bytes), size: bytes.length };
+  let reads = 0;
+  const { root, artifacts, files } = await checkout(t, async () => {
+    reads++;
+    return bytes;
+  });
+  await artifacts.retainAll([ref]);
+  const path = "original.txt";
+  const target = join(root, path);
+  await writeFile(target, bytes);
+  const before = await readApplicationFile(root, path);
+  assert.deepEqual(before?.blob, ref);
+  bytes[bytes.length - 1] = 4;
+  const retained = await verifiedArtifact(artifacts, ref);
+  assert.equal(retained.at(-1), 3);
+  await writeFile(join(files, ref.digest), bytes);
+  await assert.rejects(verifiedArtifact(artifacts, ref), /Application artifact is corrupt/);
+  assert.equal(reads, 1);
+  await assert.rejects(
+    writeApplicationFile({
+      root,
+      operationId: "remove",
+      change: { path, before, after: null },
+      artifacts,
+      async assertRepository() {},
+      async fault(point) {
+        if (point === "application.file.original.txt.unlink.before") await writeFile(target, bytes);
+      },
+    }),
+    /target changed before removal/,
+  );
+  assert.deepEqual(await readFile(target), bytes);
+});
 
 test("snapshot copies stay private when a serial source reuses its buffer", async (t) => {
   const refs = Array.from({ length: 40 }, (_, i) => reference(i));

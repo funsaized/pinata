@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
-import { types } from "node:util";
 import { z } from "zod";
 import {
   artifactRefSchema,
@@ -12,8 +11,7 @@ import {
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { fileBatches, mapFileBatch } from "./file-batches.ts";
-import { digestFileBytes } from "./io.ts";
-import { fileVerifier } from "./artifact-reader.ts";
+import { fileVerifier, readVerifiedBytes } from "./artifact-reader.ts";
 
 // A byte prefix distinguishes storage manifests from arbitrary user JSON and Pi
 // JSONL. Chunk references are flat; chunks are always raw bytes, never manifests.
@@ -90,34 +88,18 @@ export function readConversationBytes(
   return readBytes(reference, artifacts, read);
 }
 
-async function readBytes(
+function readBytes(
   reference: ArtifactRef,
   artifacts: Reader,
   read = artifacts.read,
   slot?: Buffer,
 ): Promise<Buffer> {
-  const { digest, size } = reference;
-  const input = await Reflect.apply(read, artifacts, [{ digest, size }]);
-  const mismatch = () =>
-    new DomainError("context_unavailable", "Conversation artifact content changed");
-  let bytes: Buffer;
-  if (fileVerifier(read) && Buffer.isBuffer(input)) {
-    // Only this exact file reader verifies a private buffer through EOF.
-    bytes = input;
-  } else {
-    // Read the intrinsic view length before copying into a restore slot.
-    // A short view with a shadowed length would leave a zero-filled suffix.
-    if (
-      !types.isUint8Array(input) ||
-      Reflect.get(Uint8Array.prototype, "byteLength", input) !== size
-    )
-      throw mismatch();
-    if (slot) slot.set(input);
-    bytes = slot ?? Buffer.copyBytesFrom(input);
-    if (bytes.length !== size || (await digestFileBytes(bytes)) !== digest) throw mismatch();
-  }
-  if (reference.digest !== digest || reference.size !== size) throw mismatch();
-  return bytes;
+  return readVerifiedBytes(
+    reference,
+    artifacts,
+    () => new DomainError("context_unavailable", "Conversation artifact content changed"),
+    { read, slot },
+  );
 }
 
 function records(bytes: Buffer): string[] {

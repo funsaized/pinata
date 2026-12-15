@@ -171,6 +171,33 @@ test("instruction discovery checks edits during publication and retries with fre
   assert.equal((await f.snapshot()).files.at(-1)?.content, "edited");
 });
 
+test("a parent seed reader receives a private copy of the requested reference", async (t) => {
+  const f = await fixture(t);
+  const manager = SessionManager.inMemory(f.workspace);
+  manager.appendMessage({ role: "user", content: "First", timestamp: 1 });
+  const first = await freezeConversationSeed({
+    checkpoint: await f.checkpoint(manager),
+    artifacts: f.artifacts,
+  });
+  manager.appendMessage({ role: "user", content: "Next", timestamp: 2 });
+  const second = await freezeConversationSeed({
+    checkpoint: await f.checkpoint(manager),
+    artifacts: f.artifacts,
+  });
+  const requested = { ...first.artifact };
+  await assert.rejects(
+    readConversationSeed(requested, {
+      put: (bytes) => f.artifacts.put(bytes),
+      async read(ref) {
+        Object.assign(ref, second.artifact);
+        return f.artifacts.read(ref);
+      },
+    }),
+    { code: "context_unavailable" },
+  );
+  assert.deepEqual(requested, first.artifact);
+});
+
 test("siblings project one parent checkpoint per command and verify the seed on every import", async (t) => {
   const f = await fixture(t);
   const manager = SessionManager.inMemory(f.workspace);

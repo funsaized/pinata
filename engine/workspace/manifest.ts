@@ -9,6 +9,7 @@ import {
   type WorkspaceEntry,
   type WorkspaceManifest,
 } from "../contracts/workspace.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
 import { decodeRecordArray } from "../storage/record-array.ts";
 import { finishReplay } from "../storage/replay.ts";
 import { validateManifestPath } from "./paths.ts";
@@ -148,7 +149,11 @@ export async function readManifest(
   ref: ArtifactRef,
   artifacts: ArtifactPort,
 ): Promise<WorkspaceManifest> {
-  const bytes = Buffer.copyBytesFrom(await artifacts.read({ ...ref }));
+  const bytes = await readVerifiedBytes(
+    ref,
+    artifacts,
+    () => new DomainError("conflict", "Workspace manifest artifact content changed"),
+  );
   const manifest = await finishReplay(decodeManifest(bytes), sliceMs);
   return finishReplay(verify(manifest), sliceMs);
 }

@@ -61,6 +61,32 @@ async function read(bytes: Buffer): Promise<WorkspaceManifest> {
   });
 }
 
+test("a different valid manifest cannot replace the referenced bytes", async () => {
+  const original = fixture(400);
+  const alternate = structuredClone(original);
+  alternate.entries[1].path = "files/🍬-x.ts";
+  alternate.observation.fingerprint = digestValue({ entries: alternate.entries, repository: null });
+  const bytes = Buffer.from(canonicalJson(original));
+  const replacement = Buffer.from(canonicalJson(alternate));
+  assert.equal(replacement.length, bytes.length);
+  assert.deepEqual(await read(replacement), alternate);
+  const ref = { size: bytes.length, digest: digestBytes(bytes) };
+  const expected = { ...ref };
+  await assert.rejects(
+    readManifest(ref, {
+      async put() {
+        throw new Error("Unexpected write");
+      },
+      async read(input) {
+        input.digest = digestBytes(replacement);
+        return replacement;
+      },
+    }),
+    { code: "conflict" },
+  );
+  assert.deepEqual(ref, expected);
+});
+
 test("large manifest blocks preserve canonical bytes and detach every trusted field", async () => {
   for (const count of [0, 255, 256, 257, 800]) {
     const input = fixture(count);

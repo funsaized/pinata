@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { DomainError, type ArtifactRef } from "../contracts/common.ts";
+import { DomainError } from "../contracts/common.ts";
 import type { ArtifactPort } from "../contracts/backend.ts";
+import { digestOpenFile } from "../storage/artifact-reader.ts";
+import { verifiedArtifact } from "./artifacts.ts";
 import { digestBytes, isMissing, syncDirectory, type FaultHook } from "../storage/io.ts";
 import type { ApplicationChange, ApplicationFile } from "../contracts/application.ts";
 import { isSecretPath } from "../workspace/paths.ts";
@@ -89,7 +91,9 @@ export async function readApplicationFile(
     const before = await file.stat();
     if (!before.isFile())
       throw new DomainError("conflict", `Application target is not a regular file: ${path}`);
-    const bytes = await file.readFile();
+    const changed = () =>
+      new DomainError("conflict", `Application target changed while observed: ${path}`);
+    const digest = await digestOpenFile(file, before.size, changed);
     const after = await file.stat();
     const current = await lstat(join(root, path));
     await assertNoLinks(root, path);
@@ -101,10 +105,10 @@ export async function readApplicationFile(
       before.ctimeMs !== after.ctimeMs ||
       current.isSymbolicLink()
     )
-      throw new DomainError("conflict", `Application target changed while observed: ${path}`);
+      throw changed();
     return {
       mode: process.platform !== "win32" && (after.mode & 0o111) !== 0 ? "100755" : "100644",
-      blob: { digest: digestBytes(bytes), size: bytes.length },
+      blob: { digest, size: before.size },
     };
   } finally {
     await file.close();
@@ -117,19 +121,6 @@ export function sameFile(left: ApplicationFile | null, right: ApplicationFile | 
     : left.mode === right.mode &&
         left.blob.digest === right.blob.digest &&
         left.blob.size === right.blob.size;
-}
-
-export async function verifiedArtifact(
-  artifacts: ArtifactPort,
-  ref: ArtifactRef,
-): Promise<Uint8Array> {
-  const bytes = await artifacts.read(ref);
-  if (bytes.length !== ref.size || digestBytes(bytes) !== ref.digest)
-    throw new DomainError(
-      "conflict",
-      `Application artifact does not match its immutable reference: ${ref.digest}`,
-    );
-  return bytes;
 }
 
 async function syncParent(path: string, phase: string, fault?: FaultHook): Promise<void> {

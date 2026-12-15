@@ -17056,6 +17056,149 @@ after the write, after sync and before rename.
 Check the first bytes that reach the user's
 checkout as well as the state after recovery.
 
+#### Private bytes and alternating blocks together
+
+In the first integration I moved a checkout slice
+from Uint8Array to Buffer. Its fill still asked for
+a full MiB at the end of every file. Buffer rejects
+an end past the boundary. Three existing tests failed
+on uneven sizes, including two on all three Node
+versions. `logs/wn-out-of-range.patch`,
+`logs/wn-checked-*`. The fix shares the bounded
+loop with the new reader and keeps the abort check
+before borrowing the contents.
+
+`logs/wo-checked-*` passed check, 540 focused tests
+on Node 24.19, 25 focused results each on 22.19,
+24.19 and 26.14, API, reference, scripted package
+and docs commands. Vale selected no prose. The
+new combination (`wn-good`) passed all 53 checks
+in `wn-outcome-*` on each runtime. `wn-pw-*` and
+`wn-file-*` repeat the materialization and
+recycled-view probes on each.
+
+`lab/p5-window-pairs.sh`, six fresh rotations per
+workload, Node 26.14 on Btrfs. Medians in ms from
+v0.2.2 to the candidate. Read the manifest three
+times. Alternate two contents eight times through
+the source, retain both, read eight times from
+checkout storage, then write the destination four
+times. The last column uses four reads per reader.
+The 16 MiB files have one extra byte, the 64 MiB
+files seven extra. Check the last contents, edit
+them and verify refusal to remove the file. The
+whole process includes setup, checks, reporting,
+an independent input process and shutdown.
+
+| Metric | File | Wrapped file | Recycled view | 64 MiB file |
+| --- | ---: | ---: | ---: | ---: |
+| Source reads | 168 → 100 | 167 → 199 | 175 → 218 | 417 → 223 |
+| Input p99 during source reads | 15.70 → 1.40 | 16.18 → 3.09 | 20.59 → 6.33 | 57.19 → 1.22 |
+| Checkout reads | 159 → 86 | 157 → 92 | 166 → 91 | 430 → 219 |
+| Writes | 199 → 134 | 201 → 131 | 201 → 133 | 991 → 511 |
+| CPU for writes | 267 → 179 | 278 → 180 | 266 → 187 | 1,174 → 620 |
+| Input p99 during writes | 13.95 → 2.16 | 14.51 → 2.30 | 15.24 → 2.14 | 55.81 → 0.97 |
+| Whole process | 1,087 → 803 | 1,108 → 918 | 1,110 → 964 | 2,835 → 1,695 |
+| CPU | 1,491 → 1,194 | 1,515 → 1,386 | 1,501 → 1,462 | 3,367 → 2,211 |
+| Peak sampled MiB | 308 → 276 | 308 → 293 | 332 → 295 | 275 → 274 |
+
+`wo-files`, `wo-wrapped`, `wo-reuse` and
+`wo-stress`. The last one's paired write speedup
+was 1.93× (1.89–2.02, SD 0.05). Input p99
+during writes improved 57.94× (54.06–64.45,
+SD 3.57). Whole process 1.68× (1.64–1.71,
+SD 0.03). All six pairs improved. Compared with
+87cf329 alone these were 1.95×, 57.60× and 1.56×.
+These are input and file timings for the low-level
+writer. The complete application also checks the
+repository, selection, journal and final destination.
+
+The private copy costs time on both custom ports
+in all six pairs. They can recycle a view after
+a read. Bypassing that copy gave the wrong contents
+in the adapter test. Peak also rose from 276 to
+293 MiB against 87cf329 in `wo-wrapped`.
+The 4 KiB workloads use 1,024 reads. Whole process
+326 → 324 with files, 325 → 328 with the wrapper,
+peak 146 → 148 and 145 → 151 MiB. No clear small
+file speedup. All 108 processes in the six series
+agreed on checks within their workload and left no
+observed descendants. See `wo-short` and `wo-retry`.
+
+To check checkout buffer reuse, repeat the earlier
+materialization probes, six rotations each. Times
+below compare 87cf329 with the new reader. On
+tmpfs, four 64 MiB copies took 257 → 256 ms
+from memory, 328 → 332 from the built-in reader.
+Wrapped reads of 64 × 4 MiB took 429 → 420 ms.
+The same wrapper on Btrfs took 870 → 975 ms
+(CPU 954 → 975). Paired wall ratios spanned
+0.54–1.79. With 512 × 64 KiB on disk, p99 input
+delay rose 2.71 → 2.97 ms, slower in all six
+pairs. `wo-shm-{large,wrapped,tiny,direct}`,
+`wo-disk`, `wo-plain`. All 108 agreed on content
+within the series and left no observed descendants.
+Repeat the disk comparison to separate changes in
+the read path from variance in durable writes.
+
+#### Did the wrong bytes ever reach the checkout?
+
+`wp-edits` uses the actual store and its snapshot
+fixture. Replace, truncate or edit the final byte
+of Piñata's private staging file at three points.
+The points are just after writing, just after
+sync and just before rename. The source artifact
+was correct in every case.
+
+On v0.2.2, 87cf329 and the reader candidate,
+all nine changes reached the checkout. The final
+check detected the conflict too late. The operation
+remained pending and a new owner correctly refused
+to overwrite a third version. In three controls
+that edited the checkout directly, all owners kept
+the edits. Three unmodified controls applied and
+rolled back. This requires interfering with a
+private file during application. There was no
+unexpected write on an ordinary successful path.
+
+`wp-check-*`, `wp-large-*` compare saved snapshots
+and selection from a real worktree. Check the Git
+index, every changed byte, unrelated files, the
+recorded patch, retry of the snapshot request,
+inspection after reopening, rollback and staging
+contents. The fixture runs Git directly. Its
+helper doesn't charge production supervision.
+
+`lab/wq-build.py` tries comparing the still-open
+file against the verified buffer, reopening it for
+a second hash and reopening it for a direct byte
+comparison. Check modes and identity through the
+pre-rename hook. All three caught the nine changes
+before publication and could complete the pending
+operation on reopen. `wq-guards` covers 60 cases
+including a fourth build with single-file recovery
+preflight performed in the writer. The helpers
+check every path up front in multi-file operations
+to avoid changing one path before finding a later
+conflict. With one change, the writer can perform
+that exact check when it reads the path.
+
+`wq-size`, two rotations. Low-level writes
+took 503 ms with the reader change alone,
+544 comparing bytes through the descriptor,
+632 with a second hash and 541 reopening
+for comparison. CPU 610, 658, 776 and 658 ms.
+A reopened path needs a second safe open and
+identity checks. Prefer the original descriptor.
+In `wq-one`, `wq-worktree` and `wq-short`,
+two trials each, moving just the single-path
+preflight and comparing on the descriptor gave
+443 → 434, 558 → 548 and 445 → 446 ms over
+the patch commands. The first two have one
+16 MiB change. The third has 16 short files.
+Too much variation for a timing claim. Expand
+the tests to link substitution and rollback.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived

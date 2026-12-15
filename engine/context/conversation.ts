@@ -15,7 +15,8 @@ import {
 } from "../contracts/context.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import { materializeConversation } from "../storage/conversation.ts";
-import { digestBytes, syncDirectory, writeSynced } from "../storage/io.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
+import { syncDirectory, writeSynced } from "../storage/io.ts";
 
 const privateKey =
   /^(?:api[-_]?key|access[-_]?token|refresh[-_]?token|authorization|cookie|password|secret|credentials?|delegation[-_]?token|host[-_]?token)$/i;
@@ -237,9 +238,11 @@ export async function readConversationSeed(
   artifacts: ArtifactPort,
 ): Promise<ConversationSeed> {
   try {
-    const bytes = Buffer.from(await artifacts.read(ref));
-    if (bytes.length !== ref.size || digestBytes(bytes) !== ref.digest)
-      throw new DomainError("context_unavailable", "Parent conversation seed content changed");
+    const bytes = await readVerifiedBytes(
+      ref,
+      artifacts,
+      () => new DomainError("context_unavailable", "Parent conversation seed content changed"),
+    );
     return validateSeed(JSON.parse(bytes.toString("utf8")));
   } catch (cause) {
     if (cause instanceof DomainError) throw cause;

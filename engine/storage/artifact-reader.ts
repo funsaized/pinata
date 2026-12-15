@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
-import { open, readFile } from "node:fs/promises";
+import { open, readFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { types } from "node:util";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import { digestSchema, type ArtifactRef } from "../contracts/common.ts";
-import { digestBytes, StorageError } from "./io.ts";
+import { digestBytes, digestFileBytes, StorageError } from "./io.ts";
 
 // Only a reader created here can hand raw file bytes directly to a verifier.
 // Custom ports, including wrappers, must still perform their own read.
@@ -23,7 +25,8 @@ export function artifactReader(directory: string): ArtifactPort["read"] {
     directory,
     verify: {
       read: (ref, previous) => readBytes(directory, ref, previous),
-      verifiedWindow: (ref, window) => readWindow(directory, ref, window),
+      verifiedWindow: (ref, window) =>
+        verifyArtifactBytes(directory, ref, window ?? { start: 0, end: ref.size }),
     },
   });
   return read;
@@ -31,6 +34,59 @@ export function artifactReader(directory: string): ArtifactPort["read"] {
 
 export function fileVerifier(read: ArtifactPort["read"]): FileVerifier | undefined {
   return fileReaders.get(read)?.verify;
+}
+
+// A custom port may recycle a view or edit its argument. Verify the
+// private bytes the caller will use, and give the port a separate reference.
+export async function readVerifiedBytes(
+  reference: ArtifactRef,
+  artifacts: Pick<ArtifactPort, "read">,
+  mismatch: () => Error,
+  options: {
+    read?: ArtifactPort["read"];
+    slot?: Buffer;
+    fresh?: boolean;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Buffer> {
+  const { digest, size } = reference;
+  const { read = artifacts.read } = options;
+  const privateReader = fileVerifier(read);
+  let slot = options.slot;
+  if (
+    !privateReader &&
+    (!slot || options.fresh) &&
+    size >= 2 * 1024 * 1024 &&
+    size <= 64 * 1024 * 1024
+  ) {
+    // Touch large destinations in slices before asking for borrowed
+    // bytes. The snapshot itself must complete without yielding.
+    slot ??= Buffer.allocUnsafeSlow(size);
+    const step = 1024 * 1024;
+    for (let offset = 0; offset < size; offset += step) {
+      slot.fill(0, offset, Math.min(size, offset + step));
+      await setImmediate();
+      options.signal?.throwIfAborted();
+    }
+  }
+  const input = await Reflect.apply(read, artifacts, [{ digest, size }]);
+  let bytes: Buffer;
+  if (privateReader && Buffer.isBuffer(input)) {
+    bytes = input;
+  } else {
+    // A short view can shadow its length and leave a previous file's
+    // suffix in a reused slot. Check the intrinsic length before copying.
+    if (
+      !types.isUint8Array(input) ||
+      Reflect.get(Uint8Array.prototype, "byteLength", input) !== size
+    )
+      throw mismatch();
+    if (slot) slot.set(input);
+    bytes = slot ?? Buffer.copyBytesFrom(input);
+    if (bytes.length !== size || (await digestFileBytes(bytes)) !== digest) throw mismatch();
+  }
+  if (reference.digest !== digest || reference.size !== size) throw mismatch();
+  return bytes;
 }
 
 // The caller must verify the bytes it copied before exposing a destination.
@@ -75,55 +131,96 @@ export class FileComparison {
   }
 }
 
-// A file larger than the page cache still needs a fresh hash through EOF.
-// Keep only the requested bytes. Read into the other block while hashing
-// this one so a large continuation doesn't block input for a whole digest.
-async function readWindow(
-  directory: string,
+// Hash through EOF. Start the next read before hashing this block.
+// The destination is optional. Conflict checks only need the digest.
+export async function digestOpenFile(
+  file: FileHandle,
+  size: number,
+  changed: () => Error,
+  keep?: { start: number; bytes: Buffer },
+): Promise<string> {
+  if (!keep && size < 2 * 1024 * 1024) {
+    const bytes = await file.readFile();
+    if (bytes.length !== size) throw changed();
+    return digestBytes(bytes);
+  }
+  const hash = createHash("sha256");
+  const blockSize = FileComparison.blockSize;
+  const blocks = [Buffer.allocUnsafe(blockSize), Buffer.allocUnsafe(blockSize)];
+  let offset = 0;
+  let index = 0;
+  let pending = file.read(blocks[index], 0, blockSize, null);
+  for (;;) {
+    const { bytesRead } = await pending;
+    if (!bytesRead) break;
+    const next = offset + bytesRead;
+    if (next > size) throw changed();
+    const block = blocks[index].subarray(0, bytesRead);
+    index = 1 - index;
+    pending = file.read(blocks[index], 0, blockSize, null);
+    hash.update(block);
+    if (keep) {
+      const from = Math.max(offset, keep.start);
+      const to = Math.min(next, keep.start + keep.bytes.length);
+      if (from < to) block.copy(keep.bytes, from - keep.start, from - offset, to - offset);
+    }
+    offset = next;
+  }
+  if (offset !== size) throw changed();
+  return hash.digest("hex");
+}
+
+// Keep only the requested bytes even though every read must check
+// the whole file. Let callers distinguish absence from corruption.
+export async function readVerifiedFile(
+  path: string,
   { digest, size }: ArtifactRef,
-  { start, end }: ByteWindow = { start: 0, end: size },
+  corrupt: () => Error,
+  window?: ByteWindow,
 ): Promise<Buffer> {
+  if (!window && size < 2 * 1024 * 1024) {
+    const bytes = await readFile(path);
+    if (bytes.length !== size || digestBytes(bytes) !== digest) throw corrupt();
+    return bytes;
+  }
+  const { start, end } = window ?? { start: 0, end: size };
+  const file = await open(path, "r");
+  try {
+    const info = await file.stat();
+    if (
+      !info.isFile() ||
+      info.size !== size ||
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      end < start ||
+      end > size
+    )
+      throw corrupt();
+    const bytes = Buffer.allocUnsafe(end - start);
+    if ((await digestOpenFile(file, size, corrupt, { start, bytes })) !== digest) throw corrupt();
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
+export async function verifyArtifactBytes(
+  directory: string,
+  artifact: ArtifactRef,
+  window?: ByteWindow,
+): Promise<Buffer> {
+  const { digest, size } = artifact;
   const corrupt = () => new StorageError("conflict", `Referenced artifact is corrupt: ${digest}`);
   try {
-    const file = await open(join(directory, "artifacts", digest), "r");
-    try {
-      const info = await file.stat();
-      if (
-        !info.isFile() ||
-        info.size !== size ||
-        !Number.isSafeInteger(start) ||
-        !Number.isSafeInteger(end) ||
-        start < 0 ||
-        end < start ||
-        end > size
-      )
-        throw corrupt();
-      const bytes = Buffer.allocUnsafe(end - start);
-      const hash = createHash("sha256");
-      const blockSize = FileComparison.blockSize;
-      const blocks = [Buffer.allocUnsafe(blockSize), Buffer.allocUnsafe(blockSize)];
-      let offset = 0;
-      let index = 0;
-      let pending = file.read(blocks[index], 0, blockSize, null);
-      for (;;) {
-        const { bytesRead } = await pending;
-        if (!bytesRead) break;
-        const next = offset + bytesRead;
-        if (next > size) throw corrupt();
-        const block = blocks[index].subarray(0, bytesRead);
-        index = 1 - index;
-        pending = file.read(blocks[index], 0, blockSize, null);
-        hash.update(block);
-        const from = Math.max(offset, start);
-        const to = Math.min(next, end);
-        if (from < to) block.copy(bytes, from - start, from - offset, to - offset);
-        offset = next;
-      }
-      if (offset !== size || hash.digest("hex") !== digest) throw corrupt();
-      return bytes;
-    } finally {
-      await file.close();
-    }
+    const bytes = await readVerifiedFile(
+      join(directory, "artifacts", digest),
+      { digest, size },
+      corrupt,
+      window,
+    );
+    if (artifact.digest !== digest || artifact.size !== size) throw corrupt();
+    return bytes;
   } catch (cause) {
     if (cause instanceof StorageError) throw cause;
     throw new StorageError("conflict", `Referenced artifact is unavailable: ${digest}`, { cause });
@@ -145,24 +242,4 @@ async function readBytes(
     });
   }
   throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);
-}
-
-export async function verifyArtifactBytes(
-  directory: string,
-  artifact: ArtifactRef,
-): Promise<Buffer> {
-  // Also use the pipelined verifier when a caller needs the whole
-  // large file. Retain the final reference check across the read.
-  if (artifact.size >= 2 * 1024 * 1024) {
-    const { digest, size } = artifact;
-    const bytes = await readWindow(directory, { digest, size });
-    if (artifact.digest !== digest || artifact.size !== size)
-      throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);
-    return bytes;
-  }
-  const bytes = await readBytes(directory, artifact);
-  if (bytes.length !== artifact.size || digestBytes(bytes) !== artifact.digest) {
-    throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);
-  }
-  return bytes;
 }
