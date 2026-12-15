@@ -51,6 +51,9 @@ import {
   assignmentEffects,
   assignmentInputs,
   assignmentOrder,
+  assignmentCount,
+  firstAssignmentKey,
+  cancelledQueue,
   assignmentsForWorkers,
   childCompletionId,
   dependentAssignments,
@@ -1954,6 +1957,167 @@ test("message cursors preserve wide answers and restored key order at the histor
         assert.deepEqual(queries.query(state, { since: start }).messages, expected);
       }
     }
+  }
+});
+
+test("capacity, cancellation and dependent order survive partial pages and new admissions", () => {
+  const root = ref("root");
+  const world = fixture([{ id: root.worker }], 129);
+  const parent = assignmentKey(root);
+  const leaves = Array.from({ length: 417 }, (_, index) => "leaf-" + index);
+  const views = [world.state];
+  for (let offset = 0; offset < leaves.length; offset += 31) {
+    const ids = leaves.slice(offset, offset + 31);
+    const request = commandEnvelopeSchema.parse({
+      requestId: "group-" + offset,
+      command: {
+        kind: "add",
+        workers: ids.map((id) => ({
+          id,
+          task: "Check " + id,
+          agent: "builder",
+          after: [root.worker],
+        })),
+      },
+    });
+    world.commit(
+      prepareCommand(world.state, request, caller, {
+        workers: ids.map((id) => ({ ...world.state.workers.root, id })),
+      }),
+    );
+    views.push(world.state);
+  }
+  const names = leaves.map((name) => assignmentKey(ref(name)));
+  const queued = world.state;
+  const order = assignmentOrder(queued);
+  assert(Object.isFrozen(order));
+  assert.deepEqual(order, [parent, ...names]);
+  assert.equal(assignmentCount(queued), order.length);
+  assert.equal(firstAssignmentKey(queued), parent);
+  assert.equal(firstAssignmentKey(initialState("run")), undefined);
+  world.start(root);
+  world.outcome(root);
+  world.cleanup(root);
+  world.settle(root);
+  const released = world.state;
+  for (const count of [-3, 0, 0.5, 2.5, 127, 128, 129, 130, NaN, Infinity]) {
+    const expected = names.slice(0, Math.max(0, Math.min(129, count)));
+    assert.deepEqual(
+      readyAssignments(released, count).map((row) => assignmentKey(row.ref)),
+      expected,
+    );
+  }
+  for (const limit of [300, 3, 388, 128, 129, null, 129]) {
+    world.commit(
+      prepareControl(
+        world.state,
+        commandEnvelopeSchema.parse({
+          requestId: "capacity-" + world.state.revision,
+          command: { kind: "capacity", maxConcurrent: limit },
+        }),
+        caller,
+      ),
+    );
+    const expected = scannedReadiness(world.state);
+    for (const key of order) assert.equal(readinessFor(world.state, key), expected[key]);
+  }
+  world.start(ref(leaves[0]));
+  const stopped = [401, 126, 127, 128, 255, 24, 416, 214, 7];
+  for (const i of stopped)
+    world.command("stop-" + i, {
+      kind: "cancel",
+      scope: "assignment",
+      worker: leaves[i],
+      assignment: 1,
+      descendants: false,
+    });
+  const stops = names.filter((_, index) => stopped.includes(index));
+  for (const state of [world.state, indexSnapshot(structuredClone(world.state))]) {
+    assert.deepEqual(cancelledQueue(state), stops);
+    for (const limit of [0, 1, 4, 8, 16]) {
+      const head = cancelledQueue(state, limit);
+      assert(Object.isFrozen(head));
+      assert.deepEqual(head, stops.slice(0, limit));
+    }
+    const expected = scannedReadiness(state);
+    assert.deepEqual(readiness(state), expected);
+    for (const key of order) assert.equal(readinessFor(state, key), expected[key]);
+    assert.deepEqual(
+      readyAssignments(state).map((row) => assignmentKey(row.ref)),
+      names.filter((name) => expected[name] === "ready"),
+    );
+  }
+
+  for (const [index, view] of views.entries()) {
+    const children = names.slice(0, index * 31);
+    assert.deepEqual(assignmentOrder(view), [parent, ...children]);
+    assert.deepEqual(
+      dependentAssignments(view, parent).map((row) => assignmentKey(row.ref)),
+      children,
+    );
+    assert.deepEqual(readyAssignments(view), [view.assignments[parent]]);
+    assert.deepEqual(cancelledQueue(view), []);
+  }
+  assert.deepEqual(assignmentOrder(released), order);
+  assert.deepEqual(cancelledQueue(released), []);
+});
+
+test("restored indexes keep messages and dependencies by key across missing and repeated sequences", () => {
+  const world = fixture([{ id: "first" }, { id: "second" }, { id: "after", after: ["second"] }], 1);
+  world.command("note", { kind: "steer", worker: "second", text: "A note", messageId: "note" });
+  const first = assignmentKey(ref("first"));
+  const second = assignmentKey(ref("second"));
+  const last = assignmentKey(ref("after"));
+  const absent = ref("absent");
+  for (const mode of ["gap", "orphan", "duplicate"]) {
+    const snapshot = structuredClone(world.state);
+    if (mode === "gap") {
+      snapshot.assignments[second].sequence = 2 ** 39;
+      snapshot.assignments[last].sequence = 2 ** 39 + 1;
+      snapshot.nextSequence = 2 ** 39 + 2;
+    }
+    if (mode === "duplicate") snapshot.assignments[second].sequence = 1;
+    if (mode === "orphan")
+      snapshot.inbox.orphan = { ...snapshot.inbox.note, id: "orphan", target: absent };
+    const before = indexSnapshot(snapshot);
+    const command = commandEnvelopeSchema.parse({
+      requestId: "next",
+      command: { kind: "follow_up", worker: "second", text: "Next", messageId: "again" },
+    });
+    const added = reduce(before, prepareCommand(before, command, caller), before.revision + 1);
+    const request = commandEnvelopeSchema.parse({
+      requestId: "cancel",
+      command: {
+        kind: "cancel",
+        scope: "assignment",
+        worker: "second",
+        assignment: 1,
+        descendants: false,
+      },
+    });
+    const stopped = reduce(added, prepareControl(added, request, caller), added.revision + 1);
+    for (const state of [before, added, stopped, indexSnapshot(structuredClone(stopped))]) {
+      const order = Object.keys(state.assignments);
+      assert.deepEqual(assignmentOrder(state), order);
+      assert.equal(assignmentCount(state), order.length);
+      const expected = scannedReadiness(state);
+      assert.deepEqual(readiness(state), expected);
+      for (const key of order) assert.equal(readinessFor(state, key), expected[key]);
+      for (const key of [first, second, assignmentKey(absent), "__proto__", "constructor"]) {
+        assert.deepEqual(
+          assignmentInputs(state, key),
+          Object.values(state.inbox).filter((row) => assignmentKey(row.target) === key),
+        );
+        assert.deepEqual(
+          dependentAssignments(state, key),
+          Object.values(state.assignments).filter((row) =>
+            row.after.some((ref) => assignmentKey(ref) === key),
+          ),
+        );
+      }
+    }
+    assert.deepEqual(cancelledQueue(before), []);
+    assert.deepEqual(cancelledQueue(stopped), [second]);
   }
 });
 

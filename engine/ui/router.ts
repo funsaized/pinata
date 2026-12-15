@@ -30,7 +30,9 @@ import {
   type SurfaceReply,
 } from "../contracts/index.ts";
 import {
+  assignmentCount,
   assignmentOrder,
+  firstAssignmentKey,
   dependentAssignments,
   outstandingAssignments,
   readinessFor,
@@ -974,11 +976,11 @@ export class ScreenRouter {
     return this.fleetNodes(this.fleetCache?.ascii).map((node) => node.assignment);
   }
   private firstAssignment(): AssignmentRef | undefined {
-    const first = assignmentOrder(this.viewState)[0];
+    const first = firstAssignmentKey(this.viewState);
     return first ? this.viewState.assignments[first].ref : undefined;
   }
   get assignmentCount(): number {
-    return assignmentOrder(this.viewState).length;
+    return assignmentCount(this.viewState);
   }
   unfinishedAssignments(): Assignment[] {
     return (this.openRows ??= outstandingAssignments(this.viewState));
