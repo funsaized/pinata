@@ -56,7 +56,7 @@ export class CompletionDelivery {
   private readonly inFlight = new Set<string>();
   private readonly claims = new Set<Promise<unknown>>();
   private readonly pending = new Set<Promise<NotificationDelivery>>();
-  private readonly controller = new AbortController();
+  private controller?: AbortController = new AbortController();
 
   constructor(host: DeliveryHost, port: NotificationPort, outbox: Outbox) {
     this.host = host;
@@ -150,7 +150,8 @@ export class CompletionDelivery {
   }
 
   async deliver(notificationId?: string): Promise<NotificationDelivery[]> {
-    if (this.controller.signal.aborted)
+    const signal = this.controller?.signal;
+    if (!signal || signal.aborted)
       throw new DomainError("conflict", "Notification delivery is closing");
     // Give the first notice its own turn. Later callbacks can share the
     // writer's barrier without delaying that first send.
@@ -166,10 +167,10 @@ export class CompletionDelivery {
       this.claims.delete(claim);
     }
     const deliveries = notices.map(({ notice, attemptId }) => {
-      const delivery = this.send(notice, attemptId).finally(() => {
+      const delivery = this.send(notice, attemptId, signal).finally(() => {
         this.inFlight.delete(attemptId);
         // Close must still observe failures while it waits for other claims.
-        if (!this.controller.signal.aborted) this.pending.delete(delivery);
+        if (!signal.aborted) this.pending.delete(delivery);
       });
       this.pending.add(delivery);
       return delivery;
@@ -177,14 +178,18 @@ export class CompletionDelivery {
     return Promise.all(deliveries);
   }
 
-  private async send(notice: NotificationNotice, attemptId: string): Promise<NotificationDelivery> {
+  private async send(
+    notice: NotificationNotice,
+    attemptId: string,
+    signal: AbortSignal,
+  ): Promise<NotificationDelivery> {
     let state: "delivered" | "uncertain" = "uncertain";
     try {
       await this.host.assertOwner();
-      this.controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       const receipt = await this.port.deliver(immutable(notice), {
         artifacts: this.host.artifacts,
-        signal: this.controller.signal,
+        signal,
       });
       if (receipt.status === "delivered") state = "delivered";
     } catch {
@@ -231,7 +236,10 @@ export class CompletionDelivery {
   }
 
   async close(): Promise<void> {
-    this.controller.abort(new Error("Runtime is closing"));
+    this.controller?.abort(new Error("Runtime is closing"));
+    // An abort reason can keep the closing caller alive through its stack.
+    // Each accepted send has the same signal until its observation finishes.
+    this.controller = undefined;
     // A durable intent can still be waiting for sync. Let its caller
     // register the observation before draining sends and releasing ownership.
     await Promise.allSettled(this.claims);

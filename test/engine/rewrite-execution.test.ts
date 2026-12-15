@@ -2096,6 +2096,41 @@ test(
   },
 );
 
+test(
+  "closing preserves the notification abort reason and refuses further sends",
+  { timeout: 10_000 },
+  async (t) => {
+    const started = deferred<AbortSignal>();
+    let calls = 0;
+    const fixture = await world(t, {
+      notifications: {
+        deduplicates: true,
+        async deliver(_notice, { signal }) {
+          calls++;
+          started.resolve(signal);
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          return { status: "undelivered" };
+        },
+      },
+    });
+    accepted(await fixture.runtime.execute(createBase, caller));
+    await fixture.backend.complete(ref("base"));
+    await fixture.runtime.wait({}, caller);
+    const sending = fixture.runtime.deliverNotifications(caller);
+    const signal = await started.promise;
+    const id = Object.keys((await fixture.status()).outbox)[0];
+    const close = fixture.runtime.close();
+    assert.deepEqual(await sending, [{ id, state: "uncertain" }]);
+    assert.equal((await close).status, "closed");
+    assert(signal.aborted);
+    assert.throws(() => signal.throwIfAborted(), /Runtime is closing/);
+    await assert.rejects(fixture.runtime.deliverNotifications(caller), { code: "conflict" });
+    assert.equal(calls, 1);
+  },
+);
+
 for (const mode of ["full", "targeted"])
   test(
     "closing during a " + mode + " notification claim drains the intent before releasing the owner",

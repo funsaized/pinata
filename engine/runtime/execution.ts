@@ -53,6 +53,7 @@ import {
 import { dependencyResults } from "../core/state.ts";
 import { assignmentUsage } from "../core/usage.ts";
 import { verifyConversationArtifact } from "../storage/conversation.ts";
+import { SerialQueue } from "../storage/serial-queue.ts";
 import { mapFileBatch } from "../storage/file-batches.ts";
 import { immutable } from "./immutable.ts";
 
@@ -121,7 +122,7 @@ export class ExecutionCoordinator {
   private readonly options: ExecutionOptions;
   private readonly active = new Map<string, ActiveAssignment>();
   private readonly tasks = new Set<Promise<void>>();
-  private dispatchCheck = Promise.resolve();
+  private readonly dispatchChecks = new SerialQueue();
   private runCancellation?: Promise<void>;
   private pumpScheduled = false;
   private pumping = false;
@@ -833,15 +834,10 @@ export class ExecutionCoordinator {
   private checkDispatchOwner(): Promise<void> {
     // Concurrent filesystem reads can complete out of order. Check each
     // ready effect in turn, leaving actual preparation and launch concurrent.
-    const checked = this.dispatchCheck.then(async () => {
+    return this.dispatchChecks.run(async () => {
       if (this.runCancellation) await this.runCancellation;
       await this.host.assertOwner();
     });
-    this.dispatchCheck = checked.then(
-      () => {},
-      () => {},
-    );
-    return checked;
   }
 
   private async run(active: ActiveAssignment, selectedInputs: SelectedInput[]): Promise<void> {
