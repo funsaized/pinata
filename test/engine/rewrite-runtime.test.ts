@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import {
   link,
@@ -32,6 +33,7 @@ import { Runtime, type RuntimeOptions, type WorkerResolver } from "../../engine/
 import { openSavedSource } from "../../engine/sources/saved.ts";
 import { checkpointCursor, matchesCheckpoint } from "../../engine/storage/checkpoint.ts";
 import { DurableStore, readOwner, reconcileStore } from "../../engine/storage/index.ts";
+import { SerialQueue } from "../../engine/storage/serial-queue.ts";
 import { finishReplay } from "../../engine/storage/replay.ts";
 
 const executeFile = promisify(execFile);
@@ -616,6 +618,44 @@ test("fresh-process replay and exact retry return the same committed follow-up",
   await world.reopen();
 });
 
+test("a failed writer releases just its turn and each queued operation runs in its own context", async () => {
+  const callers = new AsyncLocalStorage<string>();
+  const queue = new SerialQueue();
+  const steps: string[] = [];
+  let resume = () => {};
+  const blocked = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const run = (id: string) =>
+    callers.run(id, () =>
+      queue.run(async () => {
+        assert.equal(callers.getStore(), id);
+        steps.push(id);
+        if (id === "failed") throw new Error("failed write");
+        if (id === "held") await blocked;
+        assert.equal(callers.getStore(), id);
+      }),
+    );
+  try {
+    const first = run("failed");
+    const second = run("held");
+    await assert.rejects(first, /failed write/);
+    const third = run("next");
+    const completed = queue.pending;
+    await Promise.resolve();
+    assert.deepEqual(steps, ["failed", "held"]);
+    resume();
+    await completed;
+    assert.deepEqual(steps, ["failed", "held", "next"]);
+    await Promise.all([second, third]);
+    assert.equal(callers.getStore(), undefined);
+    await run("later");
+  } finally {
+    resume();
+    callers.disable();
+  }
+});
+
 test("an interrupted commit reports uncertainty and recovers one receipt after owner reconciliation", async (t) => {
   const world = await fixture(t);
   accepted(await world.runtime.execute(create, caller));
@@ -640,8 +680,14 @@ test("an interrupted commit reports uncertainty and recovers one receipt after o
     const caller = ${JSON.stringify(caller)};
     const receipt = await runtime.execute(${JSON.stringify(followUp)}, caller);
     const status = await runtime.query({ kind: "status" }, caller);
-    try { await runtime.close(); } catch (error) {
+    const pending = [runtime.close(),runtime.close()];
+    const attempts=await Promise.allSettled(pending);
+    attempts.push(...await Promise.allSettled([runtime.close()]));
+    for (const attempt of attempts) {
+      if(attempt.status!=="rejected")throw new Error("Expected uncertain shutdown");
+      const error=attempt.reason;
       if (!(error instanceof Error) || !("code" in error) || error.code !== "commit_unknown") throw error;
+      if(error!==attempts[0].reason)throw new Error("Repeated shutdown lost its original failure");
     }
     await writeFile(join(process.argv[1], "child-result.json"), JSON.stringify({ receipt, status }));
   `;

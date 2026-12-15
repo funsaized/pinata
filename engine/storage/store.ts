@@ -1,3 +1,4 @@
+import { SerialQueue } from "./serial-queue.ts";
 import { constants, type BigIntStats } from "node:fs";
 import { mkdir, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
@@ -91,17 +92,16 @@ export class DurableStore {
   private projection?: CoreState;
   private readonly restoredFile?: VerifiedCheckpoint["file"];
   private committed: JournalFrame[];
-  private readonly journal: FileHandle;
+  private journal?: FileHandle;
   private journalVersion: ArtifactVersion;
   private readonly requests: Map<string, JournalFrame>;
   private checkpoints = new CheckpointEncoder();
   private readonly artifactChildren = new Map<string, ArtifactRef[]>();
   private readonly publishedArtifacts = new Map<string, ArtifactVersion>();
   private readonly fault?: FaultHook;
-  private pending: Promise<void> = Promise.resolve();
+  private readonly queue = new SerialQueue();
   private publications?: { inputs: Map<string, Buffer>; bytes: number; result: Promise<void> };
   private uncertain = false;
-  private closed = false;
 
   private constructor(options: {
     directory: string;
@@ -267,8 +267,13 @@ export class DurableStore {
     return { digest, transition };
   }
 
+  private requireJournal(): FileHandle {
+    if (!this.journal) throw new StorageError("owner_unconfirmed", "Store is closed");
+    return this.journal;
+  }
+
   async assertOwner(): Promise<void> {
-    if (this.closed) throw new StorageError("owner_unconfirmed", "Store is closed");
+    this.requireJournal();
     if (this.uncertain)
       throw new StorageError(
         "commit_unknown",
@@ -279,12 +284,7 @@ export class DurableStore {
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
     this.publications = undefined;
-    const result = this.pending.then(operation);
-    this.pending = result.then(
-      () => {},
-      () => {},
-    );
-    return result;
+    return this.queue.run(operation);
   }
 
   private async writeArtifact(bytes: Buffer, digest = digestBytes(bytes)): Promise<ArtifactRef> {
@@ -489,10 +489,11 @@ export class DurableStore {
       for (const artifact of references.values()) await this.verifyReference(artifact, verified);
       try {
         await this.assertOwner();
+        const journal = this.requireJournal();
         const before = await stat(join(this.directory, "journal.jsonl"), { bigint: true });
         if (
           !sameArtifactVersion(before, this.journalVersion) ||
-          !sameArtifactVersion(before, await this.journal.stat({ bigint: true }))
+          !sameArtifactVersion(before, await journal.stat({ bigint: true }))
         )
           throw new StorageError("conflict", "Journal was edited or replaced while owned");
         let expectedSize = before.size;
@@ -505,18 +506,18 @@ export class DurableStore {
         for (const batch of batches) {
           const bytes = batch.length === 1 ? batch[0] : Buffer.concat(batch);
           await this.fault?.("journal.write.before");
-          await this.journal.writeFile(bytes);
+          await journal.writeFile(bytes);
           expectedSize += BigInt(bytes.length);
           await this.fault?.("journal.write.after");
         }
         await this.fault?.("journal.sync.before");
-        await this.journal.sync();
+        await journal.sync();
         await this.fault?.("journal.sync.after");
         await this.fault?.("journal.directory-sync.before");
         await syncDirectory(this.directory);
         await this.fault?.("journal.directory-sync.after");
         await this.assertOwner();
-        const after = await this.journal.stat({ bigint: true });
+        const after = await journal.stat({ bigint: true });
         if (
           after.size !== expectedSize ||
           !sameArtifactVersion(
@@ -568,7 +569,7 @@ export class DurableStore {
     const deferred = state && (snapshots || isFrozenSnapshot(state));
     const captured = state && !deferred ? this.checkpoints.capture(state) : undefined;
     return this.serialize(async () => {
-      if (this.closed) throw new StorageError("owner_unconfirmed", "Store is closed");
+      this.requireJournal();
       const snapshot = deferred
         ? await this.checkpoints.captureForWrite(state, snapshots)
         : captured;
@@ -606,9 +607,10 @@ export class DurableStore {
 
   close(options: { retainOwner?: boolean } = {}): Promise<void> {
     return this.serialize(async () => {
-      if (this.closed) return;
+      if (!this.journal) return;
       await this.journal.close();
-      this.closed = true;
+      // The closed handle can retain the async context of the close call.
+      this.journal = undefined;
       // Closed readers still need the journal and projection. Only this
       // writer can reuse its checkpoint bytes and publication proofs.
       this.checkpoints = new CheckpointEncoder();

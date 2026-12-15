@@ -1,3 +1,4 @@
+import { SerialQueue } from "../storage/serial-queue.ts";
 import type { LaunchInfo } from "../contracts/runtime.ts";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -257,12 +258,12 @@ export class Runtime {
   private readonly snapshots: StateSnapshots;
   private readonly messages = new MessageQueries();
   private writer?: ProjectionWriter;
-  private pending: Promise<void> = Promise.resolve();
+  private readonly queue = new SerialQueue();
   private collecting?: WriteGroup;
   private pendingInputs?: InputGroup;
   private closing = false;
   private checkpointAttemptRevision = 0;
-  private checkpointPending = Promise.resolve();
+  private checkpointPending?: Promise<void>;
   private readonly subscribers = new Set<Subscriber>();
   private readonly progress = new Map<string, AssignmentProgress>();
   private readonly failures: RuntimeDiagnostic[] = [];
@@ -273,7 +274,7 @@ export class Runtime {
   private readonly children: ChildBindings;
   private readonly conversations: ConversationQueries;
   private readonly changes: ChangeQueries;
-  private shutdown?: Promise<ShutdownReceipt>;
+  private shutdown?: Promise<ShutdownReceipt> | { receipt: ShutdownReceipt } | { failure: unknown };
   private readonly decisionWaiters = new Set<() => void>();
   private readonly waitCancellations = new Set<() => void>();
 
@@ -374,14 +375,7 @@ export class Runtime {
     // must never cross a command, query, cancellation or shutdown.
     this.collecting = undefined;
     this.pendingInputs = undefined;
-    const pending = this.pending.then(operation);
-    // A failed command is returned to its caller; subsequent commands still get a
-    // turn so the caller can inspect the run or perform explicit reconciliation.
-    this.pending = pending.then(
-      () => undefined,
-      () => undefined,
-    );
-    return pending;
+    return this.queue.run(operation);
   }
 
   async execute(input: unknown, caller: CallerAuthority): Promise<CommandReceipt> {
@@ -484,7 +478,7 @@ export class Runtime {
         caller.run === this.state.run &&
         !Object.hasOwn(this.state.receipts, requestId)
       )
-        this.execution?.deferDispatch(this.pending);
+        this.execution?.deferDispatch(this.queue.pending);
       return response;
     }
     const units =
@@ -906,8 +900,12 @@ export class Runtime {
     // The journal is durable. Queue the rebuildable checkpoint before
     // returning so no later writer can pass it. Reads and exact retries
     // need only the committed projection.
-    if (this.state.revision - this.checkpointAttemptRevision >= 256)
-      this.checkpointPending = this.checkpoint();
+    if (this.state.revision - this.checkpointAttemptRevision >= 256) {
+      const checkpoint = this.checkpoint().finally(() => {
+        if (this.checkpointPending === checkpoint) this.checkpointPending = undefined;
+      });
+      this.checkpointPending = checkpoint;
+    }
   }
 
   private async checkpoint(force = false): Promise<void> {
@@ -1436,7 +1434,10 @@ export class Runtime {
   }
 
   async close(request: ShutdownRequest = { reason: "Runtime closed" }): Promise<ShutdownReceipt> {
-    if (this.shutdown) return this.shutdown;
+    if (this.shutdown) {
+      if ("failure" in this.shutdown) throw this.shutdown.failure;
+      return "receipt" in this.shutdown ? this.shutdown.receipt : this.shutdown;
+    }
     this.closing = true;
     for (const check of this.decisionWaiters) check();
     this.shutdown = (async (): Promise<ShutdownReceipt> => {
@@ -1461,11 +1462,18 @@ export class Runtime {
         await this.store.close();
         return { status: "closed", revision: this.state.revision };
       });
-    })().finally(() => {
+    })();
+    try {
+      const receipt = await this.shutdown;
+      this.shutdown = { receipt };
+      return receipt;
+    } catch (failure) {
+      this.shutdown = { failure };
+      throw failure;
+    } finally {
       this.conversations.clear();
       this.changes.close();
-    });
-    return this.shutdown;
+    }
   }
 }
 
