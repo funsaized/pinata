@@ -153,7 +153,8 @@ export function replayForOwner(
 function copyOnWrite(): UpdateEntry {
   const owned = new WeakSet<object>();
   return <T>(table: Record<string, T>, key: string, value: T) => {
-    const next = owned.has(table) ? table : { ...table };
+    if (owned.has(table)) return setOwned(table, key, value);
+    const next = { ...table };
     owned.add(next);
     return setOwned(next, key, value);
   };
@@ -206,6 +207,23 @@ function* replayPrivate(
   return state;
 }
 
+// Staging one edit per row costs more than copying the tables when a
+// batch doubles the team. Check revisions too, since an inbox or receipt
+// table can grow long before the second assignment. Private replay needs
+// neither undo records nor a publication step.
+function stageRevision(
+  state: CoreState,
+  transition: Transition,
+  revision: number,
+  update: UpdateEntry,
+): CoreState {
+  const count = transition.kind === "accepted" ? transition.assignments.length : 0;
+  const replace = count > 1 && count >= Math.max(state.nextSequence - 1, state.revision);
+  return indexTransition(state, transition, () =>
+    reduceTransition(state, transition, revision, replace ? copyOnWrite() : update),
+  );
+}
+
 // A subscriber can read the current projection synchronously between events.
 // Retaining a revision gives up ownership of every table, including nested
 // response maps. The next edit then forks just the table it touches.
@@ -245,9 +263,7 @@ export class ProjectionCursor {
     };
     const state = this.projection;
     try {
-      this.projection = indexTransition(state, transition, () =>
-        reduceTransition(state, transition, revision, update),
-      );
+      this.projection = stageRevision(state, transition, revision, update);
     } catch (error) {
       for (const restore of undo.reverse()) restore();
       throw error;
@@ -306,9 +322,7 @@ export class ProjectionWriter {
       return setOwned(draft, key, value);
     };
     const state = this.draft;
-    this.draft = indexTransition(state, transition, () =>
-      reduceTransition(state, transition, state.revision + 1, update),
-    );
+    this.draft = stageRevision(state, transition, state.revision + 1, update);
     const projection = indexPublished(this.forPublication(this.draft), this.draft);
     return () => {
       for (const edit of edits) edit();
@@ -320,8 +334,9 @@ export class ProjectionWriter {
 
 // Transition validation happens once at the journal boundary. The reducer never performs IO.
 export function reduce(state: CoreState, value: Transition, revision: number): CoreState {
-  // A single cancellation can mark thousands of assignments in one table.
-  const update = value.kind === "control_accepted" ? copyOnWrite() : copyAndSet;
+  // An admission or cancellation can change thousands of rows in the same table.
+  const update =
+    value.kind === "accepted" || value.kind === "control_accepted" ? copyOnWrite() : copyAndSet;
   return indexTransition(state, value, () => reduceTransition(state, value, revision, update));
 }
 
@@ -355,25 +370,10 @@ function reduceTransition(
           next.messages[decisionId] = { ...state.messages[decisionId], answer: { text, revision } };
         }
       }
-      // Single additions and sends use the writer's point updates. Copy
-      // each affected table once for a batch, even in the public reducer.
-      const batch =
-        transition.workers.length > 1 ||
-        transition.assignments.length > 1 ||
-        transition.messages.length > 1;
-      const insert = batch ? setOwned : update;
-      if (batch) {
-        if (transition.workers.length) next.workers = { ...state.workers };
-        if (transition.assignments.length) {
-          next.assignments = { ...state.assignments };
-          next.latest = { ...state.latest };
-        }
-        if (transition.messages.length) next.inbox = { ...state.inbox };
-      }
       for (const worker of transition.workers) {
         if (Object.hasOwn(next.workers, worker.id))
           throw new DomainError("conflict", `Worker already accepted: ${worker.id}`);
-        next.workers = insert(next.workers, worker.id, worker);
+        next.workers = update(next.workers, worker.id, worker);
       }
       for (const assignment of transition.assignments) {
         const key = assignmentKey(assignment.ref);
@@ -388,15 +388,15 @@ function reduceTransition(
           assignment.sequence !== next.nextSequence
         )
           throw new DomainError("conflict", `Invalid accepted assignment: ${key}`);
-        next.assignments = insert(next.assignments, key, assignment);
-        next.latest = insert(next.latest, assignment.ref.worker, assignment.ref.assignment);
+        next.assignments = update(next.assignments, key, assignment);
+        next.latest = update(next.latest, assignment.ref.worker, assignment.ref.assignment);
         next.nextSequence += 1;
       }
       for (const message of transition.messages) {
         if (Object.hasOwn(next.inbox, message.id))
           throw new DomainError("conflict", `Message already accepted: ${message.id}`);
         requireAssignment(next, assignmentKey(message.target));
-        next.inbox = insert(next.inbox, message.id, message);
+        next.inbox = update(next.inbox, message.id, message);
       }
       next.receipts = update(state.receipts, transition.requestId, {
         payloadDigest: transition.payloadDigest,

@@ -1923,6 +1923,75 @@ test("message cursors preserve wide answers and restored key order at the histor
   }
 });
 
+test("batch admissions keep earlier receipts, inboxes and dependency views through publication and retry", () => {
+  const world = fixture([{ id: "root" }]);
+  const first = world.state;
+  const base = structuredClone(first);
+  const snapshots = new StateSnapshots(base);
+  const original = snapshots.capture(base);
+  const writer = new ProjectionWriter(base, snapshots);
+  const cursor = new ProjectionCursor(first);
+  const staged = [];
+  for (const [i, id] of ["constructor", "left", "right", "last"].entries()) {
+    // Switch from new tables to entry updates and back before publishing.
+    const names = [id, "next-" + i];
+    if (i === 2) names.push("extra-a", "extra-b", "extra-c");
+    const request = commandEnvelopeSchema.parse({
+      requestId: i === 1 ? "__proto__" : "team-" + i,
+      command: {
+        kind: "add",
+        workers: names.map((worker, j) => ({
+          id: worker,
+          agent: "builder",
+          task: "Check " + worker,
+          after: [j === 0 ? "root" : id],
+          messageId: j === 0 ? String(i) : i === 0 ? "__proto__" : `group-${i}-${j}`,
+        })),
+      },
+    });
+    const transition = prepareCommand(world.state, request, caller, {
+      workers: names.map((worker) => ({ ...first.workers.root, id: worker })),
+    });
+    const before = structuredClone(world.state);
+    const revision = before.revision + 1;
+    // This check fails after inserting the final message and receipt.
+    const invalid = { ...transition, maxConcurrent: 2 };
+    assert.throws(() => cursor.advance(invalid, revision), /Initial capacity/);
+    assert.throws(() => reduce(world.state, invalid, revision), /Initial capacity/);
+    assert.deepEqual(cursor.current, before);
+    assert.deepEqual(world.state, before);
+    world.commit(transition);
+    assert.deepEqual(before, cursor.current);
+    const publish = writer.stage(validatedTransition(transition));
+    cursor.advance(transition, revision);
+    assert.deepEqual(writer.current, world.state);
+    assert.deepEqual(cursor.current, world.state);
+    assert.deepEqual(base, original);
+    staged.push({ publish, expected: world.state });
+  }
+  const views = staged.map(({ publish, expected }) => {
+    const current = publish();
+    assert.deepEqual(current, expected);
+    assert.deepEqual(readiness(current), scannedReadiness(expected));
+    const root = assignmentKey(ref("root"));
+    assert.deepEqual(dependentAssignments(current, root), dependentAssignments(expected, root));
+    return snapshots.capture(current);
+  });
+  for (const [i, view] of views.entries()) {
+    assert.deepEqual(view, staged[i].expected);
+    assert.equal(Object.keys(view.workers).length, [3, 5, 10, 12][i]);
+    assert(Object.hasOwn(view.workers, "constructor"));
+    assert(Object.hasOwn(view.inbox, "__proto__"));
+    assert.equal(Object.hasOwn(view.receipts, "__proto__"), i > 0);
+  }
+  const frames = world.history.map((transition, i) => ({
+    record: { revision: i + 1, transition },
+  }));
+  assert.deepEqual(replayTransitions(first.run, frames), world.state);
+  assert.deepEqual(replayTail(first, frames.slice(first.revision)), world.state);
+  assert.deepEqual(first, original);
+});
+
 test("a staged control group publishes each receipt and cancellation at its own revision", () => {
   const world = fixture([{ id: "a" }, { id: "b" }, { id: "c" }]);
   world.command("follow", { kind: "follow_up", worker: "a", messageId: "more", text: "Later" });
