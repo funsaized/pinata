@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import {
   access,
+  chmod,
+  link,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
+  unlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -18,6 +23,7 @@ import { setImmediate } from "node:timers/promises";
 import {
   createWorkerResolver,
   findDefinition,
+  freezeSkills,
   materializeSkills,
   parseDefinitionMarkdown,
   readLoadout,
@@ -32,6 +38,7 @@ import {
   type CallerAuthority,
 } from "../../engine/contracts/index.ts";
 import { defineAgent } from "../../engine/definitions/typed.ts";
+import { digestValue } from "../../engine/contracts/digest.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 import { checkResolvedWorker } from "../../engine/core/accept.ts";
 import { surfaceError } from "../../engine/sources/runtime.ts";
@@ -444,6 +451,192 @@ test("explicit skill snapshots retain resource bytes without broadening tools or
   await writeFile(join(f.project, "reader.md"), markdown("pinata: { skills: [skills/example] }\n"));
   await symlink(join(f.directory, "missing"), join(skill, "linked"));
   await assert.rejects(f.resolve(), /traverses a link/);
+});
+
+test("custom skill storage finishes each publication before reading the next file", async (t) => {
+  const f = await fixture(t);
+  const root = join(f.directory, "demo");
+  await mkdir(root);
+  await writeFile(
+    join(root, "SKILL.md"),
+    "---\nname: demo\ndescription: Ordered resources\n---\nReview the files.\n",
+  );
+  for (const name of ["a", "b", "c"]) await writeFile(join(root, name), name);
+  const run = (put: ArtifactPort["put"]) =>
+    freezeSkills([root], { cwd: f.directory, agentDir: f.agentDir, artifacts: { put } });
+  const written: string[] = [];
+  const [frozen] = await run(async (bytes) => {
+    const order = written.push(Buffer.from(bytes).toString());
+    await setImmediate();
+    assert.equal(written.length, order);
+    if (order === 1) await writeFile(join(root, "a"), "after entry");
+    return f.artifacts.put(bytes);
+  });
+  assert.deepEqual(
+    frozen.files.map((file) => file.path),
+    ["SKILL.md", "a", "b", "c"],
+  );
+  assert.deepEqual(written.slice(1), ["after entry", "b", "c"]);
+  let calls = 0;
+  await assert.rejects(
+    run(async (bytes) => {
+      if (++calls === 1) {
+        const moved = root + "-original";
+        await rename(root, moved);
+        await symlink(moved, root, process.platform === "win32" ? "junction" : "dir");
+      }
+      return f.artifacts.put(bytes);
+    }),
+    { code: "conflict" },
+  );
+  assert.equal(calls, 1);
+});
+
+test("skill capture drains a failed batch and keeps depth-first manifest order", async (t) => {
+  const f = await fixture(t);
+  const source = join(f.directory, "demo");
+  const nested = join(source, "c");
+  await mkdir(nested, { recursive: true });
+  await writeFile(
+    join(source, "SKILL.md"),
+    "---\nname: demo\ndescription: Explicit files\n---\nRead the resources.\n",
+  );
+  for (const name of ["a", "b", "c/one", "c/two", "d"]) await writeFile(join(source, name), name);
+  const capture = (put: ArtifactPort["put"]) =>
+    freezeSkills([source], {
+      cwd: f.directory,
+      agentDir: f.agentDir,
+      artifacts: { put },
+      concurrentWrites: true,
+    });
+  const written: string[] = [];
+  await assert.rejects(
+    capture(async (bytes) => {
+      const content = Buffer.from(bytes).toString();
+      if (content === "b") throw new Error("Second file");
+      await setImmediate();
+      if (content === "a") throw new Error("First file");
+      await setImmediate();
+      written.push(content);
+      return f.artifacts.put(bytes);
+    }),
+    /First file/,
+  );
+  assert.equal(written.length, 1);
+  assert.match(written[0], /Explicit files/);
+  const [frozen] = await capture(async (bytes) => {
+    if (Buffer.from(bytes).toString() === "c/one") await setImmediate();
+    return f.artifacts.put(bytes);
+  });
+  assert.deepEqual(
+    frozen.files.map((file) => file.path),
+    ["SKILL.md", "a", "b", "c/one", "c/two", "d"],
+  );
+  assert.equal(frozen.digest, digestValue(frozen.files));
+});
+
+test("a skill reader cannot redirect a write or silently change an earlier file", async (t) => {
+  const f = await fixture(t);
+  const folder = join(f.directory, "demo");
+  await mkdir(join(folder, "scripts"), { recursive: true });
+  await writeFile(
+    join(folder, "SKILL.md"),
+    "---\nname: demo\ndescription: Read resources\n---\nRead scripts/a.\n",
+  );
+  await writeFile(join(folder, "scripts", "a"), "original");
+  await writeFile(join(folder, "scripts", "b"), "second");
+  const skills = await freezeSkills([folder], {
+    cwd: f.directory,
+    agentDir: f.agentDir,
+    artifacts: f.artifacts,
+  });
+  const [skill] = skills;
+  const root = join(f.directory, "files");
+  const dir = join(root, skill.digest, "scripts");
+  const path = join(dir, "a");
+  const other = join(f.directory, "other");
+  await mkdir(other);
+  const install = (before: (n: number) => Promise<void>) => {
+    let n = 0;
+    return materializeSkills(
+      skills,
+      {
+        ...f.artifacts,
+        async read(ref) {
+          await before(++n);
+          return f.artifacts.read(ref);
+        },
+      },
+      root,
+    );
+  };
+  await assert.rejects(
+    install(async (n) => {
+      if (n === 2) {
+        await rename(dir, dir + "-original");
+        await symlink(other, dir, process.platform === "win32" ? "junction" : "dir");
+      }
+    }),
+    { code: "conflict" },
+  );
+  await assert.rejects(access(join(other, "a")), { code: "ENOENT" });
+  await unlink(dir);
+  await rename(dir + "-original", dir);
+  await assert.rejects(
+    install(async (n) => {
+      if (n === 3) await writeFile(path, "my edit");
+    }),
+    { code: "conflict" },
+  );
+  assert.equal(await readFile(path, "utf8"), "my edit");
+  await writeFile(path, "original");
+  const staged = join(dir, ".unaccepted-4a30fc58-a187-4874-bb24-4291ff51648d");
+  await link(path, staged);
+  await materializeSkills(skills, f.artifacts, root);
+  assert.equal(await readFile(staged, "utf8"), "original");
+  await unlink(staged);
+  const external = join(other, "a");
+  await link(path, external);
+  if (process.platform !== "win32") await chmod(external, 0o700);
+  await assert.rejects(materializeSkills(skills, f.artifacts, root), { code: "conflict" });
+  if (process.platform !== "win32") assert.equal((await lstat(external)).mode & 0o777, 0o700);
+});
+
+test("a skill reader gets separate references and cannot change the manifest during installation", async (t) => {
+  const f = await fixture(t);
+  const artifact = await f.artifacts.put(Buffer.from("bytes"));
+  const files = [
+    { path: "entry.md", artifact, executable: false },
+    { path: "second", artifact, executable: false },
+  ];
+  const skill = {
+    files,
+    digest: digestValue(files),
+    description: "demo",
+    sourcePath: "demo",
+    entryPath: "entry.md",
+    name: "demo",
+  };
+  const target = join(f.directory, "installed");
+  let n = 0;
+  const [entry] = await materializeSkills(
+    [skill],
+    {
+      ...f.artifacts,
+      async read(ref) {
+        const bytes = await f.artifacts.read(ref);
+        ref.digest = "f".repeat(64);
+        if (++n === 1) skill.files[1].path = "../outside";
+        return bytes;
+      },
+    },
+    target,
+  );
+  assert.equal(n, 2);
+  assert.equal(artifact.digest, digestBytes(Buffer.from("bytes")));
+  assert.equal(await readFile(entry, "utf8"), "bytes");
+  assert.equal(await readFile(join(dirname(entry), "second"), "utf8"), "bytes");
+  await assert.rejects(access(join(target, "outside")), { code: "ENOENT" });
 });
 
 test("missing selected skills report their resolved path before worker acceptance", async (t) => {

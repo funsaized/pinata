@@ -2,7 +2,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { resolveModel } from "./models.ts";
 import { configuredProviders, resolveRunConfig } from "./config.ts";
-import { mapFileBatch } from "../storage/file-batches.ts";
+import { mapFileBatch, supportsWriteBatch } from "../storage/file-batches.ts";
 import { digestBytes } from "../storage/io.ts";
 import { canonicalJson } from "../contracts/digest.ts";
 import {
@@ -283,6 +283,7 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
             cwd: dirname(source.path),
             agentDir: options.agentDir,
             artifacts: { put },
+            concurrentWrites: supportsWriteBatch(storage),
           });
           skillSets.set(skillKey, skills);
         }

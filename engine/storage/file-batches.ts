@@ -1,3 +1,25 @@
+import type { ArtifactPort } from "../contracts/backend.ts";
+
+type ArtifactWriter = { putArtifact: ArtifactPort["put"] };
+
+// Only the resolver port passed by Runtime can group these publications.
+// A wrapper may need the previous write to finish before the next call.
+const writers = new WeakMap<ArtifactWriter, ArtifactPort["put"]>();
+
+export function artifactWriter(putArtifact: ArtifactPort["put"]): ArtifactWriter {
+  const writer = { putArtifact };
+  writers.set(writer, putArtifact);
+  return writer;
+}
+
+export function supportsWriteBatch(writer: ArtifactWriter): boolean {
+  const original = writers.get(writer);
+  return (
+    original !== undefined &&
+    Object.getOwnPropertyDescriptor(writer, "putArtifact")?.value === original
+  );
+}
+
 // Keep open files and the expected working set bounded. A single large file
 // still gets processed in full, alone.
 export function* fileBatches<T>(

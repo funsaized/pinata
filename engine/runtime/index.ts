@@ -69,6 +69,7 @@ import { initialState, ProjectionWriter } from "../core/state.ts";
 import { artifactReader } from "../storage/artifact-reader.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
+import { artifactWriter } from "../storage/file-batches.ts";
 import { finishReplay } from "../storage/replay.ts";
 import { RuntimeApplications, type RuntimeApplicationPort } from "./application.ts";
 import { ChangeQueries } from "./changes.ts";
@@ -600,9 +601,7 @@ export class Runtime {
     const workers = await resolveWorkers(
       immutable(command.workers),
       immutable(caller),
-      {
-        putArtifact: (bytes) => this.store.putArtifact(bytes),
-      },
+      artifactWriter((bytes) => this.store.putArtifact(bytes)),
       immutable({
         config: resolvedConfig,
         modelLayers,
