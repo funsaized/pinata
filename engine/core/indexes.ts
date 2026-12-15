@@ -196,7 +196,8 @@ function fromPages<T>(
   let ids = tail;
   let previous = prefix;
   if (!previous) return ids.map(read);
-  const rows = new Array<T>(previous.count + ids.length);
+  const rows: T[] = [];
+  rows.length = previous.count + ids.length;
   let offset = rows.length;
   for (;;) {
     offset -= ids.length;
@@ -547,8 +548,12 @@ export function cancelledQueue(state: CoreState, limit = Infinity): readonly str
   return keyArray(indexes(state).cancelled, limit);
 }
 
+export function queuedCount(state: CoreState): number {
+  return indexes(state).queued.length;
+}
+
 export function hasQueuedAssignments(state: CoreState): boolean {
-  return indexes(state).queued.length > 0;
+  return queuedCount(state) > 0;
 }
 
 export function occupiedCount(state: CoreState): number {

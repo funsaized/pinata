@@ -101,7 +101,8 @@ export function keyArray(keys: Keys, limit = Infinity): readonly string[] {
   if (size === keys.length && keys.pages.length === 1) return keys.pages[0].ids;
   const cached = flattened.get(keys);
   if (cached) return size === keys.length ? cached : Object.freeze(cached.slice(0, size));
-  const ids = new Array<string>(size);
+  const ids: string[] = [];
+  ids.length = size;
   let offset = 0;
   for (const page of keys.pages) {
     const count = Math.min(page.ids.length, size - offset);
