@@ -4,6 +4,7 @@ import {
   type AssignmentRef,
   type CoreState,
 } from "../contracts/index.ts";
+import { nestedWorkerIds } from "../core/indexes.ts";
 import { readinessFor } from "../core/readiness.ts";
 import { assignments, isFinished, needsAttention } from "./projection.ts";
 import type { Paint } from "./palette.ts";
@@ -140,7 +141,9 @@ export function buildTree(
     const ref = state.workers[assignment.ref.worker]?.parentAssignment;
     return ref && state.assignments[assignmentKey(ref)];
   }
-  if (!chosen.some(parentOf)) {
+  // A long list of roots is common in Fleet. Keep short widget
+  // projections cheap even on a snapshot without an index.
+  if ((chosen.length > 128 && !nestedWorkerIds(state).length) || !chosen.some(parentOf)) {
     return chosen.map((assignment, index) => {
       const last = isLastRoot(index, chosen.length);
       return {

@@ -53,6 +53,26 @@ import { buildTree, type TreeNode } from "./tree.ts";
 import { CompletionRows } from "./completion.ts";
 import { ConversationViewport } from "./viewport.ts";
 
+function matchesSearch(
+  state: CoreState,
+  assignment: Assignment,
+  search: string,
+  withinField = !search.includes(" "),
+): boolean {
+  const { task, ref } = assignment;
+  if (task.includes(search)) return true;
+  const worker = state.workers[ref.worker];
+  // IDs are lowercase ASCII. Only a query with a space can cross
+  // the separator between an ID and the task.
+  if (withinField)
+    return (
+      worker.id.includes(search) ||
+      worker.agent.includes(search) ||
+      task.toLowerCase().includes(search)
+    );
+  return `${worker.id} ${worker.agent} ${task}`.toLowerCase().includes(search);
+}
+
 export type ScreenName = "main" | "fleet" | "conversation";
 export type MessageAction = "send" | "steer" | "follow_up" | "continue";
 export type { DependencyGroup, DependencyRow };
@@ -476,7 +496,7 @@ export class ScreenRouter {
     if (!this.selected && !this.definition) this.selected = this.firstAssignment();
     const previousSelection = this.selected && assignmentKey(this.selected);
     if (this.screen === "fleet") {
-      this.selectVisible();
+      if (!this.selectionVisible(previousSelection)) this.selectVisible();
       if (previousSelection !== (this.selected && assignmentKey(this.selected))) {
         this.cancelWorkspaceFocus();
         this.cancelPatch();
@@ -913,11 +933,30 @@ export class ScreenRouter {
     if (!assignment) return -1;
     let positions = this.positions.get(nodes);
     if (!positions) {
+      // A new team usually keeps focus in the first few rows. Finished
+      // also uses the complete index to track edits outside the filter.
+      if (this.filter !== "finished") {
+        const end = Math.min(24, nodes.length);
+        for (let i = 0; i < end; i++) if (nodes[i].assignment === assignment) return i;
+      }
       positions = new Map();
       for (let i = 0; i < nodes.length; i++) positions.set(nodes[i].assignment, i);
       this.positions.set(nodes, positions);
     }
     return positions.get(assignment) ?? -1;
+  }
+  // Commits often arrive between frames. A direct match stays visible
+  // unless a collapsed ancestor can hide it. For context rows, reveals
+  // and fallback selection, consult the actual tree.
+  private selectionVisible(key: string | undefined): boolean {
+    const state = this.viewState;
+    const row = key && state.assignments[key];
+    if (!row || (this.collapsed.size && state.workers[row.ref.worker].parentAssignment))
+      return false;
+    return (
+      matchesFleetFilter(state, row, this.filter) &&
+      (!this.search || matchesSearch(state, row, this.search.toLowerCase()))
+    );
   }
   private selectVisible(): void {
     const nodes = this.fleetNodes(this.fleetCache?.ascii);
@@ -1024,11 +1063,16 @@ export class ScreenRouter {
     )
       return cached.nodes;
     const source = matched === "finished" ? this.matchingAssignments() : matched;
-    const include = source.filter(
-      (assignment) =>
-        matchesFleetFilter(this.viewState, assignment, this.filter) ||
-        (this.search && completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
-    );
+    const include =
+      !this.search && this.filter === "unfinished" && !completing && !this.revealedAssignment
+        ? source
+        : source.filter(
+            (assignment) =>
+              matchesFleetFilter(this.viewState, assignment, this.filter) ||
+              (this.search &&
+                completing > 0 &&
+                this.completions.has(assignmentKey(assignment.ref))),
+          );
     // Without a search only two kinds of finished rows belong alongside
     // active work. A clean success can animate but never needs attention.
     if (!this.search && (completing || this.filter === "attention")) {
@@ -1132,20 +1176,9 @@ export class ScreenRouter {
     const source = narrower ? cached.matched : all;
     const withinField = !search.includes(" ");
     const filtered = search
-      ? source.filter((assignment) => {
-          const { task, ref } = assignment;
-          if (task.includes(search)) return true;
-          const worker = this.viewState.workers[ref.worker];
-          // IDs are lowercase ASCII. Only a query with a space can
-          // cross the separator between an ID and the task.
-          if (withinField)
-            return (
-              worker.id.includes(search) ||
-              worker.agent.includes(search) ||
-              task.toLowerCase().includes(search)
-            );
-          return `${worker.id} ${worker.agent} ${task}`.toLowerCase().includes(search);
-        })
+      ? source.filter((assignment) =>
+          matchesSearch(this.viewState, assignment, search, withinField),
+        )
       : all;
     const matched = filtered.length === source.length ? source : filtered;
     this.searchCache = {

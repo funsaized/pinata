@@ -381,7 +381,11 @@ function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilt
     else counts.unfinished++;
     if (assignment.execution.phase === "queued") counts.queued++;
     else if (assignment.execution.phase !== "ended") counts.working++;
-    if (matchesFleetFilter(state, assignment, "attention")) counts.attention++;
+    if (
+      (decisions.bySender.size || assignment.execution.phase === "ended") &&
+      matchesFleetFilter(state, assignment, "attention")
+    )
+      counts.attention++;
   }
 
   countsByMatch.set(matched, { decisions, latest, counts });
@@ -393,7 +397,7 @@ function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): 
   const counts = { ...filterCounts(router.viewState, matched) };
   if (!router.search) {
     counts.finished = router.assignmentCount - matched.length;
-    counts.attention += router.finishedAttentionCount;
+    if (counts.finished) counts.attention += router.finishedAttentionCount;
   }
   const labels = fleetFilters.map((filter) => ({
     filter,
@@ -549,7 +553,8 @@ function widestName(nodes: FleetNodes): number {
     const ref = assignment.ref;
     width = Math.max(
       width,
-      Math.max(0, prefix.length - 3) + visibleWidth(ref.worker) + 1 + String(ref.assignment).length,
+      // Worker IDs and ordinals only contain single-column ASCII.
+      Math.max(0, prefix.length - 3) + ref.worker.length + 1 + String(ref.assignment).length,
     );
   }
   widths.set(nodes, width);

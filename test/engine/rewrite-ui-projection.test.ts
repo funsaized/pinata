@@ -365,6 +365,64 @@ test("private response batches fork tables only across retained viewer revisions
   assert(!Object.hasOwn(retained.attempts["worker-2"].responses, "later"));
 });
 
+test("Fleet keeps a direct search hit between frames and reselects after filtering or collapse", async (t) => {
+  const state = uiState(35);
+  const rows = Object.values(state.assignments);
+  const [parent, child, other] = rows;
+  const last = rows[34];
+  for (const row of [child, last]) row.task = "Look for 雪";
+  const source = new CountedSource(state);
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.search = "FIXTURE look for 雪";
+  router.navigate("fleet", child.ref);
+  router.setFilter("queued");
+  const nodes = t.mock.method(router, "fleetNodes");
+  const prepare = (ref: typeof child.ref) =>
+    source.emit(
+      source.commit({
+        kind: "assignment_state",
+        ref,
+        execution: { phase: "preparing" },
+      }),
+    );
+  await prepare(other.ref);
+  await prepare(rows[3].ref);
+  assert.deepEqual(router.selected, child.ref);
+  assert.equal(nodes.mock.callCount(), 0, "a matching root needs no new tree between draws");
+  assert.deepEqual(
+    router.fleetAssignments().map((row) => row.ref),
+    [child.ref, last.ref],
+  );
+
+  // A reconnect can put the same selected row under a collapsed parent.
+  router.collapsed.add(assignmentKey(parent.ref));
+  source.epoch = "changed";
+  source.state = structuredClone(source.state);
+  source.state.workers[child.ref.worker].parentAssignment = parent.ref;
+  await source.emit(source.snapshot());
+  assert.deepEqual(router.selected, last.ref);
+  assert.deepEqual(
+    router.fleetAssignments().map((row) => row.ref),
+    [parent.ref, last.ref],
+  );
+  await prepare(last.ref);
+  assert.deepEqual(router.selected, parent.ref);
+  assert.deepEqual(
+    router.fleetAssignments().map((row) => row.ref),
+    [parent.ref],
+  );
+  router.collapsed.clear();
+  router.setFilter("working");
+  assert.deepEqual(router.selected, last.ref);
+  router.search = "";
+  router.setFilter("unfinished");
+  const visible = router.fleetNodes();
+  for (const [i, node] of visible.entries())
+    assert.equal(router.fleetIndex(node.assignment.ref, visible), i);
+});
+
 test("Fleet includes consecutive follow-ups and closes a stop menu with an outdated scope", async (t) => {
   const source = new CountedSource(uiState(1));
   const router = new ScreenRouter(source);
