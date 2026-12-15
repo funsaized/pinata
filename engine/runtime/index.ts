@@ -68,7 +68,7 @@ import { DurableStore, type AppendRequest } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
 import { finishReplay } from "../storage/replay.ts";
 import { RuntimeApplications, type RuntimeApplicationPort } from "./application.ts";
-import { readChanges } from "./changes.ts";
+import { ChangeQueries } from "./changes.ts";
 import { ChildBindings } from "./delegation.ts";
 import {
   decisionInScope,
@@ -272,6 +272,7 @@ export class Runtime {
   private readonly delivery?: CompletionDelivery;
   private readonly children: ChildBindings;
   private readonly conversations: ConversationQueries;
+  private readonly changes: ChangeQueries;
   private shutdown?: Promise<ShutdownReceipt>;
   private readonly decisionWaiters = new Set<() => void>();
   private readonly waitCancellations = new Set<() => void>();
@@ -312,6 +313,7 @@ export class Runtime {
     // byte range. Keep the bounded preview reads on the ordinary port.
     const files = { read: artifactReader(store.directory) };
     this.conversations = new ConversationQueries(files, artifacts);
+    this.changes = new ChangeQueries(store.directory);
     if (options.application)
       this.applications = new RuntimeApplications(
         {
@@ -955,9 +957,7 @@ export class Runtime {
           throw new DomainError("invalid_input", "Unknown changes assignment", "ref");
         return this.state.results[assignmentKey(request.ref)]?.result.snapshot;
       });
-      return immutable(
-        await readChanges(request.ref, snapshot, { read: (ref) => this.store.readArtifact(ref) }),
-      );
+      return this.changes.query(request.ref, snapshot, "frozen");
     }
     if (request.kind === "conversation" || request.kind === "conversation_preview") {
       const saved = await this.serialize(async () => {
@@ -1461,7 +1461,10 @@ export class Runtime {
         await this.store.close();
         return { status: "closed", revision: this.state.revision };
       });
-    })().finally(() => this.conversations.clear());
+    })().finally(() => {
+      this.conversations.clear();
+      this.changes.close();
+    });
     return this.shutdown;
   }
 }

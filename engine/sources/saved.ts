@@ -25,7 +25,7 @@ import { artifactReader, verifyArtifactBytes } from "../storage/artifact-reader.
 import { finishReplay } from "../storage/replay.ts";
 import { freezeOwned } from "../runtime/immutable.ts";
 import { ConversationQueries, savedConversation } from "../runtime/queries.ts";
-import { readChanges } from "../runtime/changes.ts";
+import { ChangeQueries } from "../runtime/changes.ts";
 import { surfaceError, type RuntimeSource, type SnapshotEvent } from "./runtime.ts";
 
 type SavedView = {
@@ -175,6 +175,7 @@ function savedSource(directory: string, { view, owner }: Inspection): RuntimeSou
     );
   }
   const conversations = new ConversationQueries({ read: artifactReader(directory) });
+  const changes = new ChangeQueries(directory);
   const source: RuntimeSource = {
     run: state.run,
     location: { workspace: view.manifest.workspace, directory },
@@ -271,9 +272,7 @@ function savedSource(directory: string, { view, owner }: Inspection): RuntimeSou
               status: "ok",
               response: {
                 method: "query",
-                result: await readChanges(query.ref, state.results[key]?.result.snapshot, {
-                  read: (ref) => verifyArtifactBytes(directory, ref),
-                }),
+                result: await changes.query(query.ref, state.results[key]?.result.snapshot),
               },
             };
           }
