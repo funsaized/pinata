@@ -8,7 +8,7 @@ import {
   type CoreState,
 } from "../contracts/index.ts";
 import type { NotificationNotice, NotificationPort } from "../runtime/delivery.ts";
-import { validateConversation } from "../agent/conversation.ts";
+import { validateSessionBytes } from "../agent/conversation.ts";
 import { isMissing } from "../storage/io.ts";
 import { resultCard } from "./receipts.ts";
 import { resultStatus } from "../ui/projection.ts";
@@ -137,7 +137,7 @@ async function savedNotices(path: string): Promise<SavedNotices | undefined> {
     }
     const bytes = await readFile(path);
     const notices = new Set<string>();
-    const { id } = validateConversation(bytes, (entry) => {
+    const { id } = await validateSessionBytes(bytes, (entry) => {
       const notice = noticeId(entry);
       if (notice !== undefined) notices.add(notice);
     });

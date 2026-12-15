@@ -127,6 +127,30 @@ test("notices share the current parent check and verify the saved file again on 
   assert.equal(sent, 3);
 });
 
+test("a saved notice needs a complete parent even across long records", async (t) => {
+  const { manager, path, input, options } = await noticeParent(t);
+  const ids = ["before", "after"];
+  manager.appendCustomMessageEntry(workerMessageType, "first", true, input(ids[0]));
+  manager.appendCustomEntry("history", { text: "🍬".repeat(70_000) });
+  manager.appendCustomMessageEntry(workerMessageType, "last", true, input(ids[1]));
+  manager.appendCustomEntry("tail", { complete: true });
+  const port = piNotifications({ sendMessage: () => assert.fail("Already appended") }, () => ({
+    sessionManager: manager,
+  }));
+  const check = () => ids.map((id) => port.deliver(input(id), options));
+  const expected = ids.map(() => ({ status: "delivered" }));
+  const original = await readFile(path, "utf8");
+  assert.deepEqual(await Promise.all(check()), expected);
+  const end = original.lastIndexOf("\n", original.length - 2);
+  await writeFile(path, original.slice(0, end + 1) + "{bad}\n");
+  for (const receipt of await Promise.allSettled(check())) {
+    assert.equal(receipt.status, "rejected");
+    assert.equal(receipt.reason.code, "context_unavailable");
+  }
+  await writeFile(path, original);
+  assert.deepEqual(await Promise.all(check()), expected);
+});
+
 test("a failed append leaves its siblings independent and retries only the missing message", async (t) => {
   const { manager, input, options } = await noticeParent(t);
   let fail = true;
