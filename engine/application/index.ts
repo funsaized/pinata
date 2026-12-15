@@ -856,15 +856,17 @@ export class ApplicationStore {
     signal?: AbortSignal,
   ): Promise<ApplicationReceipt> {
     await this.assertRepository(operation.repository, signal);
-    // Check every affected path before resuming any writes, so a conflict on a
-    // later path cannot overwrite earlier paths during the same recovery attempt.
-    for (const change of operation.changes) {
-      const current = await readApplicationFile(this.destination, change.path);
-      if (!sameFile(current, change.before) && !sameFile(current, change.after))
-        throw new DomainError(
-          "conflict",
-          `Application recovery refuses later edits: ${change.path}`,
-        );
+    // The writer checks its path before doing any work. With multiple
+    // changes, a later conflict must also block writes to earlier paths.
+    if (operation.changes.length > 1) {
+      for (const change of operation.changes) {
+        const current = await readApplicationFile(this.destination, change.path);
+        if (!sameFile(current, change.before) && !sameFile(current, change.after))
+          throw new DomainError(
+            "conflict",
+            `Application recovery refuses later edits: ${change.path}`,
+          );
+      }
     }
     for (const change of operation.changes)
       await writeApplicationFile({

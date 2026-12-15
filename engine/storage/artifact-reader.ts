@@ -109,15 +109,26 @@ export class FileComparison {
   }
 
   async matches(path: string): Promise<boolean> {
+    const file = await open(path, "r");
+    try {
+      return await this.matchesOpenFile(file);
+    } finally {
+      await file.close();
+    }
+  }
+
+  async matchesOpenFile(file: FileHandle, signal?: AbortSignal): Promise<boolean> {
     const { bytes } = this;
-    const block = this.block ?? Buffer.allocUnsafe(FileComparison.blockSize);
+    const block =
+      this.block ?? Buffer.allocUnsafe(Math.min(FileComparison.blockSize, bytes.length + 1));
     // Concurrent cursors need separate storage until each read has drained.
     this.block = undefined;
-    const file = await open(path, "r");
     try {
       let offset = 0;
       for (;;) {
-        const { bytesRead } = await file.read(block, 0, block.length, null);
+        signal?.throwIfAborted();
+        // A staging writer can leave the descriptor positioned at EOF.
+        const { bytesRead } = await file.read(block, 0, block.length, offset);
         if (!bytesRead) return offset === bytes.length;
         const end = offset + bytesRead;
         if (end > bytes.length || block.compare(bytes, offset, end, 0, bytesRead) !== 0)
@@ -126,7 +137,6 @@ export class FileComparison {
       }
     } finally {
       this.block = block;
-      await file.close();
     }
   }
 }

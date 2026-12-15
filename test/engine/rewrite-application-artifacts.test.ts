@@ -1,5 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -57,6 +69,81 @@ test("staging writes the verified bytes even if a reader reuses its array", asyn
   });
   assert.equal(bytes[0], 33);
   assert.deepEqual(await readFile(join(root, path)), Buffer.alloc(16, 77));
+});
+
+for (const change of ["append", "link", "mode", "directory", "cancel"]) {
+  const requiresPosix = change === "mode" || change === "directory" || change === "link";
+  test(
+    `staging refuses publication after ${change}`,
+    { skip: requiresPosix && process.platform === "win32" },
+    async (t) => {
+      const bytes = Buffer.alloc(16, 7);
+      const { root, artifacts } = await checkout(t, async () => bytes);
+      await mkdir(join(root, ".pinata"));
+      const controller = new AbortController();
+      const path = "new.txt";
+      const staging = join(root, ".pinata", "application-staging");
+      const moved = join(root, "moved");
+      let reached = false;
+      await assert.rejects(
+        writeApplicationFile({
+          root,
+          artifacts,
+          operationId: "staging",
+          change: { path, before: null, after: { mode: "100644", blob: reference(7) } },
+          signal: controller.signal,
+          async assertRepository() {},
+          async fault(point) {
+            if (point !== "application.file.new.txt.rename.before") return;
+            const [name] = await readdir(staging);
+            const file = join(staging, name);
+            reached = true;
+            if (change === "cancel") controller.abort(new Error("Stop before replacement"));
+            if (change === "link") await link(file, moved);
+            if (change === "append") await appendFile(file, "!");
+            if (change === "mode") await chmod(file, 0o755);
+            if (change === "directory") {
+              await rename(staging, moved);
+              await symlink(moved, staging, "dir");
+            }
+          },
+        }),
+        change === "cancel" ? /Stop before replacement/ : { code: "conflict" },
+      );
+      assert(reached);
+      await assert.rejects(readFile(join(root, path)), { code: "ENOENT" });
+      assert.equal((await readdir(staging)).length, 1);
+    },
+  );
+}
+
+test("a cancelled removal leaves an applied empty file intact", async (t) => {
+  const empty = Buffer.alloc(0);
+  const { root, artifacts } = await checkout(t, async () => empty);
+  await mkdir(join(root, ".pinata"));
+  const path = "empty.txt";
+  const file = { mode: "100644" as const, blob: { digest: digestBytes(empty), size: 0 } };
+  const options = { root, artifacts, async assertRepository() {} };
+  await writeApplicationFile({
+    ...options,
+    operationId: "create",
+    change: { path, before: null, after: file },
+  });
+  const controller = new AbortController();
+  await assert.rejects(
+    writeApplicationFile({
+      ...options,
+      operationId: "remove",
+      signal: controller.signal,
+      change: { path, before: file, after: null },
+      fault(point) {
+        if (point === "application.file.empty.txt.unlink.before")
+          controller.abort(new Error("Stop before removal"));
+      },
+    }),
+    /Stop before removal/,
+  );
+  assert.deepEqual(await readFile(join(root, path)), empty);
 });
 
 test("only the original checkout reader can supply verified bytes directly", async (t) => {
