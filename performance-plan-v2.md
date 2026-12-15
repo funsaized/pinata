@@ -7976,6 +7976,100 @@ refused premature takeover and gave the same
 ten revisions after retry. A throw exposed
 only acknowledged revisions in memory.
 
+#### Keep a live cancellation out of the group
+
+`lab/is-checks.py` splits a run of queued stops
+as soon as a command for a live worker arrives.
+Check the target again at the writer since it can
+start while waiting. Keep ordinary commands,
+steering, descendant searches, exact retries and
+ineligible requests on their original paths.
+
+One profile (`is-stop`), 1,024 stops, eight of
+them live. p95 signal / settlement for the live
+workers was 35.94 / 185 ms on 87cf329, 39.80 /
+116 ms sharing the sync for groups of up to 16,
+27.61 / 89 ms also separating live requests at
+enqueue time. Checking ownership only once for
+a whole group gave 26.33 / 90. Keep all checks.
+There is a cost in input delay. Pipe p99 went
+1.40 → 3.17 → 4.11 → 3.45 ms.
+
+`lab/it-measure.mjs` tracks the span of the
+writer, artifact publication, encoding, append
+and projection steps during each input delay.
+Spans include waits and can overlap. `it-steer`,
+1,024 stops at eight outstanding. With the
+enqueue check, 9 of 11 delays of at least 2 ms
+spent at least half their time in checkpoint
+capture. With a 0.5 ms budget per slice only
+one of 482 lines took at least 2 ms. Also test
+0.15 and 1 ms, especially with steady input.
+The file writes themselves vary. In that same
+comparison, the slowest append took 104 and
+24 ms. Don't credit the slicing for the whole
+wall time change.
+
+#### When should the writer record more cancellations?
+
+`lab/iv-service.py` varies maximum group size
+for commands and for queued results. Keep the
+ordinary limit on active work. `iv-{burst,mix,seq,flood}`
+uses Btrfs, two rotations. With eight commands at
+once, the p95 receipt on 87cf329 took 17.25 ms.
+Recording up to eight commands together and
+settling up to six results if at most 16 were
+waiting, otherwise 16, took 12.31. Time from
+first command through the last result and the
+busy worker's completion fell from 4.23 s to
+1.25. With live stops mixed in and 16 outstanding,
+p95 live abort / result went from 72 / 545 ms
+to 18 / 125. For that mixture taking two at
+a time below a backlog of 25 did better at
+10 / 98 ms, but independent input p99 went
+from 0.83 to 2.16 ms.
+
+`lab/jb-tmpfs.sh` isolates disk variance.
+A new store in /dev/shm for each process,
+moved to the cell after exit. Three rotations.
+Node 26.14. Median of each process's p95
+in ms except independent input (p99) and
+elapsed (first submission through completion).
+The third row of each case uses the
+six-result design, `iv-six`. It also uses a 0.5 ms target
+when yielding during checkpoint capture. Provider
+and consumption measure steering to the one
+busy worker, not model work. `jb-run-1` sends
+512 stops. The other rows send 1,024, with one
+steering input for every 32. `jb-mix` includes
+eight live stops, so its live p95 is a maximum.
+
+| Case | Build | Receipt | Result | Provider | Consumed | Input | Elapsed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Release | 1.81 | 5.43 | 9.60 | 12.51 | 8.21 | 667 |
+| 1 | 87cf329 | 1.48 | 4.61 | 7.81 | 10.55 | 3.28 | 536 |
+| 1 | Six | 1.52 | 4.68 | 7.69 | 10.36 | 1.09 | 551 |
+| 8 | Release | 7.62 | 813 | 21.41 | 28.56 | 7.53 | 1,353 |
+| 8 | 87cf329 | 4.88 | 523 | 18.10 | 24.69 | 2.17 | 1,059 |
+| 8 | Six | 6.87 | 19 | 15.51 | 21.29 | 1.86 | 509 |
+| 32 | Release | 30.98 | 849 | 501 | 526 | 6.88 | 1,367 |
+| 32 | 87cf329 | 18.99 | 565 | 279 | 293 | 2.41 | 1,063 |
+| 32 | Six | 12.37 | 224 | 152 | 157 | 2.34 | 501 |
+| Mix | Release | 15.83 | 861 | 171 | 190 | 7.14 | 1,391 |
+| Mix | 87cf329 | 10.77 | 535 | 81 | 91 | 2.54 | 1,052 |
+| Mix | Six | 8.30 | 175 | 52 | 58 | 2.16 | 536 |
+
+The mix sent abort at 42, 25, 9 ms. Live
+results arrived at 109, 75, 44. `jb-kids`
+has sixteen live stops in 512 calls and 32 at
+once. Live results took 166, 134 and 86.
+The grouping helped more under pressure. Even
+so, sending eight commands at a time with this design
+cost 2 ms at receipt p95 versus 87cf329.
+Test fixed group sizes, separate the changes to receipts,
+results and checkpoints and check result references in bounded
+batches before adding adaptive rules.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -13332,6 +13426,100 @@ views, both kinds of reopen and exact retries.
 Extend this to larger histories with the cost of
 checkpointing and external input included.
 
+#### How much does the entry table matter?
+
+`lab/ir-build.py`, Node 26.14. All variants use
+the writer's updates, including for batches. The
+first column is the time to add a single root
+and 8,192 dependents in pairs. The second
+adds 16,384 dependents in groups of
+128. The third adds 8,192 in one command. Entries show admission / replay
+in ms, one sample per cell, `ir-wide-*`.
+The last two columns are independent tests
+of 32,768 follow-ups, including the first
+assignment, with four retained views.
+`ir-follow`, write / replay in ms and peak
+RSS in MiB. No durable I/O in these tests.
+
+| Ordered keys and entries | Pairs | 128 | All | Follow | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Arrays, sealed dependents | 805 / 319 | 754 / 247 | 395 / 78 | — | — |
+| Key pages | 677 / 209 | 749 / 223 | 388 / 77 | 3,732 / 2,221 | 500 |
+| Plus 2,048 buckets | 621 / 148 | 709 / 166 | 395 / 80 | 2,411 / 766 | 360 |
+| Two-level hash | 641 / 177 | 663 / 154 | 389 / 79 | 2,264 / 658 | 312 |
+| Direct sequence | 567 / 118 | 641 / 128 | 397 / 95 | 1,875 / 404 | 302 |
+
+`ir-check-*`, `ir-mid`, `ir-small`, `ir-team`
+and `ir-settled` matched on state and queries.
+For the 4,096-row case with mixed operations,
+two samples per arm, the direct design reduced
+replay from 771 to 236 ms versus 87cf329.
+At 128 rows neither layout stood out.
+
+`lab/in-runtime.mjs` uses the actual durable
+runtime with dispatch disabled. One process
+per arm for each of the two larger tests. Time
+for writes / first saved read / reopen, seconds.
+Peak RSS includes reopen. Compare to the
+one-change version, `ik-all`, before considering
+more code. `in-many` adds 768 groups of eight
+with dependencies. `in-pairs` adds 2,048
+pairs of independent workers.
+
+| Build | Eight | Peak MiB | Two | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| v0.2.2 | 4.64 / 2.58 / 3.20 | 493 | 8.71 / 3.88 / 4.27 | 395 |
+| 87cf329 | 5.24 / 2.41 / 2.53 | 394 | 9.02 / 3.80 / 3.86 | 299 |
+| Writer updates | 1.89 / 0.38 / 0.51 | 336 | 4.89 / 0.34 / 0.43 | 268 |
+| Two-level hash | 1.82 / 0.31 / 0.48 | 330 | 6.41 / 0.30 / 0.42 | 262 |
+| Direct sequence | 3.89 / 0.31 / 0.45 | 307 | 5.02 / 0.28 / 0.39 | 256 |
+
+The write with the hash layout used 1.77 CPU
+seconds and direct entries 1.84 in the first
+case, despite the 2 s wall difference. In
+`in-small`, two samples with 48 groups of
+eight, admission rose from 148 ms on release
+to 150, 153 and 158 on the last three designs.
+Keep the writer change independent. Test a
+bounded directory with a fallback for external
+snapshots, omit metadata for roots without
+evidence and repeat small and large durable
+tests.
+
+#### Keep sequence numbers out of allocation sizes
+
+`lab/jc-build.py` assigns a page by sequence
+only when the sorted snapshot has consecutive
+positions from one and the next number follows
+the last. If that check fails or there are
+references to an unknown assignment, use a
+dictionary keyed by the complete assignment
+identity. Rebuilds make this decision locally.
+The normal reducer requires the next exact
+position on every addition.
+
+`jc-sparse` matched release on eight fixtures
+and 11 builds. Include sequences over 2³⁹,
+duplicate positions, orphaned evidence, inbox
+keys such as `__proto__`, later admissions,
+lookup of absent keys and retention of an older
+view. `jc-mixed-{1,131}` and `jc-digit-*`
+matched on every shared case. In the first
+16,384-worker test with one dependent per
+command, admission / replay took 1,347 / 246 ms
+without guarding the sequence and 1,391 / 252
+with the guard. On the same number of follow-ups,
+1,088 / 228 and 1,018 / 227. Single trials.
+
+`jc-first-{add,follow,rounds,ended}` also
+compares narrower and wider pages, a separate
+single-row update and omission of empty entries.
+None gives a consistent advantage. Every ordinary
+new worker has an initial inbox record. Even a
+root without dependencies normally needs a slot.
+Measure a production candidate first with just
+the writer change, then with the indexes.
+
 ## Large checkouts from capture through patch handoff
 
 Return to the 10,000-file case. Use v0.2.2 as control,
@@ -17141,6 +17329,37 @@ within the series and left no observed descendants.
 Repeat the disk comparison to separate changes in
 the read path from variance in durable writes.
 
+#### Eighteen disk trials with a wrapped reader
+
+`wr-disk`, `wr-plain` add 12 rotations each.
+`wr-all-*` has both series and the mapping to
+their inputs. Node 26.14, Btrfs, v0.2.2 →
+87cf329 → adf7266. The read wrapper delegates
+to the built-in file reader. It still requires
+a private copy and a digest check since the
+caller doesn't own returned buffers. The test
+compares every inode, mode and digest. It edits
+every destination and checks the original again.
+
+| Files | Copy ms | Copy CPU ms | Pipe p99 ms | Exit ms | Exit CPU ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 × 4 MiB | 1,210 → 1,330 → 1,322 | 880 → 957 → 981 | 6.84 → 2.20 → 2.14 | 1,812 → 1,952 → 1,895 | 1,673 → 1,833 → 1,865 | 176 → 190 → 189 |
+| 512 × 64 KiB | 432 → 315 → 380 | 297 → 286 → 291 | 2.68 → 2.83 → 2.97 | 734 → 614 → 679 | 713 → 704 → 714 | 152 → 156 → 156 |
+
+For 4 MiB inputs versus release, paired copy
+0.92× (0.26–3.27, SD 0.619), exit CPU 0.89×
+(0.80–1.00, 0.057), input p99 2.99×
+(1.74–3.64, 0.612). CPU and input went in
+opposite directions in all 18 pairs. The last
+change alone gave 1.03× copy, 1.00× exit CPU
+and 1.00× input. For the short files, 1.13×
+copy versus release (0.36–3.26, 0.694), input
+0.92× (0.63–1.23, 0.183). The last change
+slowed input in 13 of 18 pairs. Against
+v0.2.2, memory rose in all 18. Separate
+verification, allocation and the extra snapshot
+from the time to write and sync.
+
 #### Did the wrong bytes ever reach the checkout?
 
 `wp-edits` uses the actual store and its snapshot
@@ -17198,6 +17417,110 @@ the patch commands. The first two have one
 16 MiB change. The third has 16 short files.
 Too much variation for a timing claim. Expand
 the tests to link substitution and rollback.
+
+#### Check the copy before replacing the checkout
+
+f338bda keeps the staging descriptor open
+through the last source and destination checks.
+Read from byte zero even though the write left
+the offset at EOF. Compare the whole copy with
+the verified artifact, including the first byte
+beyond its expected end. Check permissions, link
+count, the directory chain and the identity of
+the name to be renamed. Check cancellation again
+before removal or replacement. A single changed
+file gets the recovery preflight in the writer.
+For two or more, check **all** paths before
+resuming work on the first one, as before.
+
+These checks catch a change up to the last
+observation. They do not make the check and
+rename atomic with respect to another process.
+The original conflict check after application
+and prior to the terminal record remains necessary.
+A failed attempt keeps both the staging evidence
+and the journal. Never use that old copy to
+finish an interrupted operation.
+
+`logs/wu-before-*` failed seven new tests on
+all three runtimes before the fix. They include
+a final-byte edit on apply and replacement with
+an identical file on rollback. `logs/wu-checked-*`
+passed check, 550 focused tests, API, reference,
+prose, installation and 20 selected tests per
+runtime. `wu-stage-*` repeated the 15 cases
+on 22.19, 24.19 and 26.14. No modified stage
+reached the checkout. A fresh owner could
+finish all nine interrupted applications and
+still refused to replace all three user edits.
+`logs/wu-last-*` repeated check and 17 tests
+per runtime after adding empty-file creation
+and cancellation at removal. Linux only. The
+new hard link, mode and directory link tests
+need POSIX. `logs/tree-wu-ready-f338bda6.json`
+matched the code in these timing trials.
+
+`wu-{snapshot,worktree,batch}`, then
+`wv-{snapshot,worktree,batch}` in reverse
+order. `wv-all-*` maps back to the two sets of
+six rotations. Node 26.14, Btrfs. Same direct
+Git fixture as `wp-flow`. Compare v0.2.2,
+1efd9c1 and f338bda. One 16 MiB + 1 byte change
+or 16 changes of 93 bytes. Commands sum apply,
+inspection, retry for a saved snapshot, first
+inspection on reopen, rollback and inspection
+after rollback. Exit also charges initialization,
+fixture creation, content checks, reopening and
+shutdown. Times in ms, peak RSS in MiB. Ratios
+are medians of the 12 release pairs, range,
+sample SD and wins.
+
+| Work | Release | Before staging check | With check | Paired |
+| --- | ---: | ---: | ---: | --- |
+| Snapshot apply | 242 | 193 | 192 | 1.27× (0.67–1.66, 0.221) 11 |
+| Snapshot rollback | 164 | 106 | 94 | 1.75× (1.59–1.85, 0.081) 12 |
+| Snapshot commands | 628 | 436 | 421 | 1.50× (1.06–1.66, 0.167) 12 |
+| Snapshot exit | 1,137 | 945 | 935 | 1.21× (1.02–1.33, 0.080) 12 |
+| Worktree apply | 440 | 434 | 434 | 1.00× (0.84–1.08, 0.070) 6 |
+| Worktree rollback | 175 | 105 | 97 | 1.85× (1.29–2.00, 0.230) 12 |
+| Worktree commands | 704 | 584 | 566 | 1.22× (0.98–1.31, 0.094) 11 |
+| Worktree exit | 1,094 | 970 | 954 | 1.13× (0.98–1.24, 0.066) 11 |
+| Short files, commands | 674 | 500 | 490 | 1.39× (1.28–1.57, 0.082) 12 |
+| Short files, exit | 1,115 | 934 | 916 | 1.22× (1.09–1.36, 0.073) 12 |
+
+For those three cases, release → f338bda
+through-exit CPU was 1,397 → 1,162, 1,362 →
+1,211 and 1,113 → 913. Peak 212 → 211, 208 →
+196 and 157 → 155. Worst loop delay across
+commands, median of runs, 22.1 → 7.5, 16.8 →
+8.2 and 6.6 → 6.3 ms. No clear difference in
+worktree apply. The preceding branch already
+had most of the savings. Relative to that build
+the changes gave 1.03×, 1.01× and 1.05× over
+all commands. All three ranges straddle parity.
+
+The extra read costs time. `wu-stress` isolates
+four low-level replacements with 64 MiB + 7 bytes
+each, no Git. Six rotations, 989 → 513 → 545 ms.
+Relative to 1efd9c1, 0.93× (0.77–1.22, 0.148)
+and CPU 609 → 645 ms, higher in all six.
+Against release 1.84× (1.47–1.88, 0.156), CPU
+1,157 → 645, longest loop delay 59.6 → 1.89 ms,
+p99 on the independent 2 ms input pipe 55.39 →
+0.92 ms, 59.97× (47.18–63.95, 6.32). Exit
+2,827 → 1,755, CPU 3,308 → 2,207, peak 276 →
+275. `wu-files` at 16 MiB + 1 byte gave 207 →
+140 → 161 ms. `wu-small` at 4 KiB with the
+wrapped reader had a 0.97× paired result through
+exit, CPU 376 → 400 and peak 145 → 151 versus
+release. These cases include manifest and reader
+work in whole-process measurements. Every arm
+agreed on the checks. Up to 63 descriptors across
+the six timing cases and no observed survivors.
+Test a descriptor copy from the retained artifact
+on Linux. It still has to verify the actual
+destination, preserve the mode and support
+legacy imports and custom ports.
 
 ## Terminal responsiveness
 
@@ -18352,3 +18675,118 @@ runtime. `ix-more` matched 204073d on the mixed
 cases. The two reruns each of `ix-large-notes`
 and `ix-large-questions` matched release and
 204073d. No child process survived these checks.
+
+#### When the chosen worker stays visible
+
+`lab/iq-build.py` and `iq-trace`, same
+8,192 round-robin admissions, draw every 256
+including extra draws at boundaries, yield
+every 64. A profile per arm. All frame hashes
+agreed. Time in ms, includes deliberate
+selection and count checks.
+
+| Selection test | Feed | CPU | Render p95 | Longest loop pause |
+| --- | ---: | ---: | ---: | ---: |
+| Release | 6,504 | 7,200 | 2.47 | 132 |
+| 87cf329 | 6,049 | 6,666 | 2.32 | 121 |
+| Linear scan for selected position | 3,774 | 4,066 | 2.81 | 89 |
+| Skip on new admission in Unfinished | 639 | 841 | 7.29 | 26 |
+| Test the selected row against the filter and search | 654 | 859 | 6.31 | 27 |
+| Also page the indexes | 305 | 386 | 3.12 | 5 |
+
+This shifts work to the next frame or navigation
+key. In `iq-all-frames` with one draw per
+admission it saved 3 ms in 531 over 1,024
+follow-ups. In `iq-track-keys` with a draw
+every 64, p95 handling a down arrow went
+0.07 → 0.73 ms. The independent input pipe
+also sees the long synchronous stop of the
+profiler before the script finishes reading
+it. Measure input without profiling.
+
+`lab/iw-layout.py`, `iw-trace` redraws every
+16, again round robin. Per-build render totals,
+ms. Check the visible row 783, use the length of
+an ASCII worker ID 654, scan the first 24 rows
+before building a position map 658, avoid the
+parent search on a flat team 727, skip redundant
+filters and counts 589. Together 329. With
+paged indexes 268. `iw-short`, new workers with
+a draw per addition, 618 ms overall at 1efd9c1,
+610 checking visibility, 427 with the layout
+changes, 402 including pages. Of the 4,096
+worker cases in `iw-track-*`, a search with
+no matches still took 2.36 s. Remembering the
+empty state and extending the search results
+on every append together brought it to 252 ms.
+No benefit on Attention. Old failures can
+start needing attention with a new dependency.
+Check this explicitly and try extending an
+existing search only at the next draw.
+
+#### Does the user actually see the change?
+
+`lab/iz-live.mjs` uses the standalone viewer
+with Pi's ProcessTerminal in a PTY. A separate
+Python process sends arrows and changes the
+terminal width on its own clock. Measure when
+the end of the corresponding synchronized output
+reaches the PTY master. This includes input wait,
+layout and terminal writes. It excludes the
+terminal emulator's paint time. Preserve raw
+bytes, stripped frames, commands and timing
+in `terminal.bin`, `trace.json`, `wire.json`
+and `visit.json`. Reduced motion. Check focus
+as well as the worker and revision. Verify the
+count in every visible header except with a
+selective search.
+
+Initial failure in `iu-start` mixed two grants.
+Use the fixture worker's grants. `iy-follow-*`
+then assumed a down arrow moved to worker two.
+The first arrow selects Needed by, the next
+the queued follow-up. The corrected check
+distinguishes those positions and checks that
+the highlighted row appears. I read the 120-,
+60- and 30-column frames in
+`iz-follow-4096-resize/ix-wide-1` and
+`iz-add-8192-resize/ix-newwide-1`. The
+dependency stays expanded with progress and
+the working selection in the inspector. At 30,
+the list shortens the middle of a worker ID.
+The inspector shows the full selected worker.
+
+One trial per case and build. `iz-start`,
+`iz-follow-1024-{filter,search,all}`,
+`iz-add-2048-move` and both resize tests agree
+on state, selections and dependencies. No
+merged keys or missed resizes. The large
+fixtures add 32 follow-ups or 16 new workers
+every 20 ms to a team of 4,096 or 8,192. Each
+has 20 keys and four resizes. Event p95 runs
+from scheduled arrival through a displayed
+count covering that revision. Keys measure
+send to distinct frame. Request p95 starts
+at the input handler. Live CPU includes the
+last 225 ms drain. Bytes cover the whole PTY.
+
+| Feed | Build | Event p95 | Key p95 | Request p95 | Render p95 | Live CPU | Bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Follow | Release | 2,140 | 33.11 | 1.78 | 1.57 | 5,597 | 48,704 |
+| Follow | 87cf329 | 1,911 | 28.83 | 1.65 | 1.68 | 5,272 | 49,044 |
+| Follow | Visibility | 16.07 | 3.52 | 2.38 | 4.96 | 1,103 | 61,752 |
+| Follow | Plus pages | 13.80 | 3.80 | 3.28 | 3.52 | 731 | 61,774 |
+| Add | Release | 1,997 | 33.21 | 3.34 | 3.26 | 5,030 | 46,616 |
+| Add | 87cf329 | 1,819 | 32.12 | 4.07 | 3.77 | 4,824 | 46,654 |
+| Add | Visibility | 17.15 | 6.50 | 2.00 | 7.76 | 1,121 | 63,484 |
+| Add | Plus pages | 16.05 | 6.75 | 1.83 | 6.88 | 927 | 63,484 |
+
+Arrivals are scripted committed events,
+prepared before display. The publisher can
+fall behind its deadlines. These are overload
+tests. Measure durable acceptance separately. In Add
+the number of visible frames rose from 91 to
+150 and the number of bytes rose 36%. Try
+reducing composition and redundant writes
+without delaying input. Use the fixed
+Attention logic in subsequent tests.
