@@ -183,6 +183,13 @@ export class StateSnapshots {
     return captured as T;
   }
 
+  result(row: CoreState["results"][string]): typeof row {
+    // The runtime owns the entire result row. No table in it changes
+    // when a later assignment settles or a notification is acknowledged.
+    if (!this.rows.has(row)) this.rows.set(row, freezeOwned(row));
+    return this.captureRow(row);
+  }
+
   receipt(row: CoreState["receipts"][string]): typeof row.receipt {
     return this.captureRow(row).receipt;
   }

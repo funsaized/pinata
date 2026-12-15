@@ -33,6 +33,7 @@ import {
   notificationAcknowledgmentRequestSchema,
   type NotificationAcknowledgmentReceipt,
   type CommandReceipt,
+  type AssignmentResult,
   type CoreState,
   type Effect,
   type Transition,
@@ -49,6 +50,7 @@ import {
   type RuntimeEvent,
   type ShutdownReceipt,
   type ShutdownRequest,
+  type WaitRequest,
   type WaitResult,
 } from "../contracts/runtime.ts";
 import { exportSchemas } from "../contracts/schemas.ts";
@@ -255,6 +257,9 @@ export class Runtime {
   private readonly options: RuntimeOptions;
   private state: ReturnType<typeof initialState>;
   private publicState?: ReturnType<typeof initialState>;
+  // Default waits can share one complete answer at this revision. An
+  // idle host should not have to keep the target and result lists alive.
+  private settledWait?: WeakRef<WaitResult>;
   private readonly snapshots: StateSnapshots;
   private readonly messages = new MessageQueries();
   private writer?: ProjectionWriter;
@@ -882,6 +887,7 @@ export class Runtime {
     for (const [index, entry] of entries.entries()) {
       this.state = entry.publish();
       this.publicState = undefined;
+      this.settledWait = undefined;
       const transition = entry.input.transition;
       if (transition.kind === "settled") this.progress.delete(assignmentKey(transition.result.ref));
       this.messages.committed(this.state, transition);
@@ -1009,11 +1015,9 @@ export class Runtime {
         }
         case "result": {
           const stored = this.state.results[assignmentKey(request.ref)];
-          return immutable({
-            kind: "result",
-            result: stored?.result ?? null,
-            ...(stored ? { artifact: stored.artifact } : {}),
-          });
+          if (!stored) return Object.freeze({ kind: "result", result: null });
+          const { result, artifact } = this.snapshots.result(stored);
+          return Object.freeze({ kind: "result", result, artifact });
         }
         case "events": {
           const cursor = this.state.revision;
@@ -1061,6 +1065,51 @@ export class Runtime {
     });
   }
 
+  private waitTargets(request: WaitRequest) {
+    const { run, workers, assignments, latest } = this.state;
+    for (const worker of request.workers ?? []) {
+      if (!Object.hasOwn(workers, worker))
+        throw new DomainError("invalid_input", `Unknown worker: ${worker}`, "workers");
+    }
+    let selected = request.targets;
+    if (!selected) {
+      if (request.next) {
+        const outstanding = request.workers
+          ? assignmentsForWorkers(this.state, new Set(request.workers), "outstanding")
+          : outstandingAssignments(this.state);
+        selected = outstanding.map((assignment) => assignment.ref);
+      } else {
+        selected = (request.workers ?? Object.keys(workers)).map((worker) => ({
+          run,
+          worker,
+          assignment: latest[worker],
+        }));
+      }
+    }
+    // Existing results follow the requested order. The subscription
+    // appends later completions in the order the writer publishes them.
+    const targets: AssignmentRef[] = [];
+    const targetKeys = new Set<string>();
+    const results = new Map<string, AssignmentResult>();
+    for (const ref of selected) {
+      const key = assignmentKey(ref);
+      if (ref.run !== run || !Object.hasOwn(assignments, key))
+        throw new DomainError(
+          "dependency_missing",
+          `Unknown wait target: ${ref.run}/${ref.worker}/${ref.assignment}`,
+          "targets",
+        );
+      if (targetKeys.has(key) || (request.next && assignments[key].execution.phase === "ended"))
+        continue;
+      targetKeys.add(key);
+      targets.push(Object.freeze({ ...ref }));
+      const stored = this.state.results[key];
+      if (stored) results.set(key, this.snapshots.result(stored).result);
+    }
+    Object.freeze(targets);
+    return { targets, targetKeys, results };
+  }
+
   async wait(input: unknown, caller: CallerAuthority, signal?: AbortSignal): Promise<WaitResult> {
     const request = waitRequestSchema.parse(input);
     const captured = await this.serialize(async () => {
@@ -1071,50 +1120,12 @@ export class Runtime {
           "Coordinator decision requests are outside the child wait scope",
         );
       const cursor = this.state.revision;
-      for (const worker of request.workers ?? [])
-        if (!Object.hasOwn(this.state.workers, worker))
-          throw new DomainError("invalid_input", `Unknown worker: ${worker}`, "workers");
-      const wanted = request.next && request.workers ? new Set(request.workers) : undefined;
-      const selected =
-        request.targets ??
-        (request.next
-          ? (wanted
-              ? assignmentsForWorkers(this.state, wanted, "outstanding")
-              : outstandingAssignments(this.state)
-            ).map((assignment) => assignment.ref)
-          : (request.workers ?? Object.keys(this.state.workers)).map((worker) => ({
-              run: this.state.run,
-              worker,
-              assignment: this.state.latest[worker],
-            })));
-      for (const ref of selected)
-        if (
-          ref.run !== this.state.run ||
-          !Object.hasOwn(this.state.assignments, assignmentKey(ref))
-        )
-          throw new DomainError(
-            "dependency_missing",
-            `Unknown wait target: ${ref.run}/${ref.worker}/${ref.assignment}`,
-            "targets",
-          );
-      const targets = [
-        ...new Map(
-          selected
-            .filter(
-              (ref) =>
-                !request.next ||
-                this.state.assignments[assignmentKey(ref)].execution.phase !== "ended",
-            )
-            .map((ref) => [assignmentKey(ref), ref]),
-        ).values(),
-      ];
-      const targetKeys = new Set(targets.map(assignmentKey));
-      const results = new Map(
-        targets.flatMap((ref) => {
-          const stored = this.state.results[assignmentKey(ref)];
-          return stored ? [[assignmentKey(ref), stored.result] as const] : [];
-        }),
-      );
+      const isDefault =
+        !request.next && !request.workers && !request.targets && !request.includeDecisions;
+      const previous = isDefault ? this.settledWait?.deref() : undefined;
+      if (previous?.cursor === cursor && !signal?.aborted && !this.closing)
+        return { completion: Promise.resolve(previous) };
+      const { targets, targetKeys, results } = this.waitTargets(request);
       const pendingDecisions = () =>
         Object.values(this.state.messages)
           .filter(
@@ -1131,14 +1142,19 @@ export class Runtime {
         status: WaitResult["status"],
         revision = cursor,
         decisions?: WaitResult["decisions"],
-      ): WaitResult =>
-        immutable({
+      ): WaitResult => {
+        // Completed results are immutable rows from the snapshot or a
+        // committed event. Only the order and decision list belong to this wait.
+        const ordered = [...results.values()];
+        Object.freeze(ordered);
+        return Object.freeze({
           status,
           targets,
-          results: [...results.values()],
+          results: ordered,
           cursor: revision,
-          ...(decisions ? { decisions } : {}),
+          ...(decisions ? { decisions: immutable(decisions) } : {}),
         });
+      };
       if (signal?.aborted || this.closing)
         return { completion: Promise.resolve(response("aborted")) };
       if (request.includeDecisions) {
@@ -1147,8 +1163,11 @@ export class Runtime {
           return { completion: Promise.resolve(response("decision_requested", cursor, decisions)) };
       }
       if (!targets.length) return { completion: Promise.resolve(response("nothing_pending")) };
-      if (!request.next && targets.length === results.size)
-        return { completion: Promise.resolve(response("settled")) };
+      if (!request.next && targets.length === results.size) {
+        const reply = response("settled");
+        if (isDefault) this.settledWait = new WeakRef(reply);
+        return { completion: Promise.resolve(reply) };
+      }
       let complete = (_value: WaitResult): void => {};
       const completion = new Promise<WaitResult>((resolve) => {
         complete = resolve;
@@ -1473,6 +1492,7 @@ export class Runtime {
     } finally {
       this.conversations.clear();
       this.changes.close();
+      this.settledWait = undefined;
     }
   }
 }

@@ -430,6 +430,111 @@ const sendInput = (requestId: string) => ({
 });
 const createBase = { requestId: "create", command: { kind: "create", workers: [worker("base")] } };
 
+test(
+  "settled waits keep target order and scope across live completions and reopen",
+  { timeout: 10000 },
+  async (t) => {
+    const fixture = await world(t);
+    const { runtime, backend } = fixture;
+    const first = ref("base");
+    const second = ref("other");
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "create",
+          command: {
+            kind: "create",
+            workers: [worker("base"), worker("other")],
+            config: { execution: { maxConcurrent: 2 } },
+          },
+        },
+        caller,
+      ),
+    );
+    const complete = runtime.wait({}, caller);
+    const partial = runtime.wait({ next: true }, caller);
+    const stopped = new AbortController();
+    const interrupted = runtime.wait({ targets: [second, first, second] }, caller, stopped.signal);
+    await runtime.query({ kind: "receipt", requestId: "create" }, caller);
+    await backend.complete(second);
+    const next = await partial;
+    assert.equal(next.status, "settled");
+    assert.deepEqual(next.targets, [first, second]);
+    assert.deepEqual(
+      next.results.map((row) => row.ref),
+      [second],
+    );
+    stopped.abort();
+    const cancelled = await interrupted;
+    assert.equal(cancelled.status, "aborted");
+    assert.deepEqual(cancelled.targets, [second, first]);
+    assert.deepEqual(cancelled.results, next.results);
+    await backend.complete(first);
+    const arrival = await complete;
+    assert.deepEqual(
+      arrival.results.map((row) => row.ref),
+      [second, first],
+    );
+    const current = await runtime.wait({}, caller);
+    assert.deepEqual(
+      current.results.map((row) => row.ref),
+      [first, second],
+    );
+    for (const reply of [next, cancelled, arrival, current]) {
+      assert(
+        Object.isFrozen(reply) && Object.isFrozen(reply.targets) && Object.isFrozen(reply.results),
+      );
+      assert(Object.isFrozen(reply.targets[0]) && Object.isFrozen(reply.results[0].execution));
+      assert.throws(
+        () => reply.results[0].artifacts.push({ size: 0, digest: "0".repeat(64) }),
+        TypeError,
+      );
+    }
+    assert.deepEqual(await runtime.wait({}, caller), current);
+    const reordered = await runtime.wait({ workers: ["other", "base", "other"] }, caller);
+    assert.deepEqual(reordered.targets, [second, first]);
+    assert.deepEqual(reordered.results, arrival.results);
+    assert.equal((await runtime.wait({}, caller, AbortSignal.abort())).status, "aborted");
+    await assert.rejects(runtime.wait({}, { ...caller, run: "unrelated" }), {
+      code: "capability_denied",
+    });
+    await assert.rejects(runtime.wait({ targets: [first, ref("other", 3)] }, caller), {
+      code: "dependency_missing",
+    });
+    const empty = await runtime.wait({ targets: [] }, caller);
+    assert.equal(empty.status, "nothing_pending");
+    assert.deepEqual(empty.targets, []);
+    assert.deepEqual((await runtime.wait({ workers: [] }, caller)).results, []);
+    assert.equal((await runtime.wait({ next: true }, caller)).status, "nothing_pending");
+    await fixture.reopen();
+    assert.equal((await runtime.wait({}, caller)).status, "aborted");
+    assert.deepEqual(await fixture.runtime.wait({}, caller), current);
+    const prior = await fixture.runtime.query({ kind: "result", ref: first }, caller);
+    if (prior.kind !== "result" || !prior.result) throw new Error("Missing result");
+    assert(Object.isFrozen(prior.result.ref) && Object.isFrozen(prior.artifact));
+    assert(prior.artifact);
+    assert.deepEqual(prior.result, current.results[0]);
+    accepted(
+      await fixture.runtime.execute(
+        {
+          requestId: "follow",
+          command: { kind: "follow_up", worker: "base", messageId: "again", text: "Check again" },
+        },
+        caller,
+      ),
+    );
+    const pending = await fixture.runtime.wait({}, caller, AbortSignal.abort());
+    assert.deepEqual(pending.targets, [ref("base", 2), second]);
+    assert.deepEqual(pending.results, next.results);
+    await backend.complete(ref("base", 2));
+    const final = await fixture.runtime.wait({}, caller);
+    assert.equal(final.status, "settled");
+    assert.deepEqual(final.targets, pending.targets);
+    assert(final.cursor > current.cursor);
+    assert.deepEqual(current.targets, [first, second]);
+  },
+);
+
 test("stream subscribers share frozen events without freezing the backend's data", async (t) => {
   const fixture = await world(t);
   const { runtime, backend } = fixture;
