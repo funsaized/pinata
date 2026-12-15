@@ -6438,6 +6438,27 @@ isolating a change made here. Keep launch work capped. Paths in this
 section start at `bench/results/perf-v2-followup-20261214/`. The
 earlier [review decision](#review-decision) records the first stop.
 
+### Replaying the follow-up measurements
+
+Three shell launchers in this follow-up used names from
+earlier stop experiments. The earlier `p2-kql.sh`,
+`p2-kqm.sh` and `p2-kqt.sh` in `lab/harness/` reconstruct
+the commands from the recorded invocations. All 77 driver
+and helper hashes match the records for those 17 experiments
+(`lab/harness/audit.tsv`). The older `logs/p2-kql` wrapper
+progress log was overwritten. The individual run logs, raw
+results and checks remain available. For the later experiments
+use `lab/p2-kql-notices.sh`, `lab/p2-kqm-views.sh` and
+`lab/p2-lpa.sh`. The original study and the earlier release
+comparison are in separate directories and unchanged.
+
+`lab/staged-kl.sh` failed two type checks in four local workspace
+benchmark variants included in the experiment trees. The focused
+tests passed. `lab/staged-clean.sh` repeated the type checks on
+clean archives with the proposed source and tests, and checked
+two UI variants from `lab/staged-kga.sh`. All four passed. The
+extra benchmark files stay outside the branch.
+
 ### What to measure next
 
 1. **Finishing.** Repeat the original scale profile in eight alternating
@@ -9382,6 +9403,229 @@ before the second wait begins. Measure per-thread
 CPU and heap sizes, including without the inter-round
 forced collections.
 
+#### Separate collector work from callbacks
+
+`lab/p2-kvh.sh`. In the 64-worker run with 16 observers,
+sample Linux thread CPU at the end of admission, after
+the first waits and after checking all results. The
+third interval includes repeat calls. Measure collection
+events through the Node observer. Compare `kqx-ok` with
+`kvd-ok` in three rotations. In `kvh-yes`, force two
+collections before sampling the idle heap between rounds.
+In `kvh-no`, omit those collections. Both versions take
+the same scheduled samples outside the rounds. Medians
+in ms, round two.
+
+| Inter-round GC | CPU | Major collections | GC elapsed | Command V8 worker CPU | Wait V8 worker CPU | Wait libuv CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forced | 1,706 → 2,212 | 0 → 8 | 15.97 → 35.51 | 48 → 208 | 64 → 347 | 453 → 456 |
+| Natural | 1,981 → 2,147 | 5 → 7 | 28.18 → 30.26 | 105 → 217 | 267 → 291 | 443 → 447 |
+
+Parallel collector work can consume considerably more CPU
+than the pause seen by the main thread. V8 workers also
+compile code. Their CPU alone cannot identify the reason
+for a collection. In `kvh-long` (two rotations without
+the extra GC), round two CPU 2,042 → 2,131 and round six
+2,308 → 2,228. Repeat with trace reasons and remove the
+changes individually before drawing a conclusion.
+
+#### Twelve runs in one host with a viewer
+
+`lab/p2-kqi.sh`. Use `runCell` with a fresh durable
+directory for each run, leaving the history on disk.
+Keep only paths, revision counts, scalar measurements,
+benchmark checks and weak references between rounds.
+Collect twice after each run. After 500 ms idle, open
+every saved run, check the exact revision, result count
+and last three events, drop all readers and sample again.
+The probes include stores, runtimes, state, a result,
+subscriptions, progress, execution and saved readers.
+`kqi-brief` and `kqi-follow` check the procedure on
+16 workers. The larger workloads run twice per arm,
+reversing order. Node 26, Linux, Btrfs, scripted in-process
+workers. Collected heap plus array buffers in MiB.
+
+| Work per host | Build | After first | After last | After verification |
+| --- | --- | ---: | ---: | ---: |
+| 5 × 128 workers | v0.2.2 | 52.02, 51.61 | 53.55, 53.10 | 53.66, 53.20 |
+| `kqi-warm` | `kwy-ok` | 52.40, 51.97 | 53.88, 53.44 | 54.05, 53.62 |
+| 12 × 32 workers × 2 turns, viewer | v0.2.2 | 51.97, 51.55 | 54.34, 54.02 | 54.64, 54.21 |
+| `kqi-watch` | `kwy-ok` | 52.47, 52.03 | 54.57, 54.23 | 55.06, 54.59 |
+
+Every sampled target cleared, including all 115 per
+five-run host and 276 per twelve-run host. Each census
+after a run had 22 descriptors, 21 listener registrations
+and one active resource. There were 21 descriptors at
+startup. The last viewer run added at most 0.11 MiB
+in any trial. RSS after that run was 235–239 MiB on
+release and 237–243 on the branch. Median shutdown times
+after warmup were 14.19 and 15.47 ms on release, 14.15
+and 14.56 on the branch, with loop p99 medians within
+13.60–13.93 ms across both. The smaller increments and
+stable ownership counts are encouraging. The candidate
+still retains about 0.4 MiB more after verification.
+These measurements cannot rule out slower long-term
+growth or objects outside the sample.
+
+#### Check the complete parent file without monopolizing the loop
+
+`lab/p2-kqk.sh`. Compare the same notification code on
+`kwy-ok` and `kre-visit`. Both check the saved Pi parent
+on disk, including entries after the last relevant notice.
+The second lets the existing replay loop yield between
+records. It reads a private buffer and collects notice
+IDs in a private set until validation succeeds. This
+change does not interrupt a single large parse or Pi's
+own session load.
+
+Six rotations of `kqk-many`, Node 26, 64 lost replies.
+With 100,000 earlier entries, loop p99 fell from 146.01
+to 21.00 ms, 7.06× (6.11–8.27, SD 0.82), six wins.
+The longest gap between 1 ms timer callbacks was still
+137 ms, down from 166. The instrumented reads covered
+102.37 MiB in both versions. Delivery through retry
+took 1,476 → 1,459 ms, four wins. Retry alone took
+197 → 186 ms. Across this and the 1,000-entry case,
+wall through exit was 4,642 → 4,565, CPU 6,349 → 5,985,
+sampled peak 550 → 497 MiB. `kqk-resume` and `kqk-busy`
+also include the release in shorter screens. Check the
+large case again alongside v0.2.2 and corrupt the tail
+after both notices.
+
+#### Keep two saved views while 1,000 workers finish five rounds
+
+`lab/p2-kqj.sh`, `kqj-many`, one long process per
+build in release-first order. These are resource
+observations. Don't infer a ratio from this pair.
+Start from the eight-slot queue, once per worker
+and then four follow-ups each. Keep the benchmark's
+subscriber and add an independent subscriber checking
+every revision. After each wait, open three saved
+views together. Check their cursors, last three
+events, result counts and a complete result against
+the owner. Retain the first and newest views. Keep
+checking the old snapshots as the run grows. In each
+host the number of reachable saved views was 1, 2,
+2, 2, 2, then 0 after releasing those two.
+
+| Round | Runtime s | CPU s | Idle loop s | Three opens s | Collected MiB including views |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 30.37 → 24.54 | 37.99 → 26.89 | 15.19 → 13.49 | 2.48 → 0.75 | 173 → 125 |
+| 2 | 44.84 → 27.30 | 44.10 → 33.43 | 26.42 → 14.60 | 5.43 → 0.84 | 311 → 190 |
+| 3 | 49.72 → 35.04 | 48.93 → 31.21 | 28.73 → 22.74 | 7.61 → 0.96 | 407 → 255 |
+| 4 | 47.45 → 29.02 | 43.61 → 32.00 | 26.95 → 16.07 | 10.36 → 1.02 | 505 → 315 |
+| 5 | 65.23 → 28.69 | 44.52 → 32.37 | 42.73 → 15.83 | 14.10 → 1.03 | 599 → 380 |
+
+Runtime is first command through settled wait before
+opening those readers. Loop idle time includes waiting
+for concurrent work. The protocol clock also includes
+the three opens and measurement pauses. Through close
+it was 281.30 → 150.96 s, CPU 292.25 → 170.28, loop p99
+31.69 → 11.87 ms. Close alone took 68.67 → 33.09 ms.
+The last GC maximum fell from 41.97 to 18.01 ms. The
+final run had 134,001 revisions, 36,007 published artifacts,
+5,000 delivered notices and about 386 MiB on disk.
+
+With just the two retained readers and the closed runtime,
+collected heap plus buffers was 600 → 348 MiB. Dropping
+the readers left 395 → 239, dropping the runtime 57.04
+→ 57.38, with 22 descriptors and no active resources.
+`kqj-files` identified the extra descriptor from the earlier
+census as /dev/null on both. A new saved reader still saw
+the complete run. No sampled survivors.
+
+**Full-process CPU increased.** Through exit, 450.57 →
+377.84 s wall, 489.40 → 501.53 s CPU. The standalone
+immutable reducer after close took 151.55 → 210.79 s.
+The two runs had different generated IDs and schedules.
+Replay one file on both. Peak family RSS fell from
+3,877 to 2,778 MiB, but RSS after dropping the owner
+rose from 1,236 to 2,473 MiB. An unreachable object and
+memory returned to the OS are different measurements.
+
+#### Could the previous checkpoint supply most of the next one?
+
+`lab/p4-krs.sh`. Replay both `kqj-many` journals with
+the branch encoder. Inspect its private buffers in a
+disposable build, grouping at exactly 256 revisions
+and at close. Real grouped commits can cross that
+boundary by several revisions. Check each round end
+against JSON from a full schema parse, and compare the
+two final files with the corresponding saved checkpoints
+byte for byte. All checks passed. These are reconstructed
+file sizes, not measured device writes.
+
+| Round | Files | Cumulative MiB this round | Reused buffer at new offset | Identical aligned 4 KiB blocks | Final MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 101 | 605 | 76.82% | 17.04% | 9.98 |
+| 2 | 106 | 1,574 | 87.34% | 9.85% | 19.03 |
+| 3 | 105 | 2,509 | 90.26% | 8.08% | 28.07 |
+| 4 | 105 | 3,455 | 91.54% | 7.21% | 37.13 |
+| 5 | 107 | 4,494 | 92.22% | 6.83% | 46.18 |
+
+The table uses the branch journal. The release journal
+gave the same aligned fractions to two decimals. Only
+6.87% of the fifth round's bytes on the branch reused
+a cached block at the same alignment, even allowing a
+different starting offset. Growing JSON tables move
+the tables after them. A whole-file clone followed by
+edits has little to save here. Measure a layout that
+lets each table grow without moving the next. Include
+copy, comparison, verification, sync and first write.
+
+#### Lose 64 acknowledgments after 100,000 prior entries
+
+`lab/p2-kql-notices.sh`, `kql-retry`. Six rotations on
+Node 26.14, local storage, the real Pi SDK with a
+scripted parent. Seed 100,000 log entries. Send 64
+notices through the runtime, then throw after Pi
+confirmed each delivery. Check all 64 uncertain
+states. Close both sides, reopen the session and
+journal, compare every state field and retry.
+A second send fails the test. Check every saved
+ID, repeat three checks from another manager,
+close, reopen a saved reader and compare exact
+status at the expected revision. All runs passed,
+with no sampled survivors. Times in ms, including
+the CPU row. Peak is sampled family RSS in MiB.
+
+| Timer | v0.2.2 | Before yielding | 9a389ac | Release / branch paired (range, SD) |
+| --- | ---: | ---: | ---: | ---: |
+| First send | 12.73 | 15.25 | 15.82 | 0.81 (0.63–0.91, 0.09) |
+| Last send | 1,478 | 1,163 | 1,123 | 1.30 (1.23–1.54, 0.11) |
+| First delivery attempt | 23,959 | 1,403 | 1,330 | 17.95 (17.02–19.12, 0.86) |
+| Retry after reopen | 22,768 | 207 | 185 | 123.20 (117.74–132.94, 5.99) |
+| Initial delivery through retry | 46,997 | 1,929 | 1,789 | 26.12 (24.61–27.52, 1.15) |
+| Loop p99 in that interval | 360 | 138 | 31.51 | 10.66 (4.67–11.99, 3.45) |
+| Longest 1 ms timer gap | 20,275 | 173 | 139 | 146.93 (136.06–150.47, 5.03) |
+| Full process with fixture and checks | 50,433 | 4,916 | 4,534 | 11.16 (10.34–11.68, 0.52) |
+| CPU through exit | 78,989 | 6,545 | 5,883 | 13.59 (12.32–13.89, 0.68) |
+| Peak | 2,532 | 731 | 707 | 3.61 (3.53–4.05, 0.19) |
+
+Every first send was later, every other row improved
+in all pairs against release. The first parent callback
+to first send rose from 4.14 to 7.68 ms. The whole retry
+read 2,103 → 32.87 MiB according to Linux rchar, which
+includes cached reads. This is mostly the earlier work
+sharing checks within one group. The latest change alone
+improved retry 1.14× (1.05–1.38, SD 0.12), loop p99
+4.08× (3.62–4.92, 0.47), exit 1.04× (1.03–1.16, 0.05).
+All six won on those measures.
+
+`kql-held` adds six rotations without losing replies.
+One notice at ten entries took 9.02 → 9.49. Eight held
+by a streaming parent at 200 entries took 48.48 →
+26.29 but loop p99 rose from 1.82 to 3.48, worse in
+all six. At 1,024 entries, 64 in one outbox took
+219.72 → 31.66 with loop p99 154 → 5.65. Addressed
+separately, 278.64 → 36.68 with p99 3.93 → 5.00.
+All four through exit took 1,952 → 1,330. Against
+`kmy-ok`, 1,317 → 1,330 (three wins), CPU 1,953 →
+2,022 (two). The focused 219 tests, targeted tests
+on all three runtimes, package, reference, API and
+check passed. The new test changes the last record
+after two otherwise valid notices, then restores it.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -10515,6 +10759,32 @@ The simple threshold took 653 with input 3.32.
 Check interruption and replay at the boundaries
 before choosing how much complexity to keep.
 
+#### Interrupt admission before callbacks can see a partial team
+
+`lab/p3-knd.sh`, `knd-probe-*`. On Node 22.19, 24.19
+and 26.14, compare v0.2.2 with `knb-turns`. Also
+include the current branch and the simple threshold
+on Node 26. All 26 cases on each arm had the same
+recorded outcome, including receipt and projection
+digests. Team sizes were 63, 64, 65, 128, 255, 256
+and 1,000. Change the caller's request after preparation,
+queue a duplicate and a stop, abort a wait and test
+two simultaneous closes. Observe either zero or the
+entire team at each journal fault point. Check exact
+retries after reopening, owner release, an authoritative
+snapshot and the two committed request IDs.
+
+The other 12 cases threw or exited in a child process
+on either side of write, file sync and directory sync.
+Require the original owner record before recovery,
+reject an unconfirmed takeover, preserve evidence and
+compare the full prior journal prefix after retry. In
+the earlier `knc` run, the probe itself tried to create
+a subscription while the host was closing. Check that
+it is rejected and read the current snapshot directly.
+The three-version comparisons above use the corrected
+driver.
+
 ### Preparing skill resources for independent workers
 
 `kma-profile-skill`. Freeze a skill with 512 resources,
@@ -10812,6 +11082,87 @@ doesn't discard a staging entry left after a hard link.
 The check, focused tests, package, reference, API and
 targeted three-version runs passed. See `logs/kmy-verify-*`
 and `kmy-changes-*`.
+
+#### Recheck installations through a second assignment
+
+`lab/p3-kmz.sh`. Node 26.14, Btrfs. Six fresh rotations
+of release, `kwy-ok` and `kmy-ok`. One reader with a
+skill, access to read and a shared workspace, a frozen
+parent seed, project instructions and an additional task.
+Check task results, fresh instructions, frozen resources
+after the source changes, memory, grants and saved results.
+Two turns sums create to first settlement and follow-up to
+second settlement. Through exit includes loading the SDK,
+creating the fixture, all verification and closing the host.
+Times are medians in ms. Parent entry files are additional
+to the resource counts.
+
+| Backend, files | Two turns v0.2.2 / control / candidate | Release to candidate ratio (range, SD) | Through exit | CPU through exit | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| In-process 4 | 273 / 262 / 253 | 1.09 (1.02–1.16, 0.05) | 899 → 899 | 1,056 → 1,095 | 235 → 240 |
+| In-process 96 | 708 / 706 / 366 | 1.93 (1.64–2.27, 0.20) | 1,355 → 1,031 | 1,360 → 1,267 | 248 → 248 |
+| In-process 512 | 3,023 / 2,625 / 1,028 | 3.24 (2.24–4.20, 0.76) | 3,695 → 1,763 | 2,519 → 2,042 | 254 → 254 |
+| Process 4 | 1,879 / 1,853 / 1,889 | 0.99 (0.95–1.04, 0.03) | 2,513 → 2,519 | 3,154 → 3,139 | 503 → 500 |
+| Process 96 | 2,466 / 2,272 / 2,035 | 1.17 (1.13–1.29, 0.06) | 3,118 → 2,671 | 3,472 → 3,287 | 508 → 506 |
+| Process 512 | 4,401 / 4,752 / 2,588 | 1.67 (1.50–1.80, 0.13) | 5,066 → 3,262 | 4,643 → 4,129 | 517 → 525 |
+
+All pairs improved through exit at 96 and 512. At
+512 the first in-process assignment took 2,549 → 794,
+the follow-up 522 → 237. Process took 3,080 → 1,555
+and 1,368 → 1,042. Input p99 during admission rose
+1.75 → 4.91 and 1.97 → 5.39. The four-file fixture
+gave no reliable overall speedup. Small in-process runs
+cost more CPU in all six pairs. Process peak rose in
+all six large pairs.
+
+Three rotations per descriptor case. Both arms completed
+all copies even with 50 extra files held open out of 96.
+`kmz-1-96-0` gave 579 → 146 to install 256 resources and
+296 → 61 to repeat against `kwy-ok`. In
+`kmz-64-96-0` 64 copies of 48 files took 2,717 → 2,515
+and in `kmz-64-128-30` with staggered starts, 2,699 →
+1,952. With a high descriptor limit (`kmz-64-65536-0`)
+the same simultaneous installs took 2,418 → 2,980. CPU
+2,444 → 2,518. Input p99 1.43 → 2.06. Compare sharing
+a slot between reading and installing each resource
+and varying the number in flight from each installer.
+
+#### Can every installer get its first files sooner?
+
+`lab/p3-kne.sh`. Keep the limit of 16 active native file
+operations per process. Vary how many files one installation
+submits at a time, whether reading the artifact and installing
+it hold the same slot, and whether to hold the slot only while
+a descriptor might be open. Keep custom callbacks sequential.
+All six alternatives passed `kne-cases`.
+
+Two rotations on Node 26.14 per case. Times in ms. For a
+single install use 256 resources and a limit of 96 open files.
+For 64 installs use 48 resources per copy and a limit of 128.
+Hold 30 other files open and issue groups of eight every 6 ms.
+Measure from the same start to the first and last completed
+copy and to the last copy when reinstalling in place.
+
+| Strategy | Single | First of 64 | All 64 | Reinstall 64 | Through exit, 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Branch before batching | 586 | 2,035 | 2,131 | 945 | 4,102 |
+| Separate read and install batches of 16 | 141 | 2,319 | 2,455 | 952 | 4,353 |
+| Same, four at a time | 308 | 2,175 | 2,400 | 938 | 4,278 |
+| Read and install in one slot, 16 | 157 | 3,236 | 3,320 | 604 | 4,893 |
+| One slot, four | 969 | 2,280 | 2,405 | 932 | 4,270 |
+| One slot, one | 582 | 3,978 | 4,141 | 1,280 | 6,332 |
+| Acquire around each open, 16 | 150 | 3,009 | 3,125 | 1,125 | 5,172 |
+| Acquire around each open, four | 281 | 2,512 | 2,634 | 1,141 | 4,715 |
+
+On simultaneous installs at a limit of 65,536
+(`kne-64-65536-0`) the control and candidate took
+2,355 and 2,258 ms. Both orderings have occurred in
+the two screens. With eight copies and only 96 slots
+including 50 pinned, 347 and 441. Neither a narrower
+batch nor moving each slot boundary fixes the long
+wait before **any** copy completes. Compare advancing
+older requests and measure what happens to a short
+installation that arrives after a long one.
 
 ## Long-running sessions and verified histories
 
@@ -13100,6 +13451,84 @@ separate timer but timed the first context callback from
 the start of open. Use `lab/sdk-timers.mjs` for both gaps
 and callback origins. No descendant processes, at most
 21 descriptors, no observed survivors.
+
+#### Can a validation outlive its index?
+
+`lab/p4-krc.sh` on Node 26.14. Check an actual SDK
+load, save and restore, branch from entry 2, append
+one answer, save and restore again. Finally use a
+different port to read the same bytes. Time Pi's
+loader inside the restore. One trial each at 1k
+and 100k on the durable writer, two at 10k using
+process artifact files in a single process. The
+100k case includes the CPU profiler. Times in ms,
+release → `kwy-ok`.
+
+| Entries | First save | Restore | Inside Pi | Next save | Next restore | Independent port |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1k | 20 → 17 | 9 → 8 | 2.5 → 3.0 | 11 → 8 | 10 → 6 | 9 → 9 |
+| 10k | 100 → 103 | 68 → 34 | 21 → 22 | 54 → 45 | 61 → 31 | 59 → 55 |
+| 100k | 820 → 837 | 566 → 360 | 197 → 207 | 355 → 129 | 562 → 527 | 556 → 515 |
+
+At 100k the second restore spent another 205 ms
+in Pi. The profile also found a repeated pass over
+the records. The manager can reconstruct a lost set
+of IDs from a proof, but a different manager restoring
+the same checkpoint has no such hint. Try passing
+the bounded proof across a restore after the private
+read matches the entire file and its prefix. Keep
+rehashing every chunk and validating the branch.
+
+`lab/p4-kre.sh`. Compare the schema with checking just
+the four required fields on parsed JSON and keeping
+the original parser on failure, or using a schema
+that strips everything else. Four rotations of
+`kre-scan` at 100k. A warmed synchronous pass took
+197, 199, 197 ms respectively. The sliced private
+pass took 194, 175, 201. Reject both new validators.
+The public synchronous call still copies caller bytes.
+A private reader that can yield cut pipe input p99
+from 218 to 3.83 ms on the unchanged branch.
+
+In `krf-lost` discard the manager and collect between
+each successful save and restore. Five saves and
+restores including the first save. Two rotations,
+100k entries. The table sums the five operations
+in each column and takes the median across rotations.
+
+| Arm | Save | Restore | Both | CPU for both |
+| --- | ---: | ---: | ---: | ---: |
+| v0.2.2 | 2,249 | 2,708 | 4,957 | 6,789 |
+| Branch | 1,329 | 2,639 | 3,968 | 5,434 |
+| Reuse once | 2,201 | 1,508 | 3,709 | 5,102 |
+| Keep the proof | 1,359 | 1,469 | 2,828 | 4,215 |
+| Also change validation | 1,758 | 1,613 | 3,371 | 4,753 |
+
+Reusing only the count shifts the cost onto the
+following save. In `krf-warm` with the process artifact
+port and ordinary GC, the five cycles took 2,972 on
+the branch and 2,790 keeping the proof. Timings exclude
+the forced collections, independent port, earlier
+checkpoint and byte comparisons. All remain charged
+through exit. Repeat on both readers, including several
+workers using the same port.
+
+`kre-cases`, `kre-visits`, `kre-parity` and `krd-records`.
+All eight variants agreed on 44 valid and 110 invalid
+inputs, including error messages. Check the visitor's
+key order, normalization, long and unusual identifiers,
+Unicode, bad framing, duplicate entries and parent
+links. `lab/p4-krg.sh` adds an adversarial 17 MB file.
+A custom publication can return a valid manifest for
+different bytes. Reject five different broken tails
+with the right prefix and an edited prefix with the
+right tail. Verify damaged chunks, identity, format,
+branch, three simultaneous restores and independent
+appends, edits in memory and on disk, and raw legacy
+bytes. Matched release on 22.19, 24.19 and 26.14.
+Keep the last-record check on every new save. Neither
+the worker name nor the stored reference proves that
+the bytes have passed validation.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -16755,6 +17184,40 @@ individual capture intervals and the final validation
 steps. The live append, second command and original
 seed checks in `kra-edit-*` passed on the release
 and `kwy-ok` on all three Node versions.
+
+#### Which part of a parent command delayed input?
+
+`lab/p4-krb.sh`, `lab/krb-cost.py`, `logs/krb-cost.json`.
+Three rotations per experiment. Assign each pulse to
+the interval in which the child wrote it, even if
+JavaScript saw it in the next interval. A maximum
+is the median of the three per-process maxima, in ms.
+The other captures include time between callbacks.
+They end when the last capture returns.
+
+| Entries × children, build | Before first | First | Other captures | After last |
+| --- | ---: | ---: | ---: | ---: |
+| 128 × 128, v0.2.2 | 4.11 | 4.68 | 2.65 | 12.86 |
+| Branch, `kwy-ok` | 4.28 | 3.59 | 1.82 | 14.71 |
+| Split validation, `knb-divide` | 4.02 | 3.05 | 2.18 | 4.82 |
+| Shorter capture slices, `krb-budget` | 4.78 | 3.91 | 2.03 | 14.83 |
+| 4,096 × 8, v0.2.2 | 5.47 | 52.28 | 67.17 | 5.18 |
+| Branch | 5.33 | 7.12 | 11.77 | 5.22 |
+| Split validation | 5.27 | 8.12 | 10.45 | 6.05 |
+| Shorter capture slices | 4.33 | 5.43 | 9.57 | 6.17 |
+
+At 128 children, splitting validation increased the
+last interval from 24.03 to 28.39 ms. Summed delay
+in that interval fell from 62.02 to 23.28. The live
+capture change had already cut the middle interval
+from 363 to 166 ms. Keep the split in the comparison.
+At 32 children and 512 entries, a threshold of 24
+cut the last maximum from 6.76 to 2.51 but added
+3.34 ms to that interval. The first capture still
+had a maximum of 8.35. At one child, two extra
+immediates before encoding cut the first maximum
+from 2.92 to 2.37 and raised the last from 6.15
+to 7.99. Leave small admissions alone.
 
 ## Large checkouts from capture through patch handoff
 
@@ -21339,6 +21802,74 @@ that integration. Check the dirty Git workload, a fresh
 preview reader and the cost of a large mixed store before
 deciding on any format change.
 
+#### Split synchronization time into queue, service and callback
+
+`lab/p5-kxc.sh`, Linux, Node 26.14, Btrfs. Three
+rotations of each 2,048-file case. `kxc-files` checks
+independent destinations and edits. `kxc-artifacts`
+checks all retained digests and reopens the store.
+Use the ordinary branch, a wrapper around FileHandle
+sync and a diagnostic Node-API worker in the same
+libuv pool. The worker reads descriptor metadata
+then calls fsync. Each measured operation still makes
+4,096 sync calls. It records the interval from enqueue
+to work, the syscall and the wait to return to the
+event loop. This Linux probe stays in the lab.
+`kxc-guard` and `kxc-owner` are small checks.
+
+| Shape | Plain / wrapper / probe, ms | Queue / service / return p95 | At least one fsync | Four fsyncs | Sum inside fsync, file / directory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One directory | 652 / 568 / 578 | 4.12 / 0.70 / 0.18 | 386 | 338 | 1,343 / 73 |
+| With 4k padding | 584 / 569 / 571 | 3.93 / 0.69 / 0.17 | 382 | 334 | 1,324 / 74 |
+| Across 32 directories | 949 / 965 / 962 | 4.88 / 0.89 / 0.04 | 730 | 717 | 1,326 / 1,570 |
+| Cold small artifacts | 683 / 714 / 705 | 3.99 / 1.10 / 0.09 | 446 | 374 | 1,368 / 330 |
+| Cold padded artifacts | 717 / 745 / 719 | 4.25 / 1.14 / 0.11 | 460 | 384 | 1,383 / 354 |
+
+The last three columns use elapsed ms. The last adds
+overlapping durations, so it can exceed wall time.
+Queueing accounts for much of the promise latency.
+It overlaps syncs already making progress. With one
+directory four threads spend 338 of 578 ms syncing
+at once. Across 32 directories even eliminating
+the whole 634 ms with a queued sync would be a false
+estimate. All four threads were inside fsync for
+717 ms. A single directory hides much of this cost.
+
+The first integration of the pack experiment
+(`kxd-small`) omitted the store's serialization
+method on the adapter. It failed at the first put.
+Keep the fixture and fix the adapter before measuring
+the unchanged checkout benchmark.
+
+#### Repeat the pack experiment on the dirty Git checkout
+
+`lab/p5-kxe.sh` fixes the adapter and uses the unchanged
+workspace benchmark with setup, Node 26.14, Btrfs.
+Two rotations. The owner and preview both use the
+experimental reader. All normal checks in the benchmark
+passed, including independent indexes, the unrelated
+user edit, ignored-file selection, inspection, application
+and rollback. Times in ms from `kxe-mid` and `kxe-large`.
+The last column sums timed phases and omits fixture
+setup. This benchmark doesn't run a worker.
+
+| Files, version | First / second freeze | Prepare | Inspection | Patch | Phases wall / CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,048 v0.2.2 | 1,575 / 722 | 1,944 | 1,412 | 1,796 | 7,845 / 5,619 |
+| Branch | 1,636 / 703 | 2,145 | 1,316 | 1,697 | 7,863 / 5,184 |
+| Groups, independent reads | 974 / 753 | 2,277 | 1,377 | 1,854 | 7,580 / 4,932 |
+| Groups, shared reads | 913 / 694 | 1,997 | 1,356 | 1,688 | 6,985 / 3,969 |
+| 10,000 v0.2.2 | 5,545 / 1,658 | 4,857 | 3,175 | 3,257 | 18,845 / 23,229 |
+| Branch | 6,608 / 1,412 | 4,672 | 2,704 | 2,754 | 18,503 / 20,724 |
+| Groups, shared reads | 2,229 / 1,406 | 4,262 | 2,813 | 2,764 | 13,858 / 14,893 |
+
+Both packed trials at 10,000 files finished through exit
+in about 14.9 s. The two branch freezes took 8.28 and
+4.93 s, so the branch median is a poor estimate. The
+main benefit appears when creating the original blobs.
+Check the unopened run from a different process without
+the adapter.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -23612,3 +24143,34 @@ unaffected searches or replacing the changed row
 on the next read. The reducer changes only execution
 on these two transitions. Search terms stay the same,
 but the returned rows must reflect the new state.
+
+#### Search while unrelated workers settle
+
+`lab/p6-kfy.sh`. Two rotations at 120 columns, Node 26,
+24,576 rows in the real viewer. Type two characters
+and erase both while 256 workers prepare or finish
+a cancellation, eight revisions every 40 ms. Alternate
+between broad and narrower matches (`mixed`), or stay
+in a search with no matches (`nohit`). The table shows
+median key write to visible PTY output p95 / process CPU
+during the interaction in ms. The viewer has a scripted
+source. A frame is visible here when the PTY receives
+its bytes.
+
+| Build | Prepare mixed | Settle mixed | Settle no matches |
+| --- | ---: | ---: | ---: |
+| v0.2.2 | 76.39 / 2,955 | 119 / 3,756 | 44.99 / 1,562 |
+| `kwy-ok` | 13.27 / 381 | 12.91 / 398 | 54.60 / 1,254 |
+| Four queries, reset on edit | 16.35 / 487 | 13.42 / 410 | 41.94 / 1,230 |
+| Discard queries matching the edit | 15.71 / 217 | 13.39 / 243 | 3.44 / 63 |
+| Store changed rows by position | 14.42 / 193 | 15.93 / 238 | 3.33 / 64 |
+| Also retain the full search | 12.74 / 179 | 12.36 / 183 | 3.25 / 67 |
+
+`kfy-diff` checks all variants against a full scan.
+With no matches, the branch control spent 5.03 ms
+at p95 from handler entry to request vs 0.47 when
+discarding only affected searches. It wrote 26,977
+vs 27,373 bytes. A general cache with position tracking
+adds work on every change. Test just the current
+query and the preceding prefix, including a prefix
+that matched a row edited while the query was empty.
