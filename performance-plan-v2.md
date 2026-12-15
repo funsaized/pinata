@@ -26,6 +26,42 @@ the branch at that point.
 
 ## What to review first
 
+**The strict launch gate still fails.** Work on launch
+stopped at the agreed cutoff. The [first verification](#final-verification)
+and [initial decision](#review-decision) refer to the first
+part of this branch. The later work covers settlement, process
+startup, session history, workspaces and the terminal. It needs
+another pass through the unchanged gates on the combined tree.
+
+The largest gains come from removing repeated work on the
+same data. Read the two timing columns together. Each row
+compares the indicated stage of this branch to v0.2.2, with
+fresh processes in rotating order. The ratios are medians
+of paired ratios. The links give the environments, trial
+distributions, costs and limitations. Neither the ratios
+nor the elapsed times can be added across rows.
+
+| Operation | Measured interval | Wider cost or limitation |
+| --- | --- | --- |
+| [Stop queued assignments while a provider is busy](#run-the-same-stops-with-the-store-on-disk) | Stop to result p95 2,258 → 24.79 ms with two calls outstanding, 85.50× | Control p95 12.01 → 10.56 ms. Whole process 8.15 → 4.14 s. Eight outstanding gave a smaller gain. |
+| [Recover 512 lost acknowledgments](#twelve-pairs-with-the-same-512-lost-replies) | After reopening, retry 15,984 → 156 ms, 103.38× | Process including initial delivery, recovery and exit 36.59 → 3.88 s, 9.46×. No second send. |
+| [Print the installed CLI schema registry](#generate-exact-cli-replies-with-the-package) | Cold through exit 309 → 40 ms on Node 26, 7.89× | The package pays for generation. This tells us little about a [supervised tool](#repeat-the-first-supervised-tool). |
+| [Read a saved Pi conversation](#how-far-paging-a-single-file-gets-us) | Scripted assignment and three sets of queries over 100,000 entries, through exit 15.32 → 1.31 s, 11.62× | Warm files. The first owner query took 786 → 243 ms. Pi still opens a persisted session synchronously. |
+| [64 simultaneous reads of an 18 MiB dependency](#scaling-a-simultaneous-read-to-64-callers) | Last identical first page 2,955 → 13.55 ms, 222.26× | One prior read. Through exit, including publication and corruption checks, 3,635 → 451 ms, 8.09×. |
+| [Respond to input during patch inspection](#input-during-inspection) | Pipe p95 162.91 → 1.54 ms at 10k, 107.35× | Median rose from 0.05 to 0.33 ms. [Preparing the checkout](#does-the-preparation-result-hold-up) still takes seconds. |
+| [Type while 64 workers stream](#the-sdk-request-and-the-matching-pty-write) | Key to completed PTY output p95 60.2 → 0.72 ms with 32,768 assignments, 86.8× | In-memory event source. Bytes 74,403 → 120,244. The PTY cannot measure emulator paint. |
+
+The [follow-up plan](#what-to-measure-next) ranks the work.
+Follow the [replay notes](#replaying-the-follow-up-measurements)
+to locate the drivers. In particular, keep the [1,000-job
+queue](#back-to-eight-slots-and-1000-assignments), [five
+turns on one host](#five-turns-on-every-worker-in-the-same-run)
+and [held views](#keep-two-saved-views-while-1000-workers-finish-five-rounds)
+separate. A run can retain history legitimately while the host
+also holds references it should have released.
+
+## Initial findings through ee04ead
+
 The biggest improvement is in cancelling and reopening large queued
 teams. A parent that queued 10,000 children, cancelled them, waited
 for all results and then reopened the saved run went from **86.77
@@ -38,7 +74,7 @@ provider sooner. The clean 32-worker strict retries got slower.
 Running the 1,000-assignment queue with eight slots also took longer
 in three of four pairs, even as CPU and heap use fell. See
 [final verification](#final-verification) for the missed budgets and
-regressions. The branch is ready for engineering review.
+regressions. That assessment covers the initial branch.
 
 | Priority | Investigation | Final checks |
 | --- | --- | --- |
@@ -9709,6 +9745,46 @@ on all three runtimes, package, reference, API and
 check passed. The new test changes the last record
 after two otherwise valid notices, then restores it.
 
+#### Small outboxes after allowing input during verification
+
+`lab/p2-lpc.sh` repeats those four cases twelve more
+times. Same Node, SDK, driver, checks and three arms,
+reverse rotation. See `lpc-eighteen/sources.json` for
+the 54 processes. Wall times and loop p99 in ms. The
+first send to a streaming parent can succeed before
+the parent has recorded anything. Count the check
+while held, draining the stream and the final retry.
+
+| Shape | v0.2.2 elapsed / loop | Branch elapsed / loop | Paired elapsed, range and SD | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| 1, ten entries | 8.75 / 1.91 | 8.97 / 2.12 | 1.00 (0.42–1.14, 0.20) | 10/18 |
+| 8 held, 200 entries | 49.25 / 1.73 | 26.33 / 3.26 | 1.84 (0.60–2.30, 0.39) | 17/18 |
+| 64 together, 1,024 | 208.45 / 150.27 | 30.47 / 5.53 | 6.92 (4.33–7.67, 0.95) | 18/18 |
+| 64 individually, 1,024 | 278.64 / 3.82 | 36.68 / 4.78 | 7.55 (4.83–8.19, 0.92) | 18/18 |
+
+Through exit, 1,898 → 1,268 ms (1.47×, 1.17–1.62,
+SD 0.12). CPU 2,631 → 1,913 ms, sampled peak
+255 → 221 MiB. Every pair won on those three measures.
+Loop p99 with 64 separate calls got worse in every
+pair. Against the branch before the verification change,
+64 together took 28.89 → 30.47 ms. Full process took
+1,267 → 1,268 ms, six wins, paired 0.99×. The gain
+on large saves costs a little on shorter ones.
+
+Try sealing the check on a microtask. In `lpc-groups`
+(three rotations), together took 28.51 → 148.49 ms,
+loop 5.17 → 78.12. With lost replies at 10,000 entries
+(`lpc-direct`, two) retry took 26.20 → 837.10 ms. Fewer
+requests reached the same check. Reject it. Filtering
+memory before taking IDs, searching backward for only
+the requested IDs and using a synchronous check below
+256 KiB didn't help consistently either. In `lpc-busy`
+(three, 100,000 entries), backward search took 1,895
+vs 1,723 ms through retry. A shorter slice between
+appends with the filter cut loop p99 from 4.76 to
+3.39 ms on 64 separate calls, but took 1,771 ms
+through retry on the long session. Isolate the slice.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -11246,6 +11322,58 @@ batch nor moving each slot boundary fixes the long
 wait before **any** copy completes. Compare advancing
 older requests and measure what happens to a short
 installation that arrives after a long one.
+
+#### Does starting the oldest install first help later arrivals?
+
+`lab/p3-lpe.sh`, `lab/p3-lpf.sh`. The bounded file queue
+in 8f297f3 serves each read and installation in order of
+arrival. Another installer can already have enqueued 16
+reads while this one is waiting to install a single file.
+Give each installer a number. When a slot frees up,
+serve the oldest ready installer first. Only wait for
+native file operations. Each destination remains private.
+All alternatives passed `lpe-cases`. Two rotations on
+Btrfs with Node 26.14, times in ms. Include the entry file
+in addition to the listed support files.
+
+| Order | 64 × 48, first / last | 64, through exit | 16 × 256, first / last | 16, through exit |
+| --- | ---: | ---: | ---: | ---: |
+| Branch before batching | 3,046 / 3,151 | 4,850 | 2,664 / 2,686 | 5,476 |
+| Queue in 8f297f3 | 3,363 / 3,532 | 5,574 | 3,714 / 3,741 | 6,049 |
+| Oldest | 145 / 2,716 | 4,454 | 445 / 2,635 | 4,726 |
+| Oldest, four at a time | 310 / 2,340 | 4,027 | 987 / 2,624 | 4,810 |
+| Oldest, read and install in one slot | 124 / 2,827 | 4,843 | 393 / 4,332 | 6,656 |
+| Prioritize only the final 32 | 568 / 2,090 | 3,759 | 2,190 / 2,467 | 4,334 |
+
+Use the original stagger for 64 and start all 16
+together. The variant named `lpe-wave` renewed the
+ticket at multiples of 64 **remaining** files. With
+the extra entry file it never renewed a ticket on
+these fixtures. Treat it as a repeat of oldest. To
+test rotation, count completed batches explicitly.
+
+Vary the work per installer. Start the large ones at
+once. Record the intended arrival time for the others.
+Use 4 arrivals at 3 ms for the first row, groups of
+12 every 10 ms for the second and 4 every 12 ms for
+the third. The two numbers per cell are p95 from
+submission for long jobs and p95 from scheduled
+arrival for short jobs. First install only, in ms.
+
+| Long + short | v0.2.2 | 8f297f3 | Oldest | Final 32 |
+| --- | ---: | ---: | ---: | ---: |
+| 28 × 128 + 4 × 1 | 2,463 / 49 | 2,178 / 522 | 2,207 / 2,166 | 2,442 / 55 |
+| 8 × 256 + 24 × 7 | 2,180 / 239 | 2,368 / 452 | 1,958 / 1,940 | 1,317 / 172 |
+| 1 × 512 + 15 × 3 | 1,425 / 46 | 876 / 214 | 451 / 105 | 474 / 61 |
+
+Reject strict age order. Short installs suffer even with
+the ordinary queue. On the first row the pipe itself took
+0.97 → 1.94 ms p99 in 8f297f3. A half second wait comes
+mostly from working through other files. Try alternating
+between short and long jobs while both have work. Count
+the last completion, repeat, descriptor pressure, input
+delay, setup and shutdown. Require progress for both
+groups when more work arrives.
 
 ## Long-running sessions and verified histories
 
@@ -24398,3 +24526,48 @@ each test. Try reusing the shortest failed prefix
 as long as no new assignment matches it. Compare
 the position map against copying only an array that
 a caller has seen and a later change affects.
+
+#### Can keeping just the shortest miss avoid those pauses?
+
+`lab/p6-lpb.sh`, Node 26.14. Six rotations in a PTY.
+Start with 24,576 queued assignments. Prepare or settle
+256 of them eight at a time, 40 ms apart. Type and erase
+digits after `worker-`, or letters after `zzz`. Resize
+from 120 to 60, 30, 120 and 60 columns. The first query is in place before the keys.
+The render column measures handler entry to first
+request. Display measures key injection through the
+end of the synchronized output in the PTY. Resize
+measures signal to that output at the new width.
+Use per-process p95 and compare v0.2.2 with `kwy-ok`.
+Times in ms.
+
+| Query | Render | Display | Paired display (range, SD) | Resize | Active CPU | Through exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Preparing, mixed | 12.78 → 9.56 | 87.00 → 14.82 | 5.93 (4.42–9.30, 1.71) | 174 → 13.47 | 3,189 → 433 | 5,121 → 3,439 |
+| Settling, mixed | 13.52 → 11.31 | 116 → 16.58 | 6.93 (5.98–12.59, 2.43) | 181 → 13.01 | 3,622 → 492 | 6,733 → 4,479 |
+| Settling, no hits | 6.46 → 4.03 | 51.94 → 35.64 | 1.50 (1.17–1.74, 0.19) | 81.55 → 52.45 | 1,814 → 1,275 | 5,218 → 4,454 |
+
+All six wins on display, only three on the last resize.
+Keeping the current answer when an unrelated assignment
+changed (`kga-one`) cut CPU during mixed settlement to
+267 ms. With no hits it cut display to 13.76, but the
+render request moved out to 13.23.
+
+`lab/p6-lpk.sh` leaves a failed prefix in place when
+the lowercased query gets longer. A new assignment
+that matches that prefix still updates the search.
+`lpk-diff` agreed with a full scan in 6,779 observations
+on each of seven versions, including 742 admissions,
+460 settlements, held results and snapshot changes.
+
+Three rotations. On misses `lpk-short` got to the request
+in 0.42, the display in 3.20. Control 7.57 and 39.27.
+CPU 1,344 → 62, loop p99 54.92 → 1.56, resize
+71.85 → 13.05. Bytes 26,933 → 27,373. Mixed
+settlement display 13.17 → 16.56, CPU 453 → 276.
+Skipping the extra unfinished filter only when all
+rows are still unfinished (`lpk-skip`) gave 14.64 and
+268. Preserving a second query across unrelated edits
+(`lpk-erase`) gave 14.43 and 272. Repeat at both
+512 and 24,576 assignments before choosing. Measure
+the initial query and unrelated searches separately.
