@@ -423,6 +423,162 @@ test("Fleet keeps a direct search hit between frames and reselects after filteri
     assert.equal(router.fleetIndex(node.assignment.ref, visible), i);
 });
 
+test("Attention notices a new dependent outside the current search", async (t) => {
+  const state = uiState(2);
+  const [first] = Object.values(state.assignments);
+  first.task = "Find me";
+  first.execution = { phase: "ended", reason: "failed", cleanup: "confirmed" };
+  const newer = { ...first.ref, assignment: 2 };
+  state.assignments[assignmentKey(newer)] = {
+    ...first,
+    ref: newer,
+    task: "Already finished",
+    sequence: state.nextSequence++,
+    after: [first.ref],
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+  };
+  state.latest[first.ref.worker] = 2;
+  const source = new CountedSource(state);
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  router.search = "find ME";
+  router.setFilter("attention");
+  const caller = {
+    kind: "coordinator" as const,
+    id: "coordinator",
+    run: source.run,
+    grants: state.workers["worker-2"].grants,
+  };
+  const follow = (id: string, dependency: boolean) =>
+    source.emit(
+      source.commit(
+        prepareCommand(
+          source.state,
+          {
+            requestId: id,
+            command: {
+              kind: "follow_up",
+              worker: "worker-2",
+              text: "An unrelated search term",
+              messageId: id,
+              after: dependency ? [first.ref] : [],
+            },
+          },
+          caller,
+        ),
+      ),
+    );
+  const paint = createPaint("terminal-default");
+  function expectAttention(...expected: (typeof first.ref)[]) {
+    const frame = renderScreen(router, { width: 160, height: 30, paint });
+    assert.match(
+      stripTerminalSequences(frame[1]),
+      new RegExp("Attention " + expected.length + "\\b"),
+    );
+    assert.deepEqual(
+      router.fleetAssignments().map((row) => row.ref),
+      expected,
+    );
+    assert.deepEqual(router.selected, expected[0]);
+  }
+  expectAttention();
+  await follow("other", false);
+  expectAttention();
+  await follow("waiting", true);
+  expectAttention(first.ref);
+  await follow("last", false);
+  expectAttention(first.ref);
+});
+
+test("Fleet search sees new matches without mutating earlier results or reusing stale rows", async (t) => {
+  const source = new CountedSource(uiState(36));
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  const worker = "worker-1";
+  const caller = {
+    kind: "coordinator" as const,
+    id: "coordinator",
+    run: source.run,
+    grants: source.state.workers[worker].grants,
+  };
+  const follow = async (text: string) => {
+    const id = "command-" + source.state.revision;
+    const request = prepareCommand(
+      source.state,
+      { requestId: id, command: { kind: "follow_up", worker, text, messageId: id, after: [] } },
+      caller,
+    );
+    await source.emit(source.commit(request));
+  };
+  router.navigate("fleet");
+  router.search = "Fixture TRACe";
+  router.setFilter("queued");
+  const empty = router.matchingAssignments();
+  assert.equal(empty.length, 0);
+  await follow("Another worker task");
+  assert.equal(router.matchingAssignments(), empty);
+  assert.equal(router.selected, undefined);
+  await follow("Trace 一");
+  const first = router.matchingAssignments();
+  assert.deepEqual(
+    first.map((row) => row.task),
+    ["Trace 一"],
+  );
+  assert.deepEqual(router.selected, first[0].ref);
+  await follow("Next");
+  assert.equal(router.matchingAssignments(), first);
+  await follow("Trace 二");
+  await follow("Trace 三");
+  const found = router.matchingAssignments();
+  assert.deepEqual(
+    found.map((row) => row.task),
+    ["Trace 一", "Trace 二", "Trace 三"],
+  );
+  assert.deepEqual(
+    first.map((row) => row.task),
+    ["Trace 一"],
+  );
+  assert.deepEqual(empty, []);
+  router.searching = true;
+  router.search += " 二";
+  const pair = router.matchingAssignments();
+  assert.deepEqual(
+    pair.map((row) => row.task),
+    ["Trace 二"],
+  );
+  await follow("Trace 二 again");
+  router.search = "Fixture TRACe";
+  assert.equal(router.matchingAssignments().length, 4);
+  router.search = "Inspect";
+  assert.equal(router.matchingAssignments().length, 36);
+  router.search = "";
+  assert.equal(router.matchingAssignments().length, 42);
+  router.searching = false;
+  router.setFilter("working");
+  assert.equal(router.selected, undefined);
+  const row = Object.values(source.state.assignments)[3];
+  await source.emit(
+    source.commit({ kind: "assignment_state", ref: row.ref, execution: { phase: "preparing" } }),
+  );
+  assert.deepEqual(router.selected, row.ref);
+  assert.equal(router.fleetAssignments()[0].execution.phase, "preparing");
+  router.search = "Trace";
+  router.setFilter("queued");
+  const snapshot = structuredClone(source.state);
+  snapshot.assignments[assignmentKey(first[0].ref)].task = "No longer visible";
+  source.epoch = "replacement";
+  source.state = snapshot;
+  await source.emit(source.snapshot());
+  assert.deepEqual(
+    router.matchingAssignments().map((row) => row.task),
+    ["Trace 二", "Trace 三", "Trace 二 again"],
+  );
+  assert.deepEqual(router.selected, found[1].ref);
+});
+
 test("Fleet includes consecutive follow-ups and closes a stop menu with an outdated scope", async (t) => {
   const source = new CountedSource(uiState(1));
   const router = new ScreenRouter(source);

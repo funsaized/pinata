@@ -635,9 +635,7 @@ export function screenRows(router: ScreenRouter, options: RenderOptions): string
     : router.screen === "fleet"
       ? [
           ...(router.selected ? [["Enter", fleetEnterLabel(router, width)] as Shortcut] : []),
-          ...(!router.selected && Object.keys(router.viewState.workers).length
-            ? [["a", "actions"] as Shortcut]
-            : []),
+          ...(!router.selected && router.hasWorkers ? [["a", "actions"] as Shortcut] : []),
           ...(router.selected && width >= 24
             ? [["↑↓", inspectorFocus ? "scroll" : "select"] as Shortcut]
             : []),
@@ -687,7 +685,7 @@ export function screenRows(router: ScreenRouter, options: RenderOptions): string
           ...(router.selected && !router.focusedDependency
             ? [["d", router.details ? "less" : "details"] as Shortcut]
             : []),
-          ...(Object.keys(router.viewState.workers).length ? [["/", "search"] as Shortcut] : []),
+          ...(router.hasWorkers ? [["/", "search"] as Shortcut] : []),
           ...(options.projectRuns ? [["r", "runs"] as Shortcut] : []),
         ]
       : preview

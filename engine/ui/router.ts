@@ -32,6 +32,8 @@ import {
 import {
   assignmentCount,
   assignmentOrder,
+  occupiedCount,
+  queuedCount,
   firstAssignmentKey,
   dependentAssignments,
   outstandingAssignments,
@@ -170,7 +172,8 @@ export class ScreenRouter {
     workers: CoreState["workers"];
     assignments: CoreState["assignments"];
     search: string;
-    all: Assignment[];
+    all?: Assignment[];
+    additions?: Assignment[];
     matched: Assignment[];
   };
   actions = false;
@@ -298,11 +301,7 @@ export class ScreenRouter {
     if (this.alive) this.unsubscribe = unsubscribe;
     else unsubscribe();
     await this.loadSettings();
-    if (
-      this.alive &&
-      this.source.capabilities.control &&
-      !Object.keys(this.viewState.workers).length
-    ) {
+    if (this.alive && this.source.capabilities.control && !this.hasWorkers) {
       try {
         const reply = await this.source.request({
           method: "query",
@@ -452,7 +451,13 @@ export class ScreenRouter {
     const added = previous.nextSequence !== this.viewState.nextSequence;
     const assignmentsChanged =
       added || edited !== undefined || previous.assignments !== this.viewState.assignments;
-    if (assignmentsChanged || event.kind === "snapshot") this.refreshFleetRows(edited);
+    if (assignmentsChanged || event.kind === "snapshot") {
+      const admitted =
+        event.kind === "committed" && event.transition.kind === "accepted" && added
+          ? event.transition.assignments
+          : undefined;
+      this.refreshFleetRows(edited, admitted);
+    }
     if (event.kind === "committed" && !this.affectsView(event.transition, previous)) return;
     if (event.kind === "committed" && this.source.capabilities.live && this.connectionAvailable)
       this.completions.observe(event.transition, this.viewState);
@@ -960,8 +965,30 @@ export class ScreenRouter {
       (!this.search || matchesSearch(state, row, this.search.toLowerCase()))
     );
   }
+  // The next admission can still change the counters even while no
+  // row can appear in this filter. A revealed dependency can bypass it.
+  private mayHaveFleetRows(): boolean {
+    if (this.revealedAssignment) return true;
+    const state = this.viewState;
+    switch (this.filter) {
+      case "working":
+        return occupiedCount(state) > 0;
+      case "finished":
+        return queuedCount(state) + occupiedCount(state) < this.assignmentCount;
+      case "attention":
+        return queuedCount(state) < this.assignmentCount || decisionGroups(state).bySender.size > 0;
+      case "queued":
+        return queuedCount(state) > 0;
+      case "unfinished":
+        return queuedCount(state) + occupiedCount(state) > 0;
+    }
+  }
   private selectVisible(): void {
     const nodes = this.fleetNodes(this.fleetCache?.ascii);
+    if (!nodes.length) {
+      this.selected = undefined;
+      return;
+    }
     if (this.fleetIndex(this.selected, nodes) >= 0) return;
     // Ancestors are included for context, prefer an actual match.
     const matches = this.search ? new Set(this.matchingAssignments()) : undefined;
@@ -978,6 +1005,9 @@ export class ScreenRouter {
   private firstAssignment(): AssignmentRef | undefined {
     const first = firstAssignmentKey(this.viewState);
     return first ? this.viewState.assignments[first].ref : undefined;
+  }
+  get hasWorkers(): boolean {
+    return this.assignmentCount > 0 || Object.keys(this.viewState.workers).length > 0;
   }
   get assignmentCount(): number {
     return assignmentCount(this.viewState);
@@ -1003,8 +1033,31 @@ export class ScreenRouter {
     this.fleetCache = undefined;
     this.beforeSearch = undefined;
   }
-  private refreshFleetRows(edited?: Assignment): void {
-    this.searchCache = undefined;
+  // Admission appends assignments in sequence order. Preserve the last
+  // search result and collect new hits until a frame or key needs them.
+  // Other queries and edits still need the current projection.
+  private refreshSearch(added?: readonly Assignment[]): void {
+    const cached = this.searchCache;
+    if (!added || !cached?.search || !this.search) {
+      this.searchCache = undefined;
+      return;
+    }
+    const state = this.viewState;
+    cached.prior = undefined;
+    cached.all = undefined;
+    cached.assignments = state.assignments;
+    cached.workers = state.workers;
+    for (const assignment of added) {
+      const row = state.assignments[assignmentKey(assignment.ref)];
+      if (matchesSearch(state, row, cached.search)) {
+        cached.additions ??= [];
+        cached.additions.push(row);
+      }
+    }
+  }
+
+  private refreshFleetRows(edited?: Assignment, added?: readonly Assignment[]): void {
+    this.refreshSearch(added);
     // An active worker can appear on Finished as a parent or a revealed
     // dependency. Keep the tree only if we know the edited row was absent
     // and it still doesn't belong. New assignments and snapshots reset it.
@@ -1039,6 +1092,7 @@ export class ScreenRouter {
   }
   fleetNodes(ascii = false, showCompletions = false): TreeNode[] {
     const completing = showCompletions && this.filter !== "finished" ? this.completions.size : 0;
+    if (!completing && !this.mayHaveFleetRows()) return [];
     const matched = this.search
       ? this.matchingAssignments()
       : this.filter === "finished"
@@ -1164,24 +1218,29 @@ export class ScreenRouter {
         ? previous
         : undefined;
     const search = this.search.toLowerCase();
+    if (cached?.additions) {
+      cached.matched = cached.matched.concat(cached.additions);
+      cached.additions = undefined;
+    }
     if (cached?.search === search) return cached.matched;
     if (cached?.prior?.search === search) {
       const { matched } = cached.prior;
       this.searchCache = { ...cached, search, matched, prior: undefined };
       return matched;
     }
-    const all =
-      cached?.all ?? assignmentOrder(this.viewState).map((key) => this.viewState.assignments[key]);
     // Only a prefix extension after case folding can narrow the last result.
     // Reuse its identity when all rows match so typing keeps the same tree.
     const narrower = cached && search.startsWith(cached.search);
-    const source = narrower ? cached.matched : all;
+    const source = narrower
+      ? cached.matched
+      : (cached?.all ??
+        assignmentOrder(this.viewState).map((key) => this.viewState.assignments[key]));
     const withinField = !search.includes(" ");
     const filtered = search
       ? source.filter((assignment) =>
           matchesSearch(this.viewState, assignment, search, withinField),
         )
-      : all;
+      : source;
     const matched = filtered.length === source.length ? source : filtered;
     this.searchCache = {
       prior:
@@ -1190,7 +1249,7 @@ export class ScreenRouter {
       workers: this.viewState.workers,
       search,
       matched,
-      all,
+      all: narrower ? cached.all : source,
     };
     return matched;
   }

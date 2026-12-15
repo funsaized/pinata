@@ -7,6 +7,7 @@ import {
   type StoredWorkerMessage,
   type WorkerProgress,
 } from "../contracts/index.ts";
+import { queuedCount } from "../core/indexes.ts";
 import {
   assignmentDecisions,
   assignmentDetails,
@@ -360,21 +361,22 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
   return [...header, ...visibleLines].slice(0, height);
 }
 
-// A match array belongs to one assignment and worker snapshot. Only
-// attention can change without replacing it, e.g. when a question closes.
+// Decisions and dependent work can change without adding a search hit.
+// Check the sequence too. The live cursor may reuse the latest table.
 const countsByMatch = new WeakMap<
   Assignment[],
   {
     decisions: ReturnType<typeof decisionGroups>;
-    latest: CoreState["latest"];
+    nextSequence: number;
     counts: Record<FleetFilter, number>;
   }
 >();
 function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilter, number> {
   const decisions = decisionGroups(state);
-  const { latest } = state;
+  const { nextSequence } = state;
   const cached = countsByMatch.get(matched);
-  if (cached && cached.decisions === decisions && cached.latest === latest) return cached.counts;
+  if (cached && cached.decisions === decisions && cached.nextSequence === nextSequence)
+    return cached.counts;
   const counts = { unfinished: 0, working: 0, queued: 0, attention: 0, finished: 0 };
   for (const assignment of matched) {
     if (matchesFleetFilter(state, assignment, "finished")) counts.finished++;
@@ -388,17 +390,25 @@ function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilt
       counts.attention++;
   }
 
-  countsByMatch.set(matched, { decisions, latest, counts });
+  countsByMatch.set(matched, { decisions, nextSequence, counts });
   return counts;
 }
+function fleetCounts(router: ScreenRouter): Record<FleetFilter, number> {
+  const state = router.viewState;
+  if (router.search) return filterCounts(state, router.matchingAssignments());
+  const size = router.assignmentCount;
+  if (queuedCount(state) === size && !decisionGroups(state).bySender.size)
+    return { queued: size, working: 0, unfinished: size, attention: 0, finished: 0 };
+
+  const open = router.unfinishedAssignments();
+  const counts = { ...filterCounts(state, open), finished: size - open.length };
+  if (counts.finished) counts.attention += router.finishedAttentionCount;
+  return counts;
+}
+
 function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): string {
   const { width, paint } = options;
-  const matched = router.search ? router.matchingAssignments() : router.unfinishedAssignments();
-  const counts = { ...filterCounts(router.viewState, matched) };
-  if (!router.search) {
-    counts.finished = router.assignmentCount - matched.length;
-    if (counts.finished) counts.attention += router.finishedAttentionCount;
-  }
+  const counts = fleetCounts(router);
   const labels = fleetFilters.map((filter) => ({
     filter,
     text: `${filterLabels[filter]} ${counts[filter]}`,
