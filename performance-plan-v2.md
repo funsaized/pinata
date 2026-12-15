@@ -8135,6 +8135,199 @@ disk, retries, live targets, stale revisions,
 nested workers and interruption at each barrier
 before adopting a design.
 
+#### Target the waiting operation
+
+Try frequent turns for the live worker only
+during preparation, delivery or a stop. Otherwise
+the coordinator can finish more queued jobs
+per sync. A queued stop can also share a sync
+with up to seven others. `lab/p2-jk.sh`
+compares that design (`jk-pending`) with a
+fixed eight results per turn (`je-plain`) and
+a group size selected by queue length (`iv-six`).
+Every variant still reaches the ownership
+check for each command. The checkpoint encoder
+yields after about 0.5 ms of work between batches.
+
+Three rotations on /dev/shm, 1,024 calls.
+As before, steer an already busy worker every
+32 calls. p95 in ms. `jk-run` keeps eight
+calls outstanding, `jk-stop` 16 with eight
+live targets. Abort is when the backend first
+observes the signal. Acknowledging a queued stop
+doesn't mean its result exists yet.
+
+| Case | Build | Receipt | Result | Steer | Consumed | Live abort | Live result |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Run | 1efd9c1 | 5.64 | 538 | 17.60 | 24.59 | | |
+| | Eight | 6.35 | 189 | 12.56 | 17.03 | | |
+| | Queue length | 7.61 | 20 | 17.14 | 22.57 | | |
+| | Live activity | 5.06 | 246 | 6.54 | 14.66 | | |
+| Stop | 1efd9c1 | 10.40 | 536 | 80.85 | 87.91 | 22.85 | 74.49 |
+| | Eight | 7.79 | 243 | 47.39 | 52.48 | 3.84 | 42.06 |
+| | Queue length | 8.77 | 190 | 60.74 | 65.81 | 10.39 | 45.37 |
+| | Live activity | 7.77 | 255 | 41.02 | 45.21 | 19.95 | 45.56 |
+
+The first `jp-build` hit an existing directory.
+Leave the old files in place. `lab/p2-jqx.sh`
+uses different names and reruns the comparison.
+In `jqx-run` doubling the smaller group from
+four to eight moved steering from 7.71 to 13.02
+but results from 248 to 183. Two rotations.
+With four, changing just the capture budget back
+to 2 ms increased input p99 from 1.86 to 4.07.
+
+`jqx-disk` and `jqx-live` repeat on Btrfs
+with 512 calls and two rotations. Four gave
+a faster first response to steering with no
+live stops, 17.41 vs 33.07. Eight gave faster
+live stops, 8.27 vs 24.58. The last queued
+result and worker close matter too. The interval
+from the last control batch to the end of the
+wait in `jqx-live` fell from 2,515 ms on release
+to 1,353 on 1efd9c1, 437 with four and 287
+with eight. Change the alignment between controls,
+checkpoints and incoming messages before choosing.
+
+`lab/p2-jq-checked.sh` tests the four-result
+version. The first test build narrowed a list
+of snapshots to an empty array in TypeScript.
+Use a length check. The second build passed
+`npm run check`, 280 tests, package, API and
+reference checks and five focused tests on all
+three runtimes. The new tests hold the journal
+at the reservation and control barriers. They
+compare queries between groups, snapshots
+inside publication, accepted revisions, retries,
+a different caller and two uncertain writes.
+
+`jq-checked-order-*` took 117 syncs instead of
+319 for the same receipts and projections on
+22.19, 24.19 and 26.14. `jq-checked-crash`
+ran 36 cases each on release, 0a14bec with
+the Fleet changes and the candidate. Throw or
+exit at write, sync and directory sync on either
+side of the call, with three different write
+counts. A grouped failure can leave a different
+durable prefix. No caller learned of a commit
+before the last barrier. Reject an unconfirmed
+owner, preserve the claim, reconcile after exit,
+retry all nine commands and verify every byte
+of the original prefix. All recovered projections
+and saved views agreed.
+
+#### Vary the timing of live stops
+
+`lab/p2-jqs.sh`, Node 26.14, /dev/shm.
+Compare live work at 1a3db0d with four
+results when busy (`jq-checked`) and a
+fixed eight when any worker is active
+(`jqs-fixed`). Both use 16 once entirely
+idle. Hold the control sync and checkpoint
+budget constant between those two builds.
+
+Two rotations. Median of p95 in ms, with
+steering measured through provider receipt
+and live stops through the backend's abort
+signal. Include separate aligned and offset
+workloads. In `jqs-random` the periods are
+fixed at seven calls at once, steer every
+35 and stop a live worker every 49. The
+name refers to the change in alignment.
+
+| Test | Outstanding | Live stop interval | Steer, previous / four / eight | Abort | Queued result |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| jqs-fine | 8 | | 15.68 / 7.00 / 12.31 | | 510 / 265 / 198 |
+| jqs-shift | 16 | 112 | 88.28 / 45.47 / 55.90 | 22.16 / 20.98 / 4.75 | 563 / 285 / 262 |
+| jqs-more | 8 | 48 | 16.63 / 12.04 / 13.87 | 4.93 / 4.83 / 4.48 | 558 / 307 / 218 |
+| jqs-random | 7 | 49 | 16.71 / 13.15 / 15.82 | 3.90 / 4.06 / 3.81 | 543 / 274 / 189 |
+
+`logs/jqs-report` pools calls across the
+two processes for each arm. In Shift, the two
+slowest live stops with four results averaged
+16.4 ms overlapping a checkpoint, including
+15.2 ms in the encoder. With eight results
+the stops landed away from that checkpoint.
+In More and Random the apparent 4× advantage
+disappeared. In Fine, sharing the sync still
+cost time for the receipt alone, 4.89 / 5.54 /
+6.31 ms. See `timing.json` for individual spans.
+Nested spans overlap. Do not sum them.
+
+I also tried reacting to outstanding deliveries,
+queued messages, prepared handles, pending stops
+and separate writing and draining flags. See
+`lab/jqs-build.py` and `jqs-trace`. No stable
+advantage justified tracking more worker state.
+Keep comparing the simpler alternatives under
+disk pressure. The runtime test for a pending
+checkpoint requires later writes to drain
+it even when sync fails. Checkpoint cost is
+still on the critical path.
+
+#### Exact stops in a long conversation
+
+One worker, its first assignment and 4,095
+follow-ups. Cancel each in sequence, asking
+to include descendants. There are none. When
+there's no nested worker, or when the caller
+excludes descendants, read the exact assignment
+instead of searching the worker's entire history.
+Keep checking worker, assignment, scope and
+completion. With descendants, keep walking
+exact parent assignments, including through
+completed parents.
+
+`jqb-repeat` in `lab/p2-jqb.sh`, Node 26.14,
+six rotations. Synthetic projection test in
+memory with no execution. It has no group
+writes or checkpoints. Old, middle and current
+views agree across implementations, including
+receipt identity, cancellation order and
+readiness. The timer for controls includes
+validation, staging and publication. Replay
+runs synchronously from the beginning. Cursor
+starts from the view before the first stop.
+Yield every 64 calls in controls and cursor.
+
+| Medians, ms unless marked | v0.2.2 | 1a3db0d | jqs-fixed |
+| --- | ---: | ---: | ---: |
+| Prepare | 401 | 371 | 371 |
+| Controls | 8,168 | 965 | 187 |
+| Of which, resolve and validate | 641 | 866 | 96 |
+| Of which, stage | 7,504 | 76 | 69 |
+| Controls loop p99 | 182 | 18.86 | 4.61 |
+| Replay | 7,703 | 178 | 179 |
+| Cursor | 7,547 | 51 | 54 |
+| Collected MiB with all views | 35.75 | 38.26 | 38.25 |
+| After dropping views, MiB | 11.89 | 13.21 | 13.20 |
+| Peak MiB | 261 | 190 | 188 |
+| Whole process CPU | 24,886 | 2,488 | 1,664 |
+| Through exit | 24,230 | 1,961 | 1,190 |
+
+Against release, 43.81× for controls
+(42.47–45.60, SD 1.20), 42.99× on replay
+(40.43–45.35, SD 1.65), 139.82× on the
+cursor (130.77–150.01, SD 8.58) and 20.30×
+through exit (18.84–21.01, SD 0.77). All six
+improved. The synchronous replay itself can
+block for the entire interval. Its timer
+sampler misses that stall. Both branch builds
+use more collected heap than the release.
+Zero active resources reported after dropping
+the views.
+
+The change to exact lookup accounts for
+5.19× on controls against 1a3db0d (5.01–5.42,
+SD 0.15), including 9.08× on resolving and
+validating (8.69–9.34, SD 0.23). It accounts
+for 1.64× through exit. The earlier projection
+changes already did the work on replay and
+cursor. Ratios against 1a3db0d on those two
+steps are 1.00× and 0.97×. The four-result
+variant differs only in code outside this
+workload. Its control time was 192 ms.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -13692,6 +13885,53 @@ pairs. Those writes fit below the existing
 256-row threshold for yielding between admission
 steps.
 
+#### Bound reads as well as writes
+
+`lab/p4-jra.sh` compares page directories,
+ID lists and iteration strategies. In two
+rotations, adding 16,384 workers one at a time
+in memory took 1,323–1,363 ms across seven
+versions. At 16,384 follow-ups, 1,002–1,057 ms.
+No clear reason for a separate path to fill
+a flat array. In `jra-width-128` the mixed
+4,096-worker test checks the order of the
+first reservation after changing capacity,
+releasing the root, dropping effects, cancelling
+out of order and settling. All seven agreed.
+See the Fleet tests for the failed Down key
+expectation in `jra-draw-keys`.
+
+One readiness question can get much more
+expensive with pages. When almost all of a
+queue of 65,537 assignments fit, `jra-good`
+walked over 500 pages every time someone asked
+about one eligible assignment. `lab/p4-kda.sh`
+tests several remedies on Node 26.14. This
+synthetic projection contains the initial row
+and 65,536 more. Dense keeps them all eligible.
+Sparse makes six out of seven depend on the
+first. Check every answer. Single trials, ms.
+
+| Implementation | All but one fit | Four fit | Changing capacity | Sparse, all but one eligible row fit |
+| --- | ---: | ---: | ---: | ---: |
+| Release | 66.75 | 64.58 | 408 | 10.37 |
+| Walk pages | 754 | 26.91 | 403 | 111 |
+| Flatten | 33.82 | 30.49 | 405 | 6.63 |
+| Take prefix | 26.31 | 30.76 | 883 | 7.59 |
+| Remember one boundary | 24.83 | 24.92 | 406 | 5.85 |
+
+For fixed limits, three passes over eligible
+rows. For changing capacity, 2,048 capacity
+commands with one question per command. The
+latter includes reducing each immutable
+revision. Retain only the last boundary for
+the exact set of eligible assignments. A changed
+set has a new identity. The first page needs
+no cache. Imported snapshots with duplicate
+sequence numbers need the key's exact position,
+since two different rows can have the same
+number but a different answer.
+
 ### Taking one parent branch into a fresh Pi session
 
 Measure parent capture, inheritance and actual SDK import
@@ -19014,3 +19254,295 @@ the number of visible frames rose from 91 to
 reducing composition and redundant writes
 without delaying input. Use the fixed
 Attention logic in subsequent tests.
+
+#### Keep focus while admissions outrun the display
+
+Use a direct test only if the selected assignment
+matches both the filter and the search. A collapsed
+ancestor, a context row, a reveal outside the filter
+or a missing selection can still require the whole
+tree. Reuse the same search predicate. Try the first
+24 rows before building a complete position map.
+Keep the map for Finished. It also tracks edits
+outside the filter. Use the nested-worker index
+on long lists of roots. Skip looking up attention for
+an active row when there are no senders. Worker IDs
+and ordinals use single-column ASCII.
+
+`lab/p6-jn.sh` ran the checks on 0a14bec plus
+these changes (`jn-ok`). Node 24, `npm run check`,
+260 tests, API, reference and package checks.
+`jn-live-*` matched the previous implementation
+on Node 22.19, 24.19 and 26.14. See `jn-mixed`
+and `jn-decisions` for edits, questions and
+cancellations. The regression test counts tree
+builds across commits, then reconnects with the
+selected worker under a collapsed parent.
+
+`lab/p6-jn-first.sh`, Node 26.14. Nine
+`jn-feed-*` cases, 512 additions apiece, matched
+on frames and selections including v0.2.2.
+For the two longer tests below, six rotations.
+Time the feed through the last in-memory redraw,
+including input handling, resize, width checks
+and the scripted yields. Supply 8,192 admissions
+across 64 workers in groups of 16 (`jn-burst`).
+In `jn-draw` supply 2,048 new workers, draw
+after every change and yield every four. The
+driver prepares events before the feed and
+checks frame hashes after it. Wall and CPU
+through process exit charge both steps, explicit
+collections and the independent input source.
+
+| Median | Burst v0.2.2 | Burst branch | Draw v0.2.2 | Draw branch |
+| --- | ---: | ---: | ---: | ---: |
+| Feed ms | 6,813 | 734 | 1,397 | 815 |
+| Feed CPU ms | 7,420 | 868 | 1,545 | 942 |
+| Per commit p95 ms | 1.35 | 0.084 | 0.371 | 0.122 |
+| Compose p95 ms | 1.66 | 0.774 | 0.654 | 0.441 |
+| Loop p99 ms | 30.55 | 2.45 | 4.26 | 2.62 |
+| Input p95 ms | 20.44 | 2.01 | 3.20 | 1.98 |
+| Input p99 ms | 27.95 | 16.34 | 10.07 | 15.62 |
+| Worst input ms | 46.55 | 22.63 | 22.13 | 22.31 |
+| Input p99 after 50 ms | 27.95 | 2.46 | 3.69 | 2.54 |
+| Through exit ms | 8,158 | 2,001 | 2,034 | 1,437 |
+| Total CPU ms | 9,408 | 2,773 | 2,516 | 1,897 |
+| Peak family MiB | 514 | 291 | 254 | 249 |
+
+The feed improved 9.22× (8.15–9.46, SD
+0.51) and 1.71× (1.68–1.77, SD 0.04).
+All six pairs improved in both tests. Against
+0a14bec, 8.44× (7.60–9.29) and 1.65×
+(1.60–1.67). Through exit vs v0.2.2, 4.07×
+(3.70–4.11, SD 0.16) and 1.40× (1.39–1.45,
+SD 0.03).
+
+In Draw, input p99 got worse in every pair.
+Count each line sent every 2 ms during the
+feed, through its delivery. Median samples per
+process fell from 682 to 399. A roughly 20 ms
+first render now occupies more of that smaller
+sample. In `operations.json`, median first and
+second render times fell from 20.07 / 0.77 to
+19.89 / 0.65 ms. The after-50-ms row isolates
+the effect. It cannot replace the full result.
+A visible terminal has its own cadence and
+backpressure. Measure it separately.
+
+#### Was the extra heap a viewer leak?
+
+`jn-held` and `jn-roots`, two rotations. Five
+viewer lifetimes on one process, 4,096 committed
+events apiece. Stop the screen and router, remove
+listeners, drop events and force GC. In `jn-held`,
+median heap at close was 16.81 MiB on release,
+16.99 on 0a14bec and 19.53 on the candidate. Check the
+same build across many more cycles and look
+for the actual retained objects.
+
+`lab/p6-jnt.sh` samples eight transitions,
+their assignments and receipts and every router,
+screen, private view, detached snapshot and
+visible list with weak references. None survived
+after cleanup. In `jnt-census` the heap after
+five cycles was 17.06, 17.24 and 21.25 MiB.
+The extra memory included 0.73 MiB of bytecode
+and metadata and 2.85 MiB more in the large
+object space. `after.json` summarizes the V8
+snapshot. Self sizes omit references. The
+sampled text category held 96 bytes. Results
+were similar with follow-ups in `jnt-follow`.
+
+In `jnt-long` (one process, 32 × 4,096), the
+candidate used 32.08 MiB after one cycle,
+32.49 after five, 28.79 after 12, 29.28 after
+24 and 29.69 after 32. The driver still held
+the input events and per-operation samples.
+Bytecode fell from 1.27 to 0.54 MiB and large
+objects from 3.66 to 0.81 by cycle 12. Closed
+heap was 18.39 MiB. At 24 × 2,048
+(`jnt-quick`, two pairs) both builds still
+retained the code. 20.15 vs 20.13 MiB heap.
+
+Change just V8's code collection. On the first
+process per arm in `jnt-no-flush-byt`,
+0a14bec / candidate heap after five cycles
+was 21.27 / 21.25 MiB. With
+`--bytecode-old-age=1` in `jnt-bytecode-old`,
+17.10 / 17.12. Two-rotation medians including
+the warm compile cache were 19.63 / 19.60
+and 16.88 / 16.90 MiB. The faster viewer can
+still cost memory at exit. These measurements
+implicate the lifetime of compiled code. Keep
+the normal V8 settings.
+
+#### Follow-up navigation
+
+`jra-draw-keys` assumed Down always selects
+worker 2. With 64 workers, event 65 introduces
+a dependent of worker 1. `kbc-old` confirms
+that Down then focuses Needed by and leaves
+worker 1 selected on all four builds including
+release. `kbc-keys-{add,rounds,follow}` check
+the exact group, Enter target and return path
+after every commit through 513, including the
+case of a single worker. `kbc-large` repeats
+at 4,096 on five builds. All matched.
+Keep the failed assertion with the initial
+`jra-*` experiments.
+
+#### When did a real PTY show the change?
+
+`lab/p6-jnv.sh`, `iz-live.mjs`, `iz-host.py`.
+Six rotations for each of six workloads, fresh
+Node 26.14 processes, Pi TUI, reduced motion,
+terminal default palette. Send arrow keys from
+outside the viewer on a fixed clock. Each goes
+through Pi's terminal handler. Check the selected
+assignment, dependency focus and rendered cursor.
+At the PTY master record arrival of the synchronized
+frame end. This excludes emulator paint time and
+monitor refresh.
+
+As in the initial resize tests, schedule batches
+20 ms apart. Follow starts with 4,096 workers and
+adds 4,096 follow-ups, 32 per batch. Add starts
+at 8,192 and adds 2,048 workers, 16 per batch.
+Each has 20 keys and four resizes. An event can
+be covered by a later count on the first frame
+that includes its revision. The first two rows
+start the clock before and after producer delay
+respectively. Measure durable admission separately.
+
+| Median, ms except where marked | Follow v0.2.2 | Follow 1a3db0d | Add v0.2.2 | Add 1a3db0d |
+| --- | ---: | ---: | ---: | ---: |
+| Scheduled event to PTY p95 | 2,262 | 14.02 | 2,028 | 14.98 |
+| About to emit to PTY p95 | 78.49 | 13.21 | 68.77 | 14.28 |
+| Key sent to PTY response p95 | 33.15 | 3.31 | 35.92 | 3.18 |
+| Key sent to handler p95 | 31.61 | 1.86 | 32.44 | 1.94 |
+| Handler to render request p95 | 1.83 | 1.88 | 3.61 | 2.84 |
+| Resize to PTY p95 | 67.25 | 9.90 | 64.22 | 9.91 |
+| Frame composition p95 | 1.97 | 2.58 | 3.58 | 3.90 |
+| First frame | 748 | 738 | 821 | 815 |
+| Active interval loop p99 | 68.52 | 3.98 | 41.60 | 4.40 |
+| Active interval CPU | 5,695 | 844 | 5,097 | 765 |
+| Frames | 89 | 149.5 | 89 | 150 |
+| Bytes | 48,571 | 61,741 | 46,877 | 63,484 |
+| Whole family peak MiB | 671 | 324 | 718 | 343 |
+| Whole family CPU | 7,159 | 2,137 | 6,631 | 2,240 |
+| Through exit | 6,428 | 3,937 | 6,133 | 4,007 |
+
+`jnv-follow-4096-resize` and `jnv-add-8192-resize`,
+respectively. At p95, scheduled event delay improved
+162.49× (142.23–170.79, SD 10.89) and
+134.73× (124.98–145.05, SD 6.68). The former
+viewer fell behind its producer. Starting at actual
+emission reduces those ratios to 5.90× and
+4.71×. Key response improved 11.29×
+(8.23–20.17, SD 4.81) and 11.29×
+(7.37–12.81, SD 1.90). Through exit, 1.62×
+(1.51–1.68, SD 0.07) and 1.51× (1.48–1.57,
+SD 0.04). All six pairs improved on those
+comparisons. Against 0a14bec, 136.42× and
+93.59× on scheduled delay, 10.63× and 9.03× on
+keys. Every pair paid for extra terminal traffic.
+Most paid more to compose each frame.
+
+The smaller `jnv-*` tests have 1,024 arrivals
+in batches of 16 every 24 ms and 12 arrow keys.
+Filter uses Queued, search uses a preselected
+query of `Inspect` and all uses `worker`.
+These measure moving in the result list. Filter
+is 60 columns, move 30, the rest 120.
+v0.2.2 / 1a3db0d, ms.
+
+| Case | Key p95 | Scheduled event p95 | Emit to PTY p95 | Live CPU |
+| --- | ---: | ---: | ---: | ---: |
+| follow-1024-filter | 4.70 / 3.81 | 13.52 / 11.64 | 11.31 / 11.71 | 498 / 214 |
+| add-2048-move | 8.14 / 4.02 | 12.40 / 11.93 | 10.41 / 12.26 | 668 / 209 |
+| follow-1024-search | 8.46 / 3.97 | 12.49 / 11.96 | 10.56 / 11.91 | 854 / 241 |
+| follow-1024-all | 10.25 / 4.02 | 14.11 / 12.30 | 11.97 / 12.63 | 949 / 267 |
+
+With no large producer backlog, emit to display
+got slower in all four median results. Pi can
+wait for its next frame even when the viewer
+finishes earlier. Over the six workloads, 528
+keys per build. No merged keys or missed resizes.
+Worst request on 1a3db0d 5.10 ms. Worst visible
+key delay 8.04. The 100 ms p95 target is still
+for the request.
+
+I checked the 120, 60 and 30 column frames
+in Follow `jn-ok-1` and Add `jn-ok-4`. At
+120 the inspector and list agree side by side.
+At 60 they stack. At 30 the group focus stays
+distinct from worker focus, and the inspector
+shows the selected ID. The list truncates
+`worker-1/1` to `wor…-1/1` even with several
+free columns on a queued row. Test adapting the
+identity column to the actual statuses. Preserve
+the warning for unconfirmed cleanup, the
+assignment number and suffix of longer IDs.
+
+#### First draw and searches that stay empty
+
+On the first 120 column frame, the sampled time
+in Pi TUI's `graphemeWidth` alone was 14.42 ms.
+See `jnw-cold-default-120-0/jn-ok-1/add-32-feed.cpu`.
+Pi checks a full emoji pattern for some characters.
+The first attempt to measure this separately
+used a timestamp out of scope (`logs/p6-jnw-cause`).
+`lab/p6-kdw.sh` fixes the timer and tries twelve
+strings before rendering, including skipping the
+test. Two rotations, Node 26.14, 1a3db0d. Time
+through the first frame includes both probes,
+one turn of the loop for a nonempty probe and
+delivery of the first admission. Memory terminal.
+
+| Probe | Measure width, ms | Truncate, ms | Render, ms | Through frame, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Skip | 0.01 | 0.00 | 20.08 | 20.88 |
+| ñ | 0.56 | 0.19 | 19.91 | 21.41 |
+| 🪅 | 13.80 | 1.61 | 5.43 | 21.71 |
+| ✓ | 14.62 | 1.51 | 4.71 | 21.63 |
+
+Reject prewarming. It moves almost all of the
+time into the probe. Keep the same icons and
+Pi's width rules.
+
+An empty search showed a different problem.
+If there's no visible selection after an
+admission, the router looks for a new one.
+With no hits that can mean searching every prior
+row for each arrival. Try remembering just the
+empty result (`jnu-simple`), collecting new hits
+until the next search (`jnu-matches`), or using
+the queue and occupied counts to rule out
+an empty filter before selecting or rendering
+(`jnu-more`, also collects hits).
+
+`lab/p6-jnu.sh`, one pass to pick experiments.
+Feed 4,096 single admissions, render every
+16 plus boundary frames at 120, 60 and 30
+columns. Include selection, render and checks
+in elapsed ms. Same frame and state digests.
+
+| Search or filter | 1a3db0d | Empty and check counts at selection | Remember hits | Hits and both count checks |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 351 | 343 | 357 | 346 |
+| Inspect | 450 | 459 | 360 | 353 |
+| Specific task | 425 | 425 | 310 | 297 |
+| No hit | 2,328 | 322 | 316 | 311 |
+| Attention | 1,088 | 376 | 1,088 | 322 |
+| Finished | 748 | 379 | 783 | 333 |
+| Queued | 393 | 365 | 356 | 368 |
+
+`jnu-rows` also appended to a retained list
+of outstanding rows. It made the default case
+slower at 367 ms. Drop that extra state.
+`jnu-finished` reused a finished view when
+all the new rows were queued. A new dependent
+can still change the view of an old row.
+Keep invalidating those links. Test how the
+other designs handle a changing search,
+an explicit reveal and a new owner.
