@@ -188,7 +188,7 @@ type FleetDecisions = {
   open: StoredWorkerMessage[];
   closed: StoredWorkerMessage[];
 };
-type DecisionGroups = ReadonlyMap<string, readonly StoredWorkerMessage[]>;
+type DecisionGroups = { bySender: ReadonlyMap<string, readonly StoredWorkerMessage[]> };
 const questionsByState = new WeakMap<CoreState, DecisionGroups>();
 const decisionViews = new WeakMap<CoreState, Map<string, FleetDecisions>>();
 
@@ -206,8 +206,9 @@ export function decisionGroups(state: CoreState): DecisionGroups {
     group.push(message);
     groups.set(key, group);
   }
-  questionsByState.set(state, groups);
-  return groups;
+  const decisions = { bySender: groups };
+  questionsByState.set(state, decisions);
+  return decisions;
 }
 
 export function projectDecisions(previous: CoreState, state: CoreState, change: Transition): void {
@@ -216,9 +217,18 @@ export function projectDecisions(previous: CoreState, state: CoreState, change: 
   if (change.kind === "message_sent" && change.message.decision) {
     const question = state.messages[change.message.id];
     const key = assignmentKey(question.from);
-    const groups = new Map(prior);
-    groups.set(key, [...(prior.get(key) ?? []), question]);
-    questionsByState.set(state, groups);
+    const groups = new Map(prior.bySender);
+    groups.set(key, [...(prior.bySender.get(key) ?? []), question]);
+    questionsByState.set(state, { bySender: groups });
+  } else if (
+    change.kind === "control_accepted" &&
+    change.action.kind === "cancel" &&
+    prior.bySender.size > 0 &&
+    change.action.targets.some((ref) => prior.bySender.has(assignmentKey(ref)))
+  ) {
+    // The cursor can reuse its cancellation table. Keep the questions
+    // but refresh the Attention rows and counts when a sender stops.
+    questionsByState.set(state, { bySender: prior.bySender });
   } else if (change.kind === "message_sent" || previous.messages === state.messages) {
     questionsByState.set(state, prior);
   }
@@ -230,7 +240,7 @@ export function assignmentDecisions(
   state: CoreState,
   ref: AssignmentRef,
 ): FleetDecisions | undefined {
-  const groups = decisionGroups(state);
+  const groups = decisionGroups(state).bySender;
   if (!groups.size) return;
   const key = assignmentKey(ref);
   const questions = groups.get(key);

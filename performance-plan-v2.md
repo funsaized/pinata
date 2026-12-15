@@ -18276,3 +18276,79 @@ making the first draw, navigation or collapse
 slower. Exercise the memory terminal and then the
 standalone viewer in a PTY with arrivals and
 keyboard input scheduled independently.
+
+#### Regression from the control writer
+
+I missed a dependency of the Fleet cache when
+changing the control writer in 87cf329. On a
+private cursor, two cancellations can update the
+same table. The count and the selected rows in
+Attention used the table's identity to detect
+changes. When four workers had open questions,
+stopping them one at a time left three requests
+visible even after all four had been cancelled.
+
+`ix-baseline` checks 80 views per build. Test
+both stop orders in Attention and Unfinished,
+with a search, without one, retaining an older
+view or taking a new snapshot each time. The
+release and 204073d got all 80 right. On 87cf329,
+24 were wrong, including with the first two
+row selection prototypes. Refreshing a snapshot
+or retaining the previous view masked the error.
+An additional cancellation without an intervening
+snapshot in the existing regression test failed
+on 22.19, 24.19 and 26.14 (`logs/ix-base-*`).
+
+`lab/ix-build.py` compared invalidating all
+question data, copying the sender map, invalidating
+on every revision and reusing the same sender
+map with a new identity when a sender is cancelled.
+`ix-verify-*` matched all 80 checks under all
+three runtimes. `ix-mixed` also matched on
+answers, notes, selection and navigation.
+`ix-track-{notes,questions}` uses 32,768
+older messages and 64 active assignments. A
+question from each live worker, then a stop
+and full render per worker. One trial each,
+ms for all 64 stops through composition.
+
+| Update | Older notes | Older questions |
+| --- | ---: | ---: |
+| Before the regression | 38 | 36 |
+| Rebuild questions | 450 | 1,801 |
+| Copy sender map | 37 | 221 |
+| Invalidate on every revision | 36 | 36 |
+| Reuse sender map | 39 | 38 |
+
+Keep the last option. Recomputing on every
+revision also affects ordinary observations
+and answered conversations. A new sender or
+an answer already changes the grouping. When
+a cancellation involves a sender, change the
+grouping's identity without copying its
+contents. Keep deriving open and closed from
+the specific state, including execution phase.
+
+The timing trees are file overlays. Their original
+`REV` metadata can predate an overlay. The driver
+keeps the code hashes with each experiment.
+`lab/prove-tree.py` compares those checkouts to
+Git blobs. `logs/tree-{ru-scoped,ic-tested,wn-good}-*`
+matched production code at 204073d, 87cf329 and
+adf7266 respectively. Each copy of
+`rewrite-ui-projection.test.ts` still lacked the
+later clock assertions for Preparing. None of
+these drivers imports that test. The red test
+in the overlay exercised the same Attention case.
+Use the full working-tree test, including its
+clock assertions, for acceptance.
+
+`logs/ix-checked-*` passed check, all 258 focused
+tests, API, reference, docs, packaging and 10
+selected tests per Node version. `ix-final-*`
+matched the release on all 80 cases on each
+runtime. `ix-more` matched 204073d on the mixed
+cases. The two reruns each of `ix-large-notes`
+and `ix-large-questions` matched release and
+204073d. No child process survived these checks.

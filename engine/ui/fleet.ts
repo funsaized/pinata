@@ -366,22 +366,15 @@ const countsByMatch = new WeakMap<
   Assignment[],
   {
     decisions: ReturnType<typeof decisionGroups>;
-    cancelled: CoreState["cancelled"];
     latest: CoreState["latest"];
     counts: Record<FleetFilter, number>;
   }
 >();
 function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilter, number> {
   const decisions = decisionGroups(state);
-  const { cancelled, latest } = state;
+  const { latest } = state;
   const cached = countsByMatch.get(matched);
-  if (
-    cached &&
-    cached.decisions === decisions &&
-    cached.cancelled === cancelled &&
-    cached.latest === latest
-  )
-    return cached.counts;
+  if (cached && cached.decisions === decisions && cached.latest === latest) return cached.counts;
   const counts = { unfinished: 0, working: 0, queued: 0, attention: 0, finished: 0 };
   for (const assignment of matched) {
     if (matchesFleetFilter(state, assignment, "finished")) counts.finished++;
@@ -391,7 +384,7 @@ function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilt
     if (matchesFleetFilter(state, assignment, "attention")) counts.attention++;
   }
 
-  countsByMatch.set(matched, { decisions, cancelled, latest, counts });
+  countsByMatch.set(matched, { decisions, latest, counts });
   return counts;
 }
 function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): string {

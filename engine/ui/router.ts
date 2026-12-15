@@ -134,7 +134,6 @@ export class ScreenRouter {
   private finishedAlerts?: Set<Assignment>;
   private fleetCache?: {
     decisions: ReturnType<typeof decisionGroups>;
-    cancelled: CoreState["cancelled"];
     latest: CoreState["latest"];
     matched: Assignment[] | "finished";
     filter: FleetFilter;
@@ -1013,13 +1012,11 @@ export class ScreenRouter {
     }
     const cached = this.fleetCache;
     const decisions = decisionGroups(this.viewState);
-    const { cancelled, latest } = this.viewState;
+    const { latest } = this.viewState;
     if (
       cached?.matched === matched &&
       (this.filter !== "attention" ||
-        (cached.decisions === decisions &&
-          cached.cancelled === cancelled &&
-          cached.latest === latest)) &&
+        (cached.decisions === decisions && cached.latest === latest)) &&
       cached.completing === completing &&
       cached.filter === this.filter &&
       cached.revealed === this.revealedAssignment &&
@@ -1054,7 +1051,7 @@ export class ScreenRouter {
       cached.nodes.length === include.length &&
       include.every((row, index) => row === cached.nodes[index].assignment)
     ) {
-      this.fleetCache = { ...cached, decisions, cancelled, latest, matched, completing };
+      this.fleetCache = { ...cached, decisions, latest, matched, completing };
       return cached.nodes;
     }
     const revealedPath = new Set<string>();
@@ -1091,7 +1088,6 @@ export class ScreenRouter {
     this.fleetCache = {
       completing,
       decisions,
-      cancelled,
       latest,
       matched,
       filter: this.filter,

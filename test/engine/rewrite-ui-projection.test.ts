@@ -281,6 +281,21 @@ test("Attention follows each new sender, batched answers and cancellation on a l
     ),
   );
   expectAttention(2, 3);
+  // Cancel twice without retaining a new view between commands. The
+  // cursor can reuse its cancellation table across both revisions.
+  await source.emit(
+    source.commit(
+      prepareControl(
+        source.state,
+        {
+          requestId: "stop-answered",
+          command: { kind: "cancel", scope: "worker", worker: "worker-1", descendants: true },
+        },
+        caller,
+      ),
+    ),
+  );
+  expectAttention(2, 3);
   await source.emit(
     source.commit(
       prepareControl(
