@@ -564,6 +564,23 @@ export function occupiedAssignments(state: CoreState): Assignment[] {
   return keyArray(indexes(state).occupied).map((key) => state.assignments[key]);
 }
 
+// A compact view needs only the size of the queue and the rows occupying
+// slots, including workers whose cleanup hasn't been confirmed yet.
+export function activeWork(state: CoreState): { queued: number; occupied: Assignment[] } {
+  const known = attached(state) ?? published.get(state);
+  if (known) return { queued: known.queued.length, occupied: occupiedAssignments(state) };
+
+  // No index on a standalone projection. Read it once in sequence order.
+  let queued = 0;
+  const active: Assignment[] = [];
+  for (const row of Object.values(state.assignments)) {
+    if (row.execution.phase === "queued") queued++;
+    else if (!completed(row)) active.push(row);
+  }
+  active.sort((left, right) => left.sequence - right.sequence);
+  return { queued, occupied: active };
+}
+
 // Preserve acceptance order across the two queues. An ended assignment still
 // occupies its slot and can receive controls until cleanup is confirmed.
 export function outstandingAssignments(state: CoreState): Assignment[] {

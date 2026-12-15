@@ -1,4 +1,4 @@
-import { outstandingAssignments } from "../core/indexes.ts";
+import { activeWork } from "../core/indexes.ts";
 import { currentAction, renderFleet, type FleetRegions } from "./fleet.ts";
 import { actionsPanel, helpPanel } from "./panels.ts";
 import { conversationLayout, type ConversationPresentation } from "./conversation.ts";
@@ -242,16 +242,12 @@ function widgetRows(state: CoreState, settings: TreeOptions): string[] {
   const options = { ...settings, ascii: settings.ascii ?? asciiMode() };
   const completing = options.completions;
   completing?.begin("main/" + options.width, options.motion ?? "off");
-  const all = outstandingAssignments(state);
-  const active = all.filter(
-    (assignment) => !["queued", "ended"].includes(assignment.execution.phase),
-  ).length;
-  const queued = all.filter((assignment) => assignment.execution.phase === "queued").length;
-  const attention = all.filter(
-    (assignment) => !isFinished(assignment) && needsAttention(state, assignment),
-  );
-  const cleanup = attention.filter((assignment) => assignment.execution.phase === "ended").length;
-  const visibleCount = active + cleanup + (completing?.size ?? 0);
+  const { queued, occupied: rows } = activeWork(state);
+  // Only running or preparing workers can have an open question.
+  // Ended rows still occupying a slot need cleanup.
+  const attention = rows.filter((assignment) => needsAttention(state, assignment));
+  const cleanup = attention.some((assignment) => assignment.execution.phase === "ended");
+  const visibleCount = rows.length + (completing?.size ?? 0);
   if (!visibleCount && !queued && !completing?.batchCount) {
     completing?.end();
     return [];
@@ -261,7 +257,7 @@ function widgetRows(state: CoreState, settings: TreeOptions): string[] {
   if (completing?.size)
     for (const key of completing.finishing()) {
       const done = state.assignments[key];
-      if (done && isFinished(done)) all.push(done);
+      if (done && isFinished(done)) rows.push(done);
     }
   const nodes = assignmentTree(state, {
     ascii: options.ascii,
@@ -271,7 +267,7 @@ function widgetRows(state: CoreState, settings: TreeOptions): string[] {
     attention: true,
     limit: 4,
     trailing: queued > 0 || visibleCount > 4,
-    rows: all,
+    rows: completing?.size || rows.length <= 4 ? rows : rows.slice(0, 4),
   }).slice(0, 8);
   const heading = completing?.batchCount
     ? completing.heading(Boolean(options.ascii), options.paint) +
@@ -286,13 +282,20 @@ function widgetRows(state: CoreState, settings: TreeOptions): string[] {
         `${attention.length} ${attention.length === 1 ? "needs" : "need"} attention`,
       ),
     );
-  if (visibleCount > 4)
-    output.push(
-      options.paint(
-        "muted",
-        `${options.ascii ? "|-" : "├─"} ${visibleCount - 4} more assignments ${options.ascii ? "|" : "·"} /pinata`,
-      ),
-    );
+  if (visibleCount > 4) {
+    const count = visibleCount - 4;
+    const more = `${options.ascii ? "|-" : "├─"} ${count} more`;
+    const command = `${options.ascii ? "|" : "·"} /pinata`;
+    // Keep the command intact when the description no longer fits.
+    const hints = [
+      `${more} ${count === 1 ? "assignment" : "assignments"} ${command}`,
+      `${more} ${command}`,
+      `+${count} /pinata`,
+      "/pinata",
+    ];
+    const hint = hints.find((text) => visibleWidth(text) <= options.width);
+    output.push(options.paint("muted", hint ?? `+${count}`));
+  }
   if (queued)
     output.push(options.paint("muted", `${options.ascii ? "`- o" : "└─ ○"} ${queued} queued`));
   output.push("");

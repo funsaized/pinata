@@ -525,3 +525,79 @@ test("Fleet search matches folded text across worker, agent and Unicode task bou
     assert.deepEqual(router.matchingAssignments(), expected, query);
   }
 });
+
+test("the compact widget counts the queue without reading unrelated waiting rows", (t) => {
+  const state = uiState(260);
+  const parent = ref(259);
+  const working = ref(260);
+  state.assignments[assignmentKey(parent)].execution = {
+    phase: "ended",
+    reason: "failed",
+    cleanup: "unconfirmed",
+  };
+  state.assignments[assignmentKey(working)].execution = { phase: "running" };
+  state.workers[working.worker].parentAssignment = parent;
+  state.workers[working.worker].depth = 1;
+  state.messages.question = {
+    id: "question",
+    requestDigest: "a".repeat(64),
+    from: working,
+    text: "Which?",
+    decision: "wait",
+    to: "coordinator",
+    revision: 1,
+  };
+  const router = new ScreenRouter(new UiSource(state));
+  t.after(() => router.dispose());
+  const options = { width: 120, paint, motion: "off" as const };
+  const expected = fleetWidget(state, options);
+  const text = expected.join("\n");
+  assert.match(text, /worker-259\/1/);
+  assert.match(text, /worker-260\/1/);
+  assert.match(text, /2 need attention/);
+  assert.match(text, /258 queued/);
+  let reads = 0;
+  for (const row of Object.values(router.state.assignments).slice(0, 258)) {
+    const { execution } = row;
+    Object.defineProperty(row, "execution", {
+      get() {
+        reads++;
+        return execution;
+      },
+    });
+  }
+  assert.deepEqual(fleetWidget(router.viewState, options), expected);
+  assert.equal(reads, 0);
+});
+
+test("a filled widget counts attention beyond the four visible rows in sequence order", () => {
+  const state = uiState(7);
+  const rows = Object.values(state.assignments);
+  for (const row of rows) row.execution = { phase: "preparing" };
+  rows[5].execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  state.assignments = Object.fromEntries(Object.entries(state.assignments).reverse());
+  const text = fleetWidget(state, { width: 120, paint }).join("\n");
+  assert.match(text, /worker-1\/1.*\n.*worker-2\/1/);
+  assert.match(text, /worker-4\/1/);
+  assert.doesNotMatch(text, /worker-[567]\//);
+  assert.match(text, /1 needs attention/);
+  assert.match(text, /3 more assignments/);
+});
+
+test("the compact Fleet hint keeps its count and full command when the terminal narrows", () => {
+  for (const count of [5, 24, 104]) {
+    const state = uiState(count);
+    for (const row of Object.values(state.assignments)) row.execution = { phase: "preparing" };
+    for (const ascii of [true, false]) {
+      const render = (width: number) =>
+        fleetWidget(state, { width, paint, ascii }).map(stripTerminalSequences).join("\n");
+      const hidden = count - 4;
+      const noun = count === 5 ? "assignment" : "assignments";
+      for (const width of [120, 60]) assert(render(width).includes(`${hidden} more ${noun} `));
+      assert(render(30).includes(`${hidden} more`));
+      for (const width of [36, 32, 31, 30, 24, 16, 12, 7])
+        assert.match(render(width), /\/pinata\s*$/);
+      assert.doesNotMatch(render(6), /\/pi/);
+    }
+  }
+});
