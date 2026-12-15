@@ -13,7 +13,7 @@ import { decodeManifest } from "../workspace/manifest.ts";
 import { freezeOwned } from "./immutable.ts";
 
 type Changes = ChangesQueryResult["changes"];
-type Comparison = { snapshot: ArtifactRef; result: Promise<Changes> | Changes };
+type Comparison = { snapshot: ArtifactRef; result: Promise<Changes> | Changes | WeakRef<Changes> };
 
 function sameFile(left: WorkspaceEntry, right: WorkspaceEntry): boolean {
   if (left.mode !== right.mode || left.objectId !== right.objectId) return false;
@@ -77,7 +77,8 @@ function small(changes: Changes): boolean {
 }
 
 // One reader per runtime or saved source. A hit still verifies the snapshot
-// and both manifests through EOF. Only the comparison survives.
+// and both manifests through EOF. Only the comparison survives. A
+// collected weak result is a miss and goes through the ordinary read.
 export class ChangeQueries {
   private readonly directory: string;
   private last?: Comparison | null;
@@ -113,17 +114,20 @@ export class ChangeQueries {
       cached.snapshot.digest === snapshot.digest &&
       cached.snapshot.size === snapshot.size
     ) {
-      await mapFileBatch(files, (file) =>
-        verifyArtifactBytes(
-          this.directory,
-          file,
-          file.size < 256 * 1024 ? undefined : { start: 0, end: 0 },
-        ),
-      );
-      // Another query can fail on a file restored before this read began.
-      if (Array.isArray(cached.result)) return cached.result;
-      const shared = await cached.result.catch(() => undefined);
-      if (shared) return shared;
+      const previous = cached.result instanceof WeakRef ? cached.result.deref() : cached.result;
+      if (previous) {
+        await mapFileBatch(files, (file) =>
+          verifyArtifactBytes(
+            this.directory,
+            file,
+            file.size < 256 * 1024 ? undefined : { start: 0, end: 0 },
+          ),
+        );
+        // Another query can fail on a file restored before this read began.
+        if (Array.isArray(previous)) return previous;
+        const shared = await previous.catch(() => undefined);
+        if (shared) return shared;
+      }
     }
     const result = this.read(files);
     if (this.last !== null) this.last = { snapshot: { ...snapshot }, result };
@@ -134,9 +138,10 @@ export class ChangeQueries {
     } finally {
       if (this.last?.result === result) {
         // A promise can retain its caller's async context after settling.
-        // Keep just the small immutable result.
-        if (rows && small(rows)) this.last.result = rows;
-        else this.last = undefined;
+        // Hold one small comparison. A large one is reusable only
+        // while its frozen rows are still alive.
+        if (!rows) this.last = undefined;
+        else this.last.result = small(rows) ? rows : new WeakRef(rows);
       }
     }
   }

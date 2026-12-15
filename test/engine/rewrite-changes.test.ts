@@ -126,6 +126,32 @@ test("simultaneous inspections detach saved replies and verify every artifact ag
   assert.deepEqual(await pending, first);
 });
 
+test("a live large diff shares only frozen rows and still rejects damage", async (t) => {
+  const { query, save, directory } = await fixture(t);
+  const files = Array.from({ length: 1024 }, (_, i) => file(String(i).padStart(4, "0")));
+  const { snapshot, current } = await save([], files);
+  const live = () => query.query(ref, snapshot, "frozen");
+  const first = await live();
+  assert.equal(first.changes.length, files.length);
+  const repeated = await live();
+  assert.equal(repeated.changes, first.changes);
+  assert(Object.isFrozen(repeated.changes.at(-1)?.after));
+  const saved = await query.query(ref, snapshot);
+  saved.changes.pop();
+  assert.deepEqual(await live(), first);
+  const path = join(directory, current.digest);
+  const content = await readFile(path);
+  const edited = Buffer.from(content);
+  edited[edited.length - 2] ^= 1;
+  await writeFile(path, edited);
+  await assert.rejects(live(), { code: "conflict" });
+  await writeFile(path, content);
+  assert.deepEqual(await live(), first);
+  const other = await save(files, files);
+  assert.deepEqual((await query.query(ref, other.snapshot)).changes, []);
+  assert.deepEqual(await live(), first);
+});
+
 test("matching manifest digests still require valid records", async (t) => {
   const { query, save } = await fixture(t);
   const invalid = [{ ...file("entry"), extra: "not allowed" }];
