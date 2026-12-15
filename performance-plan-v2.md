@@ -7824,6 +7824,66 @@ of wall by addition.
   seven wins). For the sole join, 44 → 38 ms with
   four wins. The fan-in wall gain is uncertain.
 
+#### Five batches after grouping the checkpoint
+
+`ru-retained`, one long host per build, in order.
+Node 26.14.0, Btrfs, lean shared checkout, eight
+slots, one initial command for 1,000 and four times
+1,000 follow-ups, no viewer. This is a resource
+check. For paired times use the shorter queue above.
+`lab/ru-once.py` checks each batch and writes
+`ru-retained/summary`. The earlier `paired.py closed`
+reader expects every row to have a memory total.
+This instrument also records timings between censuses.
+
+| Measurement | Release | 6dc236b | 204073d |
+| --- | ---: | ---: | ---: |
+| Collected heap + array buffers after waits 1–5, MiB | 139, 202, 266, 331, 395 | 126, 194, 258, 321, 381 | 107, 153, 196, 236, 276 |
+| Of that, buffers after wait 5 | 112 | 114 | 47 |
+| After closing, still queryable | 396 | 246 | 244 |
+| After dropping the host | 56.8 | 57.0 | 57.1 |
+| RSS at that point, MiB | 841 | 959 | 861 |
+| Through close, wall / CPU s | 168 / 246 | 155 / 257 | 138 / 159 |
+| Loop p99 ms | 31.77 | 24.30 | 12.95 |
+| Last batch CPU s | 53.80 | 64.47 | 30.43 |
+| Last batch GC total / max ms | 1,176 / 61 | 1,694 / 27 | 397 / 11 |
+| Last batch command p95 / p99 ms | 33 / 95 | 32 / 77 | 29 / 41 |
+| Full subscription ms | 1,256 | 33 | 42 |
+| Independent reducer s | 149.56 | 146.50 | 141.96 |
+| Wall / CPU through verification and exit s | 335 / 436 | 317 / 441 | 295 / 335 |
+| Peak observed family RSS MiB | 3,820 | 3,415 | 3,152 |
+
+By the fifth batch the grouped build took 27.96 s,
+up from 25.20 s in the first batch. On release
+that was 37.46 s, up from 27.91. Counts differ
+between first and later batches. Minor faults during
+the fifth fell from 1,190,187 to 20,959. Retained
+disk use stayed at about 386 MiB. The benchmark's
+independent reducer runs after close, one immutable
+step per frame. It accounts for nearly half the
+elapsed time here. Include it when comparing whole
+processes. Do not charge that check to the last worker.
+
+The open run still grows. It keeps the projection,
+134,001 request entries and 36,007 artifact records.
+After closing, the branch kept the request entries
+and zero artifact cache entries. While waiting, one
+subscriber, 23 open descriptors including the census,
+no outstanding progress, cancellation watchers, active
+workers or queued delivery at each boundary. After
+closing, no subscribers and 22 descriptors, one above
+the cold census. No observed survivor. After dropping
+the run and collecting, the difference from cold was
+about 10 MiB in all three. The process kept much more
+resident memory. RSS did not converge to cold levels.
+
+Each host served the same digest on repeat for its
+own status and three tail events, with 5,000 results
+and 5,000 delivered notices. Reopening the saved run
+verified the result count, revision 134,001 and last
+three events. Usage complete and leases released in
+every run.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -12906,6 +12966,166 @@ across release, cb84f1d and the new writer on
 queue. Next compare six pairs through exit
 including 10,000 marks on one request.
 
+#### One wide control and a long sequence of short ones
+
+`lab/p4-control-pairs.sh` on Node 26.14.0,
+`release` and `ic-tested` (87cf329), six alternating
+pairs each. `ic-all-10000` cancels the whole team
+once. `ic-pair-*-4096` has 4,096 assignments.
+With one, two and eight assignments per worker,
+cancel 4,096, 2,048 and 512 workers in turn. The
+capacity case records 4,096 changes of limit
+without touching the queue. All 60 processes
+matched on receipts, targets, readiness, order
+and snapshots. No execution or sync here.
+
+Times in ms. Controls include parsing, planning,
+validation and publication in the private writer.
+Replay includes initial admissions. The cursor
+starts at the admitted view and applies just the
+controls, retaining the halfway and final views.
+The last two columns charge everything through
+exit including setup, verification, replay, cursor,
+explicit GC and command startup.
+
+| Control | Apply | Per command p95 | Replay | Cursor | Through exit | Paired ratio through exit (range, SD) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| All 10k | 252 → 169 | — | 287 → 153 | 137 → 50 | 1,649 → 1,268 | 1.29 (1.27–1.32, 0.02) |
+| One each | 4,046 → 210 | 1.74 → 0.071 | 3,528 → 107 | 3,507 → 62 | 11,660 → 922 | 12.66 (11.88–13.18, 0.46) |
+| Two each | 2,661 → 143 | 1.88 → 0.090 | 2,414 → 140 | 2,310 → 41 | 8,117 → 1,000 | 8.12 (7.74–8.29, 0.22) |
+| Eight each | 835 → 90 | 2.06 → 0.198 | 866 → 166 | 701 → 28 | 3,139 → 1,017 | 3.08 (3.02–3.23, 0.09) |
+| Capacity | 1,798 → 69 | 0.81 → 0.026 | 1,768 → 56 | 1,709 → 14 | 5,827 → 632 | 9.21 (8.48–9.53, 0.39) |
+
+Six wins in each row. CPU through exit in table
+order in seconds, 2.73 → 2.05, 12.21 → 1.39,
+8.71 → 1.49, 3.62 → 1.46 and 6.24 → 1.04.
+Peak RSS in MiB, 342 → 250, 228 → 189, 222 → 186,
+206 → 181 and 208 → 182. At most 21 observed
+descriptors, zero child processes. The probe yields
+every 64 controls. Median worst delay across the
+three cancel loops fell from 115, 123 and 129 ms
+to 5.9, 6.6 and 13.1. The one-shot request still
+occupies the loop for the whole call.
+
+The largest ratio was on the cursor alone,
+121.87× (95.53–130.68, SD 12.62) for capacity.
+It avoids copying every receipt on every event.
+The whole check was 9.21×. On the 4,096 individual
+cancellations, the control loop improved 19.30×
+(18.76–19.63, SD 0.30). Read the `paired` files
+for each interval including loop, CPU and GC.
+
+`ic-cycles` issued the first assignment and 4,999
+follow-ups, cancelling and settling each before
+sending the next. Include parsing, readiness and
+four retained snapshots while writing. The release
+spent 16.51 s on the 15,000 transitions and 9.10 s
+replaying. The branch spent 0.91 and 0.31 s.
+Median per-cycle time over the first and last
+1,000 changed from 0.77 and 5.82 ms to 0.22 and
+0.15. Cycle p95 was 6.27 → 0.26 ms. The hottest
+64-cycle slices still caused stalls. Median worst
+timer gap was 425 → 28 ms, GC total 473 → 38 ms.
+
+Through exit, 26.17 → 1.75 s (14.93×,
+14.43–15.24, SD 0.33, six wins), CPU 27.75 →
+2.56 s and peak 382 → 206 MiB. All checksums
+matched across the 12 fresh processes. This is
+a reducer workload with immediate queued
+cancellation, without file storage or tool calls.
+
+#### Control receipts, results and inspection on disk
+
+`ic-runtime-*`, six pairs, Btrfs. The live variants
+run the same 1,000 queued cancellations as above,
+one request at a time or groups of eight that must
+all acknowledge before the next group. Time each
+member from invocation. Both have capacity one.
+The idle case has 4,096 assignments with 16 requests
+at once, capacity changes have one at a time.
+Those last two cases deliberately leave the queue
+in storage. Each variant includes the separate
+2 ms pipe producer and checks after reopening.
+
+With eight simultaneous requests, command time fell
+2,332 → 1,751 ms (1.28×, 1.11–1.53, SD 0.15,
+six wins). Acknowledgment p95 fell 19.20 → 14.32
+and invoking the subscriber 18.97 → 14.09. But
+getting the queued results still took 2,225 →
+1,875 ms at p95 (1.06×, 0.74–1.49, SD 0.25,
+five wins). The last acknowledgment to finishing
+the team stayed at 1,895 → 1,908 ms, one win.
+Only two queued results can share a publication
+while the other worker is still active.
+
+With one outstanding command, 4,704 → 3,806 ms
+for the requests. Acknowledgment p95 was 6.96 →
+5.74, result p95 17.88 → 16.18 (1.25×, 0.72–3.48,
+SD 1.03, four wins). Less than 21 ms after the
+last command on either median. Both live cases
+were noisy. Loop p99 during controls stayed near
+1.8 ms in both. Worst timer gaps at one and eight
+fell from 13.6 and 13.0 to 5.5 and 5.2 ms.
+External pipe delivery p99 fell from 4.57 and
+4.79 to 1.23 and 1.01 ms, all pairs.
+
+| Workload | Saved open ms | Owner reopen ms | Wall through exit s | Paired wall (range, SD, wins) | CPU s | Peak RSS MiB |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Live, eight | 421 → 180 | 860 → 420 | 6.34 → 4.80 | 1.26 (0.94–1.45, 0.17, 5) | 5.69 → 4.40 | 239 → 215 |
+| Live, one | 445 → 185 | 898 → 453 | 6.74 → 5.10 | 1.38 (1.00–1.86, 0.31, 6) | 5.94 → 4.51 | 238 → 221 |
+| Idle | 3,941 → 320 | 7,983 → 1,016 | 23.14 → 8.93 | 2.93 (2.11–2.97, 0.42, 6) | 23.13 → 7.09 | 433 → 356 |
+| Capacity | 2,174 → 224 | 4,359 → 724 | 16.33 → 6.99 | 2.31 (2.12–2.65, 0.22, 6) | 14.65 → 6.02 | 385 → 321 |
+
+With execution disabled, 4,096 cancellations
+took 10.05 → 6.60 s to acknowledge (1.80×,
+1.16–2.05, SD 0.38, six wins). The saved reader
+gained 12.28× (11.47–12.57, SD 0.44). Pipe
+p99 fell 6.14 → 1.21 ms. The heap
+in these cases includes the receipt array in the
+driver. After dropping the runtime that driver
+still held 40.11 → 16.51 MiB of collected heap.
+Capacity changes took 8.60 → 5.17 s (1.67×,
+1.45–2.08, SD 0.27, six wins) and acknowledgment
+p95 was 3.34 → 1.38 ms.
+
+All 48 durable runs checked request identity and
+target digests, exact retries and conflicts, old
+snapshots and replay of results after owner and
+saved open. All matched within each workload.
+Every active worker stopped, its workspace was
+released and both owners closed. At most 47
+observed descriptors in the process tree and no
+observed survivors.
+
+#### When the queue itself no longer fits in a small array
+
+`ia-long-*`, fresh Node 26.14 processes on 94ad7e1,
+one CPU profile per stage. At 32,768, writing for
+one queued worker took 13.05 s. Per-call median
+rose from 114 to 727 µs from the first to last
+1,024 operations. Distinct workers took 19.12 s,
+160 to 1,245 µs. The 64-worker round robin also
+reads the first assignment after every addition.
+It took 17.14 s. The first two profiles recorded
+3.83 and 5.70 million minor page faults during
+writing alone. The dense arrays cross V8's
+large-object threshold. In replay the membership
+and transition functions accounted directly for
+62%, 69% and 52% of samples respectively.
+Hash buckets took another 20%, 11% and 31%.
+
+First compare array copies and bulk construction.
+Then split sorted sets into independently copied
+pages, and the entry table into smaller buckets.
+Also test keeping derived state out of replay
+until needed. Include frequent queries during
+writing and costs of the first later scan.
+Preserve data in old snapshots, retries, arbitrary
+release order, cancellation and execution limits.
+Reject a new representation if its gains vanish
+at the runtime boundary or it adds material cost
+to smaller queues.
+
 ## Large checkouts from capture through patch handoff
 
 Return to the 10,000-file case. Use v0.2.2 as control,
@@ -16497,6 +16717,48 @@ nine focused tests per Node. `qb-oracle-*` passed 18
 adverse cases each on 22.19, 24.19 and 26.14. Added
 a reversed-order test with unequal slices, partial
 final chunks and an empty file.
+
+### Verify the bytes used for application and recovery
+
+`wi-baseline` uses a temporary checkout, one output
+and a custom artifact port, including subarrays,
+wrong bytes, equal-length substitutions, reference
+edits, early EOF and a refused read. In the final
+case the port supplies the right contents and reuses
+the array on the hook just before staging the write.
+On both d5175bc and 87cf329 the output was `edit`
+even though the verified bytes were `base`.
+
+A different valid manifest passed its own fingerprint.
+A different valid workspace plan passed the root and
+assignment checks. In both cases the bytes differed
+from the requested digest. Changing the reference in
+the reader could also affect later checks on setup
+evidence and parent seeds. These cases use adapters
+under test, outside the normal file reader.
+
+Try the private byte checks already used by conversation
+paging. Preserve error categories and reader binding,
+including wrapped file readers. Avoid a redundant hash
+and copy only for the precise file reader that verifies
+its private buffer. Compare patch throughput and input
+delay with ordinary and wrapped reads. Check setup,
+recovery, user edits and refusal paths.
+
+The low-level writer probe passes a custom reader
+directly. `wj-check` adds the actual checkout artifact
+adapter and calls `WorkspaceLayer.prepare` through
+release. When the checkout already had a retained
+copy, application wrote the expected bytes on both
+versions. With a missing copy and a reused source
+buffer, it wrote `edit` on release but `base` on 87cf329.
+The earlier private-copy change already protects
+that fallback. Shared preparation accepted the
+alternate plan on both. Across all 53 checks per
+arm, 16 release and 14 branch cases missed the
+expected behavior, including conservative refusals
+of a valid view. These counts cover repeated cases
+at different boundaries.
 
 ## Terminal responsiveness
 
