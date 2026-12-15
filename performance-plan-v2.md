@@ -8328,6 +8328,257 @@ steps are 1.00× and 0.97×. The four-result
 variant differs only in code outside this
 workload. Its control time was 192 ms.
 
+#### Steering and live stops across group sizes
+
+`lab/p2-jqb.sh` on Node 26.14, six fresh
+rotations. Keep one scripted worker busy, admit
+1,024 others and cancel them by exact ID. Wait
+for the receipts of one group before submitting
+the next. Steer the busy worker after submitting
+each 32 calls, or each 64 for groups of 64.
+In the last three cases some cancellations
+target workers already running. Check every
+committed revision and result, the old view,
+input order and consumption, releases, owner
+shutdown, both reopens and exact and conflicting
+retries. Read pipe input on an independent
+2 ms clock.
+
+On /dev/shm. p95 in ms for v0.2.2 /
+`jq-checked` / `jqs-fixed`. As above,
+`jq-checked` allows up to 16 results if no
+worker needs a turn, four otherwise. The
+writer can group eight qualifying control
+requests in both versions. The fourth arm,
+1a3db0d, isolates the combined change.
+
+| Test | Outstanding | Live victims | Steering at backend | Consumption recorded | Cancel to result |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| jqb-one | 1 | 0 | 4.24 / 5.11 / 4.89 | 12.00 / 7.18 / 6.81 | 5.37 / 4.67 / 4.50 |
+| jqb-two | 2 | 0 | 6.79 / 8.77 / 7.94 | 10.86 / 12.03 / 10.88 | 598 / 7.74 / 7.86 |
+| jqb-eight | 8 | 0 | 21.24 / 7.33 / 12.01 | 28.35 / 15.93 / 16.27 | 808 / 249 / 180 |
+| jqb-many | 32 | 0 | 487 / 130 / 139 | 512 / 137 / 144 | 841 / 270 / 266 |
+| jqb-wide | 64 | 0 | 503 / 121 / 133 | 544 / 131 / 144 | 833 / 264 / 277 |
+| jqb-mix8 | 8 | 8 | 21.34 / 11.41 / 16.00 | 31.75 / 20.37 / 21.20 | 788 / 265 / 187 |
+| jqb-stop | 16 | 8 | 172 / 47.40 / 46.80 | 183 / 51.84 / 51.44 | 831 / 279 / 243 |
+| jqb-mix64 | 64 | 16 | 531 / 162 / 163 | 570 / 173 / 173 | 887 / 313 / 302 |
+
+`jqb-wide/paired` gives 4.21× (3.77–4.52,
+SD 0.32) on steering and 4.22× on consumption
+for the variable group against release. Full
+process 3,280 → 1,613 ms (2.01×, 1.95–2.09,
+SD 0.05), CPU 4,363 → 2,410, peak 254 → 226
+MiB. Input p99 7.18 → 1.66 ms. All six
+improved on both steering and consumption in
+every case with at least eight outstanding.
+Through exit the paired median speedup across
+the eight comparisons ranged from 1.54× to
+2.01×. All had lower peak and CPU.
+
+The exception on interaction was two outstanding.
+Steering and consumption both got slower in five
+of six pairs despite a 76.13× improvement on
+time to result (73.17–83.18, SD 3.82). Steering
+was also slower in half the pairs with one at a
+time. Compare other intervals with a trace of
+every overlapping checkpoint.
+
+Abort p95 in the three cases with live stops
+was 6.26 / 3.43 / 7.59, 41.63 / 20.22 / 3.70
+and 69.40 / 30.82 / 32.11 ms. Corresponding
+live results took 62.84 / 32.12 / 34.37,
+112 / 47.78 / 40.95 and 379 / 126 / 128.
+With eight live targets p95 is the maximum.
+
+On Btrfs without steering, keep a running
+worker and cancel 1,000 queued jobs eight at
+a time (`jqb-calls`). The variable group uses
+up to 16 here. Across six rotations, receipt
+p95 17.74 / 13.75 / 10.15 ms. Results
+1,988 / 37.42 / 498 ms. Against release the
+variable group saved 57.82× (50.11–106.07,
+SD 22.22) on p95 result delay, but just
+2.64× through exit (2.30–3.61, SD 0.54).
+CPU 5,658 → 2,956 ms. The interval after
+the final group of receipts through waiting
+for the busy worker went from 1,845 to 27 ms.
+This is cancellation of waiting work. The
+1,000 executing assignments exercise different
+code.
+
+#### Exact assignment controls on the branch
+
+`c2e93b5` takes the direct lookup in
+`cancellationCandidates` only for a known
+assignment and only when descendants are
+excluded or the run has no nested workers.
+With any possible descendants, retain exact
+ancestry checks through settled parents.
+Cleanup must be confirmed before excluding an
+ended assignment. `logs/kqe-red` shows that
+the previous version reads another ordinal.
+Make that access throw and check both cleanup
+outcomes with and without descendants.
+`lab/p2-kqe.sh` passed on Nodes 22.19, 24.19
+and 26.14, with the wider lifecycle tests,
+package, reference, API and check on 24.19.
+`kqe-check` also reversed the order of 257
+queued cancellations.
+
+#### Repeat on the checkout disk with and without live stops
+
+`lab/p2-jqb.sh` and `lab/p2-kjq.sh`, the same
+four arms in opposite rotations. Use `kjr-live`
+and `kjr-mix` for all 12 pairs on Btrfs
+(see `sources.json`). Offset repeats the
+different alignment in `jqs-random` over
+1,036 calls in six rotations (`kjq-offset`,
+reordered as `kjr-offset`). In Mix and Offset,
+select live workers at the beginning, middle
+or end of a group in sequence. Each run also
+has one busy worker receiving steering.
+
+Medians in ms for release → `jq-checked`.
+Eight outstanding in Live, all cancellations
+queued. Sixteen in Mix including eight live
+victims over the full run. Offset has seven
+outstanding, 22 live targets and 30 steering
+inputs. A control commit is the event at
+the subscriber. The result p95 covers every
+target. The live subset starts at the same
+call and ends on receipt or result.
+
+| Interval | Live | Mix | Offset |
+| --- | ---: | ---: | ---: |
+| Commit p95 | 20.77 → 11.14 | 38.41 → 17.57 | 18.78 → 12.02 |
+| Steering to provider p95 | 57.46 → 17.82 | 398 → 124 | 53.22 → 26.27 |
+| Consumption recorded p95 | 86.56 → 38.54 | 439 → 139 | 81.82 → 37.48 |
+| Live receipt p95 | | 55.26 → 28.43 | 16.56 → 11.64 |
+| Live result p95 | | 301 → 95.66 | 136 → 60.48 |
+| All results p95 | 2,490 → 754 | 2,209 → 759 | 2,166 → 785 |
+| First call through busy worker completion | 4,650 → 1,674 | 4,468 → 1,566 | 4,393 → 1,681 |
+| Input p99 during controls | 4.64 → 1.20 | 5.36 → 1.47 | 5.43 → 1.35 |
+| Control loop p99 | 1.80 → 1.84 | 1.82 → 1.83 | 1.81 → 1.82 |
+| Through exit | 6,775 → 2,884 | 6,640 → 2,883 | 6,662 → 3,006 |
+| CPU | 5,967 → 3,300 | 6,057 → 3,415 | 6,335 → 3,692 |
+| Peak MiB | 243 → 226 | 246 → 230 | 246 → 234 |
+
+Paired medians (range, SD), wins.
+
+| Interval | Live | Mix | Offset |
+| --- | --- | --- | --- |
+| Steering | 3.38 (0.75–5.83, 1.52) 10 | 3.56 (0.53–4.79, 1.20) 11 | 2.01 (1.79–2.28, 0.21) 6 |
+| Live receipt | | 1.94 (0.31–2.61, 0.55) 11 | 1.48 (1.21–2.07, 0.29) 6 |
+| Live result | | 3.05 (0.42–4.34, 1.17) 10 | 2.16 (2.03–2.54, 0.19) 6 |
+| All results p95 | 3.36 (0.92–4.87, 1.26) 11 | 3.17 (0.82–5.11, 1.16) 11 | 2.79 (2.61–3.56, 0.37) 6 |
+| Exit | 2.48 (1.18–3.09, 0.61) 12 | 2.40 (1.11–3.08, 0.51) 12 | 2.24 (2.18–2.73, 0.21) 6 |
+
+Mix pair 3 is an important loss. Steering
+361 → 678, live result 231 → 550 and p95
+across all results 1,987 → 2,419. In pair 9
+the slowest live receipt took 163 instead of
+50. The slowest live result changed much less
+(229.3 → 229.8). CPU and full elapsed improved
+in both. There are no instrumented checkpoint
+spans for these particular trials.
+
+The simpler `jqs-fixed` improved Mix live
+receipts over `jq-checked` 12 times out of
+12, 28.43 → 9.95 (2.84×, 1.96–17.25, SD
+4.20). Offset 11.64 → 11.35, live result
+60.48 → 69.52. In Live it gave faster results
+754 → 650 but slower steering, 17.82 → 26.86
+(0.61×, 0.38–2.37, SD 0.60, three wins).
+Avoid choosing the group size solely on how a
+stop lines up with a checkpoint.
+
+#### Move the steering call relative to the checkpoint
+
+`lab/p2-kkh.sh` records the intervals in `timing.json`.
+17 builds, one small check then two rotations of each
+larger case on tmpfs. `logs/kkh-report` pools the calls
+across the two runs. It averages overlaps for the slowest
+5% including the p95 call. The overlaps include queueing.
+Encoding is inside checkpoint time. Don't add them.
+
+With 1,024 waiting assignments, two controls in flight and
+steering every 32 controls (`kkh-two`), p95 delivery to
+the provider on 64 calls was 4.21 ms in `jn-ok` and 7.76
+in `jq-checked`. The slowest four in the latter overlapped
+3.1 ms of control work and 2.5 of checkpointing, including
+1.8 of encoding. Leave the first cancellation on its own
+and the p95 was 8.46, split two-caller groups and it was
+9.35. These two variants also use the fixed group of eight
+for live work. That control alone gave 8.10 ms as a median
+of trial p95s, compared with 8.53 and 9.61 respectively.
+
+Offset the calls to every 38 among 1,026. Now p95 across
+54 calls went 10.25 → 5.44 ms. The slowest three overlapped
+13.1 ms of checkpointing on the earlier branch. With the
+new groups the checkpoint moved into the wait for **durable
+confirmation**. Confirmation p95 went 13.74 → 13.07 but
+the maximum went 26.29 → 28.54. About two seconds of
+diagnostic data reduction overlapped part of this offset
+screen. Use this for causal leads only.
+
+The other experiments in `lab/kkh-build.py` tried storing
+text parts until the last copy, or advancing a checkpoint
+generator during a journal sync, at different ages and
+for different amounts of time. Even the small `steps`
+increments left the aligned pooled p95 at 7.36 and
+confirmation at 9.72. Reject speculative encoding. It
+makes it harder to prove every field came from a single
+committed projection. With eight outstanding commands,
+the variable result group reached the provider in 7.55 ms
+versus 13.27 for `steps` and 13.35 for the fixed group,
+medians of two p95s. Compare overlapping steering with a
+small group of queued stops instead. Require independent
+authority and eligibility checks at the writer, ordered
+receipts and recovery after losing any acknowledgment.
+
+#### Let one coordinator input finish the writes already ahead of it
+
+Two more rotations of 16 arms on tmpfs. `lab/p2-kql.sh`
+changes both the size of the group and which operations can
+share the last sync. Use the new scheduling index throughout.
+The first three cases use the diagnostic driver with trace
+collection. The rest include live stops. Times are medians
+of the two trial p95s in ms. This screen selects candidates.
+
+| Case | Provider, 9a6e194 / four / join | Confirmed | Queued result |
+| --- | ---: | ---: | ---: |
+| kql-two | 7.24 / 8.23 / 6.23 | 9.61 / 11.11 / 9.08 | 356 / 8.17 / 7.76 |
+| kql-eight | 16.42 / 6.82 / 4.41 | 22.68 / 15.99 / 8.01 | 529 / 253 / 235 |
+| kql-one, 512 with input every 16 | 8.63 / 8.17 / 6.77 | 11.53 / 10.94 / 9.84 | 5.18 / 5.72 / 4.85 |
+| kql-mix | 90.11 / 45.25 / 45.27 | 98.20 / 49.62 / 48.90 | 565 / 275 / 265 |
+| kql-hold, offset 7 / 35 / 49 | 19.50 / 12.22 / 11.05 | 25.27 / 16.17 / 14.68 | 576 / 281 / 263 |
+| kql-lots, 64 / 64 / 64 | 308 / 152 / 155 | 336 / 161 / 166 | 584 / 297 / 295 |
+
+`kql-four` has separate input and stop groups. It
+limits the cancelled queue scan to 16 plus active slots,
+enough to find 16 available results even when every active
+slot appears at the front. `kql-join` shares one sync
+with an explicit coordinator steer issued immediately
+after one to eight queued stops. The steer seals the group.
+An input that comes first still goes alone. A send might
+become a follow-up and a broad stop might reach an active
+worker. Neither joins a queued stop. A query between calls
+still sees exactly its place in the committed sequence.
+
+At eight, `fixed` and `calm` improved queued results
+to 172 and 182 but moved the provider back to 10.87 and
+11.40. At 16, `calm` had the best case for using larger
+groups of results during live work. Live stop receipts
+took 4.46 versus 19.77 with `join`, settlement 41.42
+versus 43.84. Cross-check at both widths before choosing.
+`simple` also permits more work after an input. At seven
+it reached the provider in 11.11 versus 11.05 for
+`join`. Avoid that extra coupling. Compare against
+v0.2.2 and reverse just the shared sync on both media.
+Check off-cycle input every 38 calls. Require unchanged
+prefixes in memory, retry after a lost reply and ordered
+recovery across every journal barrier.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -13932,6 +14183,204 @@ sequence numbers need the key's exact position,
 since two different rows can have the same
 number but a different answer.
 
+#### What changes when scheduling lists use pages?
+
+Use the sequence number for two things. It locates an
+assignment's counts and links in a dense table. It also
+selects a range of up to 128 keys in each ordered list.
+Edits copy the page directory and the touched pages. A
+worker can append messages or gain dependents without
+copying its earlier full lists. These structures are
+local to the projection. They don't appear in the
+journal, checkpoint or query results. Incomplete or
+ambiguous imported tables use whole keys, stable order
+and a rebuild after edits.
+
+Costs still include copying the directory and building
+a full list when the caller asks for it. A first answer
+deep in a long ready list may visit hundreds of pages.
+Avoid that work to read just the first row or show a
+count in Fleet. Don't reuse positions across checkpoints,
+queue edits or capacity changes.
+
+- In `lab/p4-kde.sh`, five designs tried sharing the
+  same pages among the ordered, queued and ready sets.
+  Two rotations each. At 16,384 single additions,
+  1,361 ms without sharing and 1,322–1,411 with.
+  A single 4,096-worker admission took 226 and
+  219–224. The mixed case took 565 and 552–565 to
+  schedule. Keep independent sets.
+- `lab/p4-kdf-index.sh` includes 321 focused tests
+  on Node 24.19, type and style checks, public API,
+  reference, docs, installed package and the page tests
+  on 22.19, 24.19 and 26.14. The sparse, mixed, reverse
+  cancellation and ordering probes agreed across release,
+  `kqe-lookup` (c2e93b5) and `kdf-index`. The Fleet
+  probe agreed between the two branch versions on all
+  three runtimes.
+- In `kdh-dense`, three fresh rotations per version,
+  three passes each over all 65,537 eligible rows in mixed
+  order took 141 / 164 / 32.71 ms. With four slots and
+  sequential access, 64.85 / 69.86 / 29.96. Changing
+  capacity between calls still took 413 / 418 / 410.
+  `kdh-sparse` in mixed order took 20.12 / 19.58 / 7.51.
+
+`lab/p4-kdh.sh` runs `ij-order.mjs` on Node 26.14.
+Six fresh rotations. Add the root, then add workers
+depending on that root. Admission includes preparing
+commands, validating transitions and publishing through
+the in-memory writer, with a yield every 48 additions.
+Replay starts with the validated transitions. No model,
+disk journal, synchronizations, scheduling or worker
+execution in these two steps. The full process includes
+retained snapshot checks, readiness comparisons against
+a scan, replay, collection and exit. The cursor has no
+suffix to read in these add-only cases.
+
+| kdh series, ms | Release | c2e93b5 | Pages | Release / pages, range, SD |
+| --- | ---: | ---: | ---: | --- |
+| couple, 4,096 adds of two | 15,598 | 807 | 567 | 27.49×, 25.81–28.27, 0.97 |
+| Replay | 15,162 | 319 | 122 | 124.60×, 118.55–126.78, 3.56 |
+| Through exit | 31,398 | 1,721 | 1,261 | 24.98×, 23.33–25.43, 0.79 |
+| unique, 8,192 adds of one | 1,105 | 1,041 | 712 | 1.53×, 1.47–1.64, 0.06 |
+| Replay | 519 | 468 | 143 | 3.65×, 3.42–3.85, 0.17 |
+| Through exit | 2,277 | 2,164 | 1,446 | 1.56×, 1.49–1.67, 0.06 |
+| group, eight adds of 512 | 245 | 215 | 206 | 1.17×, 1.12–1.22, 0.04 |
+| Replay | 80 | 49 | 42 | 1.85×, 1.52–1.92, 0.17 |
+| Through exit | 897 | 678 | 655 | 1.37×, 1.28–1.39, 0.04 |
+
+Six wins over release per row. Most of the gain for
+pairs came from earlier work on this branch, including
+0a14bec. The extra replay improvement over c2e93b5
+was 2.54× (2.48–2.88, SD 0.15) in pairs and 3.31×
+(3.01–3.46, 0.15) for singles. Admission loop p99
+for pairs was 364 / 16.40 / 12.81 ms. For singles,
+15.97 / 10.60 / 7.82. CPU through exit over release
+went from 33,354 to 1,835 ms, 3,065 to 2,114 and
+1,278 to 1,003 respectively. Peak RSS in MiB fell
+316 → 248, 331 → 264 and 219 → 202. Collected heap
+with published snapshots fell 46.27 → 43.01 and
+52.37 → 46.50, but rose 25.99 → 26.32 for groups.
+
+`kdh-fan` adds 1,792 in groups of up to 257, follow-ups,
+a join depending on every worker, unresolved effects,
+root settlement, reverse cancellations, capacity swings
+and simulated enrollment, usage and completion. The
+result includes a **regression**. Reverse cancels and
+clearing effects took 67.29 / 24.94 / 30.13 ms, slower
+in all six against the previous branch. Releasing the
+root took 7.69 / 8.34 / 7.15. Scheduling took 292 / 280 /
+281. Through exit 1,870 / 1,602 / 1,546, 1.21× versus
+release (1.14–1.26, SD 0.04). Saved replay, suffix,
+cursor and retained views all matched. At 375 workers
+(`kdh-small`), scheduling took 83.70 / 85.39 / 86.20
+and exit 582 / 546 / 566. Peak rose about 1 MiB
+against release. Don't expect a similar payoff for a
+small team or infer stop latency from a table update.
+
+#### Waiting work versus completed history
+
+In `kdh-scan-*`, `lab/ia-scan.mjs` issues one
+command and asks for readiness each turn. Retain
+four snapshots. Release the working state, replay
+the same transitions and compare every readiness
+and retained view. Six rotations. Same three
+versions as above. These numbers use the memory
+writer and exclude the durable store.
+
+| Sequence | Write ms | Replay ms | Write loop p99 ms | Release / pages through exit, range, SD |
+| --- | --- | --- | --- | --- |
+| 8,192 turns on one worker | 903 / 861 / 570 | 474 / 408 / 149 | 17.32 / 14.48 / 9.02 | 1.59×, 1.55–1.64, 0.04 |
+| 8,192 on separate workers | 1,113 / 1,086 / 739 | 518 / 452 / 147 | 19.01 / 22.27 / 11.37 | 1.55×, 1.52–1.63, 0.05 |
+| 128 turns each on 64 workers | 908 / 840 / 597 | 440 / 377 / 152 | 17.63 / 11.74 / 9.38 | 1.53×, 1.46–1.59, 0.05 |
+| 2,048 adds, each cancelled and settled | 2,912 / 461 / 431 | 1,508 / 151 / 128 | 171 / 22.48 / 21.01 | 5.51×, 5.24–5.70, 0.15 |
+
+The first three keep a growing queue. Staging
+in the first case fell 527 → 199 ms, command
+preparation stayed at 161. The p95 of the last
+1,024 turns fell 0.256 → 0.072 ms. CPU through
+exit fell 2,588 → 1,754 ms, peak 247 → 187 MiB,
+heap with retained snapshots 42.67 → 36.33.
+On separate workers, 3,023 → 2,069 ms, peak
+241 → 203 MiB and published heap 50.92 → 44.68.
+Across 64, 2,569 → 1,819 ms, peak 242 → 185 MiB
+and heap 41.51 → 36.56.
+
+The last row also charges for control and
+settlement inside the turn. Replay improved
+11.77× (11.35–12.20, SD 0.30), with most of
+the improvement already present at c2e93b5.
+CPU through exit 5,316 → 1,296 ms, peak RSS
+284 → 171 MiB, but published heap 26.84 →
+27.52 MiB. After dropping the history, heap
+was 17.15 → 17.97. Every case finished sooner
+in all six pairs.
+
+The index code is in 9a6e194. Its timed
+tree is c2e93b5 plus the index, tests and
+two Fleet accessors. The checkout also
+included b216806's row formatting, which
+the writer doesn't invoke. `npm run check`
+passed with two new warnings about allocating
+an array by length. Check explicit length
+assignment before keeping that spelling.
+
+#### Pay for durable writes and both kinds of open
+
+`lab/p4-kdi.sh` runs fresh Node 26.14 processes on
+Btrfs. The first three rows below submit 4,096 commands
+individually, one new worker then follow-ups, 4,096
+distinct workers, or round robin over 64 workers.
+The others add batches. In the last row each assignment
+after the first batch depends on the first worker.
+These are queues without execution. Each trial checks
+every revision, reads held snapshots and the checkpoint,
+opens a saved view and a new owner, retries and verifies
+the journal length, checkpoint bytes and owner release.
+
+Medians in ms, release → 9a6e194. Six interleaved
+pairs, nine for the single 128. Input p99 measures
+2 ms lines during writes. At 128 that sample is small
+enough that p99 is usually the worst line.
+
+| kdi- | Writes | Input p99 | Saved | New owner | Through exit | Paired exit (range, SD) wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| follow | 6,375 → 6,103 | 6.75 → 1.38 | 444 → 279 | 732 → 350 | 8,328 → 7,492 | 1.12 (0.93–1.33, 0.137) 5 |
+| add | 8,345 → 6,953 | 10.27 → 1.57 | 559 → 355 | 995 → 468 | 10,718 → 8,473 | 1.28 (0.91–1.48, 0.206) 5 |
+| rounds | 6,840 → 7,823 | 6.59 → 0.79 | 475 → 283 | 766 → 363 | 8,891 → 9,066 | 1.17 (0.83–1.23, 0.166) 4 |
+| early, 1 × 128 | 38.49 → 39.40 | 19.85 → 23.90 | 11.88 → 11.38 | 26.30 → 25.64 | 359 → 364 | 0.99 (0.96–1.06, 0.035) 4 |
+| wide, 4 × 1,024 | 386 → 332 | 78.63 → 32.51 | 283 → 165 | 604 → 266 | 2,351 → 1,710 | 1.40 (1.32–1.43, 0.038) 6 |
+| size, 768 × 8 | 4,199 → 1,795 | 8.01 → 3.08 | 2,514 → 310 | 3,104 → 448 | 11,424 → 3,918 | 2.93 (2.86–3.00, 0.048) 6 |
+
+| kdi- | Write loop p99 | Write GC | Live heap MiB | Whole CPU | Observed peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| follow | 1.75 → 1.72 | 45 → 33 | 31.8 → 29.7 | 7,235 → 5,770 | 328 → 222 |
+| add | 1.85 → 1.76 | 70 → 52 | 37.8 → 34.1 | 9,504 → 7,390 | 393 → 236 |
+| rounds | 1.75 → 1.83 | 45 → 34 | 32.5 → 29.1 | 7,367 → 5,936 | 316 → 222 |
+| early | 20.10 → 21.40 | 0.82 → 0.85 | 14.17 → 14.37 | 505 → 497 | 143 → 150 |
+| wide | 80.84 → 30.69 | 24 → 16 | 27.1 → 27.8 | 3,342 → 2,425 | 376 → 251 |
+| size | 7.35 → 2.17 | 85 → 31 | 44.1 → 38.1 | 13,061 → 4,691 | 481 → 316 |
+
+See each `paired` for spreads and the separate reversal.
+On Size, the new pages alone gave 1.06× through exit
+against c2e93b5 (1.04–1.08, SD 0.016, six wins) and
+1.15× for the saved open (1.09–1.21, SD 0.052, six).
+Live heap fell 41.74 → 38.05 MiB. Input p99 rose 2.76
+→ 3.08 (0.87×, 0.77–1.31, SD 0.189, one). On Rounds,
+exit medians and the median paired ratio disagree
+even on the direction against the release. The version
+without pages won five of six exit comparisons against
+the new code. Reverse the order for another six trials
+of each single-assignment case.
+
+At 128 the release won all nine input comparisons
+(0.84×, 0.71–0.96, SD 0.083). Before the pages the
+median was already 22.42. Compare separate yields
+around validation, staging and digest calculation.
+Measure which interval actually overlaps the slowest
+line. Keep single commands, identical revisions and
+all durability checks. No changes to launch policy.
+
 ### Taking one parent branch into a fresh Pi session
 
 Measure parent capture, inheritance and actual SDK import
@@ -13983,6 +14432,148 @@ a large peak with simultaneous children is a reason
 to keep the existing cutoff. Recheck malformed and
 unpaired tools, injected edits, conflicts, repeated
 imports, compaction and mixed versions.
+
+#### What must happen before yielding to the parent?
+
+Pi's in-memory manager exposes live entries. For example,
+a caller can change an assistant usage field between the
+call and the first continuation. Capture the original value
+once, at the time the caller requested the checkpoint. Read
+object keys in canonical order even if a getter returns a
+different value on successive calls. Preserve array order,
+omitted fields and the trailing newline. The checkpoint
+digest covers the exact bytes. A different valid JSON
+representation isn't interchangeable.
+
+`lab/p4-ji.sh`, one 100,000-entry profile in `ji-deep`.
+On v0.2.2 input p99 during capture was 917 ms.
+Yielding during validation alone gave 556. Building a buffer
+in parts brought this to 305 with other changes in the two
+later stages. A structured clone still took 301. Slicing all
+three stages, including reading the live session in blocks
+(`ji-joined`), gave 9.92, 45.79 and 96.45. The three steps
+took 3.33 s versus 3.94 s. Reject this last design.
+It can capture part of a later edit. Structured cloning
+also changes the behavior of getters, functions and other
+data supported by the canonical encoder.
+
+`jo-edit` caught a different getter order in `jm-plain`.
+`kpa-edit/jo-jsontrie-1/log` caught an extra array getter
+read. The native stringifier also has special behavior
+for integer keys and objects with a toJSON method.
+`lab/p4-kpb.sh` checks each alternative independently.
+The later `kpd-exposed` compares 34 digests per arm plus
+rejections with no artifact published. It includes edits
+to the header, nested fields, arrays and functions,
+an append, array subclasses, custom mapping, escaped
+and numeric keys, sparse arrays and malformed entries.
+
+Try a private tree with the sorted fields of each record,
+or flatten it into a list of fields and structural markers.
+Both read the live values before returning control. Both
+encode later in blocks and run the conversation validator.
+The private bytes can go to the existing publisher without
+a second copy. Use a fresh cache of common key lists for
+each capture. No earlier values, permissions or files are
+shared with a later request.
+
+`lab/p4-kpd.sh`, Node 26.14, two rotations. A real in-memory
+Pi session and a memory artifact port. Times are ms.
+Sync ends at the first return of a promise. All includes
+validation and the put. Pipe is input p99 in the first
+capture only. Peak is process MiB including the same
+manager, both captures and the harness's readback.
+The harness compares each materialized artifact with an
+independent pass over the original records.
+
+| Entries and extra characters per message | Build | First sync / all | After append, sync / all | Pipe | Peak |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100k × 48 | jn-ok | 947 / 1,034 | 847 / 912 | 938 | 834 |
+| | kpd-copy, flat | 55 / 534 | 56 / 553 | 51 | 614 |
+| | kpd-typed, tree | 72 / 557 | 54 / 522 | 67 | 562 |
+| 2,048 × 32,768 | jn-ok | 451 / 579 | 419 / 502 | 459 | 1,114 |
+| | kpd-copy | 12 / 380 | 10 / 349 | 10.5 | 779 |
+| | kpd-typed | 4 / 377 | 5 / 338 | 3.48 | 722 |
+
+Flat groups of 128 can still contain many megabytes.
+The tree also ends a block at 128 Ki UTF-16 units.
+`types` and `guard` replace part of the validator. At
+100k they took 508 and 534 ms for the first capture.
+Keep the existing schema. Compare the tree with and
+without its key cache. Require all digests to match,
+including custom array behavior, before measuring pairs.
+
+The end-to-end test has a different boundary.
+`kpc-straight-100000`, one child, disk port, one run.
+Replacing parent capture alone moved the three stages
+from 4,004 ms on v0.2.2 to 3,441 in `kpc-tree`. Peak
+rose from 835 to 927 MiB. Input p99 at each stage
+went from 909 / 1,174 / 1,270 to 81 / 1,049 / 1,204.
+For 10,000 entries including tools, `kpc-tools-10000`,
+the three stages took 454 and 404. The middle stage
+still held up input for 145 ms. Optimize freezing and
+import separately and retest overlapping children.
+
+#### Keep the SDK projection and separate it from persistence
+
+`kpe-long` in `lab/p4-kpe.sh` uses the same capture
+(`kpc-slice`) across a second set of experiments.
+One run per build. One child, 100,000 entries, 48
+characters of padding per message, disk, Node 26.14.
+Pipe p99 in ms. Peak includes the fixture, disk readback,
+the next child append and the runtime, in MiB.
+
+| Variant | Freeze / import | Wait during freeze / import | Three stages | Peak |
+| --- | ---: | ---: | ---: | ---: |
+| kpc-slice | 1,152 / 1,273 | 1,060 / 1,248 | 3,466 | 879 |
+| Parse blocks but repeat validation | 1,203 / 1,359 | 118 / 1,335 | 3,612 | 767 |
+| Keep whole seed encoding | 986 / 1,329 | 246 / 1,304 | 3,367 | 854 |
+| Use Pi's parser by block and encode in pieces | 971 / 1,320 | 58 / 1,294 | 3,373 | 779 |
+| Reuse raw JSON from validation | 742 / 1,309 | 45 / 1,283 | 3,148 | 797 |
+| Split at 8 MiB, read seed in one parse | 918 / 1,273 | 58 / 87 | 3,243 | 758 |
+| Same split with incremental seed decoding | 869 / 1,202 | 52 / 4.45 | 3,139 | 713 |
+| Always stage long imports | 999 / 849 | 55 / 235 | 2,893 | 786 |
+| Always stage and reuse raw JSON | 720 / 808 | 47 / 249 | 2,561 | 795 |
+
+The last two rows stage the entire 16 MB import in
+a private Pi manager, write exclusively, sync, reopen
+and check each record. `kpe-profile/kpe-staged-1`
+attributes 151 ms of CPU to Pi's line parser on
+reopen. It runs synchronously. With the existing
+8 MiB cutoff, `kpe-blocks-size` instead appended the
+large seed through the SDK, yielding between groups
+of 128. Its import profile attributes 690 ms to
+writeFileUtf8 and 104 to Pi's persistence method.
+Keep the distinction between time at the keyboard
+and time until the child can start. At 2,048 entries
+with 8,192 extra characters each, `kpe-straight-2048`,
+the same split took 118 ms to import versus 194
+with staging. With four children and 10,000 entries
+including tools, it took 436 versus 424. Input p99
+was 65 versus 90 ms during import.
+
+The faster raw reader assumes that the SDK parser will
+always return JSON.parse results verbatim. The Pi peer
+range makes that unsafe. Use the existing strict checks
+first. Pi skips bad lines. Give the SDK full records,
+check identities and let it build its own projection
+for compaction, summaries, edits and the selected branch.
+Use the declared entry index argument. Keep validation
+of every seed field and complete tool pairs. Check the
+manager's identity, file, intervening edits and partial
+writes before allowing scheduled turns during import.
+Compare a lower limit on staged record count with the
+existing byte limit. A loader that blocks on a single
+enormous record may still miss 100 ms.
+
+The real coordinator can ask for another inherited seed
+for each worker in one command. Nested delegation already
+captures a single immutable checkpoint. Measure these
+paths separately. Don't assume an unchanged parent just
+because no new leaf appeared. Check edits, branch switches,
+retries and corruptions between otherwise identical
+requests. Preserve the individual host callbacks and
+fresh authority checks.
 
 ## Large checkouts from capture through patch handoff
 
@@ -17986,6 +18577,170 @@ on Linux. It still has to verify the actual
 destination, preserve the mode and support
 legacy imports and custom ports.
 
+#### Copy by descriptor or read into the destination?
+
+`lab/p5-native-copy.sh`, two Btrfs rotations.
+Test a Linux descriptor copy only when
+Piñata owns the source artifact reader.
+Preserve the exclusive staged file, mode,
+sync and reread. `wx-pair` still reads
+the source into memory first. `wx-one`
+instead verifies the digest of the staged
+bytes. `wx-file` asks for an ordinary file
+copy. `wx-force` requires a clone in the
+native path, retaining the portable fallback.
+
+Four replacements, ms. In `wx-wide` each is
+64 MiB + 7 bytes. In `wx-middle` each is
+16 MiB + 1. In `wx-start` each is 2 MiB.
+Use the same files as `wu-stress`.
+
+| Build | Wide | Wide CPU | Wide pipe p99 | Middle | Start |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| f338bda | 680 | 681 | 0.97 | 150 | 46.58 |
+| wx-pair | 537 | 663 | 1.02 | 165 | 41.30 |
+| wx-one | 392 | 458 | 0.53 | 128 | 50.93 |
+| wx-file | 415 | 473 | 0.56 | 132 | 40.03 |
+| wx-force | 396 | 472 | 0.59 | 125 | 49.58 |
+
+The one-file workflows include more work.
+At 16 MiB + 1, `wx-snapshot` application went
+232 → 202 ms and rollback 111 → 118 for
+`wx-one`. In `wx-worktree` the corresponding
+numbers were 463 → 535 and 111 → 140.
+`wx-check-small` forced the staged-path
+substitution tests through this code too.
+A large file can benefit, but the spread
+between the first two system runs exceeds
+the gain on smaller files. Test more pairs,
+both copy paths and the legacy fallback
+before adopting another native path.
+
+`lab/p5-wz.sh` tries an alternative in the
+ordinary reader. For a complete verified
+read of 2 to 8 MiB, pipe data straight into
+the private destination while hashing, so
+two scratch blocks and a copy go away.
+`wz-check` tests a wrapped reader and edits.
+Three rotations on tmpfs, wrapped reader,
+64 × 4 MiB. ms except peak in MiB.
+
+| wz-medium | Copy | CPU | Input p99 | Peak |
+| --- | ---: | ---: | ---: | ---: |
+| Release | 389 | 713 | 7.38 | 133 |
+| f338bda | 421 | 782 | 2.38 | 142 |
+| Direct | 359 | 785 | 1.97 | 128 |
+| 256 KiB scratch | 418 | 772 | 2.04 | 137 |
+| 512 KiB hash slices | 454 | 819 | 2.01 | 143 |
+| Single hash | 430 | 831 | 4.19 | 132 |
+| Web Crypto | 442 | 958 | 4.19 | 141 |
+
+At 2 MiB in `wz-edge`, two rotations,
+direct took 187 vs 225 ms, CPU 435 vs 484,
+peak 129 vs 140. Input p99 rose 3.66 → 4.01.
+In `wz-bulk`, four 64 MiB files, Web Crypto
+raised input p99 3.57 → 36.64 and CPU
+608 → 801. Keep the sliced hash. Repeat
+the direct approach on the checkout disk.
+
+#### Does the preparation result hold up?
+
+`lab/p5-system-repeat.sh`, `wv-dirty`,
+same dirty 10,000-file workload, six fresh
+rotations of v0.2.2, `87cf329` and
+`f338bda`. Node 26.14 on Btrfs, setup
+enabled. The last column compares the final
+arm here with release, paired by round.
+Times in ms.
+
+| Step | Release | 87cf329 | f338bda | Ratio (range, SD) wins |
+| --- | ---: | ---: | ---: | --- |
+| First freeze | 5,209 | 5,046 | 5,053 | 1.09 (0.90–1.71, 0.305) 4 |
+| Second freeze | 1,663 | 1,422 | 1,391 | 1.18 (1.12–1.32, 0.073) 6 |
+| Prepare | 4,372 | 4,653 | 4,841 | 0.93 (0.56–1.02, 0.172) 2 |
+| Both previews | 3,093 | 2,725 | 2,623 | 1.16 (1.13–1.25, 0.051) 6 |
+| Apply, retry, rollback | 3,093 | 2,823 | 2,688 | 1.14 (1.13–1.39, 0.101) 6 |
+| Exit | 19,381 | 18,503 | 18,609 | 1.08 (0.89–1.29, 0.137) 4 |
+| CPU | 29,646 | 27,901 | 27,458 | 1.07 (1.04–1.09, 0.017) 6 |
+| Peak MiB | 425 | 406 | 398 | 1.06 (1.03–1.12, 0.034) 6 |
+
+The preparation improvement in `ws-final`
+didn't repeat. CPU for this stage fell in all
+six, 4,474 → 3,995 ms (1.12×, SD 0.032).
+Elapsed time rose in four. Release of the
+workspace took 2.10 → 2.13 and resume
+317 → 334. The previews took 1,558 → 1,323
+and 1,549 → 1,284. Application 2,386 →
+2,058, retry 312 → 290, rollback 401 → 347.
+All five improved six times each. Keep
+cold preparation open and isolate the waits
+for directory and file syncs on this disk.
+
+### Querying workspace changes from a saved result
+
+A changes query reads a snapshot and its two manifests.
+The owner checks the caller and exact assignment in the
+writer, then reads the files outside it. A saved viewer
+can ask the same question. The old comparison hashes both
+entries at each path, including identical entries. It also
+builds two maps, sorts a set of paths and, on the owner,
+clones and freezes the entire answer synchronously.
+
+`lab/wk-legacy.mjs` constructs a real journal, artifact
+files and a shared-workspace result. The manifests are
+synthetic. No checkout or worker runs in this measurement.
+The harness checks the complete result against a separate
+map comparison. It empties the returned mutable saved list
+between calls. `kwh-check-*` exercises the owner and
+saved reader through 12 changes on disk, including damage
+near EOF, suffixes, truncation and replacement of the
+snapshot or either manifest. Each caller must fail on
+corruption and recover after restoration.
+
+`lab/p5-kwh.sh`, Node 26.14, Btrfs. One screen of 100,000
+base entries. Modify returns 196 changes, 38,744,970 bytes
+of manifests. All returns 111,297, with 34,788,555 bytes.
+The table shows the first owner query in ms and the p99
+wait of input lines written every 2 ms during it. The
+reference here is f338bda (`wu-ready`). For the 10,000
+entry Modify case the release, that reference and Warm
+took 107, 90 and 48 ms (`kwh-first-modify`).
+
+| Change | Modify time / wait | All time / wait |
+| --- | ---: | ---: |
+| Reference | 786 / 576 | 1,017 / 840 |
+| Field equality in the original loop | 447 / 409 | 723 / 547 |
+| Incremental decoding, map comparison | 350 / 46 | 668 / 328 |
+| Merge in path order in short turns | 327 / 2.52 | 634 / 340 |
+| Freeze each new changed row in the merge | 329 / 3.12 | 320 / 2.84 |
+| Warm, keep at most one small result | 303 / 2.91 | 329 / 3.48 |
+
+The second Modify query took 747 → 18 ms on the owner,
+759 → 18 on the saved reader. Input p99 on the owner
+went from 713 to 1.09 ms. Warm still reads and verifies
+every byte. Only reuse up to 512 rows and 32,768 path
+characters per reader. `kwh-keep` without that bound
+cut a second All query to 16 but raised collected heap
+from 37 to 154 MiB and took 300 to serve the second saved
+copy. Reject it.
+
+`lab/p5-kwi.sh` tries an independent streaming decoder.
+On Modify it gave 271 versus 317 ms on the first query.
+On All, 320 versus 323. Bypassing the normal schema
+(`trust`) reached 181 and 201. Neither warrants maintaining
+a second grammar. With identical manifest references, one
+complete validation instead of two took 169 versus 299
+(`kwi-large-same`). Compare that approach with sharing
+a pending comparison. Keep the authorization check and
+fresh verification on each call. Require UTF-16 path
+order and the original last-value behavior for unsorted
+or duplicate paths, exact file mode, Git identity, blob
+size and digest, immutable live answers, and independent
+saved answers. Check concurrent requests, shutdown and
+a digest change after a successful query. Seek at least
+10× on repeated small results at 100k and input p99
+below 10 ms. Charge the first read and retained heap.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -19546,3 +20301,122 @@ can still change the view of an old row.
 Keep invalidating those links. Test how the
 other designs handle a changing search,
 an explicit reveal and a new owner.
+
+
+#### Make room for names and cleanup on narrow screens
+
+In a 30-column terminal, eight cells of the
+28-cell list go to selection, candy and
+disclosure. A fixed status column was taking
+11 more, even for a six-letter word.
+`lab/p6-kfs.sh` compares six approaches
+under repeated resize. `kfs-view` includes
+the frames. A narrower fixed column leaves
+the longest statuses clipped. A column
+based on the whole group still makes one
+interruption shorten every other name.
+Aligning status at the right edge lets the
+queued rows reclaim all five spare cells.
+The compact view can also skip building the
+hidden Activity column.
+
+`b216806` reserves space for the status
+on each dependency link too. Keep the two
+ends of the worker ID, the ordinal and
+`Cleanup !` when space is tight. Use
+`Cleanup unconfirmed` when it fits.
+Keep the candy, decision marker and focus.
+A dependency count such as `0/4 ! 1` means
+none completed and one needs attention.
+
+`lab/p6-kft-width.sh` compares this change
+alone against `1a3db0d`. I inspected the
+frames at 120, 60 and 30 columns, including
+the resize sequence in
+`kft-width-follow-4096-resize/kft-width-1`.
+At 60 the cleanup warning previously ended
+at “unco”. At 30 the four long dependency
+links previously lost both the ordinal and
+the status. All four now show both. In the
+other three views, full IDs in the nine
+visible rows went from zero to nine queued,
+eight working and seven with an interruption.
+The remaining names are shortened in the
+middle. See `kft-width-frames-26.14.0`,
+`layout.json`. The summary counts the two
+visits to width 30. Both ASCII and Unicode
+hit targets and focus matched across widths
+19–150 on all three Node versions.
+
+Six interleaved pairs per PTY workload on
+26.14, medians in ms. Each p95 is within one
+trial. `kft-width-add-2048-move` stays at
+30 columns while 1,024 workers join 2,048.
+The resize case sends 2,048 follow-ups to
+a team of 4,096. Both use live local events.
+
+| Interval | Move before → after | Resize before → after |
+| --- | ---: | ---: |
+| Key to render request p95 | 1.35 → 1.49 | 1.60 → 1.33 |
+| Key to PTY p95 | 3.66 → 3.82 | 2.97 → 2.18 |
+| Activity to PTY p95 | 11.91 → 11.94 | 13.10 → 13.13 |
+| Composition p95 | 0.97 → 0.95 | 1.93 → 1.97 |
+| Bytes | 14,658 → 14,570 | 61,774 → 61,754 |
+| Loop p99 | 2.40 → 2.40 | 2.92 → 2.95 |
+| Through exit | 2,512 → 2,500 | 3,709 → 3,716 |
+| CPU | 1,043 → 1,032 | 1,578 → 1,582 |
+| Peak MiB | 269 → 268 | 325 → 325 |
+
+Key to PTY ratios 0.98 (0.85–1.08, SD
+0.087, two wins) and 1.20 (0.86–2.00,
+SD 0.454, four). Resize p95 8.74 → 8.76.
+No merged keys or missed resizes. These
+results support the layout change. They
+don't establish faster navigation.
+`kft-width-compare` times 400 renders per
+view per trial. Dependency p95 0.16 → 0.14.
+See `logs/kft-width-*` for focused tests,
+API, package, reference and check results.
+
+#### What if there is no selection to keep?
+
+An empty search or an empty filter can spend more
+time choosing a row than a populated Fleet view.
+`lab/p6-kfb.sh` feeds 4,096 individual admissions
+to a reduced-motion screen, yields every 16 and draws
+260 frames cycling through 120, 60 and 30 columns.
+The harness checks revision, count and selection
+on each event. Times in ms, one screen of each
+candidate, Node 26.14. Compare `jq-checked`,
+`kfb-miss` and `kfb-complete`. The first attempt
+in `logs/p6-kfa` had a duplicate declaration in two
+generated variants. Don't use it for timings.
+
+| Search or filter | Feed, original / miss / complete | Input p99, original / complete | Render p95, original / complete |
+| --- | ---: | ---: | ---: |
+| No hits | 2,356 / 313 / 306 | 15.41 / 2.42 | 0.60 / 0.53 |
+| Cross-field task match | 433 / 302 / 294 | 2.69 / 1.47 | 1.29 / 0.40 |
+| Search matching every task | 482 / 451 / 364 | 2.50 / 2.14 | 1.39 / 0.75 |
+| Attention | 1,109 / 1,113 / 322 | 6.96 / 2.33 | 0.62 / 0.70 |
+| Finished | 753 / 755 / 313 | 4.41 / 1.55 | 0.67 / 0.66 |
+| Queued | 353 / 380 / 366 | 2.16 / 1.80 | 0.83 / 0.84 |
+| Arrow keys | 354 / 371 / 357 | 2.41 / 2.34 | 0.60 / 0.60 |
+
+Miss keeps the matches only when no new row matches.
+Complete appends new matches when the next key or
+frame needs them. It also rules out empty filters
+using counts before trying to pick a selection.
+A revealed dependency or a completion can still
+appear. Recheck a subtle case with an older failure.
+A new dependent can make it need attention even
+when the dependent doesn't match the search.
+Count invalidation has to cover changes to the
+sequence even if the cursor reused its latest table.
+
+Require the same selection at every revision and
+agreement on old failures, hidden rows, open decisions,
+dependency links, gap recovery and Esc after edits.
+Repeat with real PTY input, including keys and resizes
+that arrive together. Seek at least 2× lower wait in
+the empty views without losing frames or raising the
+100 ms render-request limit.
