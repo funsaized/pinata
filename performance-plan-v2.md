@@ -9429,6 +9429,52 @@ the extra GC), round two CPU 2,042 → 2,131 and round six
 2,308 → 2,228. Repeat with trace reasons and remove the
 changes individually before drawing a conclusion.
 
+#### How much does sharing a wait change collection?
+
+`lab/p2-kvi.sh`, `lab/lpl-gc.py`, `logs/lpl-gc`. Start
+from `kqx-ok`, then `kvd-ok` with immutable result rows and
+a weak reference to the last completed default wait for
+the exact revision. Trace one process each. For 16 callers
+compare the second round with extra collections at the
+previous idle sample and with ordinary collection. Counts
+below include major collections **in** that round, excluding
+the deliberate collections between rounds. Times in ms.
+
+| Change on the same 64-worker run | Major, forced / ordinary | CPU, forced / ordinary | Repeat all waits, forced / ordinary |
+| --- | ---: | ---: | ---: |
+| Before | 0 / 7 | 1,725 / 2,032 | 17.05 / 14.90 |
+| Share rows and last reply | 8 / 8 | 2,183 / 2,202 | 2.15 / 4.08 |
+| Remove weak reference | 6 / 5 | 2,035 / 2,055 | 2.67 / 2.46 |
+| Also deep copy the reply | 0 / 8 | 1,763 / 2,233 | 15.56 / 14.74 |
+| Deep copy but keep weak reference | 4 / 8 | 1,934 / 2,137 | 3.14 / 4.25 |
+| Copy the previously stored rows | 8 / 7 | 2,176 / 2,069 | 3.20 / 3.27 |
+
+The additional majors in `kvi-mark` finished incremental
+marking via tasks. The reason in the log doesn't identify
+the allocation that started marking. Reversing two changes
+together removed those collections with forced GC and none
+in the same round of `kvi-regular`. Neither trace establishes
+that keeping the last reply drives the cost.
+
+`kvi-long` has four untraced rotations of six rounds, still
+recording GC through the observer. Compare the first two
+rows with ordinary collection. Median CPU summed across all
+six rounds was 12,482 → 12,454. Across the five follow-up
+rounds, median V8 helper CPU per round grew 459 → 532,
+main thread 931 → 897 and libuv 728 → 742. Major counts
+were 30 → 37.5 per five rounds. Repeating 16 waits at
+each follow-up took 16.07 → 2.07 and checking the first
+answers 5.83 → 1.89. Through exit, process CPU 18,891 →
+18,871, elapsed 16,469 → 17,191, peak RSS 446 → 446 MiB.
+
+With one observer (`kvi-normal`, three rotations), repeat
+time was 3.03 → 2.24, CPU through exit 18,649 → 18,867,
+elapsed 15,720 → 16,420, peak RSS 459 → 447 MiB. Median
+22 descriptors and no active resources after dropping
+the runtime in all four groups. Keep the response sharing
+for the measured large repeated waits. Don't count these
+shorter waits as a gain in total throughput.
+
 #### Twelve runs in one host with a viewer
 
 `lab/p2-kqi.sh`. Use `runCell` with a fresh durable
@@ -9542,6 +9588,43 @@ Replay one file on both. Peak family RSS fell from
 3,877 to 2,778 MiB, but RSS after dropping the owner
 rose from 1,236 to 2,473 MiB. An unreachable object and
 memory returned to the OS are different measurements.
+
+#### Repeat with four rounds on 128 workers
+
+`kqj-views` and `kqm-other` alternate five pairs each
+in opposite orders. `kqm-ten/sources.json` identifies
+the raw trials. `lab/lpo-sum.py` aggregates the
+rounds. Node 26.14 on Btrfs. Same observers and
+three concurrent saved readers per round. Verify old
+snapshots before each group, final events and a full
+result on every new view. All 20 runs saw 512 results
+in 13,697 revisions. Compare release with `kwy-ok`.
+Times in ms and memory in MiB.
+
+| Measure | Release | Branch | Paired ratio (range, SD) | Faster or smaller |
+| --- | ---: | ---: | ---: | ---: |
+| Four worker rounds | 16,477 | 15,236 | 1.05 (0.80–1.78, 0.27) | 6/10 |
+| CPU in those rounds | 14,540 | 14,864 | 0.98 (0.93–1.04, 0.03) | 2/10 |
+| Open four groups of three readers | 3,219 | 538 | 5.53 (3.47–6.22, 0.87) | 10/10 |
+| CPU opening and checking readers | 4,652 | 1,056 | 4.17 (2.78–4.76, 0.59) | 10/10 |
+| Through close, including sampling | 20,211 | 16,128 | 1.22 (0.94–1.91, 0.27) | 9/10 |
+| Loop delay p99 | 16.43 | 12.90 | 1.29 (0.95–1.46, 0.15) | 9/10 |
+| Through exit | 26,849 | 23,342 | 1.17 (1.01–1.48, 0.13) | 10/10 |
+| CPU through exit | 27,627 | 24,351 | 1.15 (1.07–1.19, 0.04) | 10/10 |
+| Peak process tree RSS | 540 | 477 | 1.12 (1.07–1.20, 0.04) | 10/10 |
+
+The reader work accounts for most of the gain. The
+immutable reducer after close took 968 → 947. Close
+itself took 11.65 → 11.11 with a wide ratio range
+of 0.08–10.92. Both versions held exactly one, two,
+two and two saved views across the four waits and
+none after release. Collected heap plus array buffers
+with the host and views retained was 111.30 → 83.85.
+With the host only, 90.06 → 73.10. Dropping the host
+left 52.61 → 52.94, slightly higher in every pair.
+RSS then was 354 → 309. Both had 22 descriptors and
+zero active resources. Neither the speedup nor this
+last RSS sample predicts what happens at 5,000 results.
 
 #### Could the previous checkpoint supply most of the next one?
 
@@ -13529,6 +13612,85 @@ bytes. Matched release on 22.19, 24.19 and 26.14.
 Keep the last-record check on every new save. Neither
 the worker name nor the stored reference proves that
 the bytes have passed validation.
+
+#### How often did the extra proof help?
+
+`lab/p4-krh.sh`. Node 26.14, Pi 1.5.0, six fresh
+processes per arm and 100,000 entries. Repeat the five
+saves and five restores, including the branch from entry
+2. Verify every restored file, earlier branch, independent
+manager and detached reader. One port per worker in this
+experiment. The process artifact port runs inside this
+same benchmark process. Totals in ms for the ten calls.
+Control is `kwy-ok`, candidate is `kre-proof`.
+
+| Port, collection | v0.2.2 / control / candidate | Release to candidate ratio (range, SD) | Restore only | Input p99 on first restore | CPU for ten calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Durable, forced | 5,092 / 4,014 / 2,999 | 1.72 (1.57–2.47, 0.33) | 2,726 / 2,616 / 1,479 | 262 / 221 / 222 | 7,129 / 5,420 / 4,331 |
+| Durable, ordinary | 5,023 / 2,897 / 2,954 | 1.72 (1.48–1.76, 0.10) | 2,679 / 1,496 / 1,486 | 251 / 213 / 199 | 7,377 / 4,711 / 4,709 |
+| Process files, ordinary | 4,962 / 2,773 / 2,804 | 1.77 (1.73–2.51, 0.30) | 2,704 / 1,379 / 1,346 | 273 / 215 / 206 | 7,116 / 4,204 / 4,161 |
+
+Through exit, including initial load, other reads and
+collections, 8,360 / 7,212 / 6,318, 8,043 / 5,847 /
+5,962 and 8,181 / 5,690 / 5,750. CPU 12,498 / 10,294 /
+9,552, 12,184 / 8,868 / 9,030 and 12,032 / 8,345 /
+8,362. Peak RSS in MiB 762 / 752 / 750, 822 / 791 /
+785 and 834 / 741 / 756. The event loop still waits
+for Pi's synchronous open. With ordinary collection
+the first SDK load on the durable run actually grew
+from 219 to 229 ms.
+
+Relative to the **branch** the extra proof improved
+the forced restores in all six rotations by 1.73×
+(1.68–1.87, SD 0.07), or 1.16× through exit. Ordinary
+collection gave 0.99× through exit on both ports.
+Without forced collection the weak reference often
+survived long enough for that worker. The question is how much
+response times vary under memory pressure. Count the
+extra work only when the hint would otherwise disappear.
+
+Three rotations each at 1k and 10k. Ten calls took
+118 → 75 on process files at 1k and 567 → 350 on
+the durable port at 10k against release. Peak at
+10k rose 349 → 366 MiB. Neither file size needs the
+extra large-checkpoint proof.
+
+#### When workers take turns using one artifact port
+
+`lab/p4-kri.sh`, `lab/kri-peers.mjs`. Give each worker
+its own genuine Pi session with distinct content.
+Save and collect before round one. In each round
+restore the worker, branch from an old message,
+append an answer and save. Check the parent, worker,
+session, count and bytes. Verify the original and
+latest versions, an independent port, wrong worker
+and owner release. Two rotations. Parallel means all
+workers active together in each round. The times
+in ms below cover all rounds, including verification
+of each file prefix after saving. Initial preparation,
+detached reads and cleanup remain charged through exit.
+
+| Sessions, entries, rounds | v0.2.2 | Branch | Proof for last worker | Weak indexes for 64 | Proof over 16 MiB | Over 1 MiB | All indexed sessions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 × 512, four parallel | 640 | 554 | 572 | 433 | 764 | 741 | 730 |
+| 8 × 10k, three serial | 2,551 | 1,594 | 1,668 | 1,641 | 1,615 | 1,263 | 1,126 |
+| 8 × 10k, three parallel | 2,191 | 1,467 | 1,522 | 1,726 | 1,560 | 1,016 | 1,003 |
+| 3 × 64k, two serial | 3,662 | 2,435 | 2,511 | 2,454 | 1,653 | 1,698 | 1,692 |
+
+The 1 MiB variant also kept only 16 worker slots,
+the other multi-worker variants 64. In the 10k
+parallel case, control → all proofs gave 288 → 130
+per restore p50, 165 → 168 per save, 519 → 338 per
+worker round p95 and 63 → 69 input p99. Input p99
+was 64 for 1 MiB. Collected heap at idle was close
+to 39 MiB for all seven. Through exit, v0.2.2 /
+control / all proofs took 4,806 / 4,097 / 3,226,
+CPU 6,656 / 5,065 / 4,655, peak 478 / 477 / 459 MiB.
+For the 512-entry sessions, elapsed 1,677 / 1,663 /
+1,750, CPU 2,276 / 2,070 / 2,015, peak 292 / 296 /
+278 MiB. Check whether a single weak index design,
+varying size and capacity independently, can protect
+the small cases and keep the 10k gain.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -21870,6 +22032,27 @@ main benefit appears when creating the original blobs.
 Check the unopened run from a different process without
 the adapter.
 
+#### Can an ordinary reader reopen that checkout?
+
+No. `lab/p5-lpd.sh` starts separate readers on all
+three stores in the first `kxe-large` rotation. Ask for
+the first 32 blobs by their original digest and size,
+including the unrelated user edit. The release and
+branch readers each read all 32 on both ordinary
+stores. Both missed **all 32** in the packed store.
+Check that the on-disk set of names didn't change.
+
+Three fresh branch processes with the adapter rebuilt
+the index and verified all 10,000 files from each store,
+32 at a time. On the packed store, indexing 10,024
+members took 32.71 ms and reading the requested members
+57.33. The branch store with no grouped members took
+15.12 and 81.92. This measures a warm filesystem and a
+cold process, in a fixed order. A new layout would have
+to work for supervisors, old readers, application, repair
+and recovery before any speedup could count. Reject this
+adapter. Leave individual immutable blob paths intact.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -24174,3 +24357,44 @@ vs 27,373 bytes. A general cache with position tracking
 adds work on every change. Test just the current
 query and the preceding prefix, including a prefix
 that matched a row edited while the query was empty.
+
+#### Which searches need a new result after an execution update?
+
+`lab/p6-kfz.sh`. Compare `kwy-ok` with retaining the
+empty answer only, testing the last search and one
+prior search independently, and retaining two or four
+recent results. In the last two cases skip redundant
+checks when all assignments remain unfinished. Compare
+keeping a full list as well, and changing rows by
+position in that list as in `kfy-base`. `kfz-diff`
+matched the full scan, including earlier answers,
+Unicode, changes after a miss and a replacement snapshot.
+
+Three component rotations. Sum the ms for eight loops
+of typing and erasing at 24,576 rows. Add a worker or
+change execution between keys. Test broad queries where
+every worker matches as well as a subset and no results.
+
+| Strategy | Adding, some / all | Changing, some / all | Changing, no hits |
+| --- | ---: | ---: | ---: |
+| Branch | 295 / 80 | 427 / 277 | 640 |
+| Keep an empty result | 235 / 79 | 395 / 183 | 160 |
+| Test last and prior | 273 / 66 | 374 / 332 | 136 |
+| Keep two | 135 / 50 | 221 / 221 | 105 |
+| Keep four | 34 / 17 | 216 / 300 | 54 |
+| Also keep all rows | 36 / 17 | 171 / 190 | 52 |
+| Replace changed rows by position | 32 / 14 | 137 / 111 | 52 |
+
+Two PTY rotations as above. The last and prior
+variant took mixed settlement CPU from 470 to 270,
+four results to 269. Visible p95 was 14.95, 16.49
+and 15.46. On the no-hit search, 41.61 → 13.22 →
+3.63, resize 95.80 → 15.47 → 16.02, CPU 1,505 →
+92 → 75, loop p99 58.77 → 1.62 → 1.72. But p95
+to render request was 5.49 → 12.83 → 0.50. One
+prior result didn't cover erasing two characters.
+All eight keys appeared and all four resizes arrived in
+each test. Try reusing the shortest failed prefix
+as long as no new assignment matches it. Compare
+the position map against copying only an array that
+a caller has seen and a later change affects.
