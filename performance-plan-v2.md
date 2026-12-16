@@ -12088,6 +12088,53 @@ stream of arrivals on tmpfs and disk. In
 groups and inject an I/O failure. Require continued
 progress, independent files and successful retry.
 
+#### Do two skill queues preserve both response times?
+
+`lab/p3-lua.sh`, eight rotations on Node 26.14.
+The same 16 file slots serve both queues. The table
+uses the same notation and intervals as the pilot.
+The first and third rows have the same number of files
+but different arrival intervals. Count the time
+waiting for the JavaScript callback to run in the
+short install.
+
+| Medium and work | v0.2.2 | Branch | Up to 32 | Up to 64 |
+| --- | ---: | ---: | ---: | ---: |
+| tmpfs, 8×128 + 64×1 | 17 / 177 | 75 / 220 | 31 / 212 | 31 / 211 |
+| tmpfs, 16×128 + 32×15 | 103 / 322 | 149 / 369 | 83 / 376 | 90 / 374 |
+| Btrfs, 8×128 + 64×1 | 19 / 864 | 192 / 814 | 60 / 1,086 | 87 / 1,041 |
+| Btrfs, 28×128 + 4×1 | 53 / 2,407 | 702 / 3,074 | 58 / 2,340 | 56 / 2,590 |
+| Btrfs, 8×256 + 24×7 | 205 / 1,842 | 364 / 1,749 | 241 / 1,919 | 229 / 1,684 |
+| Btrfs, 16×144 + 8×15 | 315 / 2,005 | 484 / 1,913 | 144 / 2,208 | 148 / 1,891 |
+
+The 32-file rule sped up the four short installs
+on row four in every comparison with the branch.
+The paired ratio against release was only 0.99×
+(0.68–1.29, SD 0.21). Repeating with the same
+destinations took 33 → 19 ms against release,
+1.78× (1.21–2.50, SD 0.39). But on row three
+the long jobs lost to release in seven of eight.
+Even short jobs on repeat lost in all eight,
+8.07 → 19.63 ms. Through exit, 2,768 → 2,631
+ms with a win in four pairs. Keep the existing
+descriptor limit and FIFO. Short jobs behind a
+large batch remain a real regression. The 192
+processes agreed within each case, peak 109
+descriptors, no sampled survivors. See `lua-*/paired`
+and `calls-*.json`.
+
+`lab/p3-luc.sh` held all 16 slots and queued five
+other large installations and 96 small ones. The
+two-queue versions gave the next 60 reads to
+48 short and 12 long jobs. Inject a read error
+in one of the large installs. Only that install
+failed. Its retry and all other installs succeeded.
+Nine processes passed on Node 22.19, 24.19 and
+26.14. The sampler saw up to 122 descriptors
+including setup, which constructs the artifacts
+concurrently. The read probe saw at most 16
+in flight.
+
 ### Reattaching after a long process command stream
 
 The first command after handoff reads and validates
@@ -12496,6 +12543,99 @@ compare a separate yield and try reserving this
 approach for larger commands. Include ordinary
 and oversized retries, changed fields and mutation
 after the retry starts.
+
+#### Compare retry text before encoding it again
+
+`lab/p3-luq.sh`, Node 26.14 on Btrfs. Release keeps
+the command. The new handle retains only an ordinal
+and digest per ID. Checking the original frame again
+costs a file read, parsing, hashing and validation.
+The CPU profile in `luq-profile` found another
+expense. Encoding the text again on both sides of
+the comparison pushed sampled time in
+`canonicalJson` from 58 ms to 90 ms across 32
+retries. Compare the two strings directly. Capture
+the text and encode all other fields before the
+read so a caller cannot change a pending comparison.
+This reduced the same sample to 32 ms.
+
+Three pilot rotations on one file, no supervisor.
+Total ms for the indicated number of back-to-back
+retries, then p99 pipe delay in ms. An emoji,
+a newline and an isolated surrogate accompany the
+padding. The release loop compares the two commands
+in memory without yielding to the event loop.
+
+| Padding × retries | Release | Reread | Also compare text | Also hash in slices |
+| --- | ---: | ---: | ---: | ---: |
+| 1 Ki × 96 | 1.37 / 0.54 | 9.38 / 0.11 | 9.68 / 0.15 | 10.30 / 0.18 |
+| 128 Ki × 32 | 10.75 / 9.74 | 25.24 / 1.37 | 17.23 / 0.77 | 20.39 / 0.90 |
+| 1 Mi × 24 | 56.65 / 54.87 | 151 / 9.91 | 90.52 / 4.56 | 94.31 / 4.27 |
+| 6 Mi × 8 | 267 / 265 | 504 / 66.28 | 275 / 34.60 | 188 / 15.95 |
+
+The slice code pays off at 6 Mi. At 1 Mi it
+cost 128 vs 108 ms CPU. Yielding before a large
+digest and charging decoding to the same time
+slice also helped in the largest case. Neither
+justified changing the common journal encoder
+for ordinary process inputs. `luq-check`,
+`luq-guard`, `luq-profile` and the four sizes
+cover 120 processes. Each case matched on all
+eight implementations. Peak 45 descriptors,
+no sampled survivor.
+
+On the scripted process in `luq-process`, three
+rotations with 64 late 1 Mi inputs and two handoffs.
+Retrying one large message took 3.32 ms on release,
+5.94 rereading, 3.32 with separate text comparison
+and 3.25 with slices too. The latter two took 209
+and 207 ms to attach. Slices helped pipe p99 during
+the first attachment (6.58 → 4.24 ms). Release
+was 3.94. All 24 processes matched the observation
+and receipt checks and released their handles.
+Peak 108 descriptors, no sampled survivor. Retain
+the simpler comparison in `luq-plain` and check
+it again in `lab/p3-lut.sh`.
+
+#### Check both handles on the selected replay path
+
+`lab/p3-lut.sh`, six alternating pairs, Node 26.14.
+`luq-plain` has the production changes in `76c63db`.
+Use the same two handoffs, verified observations and
+confirmed stop as before. Timings are medians in ms.
+
+| Work | First attach | Second attach | Small retry | Stop | Recover after stop | Exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One checkpoint | 4.04 → 4.35 | 3.50 → 3.44 | 0.35 → 0.50 | 184 → 181 | 10.53 → 11.25 | 1,302 → 1,311 |
+| 64 late 1 Mi inputs | 219 → 211 | 221 → 220 | 0.29 → 0.43 | 188 → 185 | 239 → 225 | 3,581 → 3,452 |
+
+With both handles open, the large case retained
+270.61 → 13.36 MiB collected heap, a ratio of
+20.26× (19.72–20.27, SD 0.22). After close,
+13.70 → 13.51. Process tree peak fell from
+964 to 714 MiB in the median. Through exit,
+paired 1.01× (0.99–1.08, SD 0.03), CPU
+3,965 → 3,885 ms, a CPU win in only two pairs.
+Large retry took 3.05 → 3.36 ms and lost in
+all six. Input p99 on the first and second
+attachments rose from 4.10 to 7.24 and 4.29
+to 11.73 ms. Both regressed in every pair.
+
+All 24 processes agreed, peak 106 descriptors,
+no sampled survivor or live handle after release.
+`logs/lus-test-*` covers mixed lengths, missing
+ordinals, changed input, changed epochs and interrupted
+recovery on all three Node versions.
+
+Run one more comparison with the existing
+`luq-big` variant. It charges decoding and
+hashing to the same slice for frames of at least
+256 Ki UTF-16 units. Revisit the decision on the
+extra encoder logic only if input delay on both
+attachments improves consistently while the
+retained memory saving holds. `lab/p3-luv.sh`
+also extends the Unicode fixtures past this
+threshold.
 
 ## Long-running sessions and verified histories
 
@@ -27717,3 +27857,101 @@ a height without changing grapheme boundaries.
 Keep Pi's actual wrapping and text on every visible
 row. Check combining characters, emoji, control
 sequences, blank rows and changes of theme.
+
+#### Resize a paused conversation without styling hidden rows
+
+`lab/p6-lum.sh`, Node 26.14. Two rotations.
+Time in ms to resize from 30 to 60 after scrolling
+up. The first column is the earlier paging change
+on this branch. The next keeps deferring paint
+when counting rows. Remaining columns also cache
+line heights at one width for one tool result.
+Keep no more than 256 keys of up to 1,024 UTF-16
+units each. On a hit only reuse the count. Pi still
+wraps and paints the original text when it appears.
+
+| Tool output | Paging | Defer paint | Exact line | All digits | Separate numbers | Alphanumeric words |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12k numbered, emoji and CJK | 442 | 290 | 290 | 32 | 41 | 75 |
+| 140k short lines | 222 | 54 | 31 | 33 | 32 | 32 |
+| 8,192 varied | 436 | 297 | 308 | 313 | 333 | 336 |
+| 4,096 numbered, plain surface | 119 | 121 | 122 | 10 | 14 | 28 |
+
+Normalize decimal fields only when separated by
+ASCII spaces or line boundaries. Equal-length
+ASCII numbers take the same number of cells. Avoid
+assuming this for digits attached to emoji or
+combining marks. A deferred page can split a
+paragraph block, so keep its adjacent paragraphs
+in the measured output. Otherwise a late paint
+of the skipped block can duplicate the tool result.
+
+`lum-check`, `lum-guard` and `lup-check` compare
+with full layout. The latter checks 1,020 views
+per arm across 60 cases including keycaps, whitespace,
+color changes, control sequences and long lines.
+All 66 processes including the four timing cases
+matched, peak 44 descriptors, no sampled survivors.
+Repeat the last change with the earlier full cards
+and the first paging change in `lab/p6-lur.sh`.
+
+#### Cost of retaining inspector rows
+
+In `lab/p6-lul.sh` two rotations of 24 expanded
+native draws on a 12,288-line summary took 385 ms.
+Keeping just the clipped label took 309 ms. Keeping
+the last preview weakly took 49 ms vs 40 ms for the
+strong reference in the earlier prototype. Separate
+weak references for the prompt and result also
+took 49 ms. But the same weak references left p95
+draw time at 12.97 ms vs 1.43 with the strong one
+and 17.93 without either. Pipe p99 was 17.48, 17.94
+and 17.45 ms respectively. With three widths on the
+shorter summary, p95 rose from 6.85 to 10.10 and
+9.31 with the weak pair and strong reference.
+
+Leave this as an experiment. A first draw still
+needs the full input. Caching more rows speeds up
+repeat draws at a stable width but introduces more
+palette and ownership checks without much benefit
+to input latency. The 84 processes agreed within each
+case. Peak 54 descriptors, no sampled survivor.
+
+#### Paused resize with the same scroll position
+
+`lab/p6-lur.sh`, six rotations, Node 26.14. The
+release doesn't expose this viewport. Compare three
+stages of the branch using the same commands and
+Pi theme. The first two columns give time in ms to
+open the tail and resize a paused view from 30 to 60
+in `lti-flat` (full cards), `ltq-plain` (paging)
+and `lur-final` (`e2d8a5c`). Compare the last two
+for the paired resize ratios and all further columns.
+
+| Output | Tail | Resize | Ratio (range, SD) | Input p99 during resize | First change while paused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 12k numbered | 472 / 37 / 36 | 330 / 436 / 43 | 10.04× (9.61–10.68, 0.38) | 429 → 41 | 370 → 26 |
+| 140k ASCII | 639 / 18 / 19 | 594 / 226 / 36 | 6.32× (4.81–7.01, 0.86) | 221 → 35 | 195 → 26 |
+| 8,192 varied | 437 / 26 / 26 | 288 / 430 / 314 | 1.37× (1.30–1.37, 0.03) | 426 → 311 | 340 → 186 |
+
+All six pairs improved at each size. The varied
+case still takes 26 ms longer than full cards to
+resize. At 12k, returning to the earlier width
+took 1.00 → 2.61 ms. Through exit including
+verification against full renders, 2.69 → 1.79 s,
+CPU 3.15 → 2.14 s and peak sampled RSS 355 → 321
+MiB. At 140k collected heap with the views open
+fell from 132 to 62 MiB. At 8,192 through exit
+took 2.52 → 2.15 s. These are layout measurements.
+The input signal comes from a pipe. It doesn't
+measure emulator paint.
+
+All 54 timing processes matched every view and
+cursor, peak 44 descriptors with no sampled survivor.
+The 1,020-view comparison agreed again on Node
+22.19, 24.19 and 26.14 (`lur-guard-*`). All 214
+focused tests passed, including the new comparison
+of the visible window and complete text across
+widths of 30, 17, 60, 120 and 30. See
+`logs/lur-tests` and `lur-*/paired` for the timed
+cases.
