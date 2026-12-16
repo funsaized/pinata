@@ -11883,8 +11883,8 @@ series.
 
 With 28 long jobs, serving four finishing files per
 longer job's file (`lpr-semi`) cut time from 4.54 s
-on the branch to 3.96 s through exit, including
-repeat installation. It used 4.94 s CPU and peaked
+on the branch to 4.02 s through exit, including
+repeat installation. It used 4.98 s CPU and peaked
 at 61 descriptors. The 64-worker uniform case took
 longer, 3.71 → 4.18 s. Strict preference can starve
 longer jobs. Reject it regardless of the first
@@ -11930,6 +11930,58 @@ each installer can queue or giving each ready
 installer a turn. Keep the hard limit on open
 files and continue to drain failures before
 returning. See `lab/p3-lrf.sh`.
+
+#### Give every installer a turn?
+
+The queue already costs something with memory
+storage. Two rotations of `lab/p3-lpp.sh` on
+/dev/shm. In `lpp-32-256-8`, short completion
+p95 from scheduled arrival was 54 ms before
+batching (`kwy-ok`), 79 after (`kmy-ok`) and 326
+with oldest first. Preferring writes, directory
+sync and subsequent reads of small skills took
+58. The latter still took 9.46 vs 2.61 ms for
+short jobs in `lpp-16-512-1` but cut the long
+install there from 192 to 78 ms. These queues
+can starve concurrent work. Reject strict
+preference. `logs/lpp-timing` has median first
+and last completion times per arm. All 111 processes passed, no survivors.
+
+Back to Btrfs. `lab/p3-lrf.sh`, two rotations
+per arm. P95 to finish a small install, same
+arrival clock, ms. The column labels give long
+install count × support files, then short count
+× support files. Each install has an additional
+entry file. The branch control is `kmy-ok`.
+
+| Queue | 28×128 + 4×1 | 8×256 + 24×7 | 8×256 + 8×25 | 7×1,024 + 1×48 | 1×512 + 15×3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v0.2.2 | 61 | 609 | 488 | 238 | 39 |
+| Branch | 518 | 739 | 539 | 324 | 83 |
+| Prefer finishing work four turns in five | 50 | 252 | 391 | 462 | 82 |
+| Divide 16 by active installers | 110 | 260 | 448 | 253 | 89 |
+| Also weight by skill size | 82 | 529 | 495 | 67 | 75 |
+| One file per installer in turn | 51 | 776 | 1,068 | 294 | 87 |
+
+Weighting by skill size cut the last completion
+on 64 uniform jobs from 4.21 to 2.12 s, but used
+4.77 vs 4.51 s CPU. With 28 large installs it
+delayed long jobs from 2.13 to 3.63 s p95. Giving
+four of five turns to finishing jobs delayed the
+seven 1,024-file installs from 4.02 to 7.28 s.
+In the last column the branch itself cut the
+single long install from 1.24 s to 438 ms. Keep
+that gain. See `logs/lrf-timing` and each cell's
+`calls-*.json`. All 139 processes agreed within
+each case. Peak 109 descriptors, no survivors.
+
+In `lab/p3-lrz.sh`, separate short and long
+installs by the total number of files, including
+all selected skills. Keep FIFO within each group
+and put a bound on consecutive short operations
+while both have work. Test at and just across
+the boundaries. Keep extension calls outside
+the queue.
 
 ### Reattaching after a long process command stream
 
@@ -12015,6 +12067,54 @@ descriptor use. A retry must still compare the
 actual command. Keep the original authority and
 durability checks. A faster file scan counts only
 if reattaching a worker also improves.
+
+#### Keep the proof while the worker is alive
+
+Two rotations in `lrr-mixed-4096`,
+`lrr-checkpoint-10000`, `lrr-input-512` and
+`lrr-mixed-128`. The first number is the time to
+build all the indexes, the second is input delay
+at p99 during that work. Both in ms. The branch
+control is `lrn-verified`.
+
+| History | Release | Branch | Serial proofs | Four at once | Sync in 2 ms slices |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4,096 mixed | 164 / 0.88 | 166 / 0.74 | 159 / 0.61 | 98 / 1.79 | 82 / 4.09 |
+| 10k checkpoints | 294 / 0.42 | 284 / 1.17 | 299 / 0.49 | 133 / 1.02 | 126 / 5.21 |
+| 512 with large inputs | 247 / 1.01 | 230 / 1.01 | 197 / 0.87 | 186 / 2.81 | 181 / 4.43 |
+| 32 readers × 128 mixed | 88 / 2.44 | 87 / 2.55 | 84 / 2.86 | 91 / 9.54 | 81 / 66.85 |
+
+Whole-process collected heap with a live map of
+large inputs was 142 MiB on both controls, 14.2
+with proofs. After dropping the maps it was 14.1
+on the branch either way. No weak reference to a
+map survived. The difference is a cost of a live
+handle. Finding the stop at 10k took 315 ms on the
+branch, 321 serial and 144 with four reads. All
+verify the whole stream.
+
+Reject synchronous slices. A yield from each of
+32 callers can still leave input behind all of
+them. Reading 32 at once took 107 ms at 10k but
+raised p99 to 24.4 ms on large inputs. Keeping
+the records until eight independent lanes finish
+took 256 ms at that size. A pool of three spare
+reads still cost 4.56 ms p99 with 32 readers.
+`lrr-guard` includes five invalid streams and
+repair. `lrr-low` checks 16 readers under a
+72-descriptor soft limit. All 91 processes passed,
+peak 48 descriptors, no observed survivors.
+
+`lab/p3-lrw.sh` compares serial proofs, fixed
+batches and batches of four only for a lone reader.
+On a retry recheck the retained frame against its
+original digest, including the original epoch, then
+compare the entire input before accepting the old
+response. Measure that extra read. Use a supervised
+worker, two handoffs, live steering, checkpoints,
+late commands that return undelivered and recovery
+after stop. A flood of late commands tests retention,
+not normal steering throughput.
 
 ## Long-running sessions and verified histories
 
@@ -14647,6 +14747,39 @@ Compare by entry count, file size, elapsed time and
 all restores. Reverse the new validation records.
 Reject a change that delays small sessions without
 measurable interaction gains.
+
+#### Queue the yield, keep the session private
+
+Three rotations of the open and save test on
+`lqo-ok`. All times in ms. Compare rechecking
+the proof (`lpz-trial`), queuing only a turn before
+a large SDK open (`lqr-pace`), both (`lqr-space`),
+and yielding for all sizes with proofs (`lqr-all`).
+Each worker keeps its own continuation for the
+synchronous parse. Large means at least 512 entries
+or 1 MiB. Each cell gives total busy time / pipe
+delay at p99.
+
+| Workers × entries, rounds | Control | Proof | Yield | Both | Every open |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32 × 256, 4 | 1,001 / 21 | 817 / 14 | 982 / 19 | 938 / 13 | 1,181 / 4 |
+| 32 × 1,024, 3 | 867 / 75 | 927 / 58 | 1,095 / 76 | 843 / 7 | 842 / 8 |
+| 8 × 10k, 3 | 1,454 / 63 | 1,033 / 59 | 1,512 / 27 | 1,030 / 21 | 1,053 / 19 |
+| 2 × 10k, 4 serial | 580 / 18 | 396 / 17 | 582 / 17 | 424 / 19 | 413 / 18 |
+
+Proofs alone leave clusters of large synchronous
+opens. A check for 512 KiB alone missed the busy
+1,024-entry case (52 ms p99). Checking a clock
+every two milliseconds added little there (8 ms).
+At 256 entries, queuing every open increased
+worker p95 from 244 to 429 ms. In the serial test
+the combined variant raised idle RSS from 250 to
+265 MiB. `lqr-parallel-*`, `lqr-series-10000` and
+`lqr-alias` agreed on results including the 14
+differential cases. All 91 processes exited, peak
+77 descriptors. See `lab/p4-lrl.sh` for a longer
+comparison including release, the later notification
+reader and a test of async context across failures.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -23089,6 +23222,41 @@ the file. They're timing probes only. Retain the
 existing behavior on custom ports and reject a change
 if the window before the read offers little benefit.
 
+#### Can the checkout keep its Git helper?
+
+`lab/p5-lro.sh` compares two changes to helper
+lifetime on the same checkout. Start the next helper
+after the first has stopped and overlap startup with
+writing files. In a separate copy, keep the first
+helper alive until indexing finishes. Check the
+recorded owner and scope before the index commands.
+Two rotations per size, with setup. Times to prepare
+all destinations in ms.
+
+| Destination count × files | Release | `lrl-base` | Start early | Keep alive |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 32 | 1,316 | 1,366 | 1,362 | 1,050 |
+| 1 × 512 | 1,539 | 1,607 | 1,632 | 1,384 |
+| 4 × 2,048 | 5,987 | 5,906 | 6,260 | 5,957 |
+| 8 × 512 | 6,350 | 4,472 | 4,114 | 4,062 |
+
+Reject both. In `lro-guard` the supervisor really
+stops, then the harness substitutes an unconfirmed
+receipt. The single helper variant has already written
+the first file by then. All other variants keep that
+file absent. All three branch versions passed the
+three crash tests after metadata, file and index
+operations. Those tests alone miss this difference.
+
+Starting early saved 306 ms through exit at eight
+destinations, at about 21 CPU seconds either way.
+Median observed peak descriptors rose from 541 to 624
+and input p99 from 2.77 to 3.35 ms. At four, elapsed
+time rose from 8.95 to 9.33 s. A promise for another
+process buys little here. `lro-32-1`, `lro-512-1`,
+`lro-2048-4`, `lro-512-8` have the 32 matching
+runs. No observed survivors.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -26072,3 +26240,56 @@ The release had 446 updates and two resizes over
 100 ms. Peak 51 descriptors. No observed survivors.
 See `paired`, `visit.json`, `trace.json` and
 `terminal.bin` for the clocks, revisions and bytes.
+
+#### Style only the visible part of a long result
+
+`lab/p6-lqs.sh`. Keep the wrapped plain body.
+For a native card, try adding colors to the
+requested rows, either directly or a page of
+64 at a time. Include wrapped lines and headers.
+Keep custom renderers on the complete layout.
+Two rotations except one at 140k. Times to open
+at three widths / scroll 256 times at 60 columns,
+in ms. The open checks first, middle and last
+screens. The smaller cases also hash every styled
+row, so those times include painting the rest.
+
+| Result | `lqo-ok` | `lqp-fast` | Direct | Pages |
+| --- | ---: | ---: | ---: | ---: |
+| 12k ASCII | 83 / 2 | 78 / 2 | 11 / 10 | 12 / 5 |
+| 140k ASCII | 1,506 / 2 | 593 / 2 | 98 / 10 | 100 / 5 |
+| 12k mixed | 1,101 / 3 | 768 / 3 | 277 / 42 | 282 / 19 |
+| 20 × 150 mixed, including hashes | 239 / 2 | 174 / 2 | 189 / 39 | 185 / 2 |
+
+At 12k mixed, scrolling took 0.26 ms p95
+directly, 0.71 with pages. Opening at 30
+columns alone still took 236 ms with pages.
+At 140k ASCII they reduced collected heap after
+open from 85 to 65 MiB vs the faster wrapper.
+All 55 processes agreed on the checks. No
+survivors. See `lqs-line-*` and `lqs-mixed-*`.
+Check how paging interacts with reuse and how
+much a second wrap costs in `lab/p6-lrt.sh`.
+
+#### Where did the queue reason go?
+
+`lab/p6-lrs.sh` captured 18-row conversation
+frames at 120, 60 and 30 columns. The branch
+kept the context percentage but the 30-column
+header could end at “Ready to” or “Waiti”.
+With 16,384 unfinished predecessors, even at
+120 it cut off in the fourth name. The renderer
+had already looked up and formatted the entire
+list. On `lrn-verified`, 48 redraws took 156 ms
+at 4,096 and 805 ms at 16,384 (profiled). The
+latter used 860 ms of CPU with 22.6 ms p95 per
+draw. The compact count alone took 127 ms across
+the same number of calls. With one parent pending
+out of 1,024, 24 draws took 14.8 ms.
+
+Compare giving the reason its own line when it
+doesn't fit, counting by scanning parents and
+using the count the scheduler already maintains.
+Keep the detailed inspector and check the last
+parent, including cleanup that's still unconfirmed.
+See `lab/p6-lrv.sh`.
