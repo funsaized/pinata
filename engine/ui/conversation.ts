@@ -282,6 +282,11 @@ function renderEntries(
   const thinkingHint = options.thinkingShortcut ?? "ctrl+t";
   const code = (value: string, language: string) =>
     options.presentation?.code(value, language, toolWidth) ?? lines(value, toolWidth);
+  // An expanded tool result can exceed the engine's argument limit.
+  function appendBlock(rows: string[]): void {
+    for (const row of rows) output.push(row);
+    output.push("");
+  }
   function paragraph(value: string, kind: TextBlock["kind"] = "markdown") {
     if (block.measuring && singleLine(value, contentWidth)) {
       const height = kind === "user" ? block.userHeight() : 1;
@@ -290,13 +295,13 @@ function renderEntries(
         return;
       }
     }
-    output.push(...markdown(value, kind), "");
+    appendBlock(markdown(value, kind));
   }
   const surface = (start: number, kind: ConversationSurface) => {
     if (!options.presentation?.surface) return;
     const rows = output.splice(start);
     while (rows.at(-1) === "") rows.pop();
-    output.push(...options.presentation.surface(kind, rows, width), "");
+    appendBlock(options.presentation.surface(kind, rows, width));
   };
   const card = options.presentation?.cardText;
   const title = (text: string, fallback: "error" | "strong" | "accent") =>
@@ -313,7 +318,7 @@ function renderEntries(
       : entry && object(entry.message);
     if (!message) {
       if (options.details) {
-        output.push(...markdown(JSON.stringify(value, null, 2)), "");
+        appendBlock(markdown(JSON.stringify(value, null, 2)));
       }
       continue;
     }
@@ -321,7 +326,7 @@ function renderEntries(
     const start = output.length;
     if (role === "assistant" && typeof message.errorMessage === "string" && message.errorMessage) {
       const reason = workerError(message.errorMessage);
-      output.push(...lines(reason, width).map((line) => paint("error", line)), "");
+      appendBlock(lines(reason, width).map((line) => paint("error", line)));
     }
     if (role === "toolResult") {
       const report = object(object(message.details)?.report);
@@ -329,18 +334,17 @@ function renderEntries(
         output.push(
           paint("strong", card?.("custom", "Worker report") ?? paint("accent", "Worker report")),
         );
-        if (typeof report.summary === "string") output.push(...markdown(report.summary), "");
+        if (typeof report.summary === "string") appendBlock(markdown(report.summary));
         const assessment = object(report.assessment);
         if (Array.isArray(assessment?.findings)) {
-          output.push(
-            ...markdown(
+          appendBlock(
+            markdown(
               assessment.findings
                 .map((finding) =>
                   typeof finding === "string" ? `- ${finding}` : `- ${JSON.stringify(finding)}`,
                 )
                 .join("\n"),
             ),
-            "",
           );
         }
         const extra = Object.fromEntries(
@@ -352,8 +356,7 @@ function renderEntries(
         if (assessmentExtra && Object.keys(assessmentExtra).length)
           extra.assessment = assessmentExtra;
         if (report.assessment && !assessment) extra.assessment = report.assessment;
-        if (Object.keys(extra).length)
-          output.push(...lines(JSON.stringify(extra, null, 2), width), "");
+        if (Object.keys(extra).length) appendBlock(lines(JSON.stringify(extra, null, 2), width));
         surface(start, "custom");
         continue;
       }
@@ -366,7 +369,7 @@ function renderEntries(
         ),
       );
       if (expanded && call?.args !== undefined) {
-        output.push(...code(JSON.stringify(call.args, null, 2), "json"), "");
+        appendBlock(code(JSON.stringify(call.args, null, 2), "json"));
       }
       const content = displayText(text(message.content));
       const raw =
@@ -389,7 +392,8 @@ function renderEntries(
               ? code(JSON.stringify(structured, null, 2), "json")
               : code(dependency ?? raw, "text");
         const previewRows = dependency ? 4 : 10;
-        output.push(...(expanded ? body : body.slice(0, previewRows)));
+        const shown = expanded ? body.length : Math.min(body.length, previewRows);
+        for (let row = 0; row < shown; row++) output.push(body[row]);
         if (!expanded && dependency)
           output.push(hint(fit(`Retained evidence${expansionHint}`, toolWidth)));
         else if (!expanded && body.length > previewRows)
@@ -427,7 +431,7 @@ function renderEntries(
             ),
           );
         if (role === "user" || role === "assistant") paragraph(body);
-        else output.push(...markdown(body), "");
+        else appendBlock(markdown(body));
       }
     }
     if (role === "custom" && body) surface(start, "custom");
@@ -444,7 +448,7 @@ function renderEntries(
           if (expanded) {
             output.push(title(fit(label, toolWidth), "strong"));
             if (item.arguments !== undefined)
-              output.push(...code(JSON.stringify(item.arguments, null, 2), "json"), "");
+              appendBlock(code(JSON.stringify(item.arguments, null, 2), "json"));
           } else if (item.name !== "submit_result") {
             output.push(title(fit(label, toolWidth), "accent"));
           }
@@ -453,10 +457,9 @@ function renderEntries(
           }
         } else if (item?.type === "thinking" && String(item.thinking ?? "").trim()) {
           if (options.showThinking) {
-            output.push(
-              ...(options.presentation?.thinking?.(displayText(String(item.thinking)), width) ??
-                markdown(String(item.thinking)).map((line) => paint("muted", line))),
-              "",
+            appendBlock(
+              options.presentation?.thinking?.(displayText(String(item.thinking)), width) ??
+                markdown(String(item.thinking)).map((line) => paint("muted", line)),
             );
           } else {
             output.push(

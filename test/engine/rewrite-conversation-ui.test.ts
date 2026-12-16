@@ -76,6 +76,27 @@ test("literal paragraphs match Pi at wrap boundaries and send markup through the
   }
 });
 
+test("a large tool card expands and scrolls without passing every row as an argument", () => {
+  initTheme("dark", false);
+  const count = 140_000;
+  const content = "first\n" + "line\n".repeat(count - 2) + "last";
+  const entries = [{ message: { role: "toolResult", toolName: "bash", content } }];
+  const presentation = {
+    ...piConversationPresentation(),
+    code: (value: string) => value.split("\n"),
+    surface: (_kind: string, rows: string[]) => rows,
+  };
+  const options = { width: 60, paint: createPaint("terminal-default"), presentation };
+  const preview = renderConversation(entries, { ...options, expanded: false });
+  assert.match(stripTerminalSequences(preview.join("\n")), /139990 more lines/);
+  const layout = conversationLayout(entries, { ...options, expanded: true });
+  const view = new ConversationViewport();
+  assert.deepEqual(view.visible([layout], 3, true), ["line", "last", ""]);
+  assert.equal(layout.length, count + 2);
+  view.move(-count);
+  assert.deepEqual(view.visible([layout], 3, false).slice(1), ["first", "line"]);
+});
+
 test("a plain tail reads only visible blocks and measures hidden cards without displaying them", () => {
   initTheme("dark", false);
   const native = piConversationPresentation();
