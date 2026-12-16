@@ -11042,6 +11042,57 @@ it is rejected and read the current snapshot directly.
 The three-version comparisons above use the corrected
 driver.
 
+#### Give input a turn before publishing large admissions
+
+`a1cea07` keeps the writer and publishes one complete
+transition. For at least 64 new workers or 256 resolved
+assignments, cross a poll phase instead of waiting a
+fixed interval. The first immediate can run in the same
+turn as the caller. The second allows input to run.
+Split validation from freezing the detached result if
+the preceding work used a millisecond. A single schema
+parse can still take much longer.
+
+`lab/p3-knf.sh`, Node 26.14, Btrfs. Six rotations of
+v0.2.2, `kmy-ok` before this edit and `knf-ok`. Send
+a timestamp from another process every 2 ms. Measure
+to the receiving callback during a sequence of durable
+adds. Then cancel the entire run four times, retry
+requests and reopen. No providers. Medians in ms.
+
+| Workers per add × adds | Write | Input p99 | Loop p99 | Four stops | Reopen |
+| --- | --- | --- | --- | --- | --- |
+| 64 × 1 | 31 / 31 / 32 | 15.4 / 15.5 / 6.2 | 16.2 / 15.6 / 7.7 | 22 / 17 / 19 | 32 / 22 / 21 |
+| 128 × 8 | 148 / 141 / 140 | 20.2 / 23.6 / 11.1 | 11.3 / 10.4 / 5.5 | 152 / 99 / 91 | 350 / 171 / 169 |
+| 1,000 × 1 | 161 / 138 / 129 | 85.5 / 39.3 / 26.2 | 85.7 / 38.9 / 27.0 | 143 / 121 / 108 | 351 / 167 / 169 |
+| 16 × 16 | 85 / 82 / 82 | 8.7 / 9.9 / 9.6 | 3.3 / 2.9 / 2.8 | 43 / 45 / 34 | 104 / 54 / 52 |
+
+Against the previous edit the paired p99 ratios in
+the first three rows were 2.45×, 2.18× and 1.52×.
+All 18 improved. At 64, write took a little longer
+in five of six. The 16-worker writes don't reach
+either threshold. Repeat the small cases and the
+boundary in `lab/p3-lql.sh`. For short writes p99
+is often just the slowest observation.
+
+At 1,000 the paired p99 ratio against release was
+3.27× (2.97–3.77, SD 0.33). Across all stages through
+exit, elapsed went from 1,423 to 996 ms, CPU from
+1,972 to 1,415 ms and peak sampled RSS from 320 to
+256 MiB. Most of the gain through exit predates
+this edit. Input p99 during cancellation was
+40.9 / 11.8 / 11.5 ms. These probes measure a
+serialized local command path, separate from launch
+and provider steering.
+
+Each `knf-<width>-<count>/hashes` has one journal
+digest and one checkpoint digest across all 18
+processes. `knf-probe-*` matched all 26 cases above
+on each of the three runtimes. `logs/knf-verify-*`
+includes 309 focused passes, the three-version
+lifecycle subset, check, API, generated reference
+and installed package checks.
+
 #### Rechecking the import cost in an isolated process
 
 `lab/p3-lqd.sh` builds a file with the same static
@@ -11057,6 +11108,39 @@ cache results to decide whether to try any of these
 on a supervised process. A 20% saving in module load
 would still leave enrollment, local model refresh and
 the first tool round.
+
+#### Does moving Pi imports earlier help the first worker?
+
+`lqd-cold`, `lqd-warm`, same import list and Node
+26.14. Four fresh processes per arm with an empty
+compile cache, then one primer per arm and four
+fresh processes sharing only that arm's cache.
+Medians in ms. The last two columns include process
+startup, cache publication, two forced collections
+and exit. No provider, shell tool or supervisor.
+
+| Import strategy | Empty load | Primed load | Empty elapsed | Primed elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 649 | 431 | 807 | 508 |
+| SDK first | 657 | 442 | 817 | 520 |
+| Parallel SDK | 659 | 436 | 828 | 512 |
+| Forwarding hook | 659 | 445 | 821 | 522 |
+| Synchronous file reads | 649 | 441 | 809 | 515 |
+| Require SDK | 655 | 445 | 814 | 522 |
+| Require parts | 664 | 442 | 821 | 522 |
+
+Direct import used 644 ms on the main thread in
+the empty run. Whole CPU was 1,101 / 694 ms and
+peak RSS 188 / 168 MiB. Moving work to synchronous
+reads made little difference. The direct require
+of the entry failed with `ERR_REQUIRE_ASYNC_MODULE`
+(`lqd-require-entry`). In `lqd-trace` the loader
+saw 1,863 modules including 668 from TypeBox, 228
+from the coding agent and 192 from pi-ai. Counts
+alone don't tell us which evaluations we can skip.
+Reject these designs at screening. None approached
+the threshold, even without the remaining process
+costs.
 
 ### Preparing skill resources for independent workers
 
@@ -11488,6 +11572,37 @@ between short and long jobs while both have work. Count
 the last completion, repeat, descriptor pressure, input
 delay, setup and shutdown. Require progress for both
 groups when more work arrives.
+
+#### Can the next short install finish while the large ones make progress?
+
+`lab/p3-lpr.sh` reuses the arrival patterns, independent
+destinations, digest and file checks above. Two rotations
+per arm on Btrfs. P95 short completion from scheduled
+arrival, first installs in ms. The last two columns
+are first / last for uniform installs. Compare within
+a series. Btrfs wall time varied considerably between
+series.
+
+| Queue | 28 + 4 | 8 + 24 | 1 + 15 | 64 × 48 | 16 × 256 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v0.2.2 | 52 | 195 | 34 | 1,898 / 1,997 | 4,234 / 4,291 |
+| 8f297f3 | 674 | 854 | 84 | 1,830 / 1,947 | 2,496 / 2,526 |
+| Always serve last 16 first | 44 | 179 | 140 | 1,240 / 2,267 | 2,956 / 3,193 |
+| Serve up to four finishing files per longer job's file | 49 | 222 | 38 | 1,326 / 2,477 | 2,542 / 2,734 |
+| Alternate, rotate older jobs every four batches | 76 | 312 | 49 | 121 / 2,008 | 3,575 / 4,429 |
+
+With 28 long jobs, serving four finishing files per
+longer job's file (`lpr-semi`) cut time from 4.54 s
+on the branch to 3.96 s through exit, including
+repeat installation. It used 4.94 s CPU and peaked
+at 61 descriptors. The 64-worker uniform case took
+longer, 3.71 → 4.18 s. Strict preference can starve
+longer jobs. Reject it regardless of the first
+completion. `logs/lpr-timing` and `calls-*.json` retain
+the other variants and individual arrivals. Try more
+file counts across the queue boundaries with pinned
+descriptors, failed callbacks and overlapping long
+installs (`lab/p3-lqf.sh`).
 
 ## Long-running sessions and verified histories
 
@@ -24870,3 +24985,84 @@ handling. Check a short search, pasted text, a joined
 emoji, a combining accent and a flag. Require a visible
 caret on overflow, unchanged query contents, a complete
 shortcut and bounded rows at all three widths.
+
+`lqc-mixed-4096`, three rotations. The prior branch
+took 169 ms to erase 192 graphemes with a render
+after each. Direct deletion took 94 ms but still hid
+the caret. Calling Pi's width and column functions on
+the full query took 371 ms and retained 4.3 MiB more
+after closing. Walking back from the caret took 98 ms.
+Keep the latter with checks for zero-width text and
+exact fits.
+
+`1fd51cd`, `lab/p6-lqi.sh`. Eight rotations on Node
+26.14 against release and `knf-ok`. Use Fleet with
+128 workers, the real input handler and render into
+a memory terminal. Change width every eight keys
+(30, 60, 120). Refill the short queries between
+passes. Include yields and assertions in elapsed.
+Per-key p95 ends when render returns. This test
+doesn't measure terminal transport.
+
+| Query, presses | Elapsed, release / previous / chosen, ms | Paired vs release, range (SD) | Key p95, ms | Loop p99, ms |
+| --- | ---: | ---: | ---: | ---: |
+| 4,096 mixed, 192 | 185 / 173 / 94 | 1.92×, 1.80–2.09 (0.09) | 1.39 → 0.72 | 1.93 → 1.52 |
+| 8,192 ASCII, 192 | 179 / 178 / 52 | 3.40×, 3.09–3.70 (0.19) | 1.25 → 0.46 | 1.83 → 1.33 |
+| 24 mixed, 384 | 69 / 67 / 63 | 1.12×, 1.02–1.20 (0.05) | 0.28 → 0.26 | 1.60 → 1.37 |
+| 18 ASCII, 432 | 71 / 62 / 54 | 1.30×, 1.20–1.37 (0.06) | 0.25 → 0.21 | 1.40 → 1.61 |
+
+All 32 elapsed pairs improved. Handler alone for long
+ASCII went from 135 to 6.5 ms (20.61×), but painting
+the visible suffix cost 38 → 41 ms. On mixed text,
+painting went from 73 to 76 ms. Through process exit
+the two long cases took 422 → 329 and 411 → 291 ms,
+CPU 534 → 441 and 525 → 405 ms. Peak RSS held near
+116 MiB for long mixed, rose from 111 to 116 for
+long ASCII and 106 to 118 for short mixed. Collected
+heap after closing rose by at most 0.13 MiB against
+release and fell slightly against the previous edit.
+
+Manually checked `lqi-mixed-4096/lqi-ok-1/frames.json`
+at all three widths. The end and caret stay visible.
+The 30-column hint says to clear with Ctrl+U. After
+Enter, the slash hint works again. `lqi-check-*`
+matched 28,672 combinations of text, width and mode
+on each of Node 22.19, 24.19 and 26.14 against full
+segmentation. `logs/lqi-visible-*` records check, API,
+generated reference, installation, 241 focused passes
+and the three-version subset.
+
+#### Move in the action menu while the run changes
+
+`lab/p6-lqg.sh` drives a real PTY with a scripted
+source of 24,576 queued assignments. Put eight into
+preparation every 40 ms for 256 transitions. Send
+eight arrow keys and resize to 60, 30, 120 and 60
+columns. Verify the selected worker, action, hidden
+counts and the actual resulting frames. Three initial
+rotations against `kmy-ok`. On the unfiltered menu
+p95 request went from 29 to 27 ms and the matching
+PTY write from 99 to 69 ms. Filtered, 30 → 26 ms
+and 99 → 63 ms. No lost resizes.
+
+In `lqg-profile/kmy-ok-1`, action availability and stop
+scope alone used over 600 ms of sampled CPU. Try
+reading the current projection without retaining it,
+computing scope once, narrowing to unfinished work
+and reusing the answer across key and paint. Compare
+to a full scan including settled rows with unconfirmed
+cleanup. Keep filters and descendants exact. Require
+an improvement on the matching write, as well as no
+stale actions after a snapshot or execution update.
+
+#### Can the viewer expand a long tool result?
+
+`lab/p6-lqk.sh` measures retained tool cards from
+the first collapsed view through expansion, scrolling
+and resize. Include a single long result and a burst
+of ordinary results. Check exact remaining line
+counts, preview redaction and complete expanded rows.
+The view currently constructs the entire body before
+showing ten rows. It also passes some unbounded arrays
+as function arguments. Check both cost and behavior
+before choosing a replacement.
