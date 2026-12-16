@@ -1032,20 +1032,28 @@ export class ScreenRouter {
     this.fleetCache = undefined;
     this.beforeSearch = undefined;
   }
-  // Admission appends assignments in sequence order. Preserve the last
-  // search result and collect new hits until a frame or key needs them.
-  // Other queries and edits still need the current projection.
-  private refreshSearch(added?: readonly Assignment[]): void {
+  // A change to execution leaves all searchable fields intact. Refresh
+  // a match so the caller sees the new row. A snapshot replaces all rows.
+  private refreshSearch(added?: readonly Assignment[], edited?: Assignment): void {
     const cached = this.searchCache;
-    if (!added || !cached?.search || !this.search) {
+    const state = this.viewState;
+    if (
+      !cached?.search ||
+      !this.search ||
+      (!added && !edited) ||
+      (edited && matchesSearch(state, edited, cached.search))
+    ) {
       this.searchCache = undefined;
       return;
     }
-    const state = this.viewState;
-    cached.prior = undefined;
+    if (!edited || (cached.prior && matchesSearch(state, edited, cached.prior.search)))
+      cached.prior = undefined;
     cached.all = undefined;
     cached.assignments = state.assignments;
     cached.workers = state.workers;
+    // Admission appends in sequence order. Collect hits until a frame
+    // needs them, without mutating results already returned to a caller.
+    if (!added) return;
     for (const assignment of added) {
       const row = state.assignments[assignmentKey(assignment.ref)];
       if (matchesSearch(state, row, cached.search)) {
@@ -1056,7 +1064,7 @@ export class ScreenRouter {
   }
 
   private refreshFleetRows(edited?: Assignment, added?: readonly Assignment[]): void {
-    this.refreshSearch(added);
+    this.refreshSearch(added, edited);
     // An active worker can appear on Finished as a parent or a revealed
     // dependency. Keep the tree only if we know the edited row was absent
     // and it still doesn't belong. New assignments and snapshots reset it.
@@ -1119,7 +1127,11 @@ export class ScreenRouter {
       return cached.nodes;
     const source = matched === "finished" ? this.matchingAssignments() : matched;
     const include =
-      !this.search && this.filter === "unfinished" && !completing && !this.revealedAssignment
+      this.filter === "unfinished" &&
+      !completing &&
+      !this.revealedAssignment &&
+      (!this.search ||
+        queuedCount(this.viewState) + occupiedCount(this.viewState) === this.assignmentCount)
         ? source
         : source.filter(
             (assignment) =>
@@ -1222,6 +1234,9 @@ export class ScreenRouter {
       cached.additions = undefined;
     }
     if (cached?.search === search) return cached.matched;
+    // An extension of a miss still misses. Keep the shorter prefix so
+    // backspace can reuse it too. Admissions above may add new matches.
+    if (cached && !cached.matched.length && search.startsWith(cached.search)) return cached.matched;
     if (cached?.prior?.search === search) {
       const { matched } = cached.prior;
       this.searchCache = { ...cached, search, matched, prior: undefined };

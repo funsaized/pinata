@@ -577,6 +577,63 @@ test("Fleet search sees new matches without mutating earlier results or reusing 
     ["Trace 二", "Trace 三", "Trace 二 again"],
   );
   assert.deepEqual(router.selected, found[1].ref);
+
+  router.search = "Reread";
+  const miss = router.matchingAssignments();
+  assert.deepEqual(miss, []);
+  router.search += " tomorrow";
+  assert.equal(router.matchingAssignments(), miss);
+  await follow("Reread today");
+  assert.deepEqual(router.matchingAssignments(), []);
+  router.search = "Reread";
+  assert.deepEqual(
+    router.matchingAssignments().map((item) => item.task),
+    ["Reread today"],
+  );
+  assert.deepEqual(miss, []);
+});
+
+test("Fleet keeps a missed search across execution changes and updates matches on backspace", async (t) => {
+  const source = new CountedSource(uiState(12));
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  router.searching = true;
+  router.search = "Worker-1";
+  const prefix = router.matchingAssignments();
+  assert.equal(prefix.length, 4);
+  router.search = "Worker-13";
+  const empty = router.matchingAssignments();
+  assert.deepEqual(empty, []);
+  router.search += "3";
+  assert.equal(router.matchingAssignments(), empty);
+  router.search += "7";
+  assert.equal(router.matchingAssignments(), empty);
+  const prepare = async (index: number) => {
+    const ref = prefix[index].ref;
+    await source.emit(
+      source.commit({ kind: "assignment_state", ref, execution: { phase: "preparing" } }),
+    );
+  };
+  await prepare(0);
+  assert.equal(router.matchingAssignments(), empty);
+  router.search = "Worker-13";
+  assert.equal(router.matchingAssignments(), empty);
+  router.search = "Worker-1";
+  const current = router.matchingAssignments();
+  assert.equal(current[0].execution.phase, "preparing");
+  assert.equal(prefix[0].execution.phase, "queued");
+  router.search = "worker-10";
+  const match = router.matchingAssignments();
+  assert.equal(match.length, 1);
+  await prepare(2);
+  assert.equal(router.matchingAssignments(), match);
+  await prepare(1);
+  assert.equal(router.matchingAssignments()[0].execution.phase, "preparing");
+  assert.equal(match[0].execution.phase, "queued");
+  router.search = "";
+  assert.deepEqual(router.matchingAssignments(), Object.values(source.state.assignments));
 });
 
 test("Fleet includes consecutive follow-ups and closes a stop menu with an outdated scope", async (t) => {
