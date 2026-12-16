@@ -365,6 +365,47 @@ test("private response batches fork tables only across retained viewer revisions
   assert(!Object.hasOwn(retained.attempts["worker-2"].responses, "later"));
 });
 
+test("Fleet follows the first queued row between frames and keeps a visible ancestor", async (t) => {
+  const source = new CountedSource(uiState(132));
+  const rows = Object.values(source.state.assignments);
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet");
+  router.setFilter("queued");
+  const nodes = t.mock.method(router, "fleetNodes");
+  const prepare = (index: number) =>
+    source.emit(
+      source.commit({
+        kind: "assignment_state",
+        ref: rows[index].ref,
+        execution: { phase: "preparing" },
+      }),
+    );
+  for (let i = 0; i < rows.length; i++) {
+    assert.deepEqual(router.selected, rows[i].ref);
+    await prepare(i);
+  }
+  assert.equal(router.selected, undefined);
+  assert.equal(nodes.mock.callCount(), 0);
+  assert.deepEqual(router.fleetAssignments(), []);
+  router.setFilter("unfinished");
+  assert.deepEqual(router.selected, rows[0].ref);
+
+  source.epoch = "replacement";
+  source.state = uiState(3);
+  source.state.workers[rows[2].ref.worker].parentAssignment = rows[1].ref;
+  await source.emit(source.snapshot());
+  router.setFilter("queued");
+  router.navigate("fleet", rows[1].ref);
+  await prepare(1);
+  assert.deepEqual(router.selected, rows[1].ref);
+  assert.deepEqual(
+    router.fleetAssignments().map((row) => row.ref),
+    rows.slice(0, 3).map((row) => row.ref),
+  );
+});
+
 test("Fleet keeps a direct search hit between frames and reselects after filtering or collapse", async (t) => {
   const state = uiState(35);
   const rows = Object.values(state.assignments);

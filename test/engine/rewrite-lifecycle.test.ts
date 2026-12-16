@@ -58,6 +58,7 @@ import {
   assignmentOrder,
   assignmentCount,
   firstAssignmentKey,
+  firstOutstandingAssignment,
   cancelledQueue,
   assignmentsForWorkers,
   childCompletionId,
@@ -890,6 +891,35 @@ function scannedReadiness(state: CoreState): Record<string, ReadinessReason> {
   }
   return reasons;
 }
+
+test("the first outstanding row follows both queues, ties and retained cleanup", () => {
+  const world = fixture([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  const check = (state: CoreState) => {
+    const rows = outstandingAssignments(state);
+    assert.equal(firstOutstandingAssignment(state, "unfinished"), rows[0]);
+    assert.equal(
+      firstOutstandingAssignment(state, "queued"),
+      rows.find((row) => row.execution.phase === "queued"),
+    );
+  };
+  check(initialState("run"));
+  check(indexSnapshot(initialState("run")));
+  check(world.state);
+  world.start(ref("b"));
+  check(world.state);
+  world.start(ref("a"));
+  world.outcome(ref("a"));
+  world.cleanup(ref("a"), "unconfirmed");
+  world.settle(ref("a"), "interrupted", "unconfirmed");
+  check(world.state);
+  const wire = structuredClone(world.state);
+  wire.assignments[assignmentKey(ref("c"))].sequence =
+    wire.assignments[assignmentKey(ref("a"))].sequence;
+  check(wire);
+  check(indexSnapshot(wire));
+  world.start(ref("c"));
+  check(world.state);
+});
 
 test("scoped assignment selection preserves order and unconfirmed cleanup", () => {
   const world = fixture(Array.from({ length: 256 }, (_, index) => ({ id: "w" + index })));

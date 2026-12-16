@@ -35,6 +35,8 @@ import {
   occupiedCount,
   queuedCount,
   firstAssignmentKey,
+  firstOutstandingAssignment,
+  nestedWorkerIds,
   dependentAssignments,
   outstandingAssignments,
   readinessFor,
@@ -499,7 +501,7 @@ export class ScreenRouter {
     if (!this.selected && !this.definition) this.selected = this.firstAssignment();
     const previousSelection = this.selected && assignmentKey(this.selected);
     if (this.screen === "fleet") {
-      if (!this.selectionVisible(previousSelection)) this.selectVisible();
+      this.reconcileSelection(previousSelection);
       if (previousSelection !== (this.selected && assignmentKey(this.selected))) {
         this.cancelWorkspaceFocus();
         this.cancelPatch();
@@ -949,17 +951,30 @@ export class ScreenRouter {
     return positions.get(assignment) ?? -1;
   }
   // Commits often arrive between frames. A direct match stays visible
-  // unless a collapsed ancestor can hide it. For context rows, reveals
-  // and fallback selection, consult the actual tree.
-  private selectionVisible(key: string | undefined): boolean {
+  // unless a collapsed ancestor can hide it.
+  private reconcileSelection(key: string | undefined): void {
     const state = this.viewState;
     const row = key && state.assignments[key];
-    if (!row || (this.collapsed.size && state.workers[row.ref.worker].parentAssignment))
-      return false;
-    return (
+    if (
+      row &&
+      !(this.collapsed.size && state.workers[row.ref.worker].parentAssignment) &&
       matchesFleetFilter(state, row, this.filter) &&
       (!this.search || matchesSearch(state, row, this.search.toLowerCase()))
-    );
+    )
+      return;
+    // When focus leaves a flat queue we only need its first remaining
+    // row. Branches, reveals and searches need the actual tree.
+    if (
+      (this.filter === "unfinished" || this.filter === "queued") &&
+      !this.search &&
+      !this.searching &&
+      !this.revealedAssignment &&
+      !nestedWorkerIds(state).length
+    ) {
+      this.selected = firstOutstandingAssignment(state, this.filter)?.ref;
+      return;
+    }
+    this.selectVisible();
   }
   // The next admission can still change the counters even while no
   // row can appear in this filter. A revealed dependency can bypass it.

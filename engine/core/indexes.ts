@@ -594,6 +594,25 @@ export function outstandingAssignments(state: CoreState): Assignment[] {
   return assignments;
 }
 
+// Match outstandingAssignments without merging both queues. A restored
+// snapshot can have tied sequences. Its stable sort puts queued rows first.
+export function firstOutstandingAssignment(
+  state: CoreState,
+  scope: "queued" | "unfinished",
+): Assignment | undefined {
+  const known = attached(state) ?? published.get(state);
+  if (!known)
+    return Object.values(state.assignments).find((row) =>
+      scope === "queued" ? row.execution.phase === "queued" : !completed(row),
+    );
+  const waiting = known.queued.pages[0]?.ids[0];
+  const queued = waiting ? state.assignments[waiting] : undefined;
+  const active = known.occupied.pages[0]?.ids[0];
+  if (scope === "queued" || !active) return queued;
+  const occupied = state.assignments[active];
+  return !queued || occupied.sequence < queued.sequence ? occupied : queued;
+}
+
 function outstandingLookupLimit(known: Indexes): number {
   return (known.queued.length + known.occupied.length) / 16;
 }
