@@ -5,7 +5,7 @@ import type { CoreState } from "../../engine/contracts/index.ts";
 import { describeReply } from "../../engine/headless/human.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
 import { renderScreen } from "../../engine/ui/render.ts";
-import { ScreenRouter } from "../../engine/ui/router.ts";
+import { startRouter } from "./rewrite-router-fixture.ts";
 import { UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 function status(state: CoreState): string {
@@ -62,9 +62,7 @@ test("Fleet and status preserve the selected model when the backend reports diff
     /Model +stub\/small \| high \| project models\.fixture\n +Observed +stub\/small \| off/,
   );
 
-  const router = new ScreenRouter(new UiSource(state));
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, new UiSource(state));
   router.navigate("fleet", ref);
   function render(width: number, ascii: boolean) {
     const rows = renderScreen(router, { width, height: 50, ascii, paint: createPaint("pinata") });

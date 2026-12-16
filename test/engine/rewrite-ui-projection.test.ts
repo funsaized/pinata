@@ -14,7 +14,7 @@ import { prepareControl } from "../../engine/core/control.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
 import { assignmentDecisions } from "../../engine/ui/projection.ts";
 import { renderScreen } from "../../engine/ui/render.ts";
-import { ScreenRouter } from "../../engine/ui/router.ts";
+import { startRouter } from "./rewrite-router-fixture.ts";
 import { tick, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 class CountedSource extends UiSource {
@@ -38,9 +38,7 @@ class CountedSource extends UiSource {
 
 test("UI projects ordered commits without snapshot reads or observing future source state", async (t) => {
   const source = new CountedSource();
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   const reads = source.reads;
   const workers = router.state.workers;
   const first = source.commit({ kind: "capacity_changed", maxConcurrent: 1 });
@@ -61,9 +59,7 @@ test("UI projects ordered commits without snapshot reads or observing future sou
 test("UI consumes snapshot payloads and resynchronizes gaps without losing local drafts", async (t) => {
   const source = new CountedSource();
   let now = 0;
-  const router = new ScreenRouter(source, { now: () => now });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { now: () => now });
   router.navigate("fleet");
   router.setDraft("Keep my unsent instructions");
   const selected = router.selected;
@@ -91,9 +87,7 @@ test("UI consumes snapshot payloads and resynchronizes gaps without losing local
 
 test("UI resynchronizes a new owner and keeps activity separate from committed state", async (t) => {
   const source = new CountedSource();
-  const router = new ScreenRouter(source, { mode: "observe" });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { mode: "observe" });
   const selected = router.selected;
   assert(selected);
   await source.activity(1, 1, "old owner");
@@ -114,9 +108,7 @@ test("UI resynchronizes a new owner and keeps activity separate from committed s
 test("UI ignores stale snapshots and clears elapsed evidence across snapshot resets", async (t) => {
   const source = new CountedSource();
   let now = 0;
-  const router = new ScreenRouter(source, { now: () => now });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { now: () => now });
   const stale = source.snapshot();
   const selected = router.selected;
   assert(selected);
@@ -140,9 +132,7 @@ test("UI ignores stale snapshots and clears elapsed evidence across snapshot res
 
 test("UI replaces coalesced activity snapshots and ignores their replay", async (t) => {
   const source = new CountedSource();
-  const router = new ScreenRouter(source, { mode: "observe" });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { mode: "observe" });
   const ref = router.selected;
   assert(ref);
   await source.activity(1, 1, "older text");
@@ -166,9 +156,7 @@ test("UI replaces coalesced activity snapshots and ignores their replay", async 
 
 test("an activity source keeps its ordinal when the assignment changes", async (t) => {
   const source = new CountedSource();
-  const router = new ScreenRouter(source, { mode: "observe" });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { mode: "observe" });
   const ref = { run: source.run, worker: "worker-1", assignment: 1 };
   const emit = (ordinal: number, text: string) =>
     source.emit({
@@ -220,9 +208,7 @@ function runningSource(workers = 2) {
 
 test("Attention follows each new sender, batched answers and cancellation on a live cursor", async (t) => {
   const source = runningSource(3);
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   router.setFilter("attention");
   const refs = Object.values(source.state.assignments).map(({ ref }) => ref);
@@ -324,9 +310,7 @@ test("Attention follows each new sender, batched answers and cancellation on a l
 
 test("private response batches fork tables only across retained viewer revisions", async (t) => {
   const source = runningSource();
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   const initial = router.state;
   for (const size of [8, 16]) {
@@ -368,9 +352,7 @@ test("private response batches fork tables only across retained viewer revisions
 test("Fleet follows the first queued row between frames and keeps a visible ancestor", async (t) => {
   const source = new CountedSource(uiState(132));
   const rows = Object.values(source.state.assignments);
-  const router = new ScreenRouter(source, { ui: { motion: "off" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "off" } });
   router.navigate("fleet");
   router.setFilter("queued");
   const nodes = t.mock.method(router, "fleetNodes");
@@ -413,9 +395,7 @@ test("Fleet keeps a direct search hit between frames and reselects after filteri
   const last = rows[34];
   for (const row of [child, last]) row.task = "Look for 雪";
   const source = new CountedSource(state);
-  const router = new ScreenRouter(source, { ui: { motion: "off" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "off" } });
   router.search = "FIXTURE look for 雪";
   router.navigate("fleet", child.ref);
   router.setFilter("queued");
@@ -480,9 +460,7 @@ test("Attention notices a new dependent outside the current search", async (t) =
   };
   state.latest[first.ref.worker] = 2;
   const source = new CountedSource(state);
-  const router = new ScreenRouter(source, { ui: { motion: "off" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "off" } });
   router.navigate("fleet");
   router.search = "find ME";
   router.setFilter("attention");
@@ -535,9 +513,7 @@ test("Attention notices a new dependent outside the current search", async (t) =
 
 test("Fleet search sees new matches without mutating earlier results or reusing stale rows", async (t) => {
   const source = new CountedSource(uiState(36));
-  const router = new ScreenRouter(source, { ui: { motion: "off" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "off" } });
   const worker = "worker-1";
   const caller = {
     kind: "coordinator" as const,
@@ -636,9 +612,7 @@ test("Fleet search sees new matches without mutating earlier results or reusing 
 
 test("Fleet keeps a missed search across execution changes and updates matches on backspace", async (t) => {
   const source = new CountedSource(uiState(12));
-  const router = new ScreenRouter(source, { ui: { motion: "off" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "off" } });
   router.navigate("fleet");
   router.searching = true;
   router.search = "Worker-1";
@@ -679,9 +653,7 @@ test("Fleet keeps a missed search across execution changes and updates matches o
 
 test("Fleet includes consecutive follow-ups and closes a stop menu with an outdated scope", async (t) => {
   const source = new CountedSource(uiState(1));
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   const worker = "worker-1";
   const grants = source.state.workers[worker].grants;
@@ -707,9 +679,7 @@ test("a visible lifecycle change leaves unrelated finished rows untouched", asyn
     for (const row of rows.slice(0, size))
       row.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
     const source = new CountedSource(state);
-    const router = new ScreenRouter(source, { ui: { motion: "off" } });
-    t.after(() => router.dispose());
-    await router.start();
+    const router = await startRouter(t, source, { ui: { motion: "off" } });
     let reads = 0;
     for (const row of Object.values(router.state.assignments).slice(0, size)) {
       const execution = row.execution;
@@ -753,9 +723,7 @@ test("Finished keeps unrelated rows but refreshes a visible parent that is still
   state.workers[child.ref.worker].parentAssignment = parent.ref;
   child.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
   const source = new CountedSource(state);
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   router.setFilter("finished");
   const nodes = router.fleetNodes();
@@ -791,9 +759,7 @@ test("a past failure leaves Attention when its final queued dependent starts", a
   first.after = [failed.ref];
   second.after = [failed.ref];
   const source = new CountedSource(state);
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   const frame = () =>
     stripTerminalSequences(
@@ -816,9 +782,7 @@ test("a past failure leaves Attention when its final queued dependent starts", a
 
 test("only responses for the visible assignment reload its transcript", async (t) => {
   const source = runningSource();
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   const nodes = router.fleetNodes();
   const response = (attemptId: string, status: "started" | "completed") =>
@@ -848,9 +812,7 @@ test("only responses for the visible assignment reload its transcript", async (t
 
 test("background activity repaints the selected transcript only when its excerpt is evicted", async (t) => {
   const source = runningSource(65);
-  const router = new ScreenRouter(source, { mode: "observe" });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { mode: "observe" });
   router.navigate("conversation");
   await tick();
   const selected = router.selected;
@@ -879,9 +841,7 @@ test("a live turn appears beside Preparing without advancing the recorded phase"
   const [assignment] = Object.values(source.state.assignments);
   const { ref } = assignment;
   assignment.execution = { phase: "preparing" };
-  const router = new ScreenRouter(source, { mode: "observe" });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { mode: "observe" });
   const frame = () =>
     stripTerminalSequences(
       renderScreen(router, { width: 140, height: 30, paint: createPaint("terminal-default") }).join(
@@ -927,9 +887,7 @@ test("a live turn appears beside Preparing without advancing the recorded phase"
 
 test("the widget reveals the latest excerpt when a visible tool finishes", async (t) => {
   const source = runningSource(8);
-  const router = new ScreenRouter(source, { mode: "observe", now: () => 1000 });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { mode: "observe", now: () => 1000 });
   const frame = () =>
     renderScreen(router, {
       width: 120,
@@ -965,9 +923,7 @@ test("the widget reveals the latest excerpt when a visible tool finishes", async
 
 test("Fleet retains off-screen progress and repaints the selected inspector and visible rows", async (t) => {
   const source = runningSource(64);
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   const frame = () =>
     renderScreen(router, {
@@ -1016,9 +972,7 @@ test("successive cleanup confirmations move interrupted workers out of the activ
       reasons: ["Supervisor did not reply"],
     };
   }
-  const router = new ScreenRouter(source, { ui: { motion: "off" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "off" } });
   router.navigate("fleet", active.ref);
   router.setFilter("unfinished");
   const retained = router.state;
@@ -1059,9 +1013,7 @@ test("successive cleanup confirmations move interrupted workers out of the activ
 
 test("committed events advance every revision without repainting hidden attempt details", async (t) => {
   const source = runningSource();
-  const router = new ScreenRouter(source, { now: () => 1000 });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { now: () => 1000 });
   router.navigate("fleet");
   const frame = () =>
     renderScreen(router, {
@@ -1116,9 +1068,7 @@ test("committed events advance every revision without repainting hidden attempt 
 
 test("a queued effect changes the displayed readiness immediately", async (t) => {
   const source = new CountedSource();
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   const ref = router.selected;
   assert(ref);
@@ -1144,9 +1094,7 @@ test("a queued effect changes the displayed readiness immediately", async (t) =>
 
 test("following checks the first page after gaps and only reuses a complete matching artifact", async (t) => {
   const source = new CountedSource();
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   const ref = router.selected;
   assert(ref);
   let digest = "a".repeat(64);

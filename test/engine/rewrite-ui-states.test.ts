@@ -17,6 +17,7 @@ import { composerAction, needsAttention, queueLabel } from "../../engine/ui/proj
 import { deliveryFeedback, recoverySummary } from "../../engine/ui/feedback.ts";
 import { searchTail, withoutLastGrapheme, workerLabel } from "../../engine/ui/text.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
+import { startRouter } from "./rewrite-router-fixture.ts";
 import { MemoryTerminal, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 test("presentation keeps controls, cleanup and attention separate", () => {
@@ -86,9 +87,7 @@ test("answered decisions leave attention whether the worker blocked or kept work
 });
 test("settlement before a delayed send reply retains exact consumption evidence", async (t) => {
   const source = new UiSource();
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   const [worker, other] = Object.values(source.state.assignments);
   const ref = worker.ref;
   router.navigate("conversation", ref);
@@ -150,9 +149,7 @@ test("Fleet measures the outer terminal once and keeps mouse targets on visible 
   const [running, queued] = Object.values(source.state.assignments);
   running.execution = { phase: "running" };
   queued.task = "Check " + "👩‍💻界".repeat(60);
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet", queued.ref);
   for (const outerWidth of [30, 42, 59, 60, 78, 80, 82, 100, 119, 120, 122, 150, 80]) {
     const width = outerWidth - 2;
@@ -194,9 +191,7 @@ test("compact Fleet rows use the free cells beside short statuses for the worker
   first.execution = { phase: "running" };
   second.execution = { phase: "preparing" };
   third.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
-  const router = new ScreenRouter(source, { ui: { motion: "reduced" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "reduced" } });
   router.navigate("fleet", first.ref);
   for (const ascii of [true, false]) {
     const hitRows = new Map<number, AssignmentRef>();
@@ -234,9 +229,7 @@ test("a queued conversation shows its reason and preserves the full dependency l
     source: "fixture",
     timestamp: 0,
   };
-  const router = new ScreenRouter(source, { ui: { motion: "off" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "off" } });
   router.navigate("conversation", child.ref);
   const draw = (outerWidth: number) => {
     const rows = renderScreen(router, {
@@ -296,9 +289,7 @@ test("a narrow Fleet dependency keeps its ordinal, cleanup warning and attention
   child.after = [parent.ref];
   child.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
   sibling.after = [parent.ref];
-  const router = new ScreenRouter(source, { ui: { motion: "off" } });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { ui: { motion: "off" } });
   router.navigate("fleet", parent.ref);
   router.moveFleetSelection(1);
   router.moveFleetSelection(1);
@@ -381,9 +372,7 @@ test("stop scope counts pending workers once across follow-ups, filters and clea
   const state = source.state;
   const [parent, child, other] = Object.values(state.assignments);
   parent.execution = { phase: "running" };
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet", parent.ref);
   router.setFilter("working");
   assert.match(
@@ -443,9 +432,7 @@ test("a run stop counts hidden and queued workers and cannot change scope during
   const [first] = Object.values(source.state.assignments);
   first.execution = { phase: "running" };
   source.state.workers["worker-2"].parentAssignment = first.ref;
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet", first.ref);
   router.setFilter("working");
   assert.match(
@@ -467,9 +454,7 @@ test("saved runs start on results and offer inspection without control", async (
   source.capabilities.live = source.capabilities.control = false;
   const [first] = Object.values(source.state.assignments);
   first.execution = { phase: "ended", cleanup: "confirmed", reason: "completed" };
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   assert.equal(router.filter, "finished");
   assert.equal(agentActions(router)[0].kind, "inspect");
@@ -547,9 +532,7 @@ test("details, dependency links and compact search keep a single visible input t
 
 test("an inspection reply cannot open over a newly opened conversation with the same worker", async (t) => {
   const source = new UiSource();
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   const ref = router.selected!;
   source.respond = async (input) => {
@@ -617,9 +600,7 @@ test("compact worker labels retain the identifying tail and exact ordinal", () =
 
 test("hidden activity remains available without repainting Fleet or a covered transcript", async (t) => {
   const source = new UiSource();
-  const router = new ScreenRouter(source, { mode: "observe" });
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source, { mode: "observe" });
   router.navigate("fleet");
   let renders = 0;
   router.onChange(() => renders++);
@@ -640,9 +621,7 @@ test("hidden activity remains available without repainting Fleet or a covered tr
 
 test("the original recovery receipt remains inspectable when the attempt finishes", async (t) => {
   const source = new UiSource();
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("conversation");
   const ref = router.selected!;
   source.respond = async () => ({
