@@ -234,10 +234,10 @@ export function reduceLifecycle(
         assignment.execution.phase === "ended" &&
         assignment.execution.cleanup === "unconfirmed"
       )
-        next.assignments = {
-          ...state.assignments,
-          [key]: { ...assignment, execution: { ...assignment.execution, cleanup: "confirmed" } },
-        };
+        next.assignments = update(state.assignments, key, {
+          ...assignment,
+          execution: { ...assignment.execution, cleanup: "confirmed" },
+        });
       return next;
     }
     case "session_checkpoint": {

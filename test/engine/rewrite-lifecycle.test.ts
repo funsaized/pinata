@@ -305,6 +305,55 @@ test("replacement readiness keeps FIFO, dependency and capacity waits distinct",
   );
 });
 
+test("late cleanup publishes one confirmed assignment at a time and keeps prior evidence", () => {
+  const world = fixture([{ id: "one" }, { id: "two" }, { id: "waiting", after: ["one", "two"] }]);
+  const targets = [ref("one"), ref("two")];
+  for (const target of targets) {
+    world.start(target);
+    world.cleanup(target, "unconfirmed");
+    world.settle(target, "interrupted", "unconfirmed");
+  }
+  const base = world.state;
+  const receipts = targets.map((target) => {
+    world.cleanup(target);
+    return validatedTransition(world.history[world.history.length - 1]);
+  });
+  const snapshots = new StateSnapshots();
+  let committed = indexSnapshot(structuredClone(base));
+  const initial = snapshots.capture(committed);
+  const writer = new ProjectionWriter(committed, snapshots);
+  const publish = receipts.map((receipt) => writer.stage(receipt));
+  assert.deepEqual(committed, base);
+  assert.equal(occupiedCount(committed), 2);
+  const cursor = new ProjectionCursor(base);
+  let expected = base;
+  for (const [index, receipt] of receipts.entries()) {
+    expected = reduce(expected, receipt, expected.revision + 1);
+    const replaced = cursor.advance(receipt, expected.revision);
+    assert.equal(replaced, base.assignments[assignmentKey(targets[index])]);
+    committed = publish[index]();
+    assert.deepEqual(cursor.current, expected);
+    assert.deepEqual(snapshots.capture(committed), expected);
+    assert.deepEqual(readiness(committed), readiness(expected));
+    assert.deepEqual(committed.results, base.results);
+    assert.equal(occupiedCount(committed), 1 - index);
+  }
+  assert.deepEqual(initial, base);
+  assert.deepEqual(
+    readyAssignments(committed).map((row) => row.ref),
+    [ref("waiting")],
+  );
+  assert.deepEqual(
+    replayTail(
+      base,
+      receipts.map((transition, i) => ({
+        record: { revision: base.revision + i + 1, transition },
+      })),
+    ),
+    world.state,
+  );
+});
+
 test("replacement uncertainty survives replay and cannot release dependencies or capacity", () => {
   const world = fixture([{ id: "base" }, { id: "dependent", after: ["base"] }], 1);
   const attemptId = world.start(ref("base"));

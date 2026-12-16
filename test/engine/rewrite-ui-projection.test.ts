@@ -905,6 +905,60 @@ test("Fleet retains off-screen progress and repaints the selected inspector and 
   assert.equal(paints, before + 1);
 });
 
+test("successive cleanup confirmations move interrupted workers out of the active view", async (t) => {
+  const source = runningSource(3);
+  const [first, second, active] = Object.values(source.state.assignments);
+  for (const row of [first, second]) {
+    row.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+    source.state.attempts[row.ref.worker].cleanup = {
+      status: "unconfirmed",
+      ownerEpoch: source.epoch,
+      identities: [row.ref.worker],
+      evidence: [],
+      reasons: ["Supervisor did not reply"],
+    };
+  }
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", active.ref);
+  router.setFilter("unfinished");
+  const retained = router.state;
+  const visible = () => router.fleetAssignments().map((row) => row.ref);
+  const stop = (attemptId: string) =>
+    source.emit(
+      source.commit({
+        kind: "cleanup_observed",
+        attemptId,
+        receipt: {
+          status: "stopped",
+          ownerEpoch: source.epoch,
+          identities: [attemptId],
+          evidence: [{ digest: "a".repeat(64), size: 4 }],
+        },
+      }),
+    );
+  let paints = 0;
+  router.onChange(() => paints++);
+  assert.deepEqual(visible(), [first.ref, second.ref, active.ref]);
+  assert.equal(router.finishedAttentionCount, 0);
+  await stop(first.ref.worker);
+  assert.deepEqual(visible(), [second.ref, active.ref]);
+  assert.equal(router.finishedAttentionCount, 1);
+  const afterFirst = paints;
+  assert(afterFirst > 0);
+  await stop(second.ref.worker);
+  assert(paints > afterFirst);
+  assert.deepEqual(visible(), [active.ref]);
+  assert.equal(router.finishedAttentionCount, 2);
+  const afterSecond = paints;
+  await stop(active.ref.worker);
+  assert.equal(paints, afterSecond);
+  assert.deepEqual(router.state, source.state);
+  for (const row of [first, second])
+    assert.deepEqual(retained.assignments[assignmentKey(row.ref)].execution, row.execution);
+});
+
 test("committed events advance every revision without repainting hidden attempt details", async (t) => {
   const source = runningSource();
   const router = new ScreenRouter(source, { now: () => 1000 });

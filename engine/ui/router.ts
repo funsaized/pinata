@@ -425,19 +425,15 @@ export class ScreenRouter {
       this.restoreProgress(event.progress);
     } else if (!changedOwner && event.revision <= this.viewState.revision) return;
     else if (!changedOwner && event.revision === this.viewState.revision + 1) {
-      // The cursor may reuse its private tables. Save the row and the
-      // readiness facts we need from this revision before advancing.
+      // The cursor may reuse its private tables. Read readiness before advancing.
       const { transition } = event;
-      if (transition.kind === "assignment_state")
-        edited = previous.assignments[assignmentKey(transition.ref)];
       if (transition.kind === "settled") {
         const key = assignmentKey(transition.result.ref);
-        edited = previous.assignments[key];
         blocked = dependentAssignments(previous, key)
           .filter((row) => readinessFor(previous, assignmentKey(row.ref)) === "dependency")
           .map((row) => row.ref);
       }
-      this.cursor.advance(transition, event.revision);
+      edited = this.cursor.advance(transition, event.revision);
       projectDecisions(previous, this.viewState, transition);
     } else {
       // A gap or a new owner requires an authoritative reset. Ordinary commits
@@ -458,7 +454,7 @@ export class ScreenRouter {
           : undefined;
       this.refreshFleetRows(edited, admitted);
     }
-    if (event.kind === "committed" && !this.affectsView(event.transition, previous)) return;
+    if (event.kind === "committed" && !this.affectsView(event.transition, edited)) return;
     if (event.kind === "committed" && this.source.capabilities.live && this.connectionAvailable)
       this.completions.observe(event.transition, this.viewState);
     if (event.kind === "committed" && event.transition.kind === "assignment_state") {
@@ -535,7 +531,7 @@ export class ScreenRouter {
 
   // Always reduce the committed event. Skip selection, preview and paint work
   // only when its fields cannot change this screen, its actions or feedback.
-  private affectsView(transition: Transition, previous: CoreState): boolean {
+  private affectsView(transition: Transition, edited: Assignment | undefined): boolean {
     const details =
       this.screen === "fleet"
         ? this.details
@@ -558,7 +554,7 @@ export class ScreenRouter {
       case "backend_enrolled":
         return false;
       case "cleanup_observed":
-        return previous.assignments !== this.viewState.assignments;
+        return edited !== undefined;
       case "inbox_not_delivered":
       case "inbox_state":
         return this.delivery?.id === transition.messageId;

@@ -244,9 +244,16 @@ export class ProjectionCursor {
     return this.projection;
   }
 
-  advance(transition: Transition, revision: number): void {
+  // Admission can insert several assignments. A lifecycle transition can
+  // replace one existing row. Return the prior row so a subscriber
+  // can refresh its view even when the table is reused.
+  advance(transition: Transition, revision: number): Assignment | undefined {
+    const state = this.projection;
+    let replaced: Assignment | undefined;
     const undo: Array<() => void> = [];
     const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+      if (table === state.assignments && Object.hasOwn(state.assignments, key))
+        replaced = state.assignments[key];
       if (!this.editable?.has(table)) {
         const next = copyAndSet(table, key, value);
         this.editable ??= new WeakSet();
@@ -261,9 +268,9 @@ export class ProjectionCursor {
       });
       return setOwned(table, key, value);
     };
-    const state = this.projection;
     try {
       this.projection = stageRevision(state, transition, revision, update);
+      return replaced;
     } catch (error) {
       for (const restore of undo.reverse()) restore();
       throw error;
