@@ -215,7 +215,9 @@ function treeLines(state: CoreState, nodes: TreeNode[], options: TreeOptions): s
         output.push(paint("muted", node.continuation + line));
     }
     if (assignment.execution.phase === "queued")
-      output.push(paint("muted", node.continuation + queueLabel(state, assignment, true)));
+      output.push(
+        paint("muted", node.continuation + queueLabel(state, assignment, { compact: true })),
+      );
     if (options.mode === "observe") {
       const activity = safePreview(displayText(options.activity?.get(key) ?? ""));
       let detail = action || activity || contextLabel(state, assignment.ref, ascii);
@@ -376,8 +378,16 @@ function conversationHeader(
     ? [identity, phase + access]
     : [identity + paint("muted", gap) + phase + access];
   const last = rows.length - 1;
-  if (execution.phase === "queued")
-    rows[last] += paint("muted", sep + displayText(queueLabel(router.viewState, assignment)));
+  if (execution.phase === "queued") {
+    const reason = displayText(
+      queueLabel(router.viewState, assignment, {
+        header: { width, label: (parent, space) => workerLabel(parent, space, ascii) },
+      }),
+    );
+    if (visibleWidth(rows[last] + sep + reason) <= width)
+      rows[last] += paint("muted", sep + reason);
+    else rows.push(paint("muted", reason));
+  }
   if (execution.phase === "ended" && execution.cleanup === "unconfirmed") {
     const warning = paint("error", "cleanup unconfirmed");
     if (visibleWidth(rows[last] + sep + warning) <= width) rows[last] += sep + warning;

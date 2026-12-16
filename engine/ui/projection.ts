@@ -12,7 +12,11 @@ import {
   type Transition,
 } from "../contracts/index.ts";
 import { steerTarget } from "../core/accept.ts";
-import { assignmentAttempts, dependentAssignments } from "../core/indexes.ts";
+import {
+  assignmentAttempts,
+  blockedDependencyCount,
+  dependentAssignments,
+} from "../core/indexes.ts";
 import { isOpenDecision } from "../core/messages.ts";
 import { readinessFor } from "../core/readiness.ts";
 import { assignmentUsage } from "../core/usage.ts";
@@ -306,33 +310,75 @@ export function matchesFleetFilter(
   }
 }
 
-export function queueLabel(state: CoreState, assignment: Assignment, compact = false): string {
+type QueueOptions = {
+  compact?: boolean;
+  header?: { width: number; label: (ref: AssignmentRef, width: number) => string };
+};
+
+function waitingLabel(state: CoreState, assignment: Assignment, options: QueueOptions): string {
+  const { compact, header } = options;
+  const width = header?.width ?? Infinity;
+  const prefix = "Waiting on ";
+  const countLabel = (count: number) => {
+    const label = prefix + count + " assignments";
+    return label.length <= width ? label : prefix + count;
+  };
+  // Each name needs at least "a/1 (queued)". Keep full details in
+  // the inspector. A clipped header can use the scheduler's count.
+  if (compact || header) {
+    const key = assignmentKey(assignment.ref);
+    const count =
+      state.assignments[key] === assignment ? blockedDependencyCount(state, key) : undefined;
+    if (count !== undefined && count > 1 && (compact || count * "a/1 (queued)".length > width))
+      return countLabel(count);
+  }
+  const blocked = assignment.after.filter((ref) => {
+    const parent = state.assignments[assignmentKey(ref)];
+    return !parent || !isFinished(parent);
+  });
+  if (!blocked.length) return "Waiting on dependencies";
+  if (compact && blocked.length > 1) return countLabel(blocked.length);
+  const labels = blocked.map((ref) => {
+    const name = ref.worker + "/" + ref.assignment;
+    if (compact) return name;
+    const parent = state.assignments[assignmentKey(ref)];
+    const phase = parent ? executionLabel(parent) : "unavailable";
+    const warning = parent?.execution.phase === "ended" ? "; cleanup unconfirmed" : "";
+    return name + " (" + phase + warning + ")";
+  });
+  const full = prefix + labels.join(", ");
+  if (!header || full.length <= width) return full;
+  if (blocked.length > 1) return countLabel(blocked.length);
+  const [ref] = blocked;
+  if (state.assignments[assignmentKey(ref)]?.execution.phase === "ended") {
+    const warning = " cleanup unconfirmed";
+    return header.label(ref, width - warning.length) + warning;
+  }
+  return prefix + header.label(ref, width - prefix.length);
+}
+
+export function queueLabel(
+  state: CoreState,
+  assignment: Assignment,
+  options: QueueOptions = {},
+): string {
+  const width = options.header?.width ?? Infinity;
   const reason = readinessFor(state, assignmentKey(assignment.ref)) ?? "dependency";
   switch (reason) {
-    case "dependency": {
-      const blocked = assignment.after.filter((ref) => {
-        const dependency = state.assignments[assignmentKey(ref)];
-        return !dependency || !isFinished(dependency);
-      });
-      if (!blocked.length) return "Waiting on dependencies";
-      if (compact && blocked.length > 1) return `Waiting on ${blocked.length} assignments`;
-      const labels = blocked.map((ref) => {
-        const name = `${ref.worker}/${ref.assignment}`;
-        if (compact) return name;
-        const dependency = state.assignments[assignmentKey(ref)];
-        const phase = dependency ? executionLabel(dependency) : "unavailable";
-        return `${name} (${phase}${dependency?.execution.phase === "ended" ? "; cleanup unconfirmed" : ""})`;
-      });
-      return "Waiting on " + labels.join(", ");
-    }
+    case "dependency":
+      return waitingLabel(state, assignment, options);
     case "ready":
       return "Ready to start";
     case "capacity":
-      return compact ? "Waiting for slot" : "Waiting for a free execution slot";
+      return options.compact || width < "Waiting for a free execution slot".length
+        ? "Waiting for slot"
+        : "Waiting for a free execution slot";
     case "cancelled":
       return "Cancellation pending";
     case "effect_unconfirmed":
-      return "Waiting for execution recovery";
+      return width < "Waiting for execution recovery".length
+        ? "Waiting for recovery"
+        : "Waiting for execution recovery";
     default:
       return reason.replaceAll("_", " ");
   }

@@ -58,6 +58,7 @@ import {
   assignmentOrder,
   assignmentCount,
   firstAssignmentKey,
+  blockedDependencyCount,
   firstOutstandingAssignment,
   cancelledQueue,
   assignmentsForWorkers,
@@ -1444,6 +1445,12 @@ test("assignment indexes match scans across generated histories, cancellation an
     assert.deepEqual(outstandingAssignments(structuredClone(next)), outstanding);
     for (const key of Object.keys(next.assignments)) {
       assert.equal(readinessFor(next, key), expected[key]);
+      const blocked = next.assignments[key].after.filter((ref) => {
+        const parent = next.assignments[assignmentKey(ref)];
+        return parent.execution.phase !== "ended" || parent.execution.cleanup !== "confirmed";
+      }).length;
+      assert.equal(blockedDependencyCount(next, key), blocked);
+      assert.equal(blockedDependencyCount(cursor.current, key), blocked);
       assert.deepEqual(
         assignmentInputs(next, key),
         Object.values(next.inbox).filter((message) => assignmentKey(message.target) === key),

@@ -538,7 +538,7 @@ function activityLabel(
         safePreview(router.viewState.results[key]?.result.summary ?? "") || "Enter for transcript"
       );
     case "queued":
-      return queueLabel(router.viewState, assignment, true);
+      return queueLabel(router.viewState, assignment, { compact: true });
     case "preparing": {
       // The first model turn can precede the running revision. Show
       // its name now and keep the live timer in the inspector.

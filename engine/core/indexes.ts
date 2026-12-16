@@ -505,6 +505,12 @@ export function nestedWorkerIds(state: CoreState): readonly string[] {
   );
 }
 
+// Only a matching projection can answer without scanning the parents.
+export function blockedDependencyCount(state: CoreState, key: string): number | undefined {
+  const known = attached(state) ?? published.get(state);
+  return known && entryAt(known.entries, state, key).blocked;
+}
+
 export function dependentAssignments(state: CoreState, key: string): Assignment[] {
   const entry = entryAt(indexes(state).entries, state, key);
   return fromPages(entry.dependents, entry.earlierDependents, (id) => state.assignments[id]);

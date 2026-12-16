@@ -13,7 +13,7 @@ import {
   type ExecutionState,
   type StoredWorkerMessage,
 } from "../../engine/contracts/index.ts";
-import { composerAction, needsAttention } from "../../engine/ui/projection.ts";
+import { composerAction, needsAttention, queueLabel } from "../../engine/ui/projection.ts";
 import { deliveryFeedback, recoverySummary } from "../../engine/ui/feedback.ts";
 import { searchTail, withoutLastGrapheme, workerLabel } from "../../engine/ui/text.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
@@ -219,6 +219,65 @@ test("compact Fleet rows use the free cells beside short statuses for the worker
     assert.match(line("worker-10"), /worker-10\/1 +Queued$/);
     assert(rows.every((row) => visibleWidth(row) === 28));
   }
+});
+
+test("a queued conversation shows its reason and preserves the full dependency list after a resize", async (t) => {
+  const source = new UiSource(uiState(20));
+  source.capabilities.control = false;
+  const [child, ...parents] = Object.values(source.state.assignments);
+  child.after = parents.map((parent) => parent.ref);
+  const key = assignmentKey(child.ref);
+  source.state.contextUsage[key] = {
+    percent: 100,
+    tokens: 100,
+    window: 100,
+    source: "fixture",
+    timestamp: 0,
+  };
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("conversation", child.ref);
+  const draw = (outerWidth: number) => {
+    const rows = renderScreen(router, {
+      width: outerWidth - 2,
+      outerWidth,
+      height: 22,
+      paint: createPaint("terminal-default", { enabled: false }),
+    });
+    const header = rows.slice(0, 5).join("\n");
+    assert.match(header, /worker-1\/1/);
+    assert.match(header, /read-only/);
+    assert.match(header, /100\.0%/);
+    assert(rows.every((row) => visibleWidth(row) <= outerWidth - 2));
+    return header;
+  };
+  for (const width of [30, 60, 120, 30]) {
+    assert.match(draw(width), /Waiting on 19 assignments/);
+    const full = queueLabel(router.viewState, router.viewState.assignments[key]);
+    for (const parent of parents) assert(full.includes(parent.ref.worker + "/1 (queued)"), full);
+  }
+  for (const parent of parents.slice(2))
+    parent.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  const refresh = async () => {
+    source.state.revision++;
+    await source.emit(source.snapshot());
+  };
+  await refresh();
+  assert.match(draw(120), /Waiting on worker-2\/1 \(queued\), worker-3\/1 \(queued\)/);
+  assert.match(draw(30), /Waiting on 2 assignments/);
+  parents[0].execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  parents[1].execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  await refresh();
+  assert(
+    draw(30).includes(
+      workerLabel(parents[1].ref, 28 - " cleanup unconfirmed".length) + " cleanup unconfirmed",
+    ),
+  );
+  assert.match(draw(120), /Waiting on worker-3\/1 \(interrupted; cleanup unconfirmed\)/);
+  parents[1].execution = { phase: "ended", reason: "interrupted", cleanup: "confirmed" };
+  await refresh();
+  assert.match(draw(30), /Ready to start/);
 });
 
 test("a narrow Fleet dependency keeps its ordinal, cleanup warning and attention count", async (t) => {
