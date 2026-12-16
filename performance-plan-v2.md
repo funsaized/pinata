@@ -12053,6 +12053,41 @@ while both have work. Test at and just across
 the boundaries. Keep extension calls outside
 the queue.
 
+#### Classify a whole skill installation
+
+`lab/p3-lrz.sh`, two rotations on Btrfs, Node
+26.14. Compare using one queue with giving four
+of every five file operations to the shorter queue
+when both have work. Group by total file count
+including the entry file. Each heading shows long
+installs × support files and short installs × support
+files. Each pair shows p95 for short installs from
+intended arrival, then p95 for long installs from
+actual submission. First install in ms.
+
+| Work | v0.2.2 | Branch | Up to 32 | Up to 64 |
+| --- | ---: | ---: | ---: | ---: |
+| 28×128 + 4×1 | 57 / 3,238 | 675 / 2,548 | 53 / 2,443 | 59 / 2,546 |
+| 8×256 + 24×7 | 324 / 1,751 | 269 / 1,315 | 246 / 1,579 | 233 / 1,550 |
+| 8×256 + 8×25 | 364 / 1,514 | 322 / 1,490 | 219 / 1,511 | 260 / 1,994 |
+| 16×144 + 8×15 | 313 / 2,200 | 561 / 2,263 | 274 / 2,761 | 178 / 2,590 |
+| 12×384 + 4×32 | 525 / 4,567 | 1,040 / 6,497 | 705 / 6,180 | 127 / 3,780 |
+| 7×1,024 + 1×48 | 232 / 4,506 | 397 / 6,037 | 334 / 4,187 | 115 / 4,603 |
+| 12×128 + 20×64 | 1,295 / 1,799 | 1,509 / 1,787 | 1,562 / 1,898 | 1,868 / 2,374 |
+
+The first four rows include real tradeoffs. In the
+fifth, a 32-file limit misses the short jobs by one
+file. In the seventh even 64 misses them. All jobs
+take the regular queue and we still see swings of
+hundreds of ms. All 140 processes in these rows
+agreed on the checks, peak 109 descriptors, no
+sampled survivors. `lab/p3-lua.sh` repeats selected
+comparisons in eight rotations. Include a steady
+stream of arrivals on tmpfs and disk. In
+`lab/p3-luc.sh`, hold all 16 slots, queue both
+groups and inject an I/O failure. Require continued
+progress, independent files and successful retry.
+
 ### Reattaching after a long process command stream
 
 The first command after handoff reads and validates
@@ -12293,6 +12328,85 @@ for the rest of the stream. Include a long tail of
 checkpoints after one burst and mixtures of small
 and large records. Favor a simple rule that keeps the
 gains on small records and limits input stalls.
+
+#### How soon should replay overlap reads again?
+
+`lth-*`, four rotations. With four 512 Ki-character
+messages alternating with four checkpoints, waiting
+for four small records aligned the next batch with
+the next burst. Pipe p99 rose to 8.95 ms, versus
+2.56 on release and 2.41 when sampling the most
+recent group only. Disabling batches for the rest of
+the stream lost the benefit on a long tail. With two
+large inputs then small commands in a stream of 10k,
+release / last group / stay serial took 331 / 168 /
+337 ms. Input p99 took 3.94 / 5.14 / 3.58.
+
+With the last group rule, 512 × 128 Ki characters
+took 235 → 192 ms, CPU 264 → 204 and input p99
+0.88 → 0.88. But 96 × 1 Mi characters took 346 →
+470 ms and input 4.55 → 6.37. In all arms we saw
+both high and low system time. In `lth-input-96`
+the fast candidate scan had 53k minor faults
+and 72 ms system time, the slowest 171k and
+244 ms. Release showed the same split. The time
+to write the fixture already differed.
+
+All 124 processes including the descriptor and bad
+data checks matched. Peak 48 descriptors, no sampled
+survivors. Use 12 pairs in `lab/p3-ltm.sh` at
+the larger size, six elsewhere, eight on actual
+process handoffs. Keep the original heap and
+responsiveness tests. Include the slower runs.
+
+#### Retry and reattach after sampling the first command
+
+`lab/p3-ltm.sh` compares v0.2.2 with `lth-recent`.
+Node 26.14, Btrfs, eight fresh pairs on each real
+process. The handle keeps one ordinal and frame digest
+per command. Reread one file on a retry. A first scan
+reads one file, then up to four if the previous group
+had only small frames and no other reader is active.
+
+| Case | First attachment in ms | Retry in ms | Recover stopped in ms | Through exit in ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1 checkpoint | 4.07 → 4.32 | 0.34 → 0.46 | 10.63 → 10.37 | 1,261 → 1,273 |
+| 512 checkpoints | 22.75 → 12.77 | 0.30 → 0.42 | 29.31 → 18.96 | 4,578 → 4,543 |
+| 8 live inputs | 4.64 → 4.58 | 0.29 → 0.43 | 14.02 → 14.71 | 1,432 → 1,403 |
+| 256 late inputs | 123 → 101 | 0.29 → 0.41 | 132 → 107 | 3,600 → 3,353 |
+
+At 512 the attachment improved in all pairs, 1.73×
+(1.45–1.95, SD 0.15). A 128 Ki-character late input
+cost 0.57 → 1.01 ms to retry. With both handles,
+collected heap dropped from 142.94 to 14.73 MiB,
+9.70× (8.11–9.71, SD 0.56). After close it was
+14.79 → 14.92. No handles survived. Pipe p99 during
+attachment was 0.95 ms either way. Total CPU was
+3,677 → 3,507 ms, peak sampled RSS 683 → 564 MiB.
+The paired time through exit was only 1.03×
+(0.77–1.15, SD 0.13).
+
+For the file-only scan, six pairs with 10k checkpoints
+gave 281 → 138 ms (2.00×, 1.95–2.23, SD 0.11).
+Pipe p99 was 0.92 → 0.93, but during the stop scan
+it rose 0.16 → 0.73. At 512 × 128 Ki characters
+the index took 239 → 197 ms, 1.21× (1.08–1.34,
+SD 0.10), pipe p99 0.91 → 0.93. At 96 × 1 Mi
+characters, 12 pairs, heap fell from 203 to 12.43
+MiB. Time rose 441 → 475 ms, 0.93× (0.67–1.44,
+SD 0.30) and pipe p99 4.71 → 5.86. Inserting 12
+small checkpoints first gave 450 → 469 ms and
+5.07 → 5.31. All 160 processes agreed within each
+fixture. Peak 106 descriptors, no sampled survivors.
+
+In `lrj-input-512/lqw-ok-1` the profile attributed
+64 ms to canonical encoding and 48 to the digest.
+`lab/p3-ltu.sh` separates the file decoding cost
+from building and hashing the entire JSON string.
+Keep the same digest for reordered objects, non-ASCII,
+quotes, controls and unpaired surrogates. Require
+parity on input delay and a measured saving on the
+real process before taking on another encoding path.
 
 ## Long-running sessions and verified histories
 
@@ -15070,6 +15184,153 @@ weak reference, or tracking the last 32 workers.
 Require full rehash on every path. The three
 `lsr-*` comparisons and trace matched in all 95
 processes, no sampled survivors, peak 79 descriptors.
+
+#### Recheck the private restore buffer and write
+
+`lab/p4-lrp.sh` compares reading directly into a slot,
+keeping a scratch buffer, dropping a copy for a writer that
+copies immediately and combining those changes. Three
+rotations on eight serial 10k restores, twelve rounds.
+Reading into a slot took 4,394 vs 4,386 ms with the
+ordinary reader. After close and collection, RSS fell
+from 330 to 326 MiB. Combining that with dropping
+the copy took 4,189 ms and 319 MiB. The comparison
+without per-worker proofs used 314 MiB. A custom
+writer can hold or mutate those bytes. Keep the copy.
+
+`lab/p4-lsl.sh` writes rehashed chunks directly to a
+private session file when both digests match. Compare
+a minimum file size of 1 MiB and a control that joins
+the buffers before writing. Three rotations in series,
+two in parallel. Sum of the work in ms and resident
+memory in MiB after close, collection and a 100 ms wait.
+Use the same native diagnostics and timing boundaries
+as the allocator experiment. No provider runs.
+
+| Layout, rounds | `lrl-base` | `lrl-tested` | Vector | At least 1 MiB | Join |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8 × 10k serial, 12 | 6,546 / 302 | 4,403 / 325 | 4,155 / 336 | 4,150 / 336 | 4,303 / 330 |
+| 32 × 1k, 10 | 3,556 / 341 | 2,506 / 302 | 3,622 / 316 | 2,513 / 305 | 2,651 / 315 |
+| 8 × 10k, 4 | 1,958 / 359 | 1,339 / 349 | 1,310 / 387 | 1,297 / 372 | 1,337 / 368 |
+| 4 × 32k, 3 | 2,219 / 393 | 1,567 / 393 | 1,558 / 444 | 1,548 / 453 | 1,551 / 433 |
+
+At 8 × 10k serial, vector writes reduced process CPU
+during the work from 6,007 to 5,360 ms vs `lrl-tested`.
+Input p99 rose from 18.84 to 19.54 ms. At 4 × 32k
+CPU rose 2,806 → 2,865. Reject the extra path.
+All 106 processes across both experiments matched,
+including the alias and corruption checks in `lsl-guard`.
+Peak 173 descriptors, no sampled survivors.
+
+Keep the bounded validation records from `lrl-tested`
+and the scheduled yields between large synchronous opens.
+The six-pair comparison above shows the interaction
+benefit when several files finish reading together.
+After the last of the serial restores, the process still
+occupied 23 MiB more than `lrl-base` in this trial.
+Collected heap was 40.16 → 39.99 MiB. The difference in
+free allocator space alone was 22.94 MiB.
+
+#### Check overlapping history on the path to the next request
+
+`lab/p4-lsz.sh`, two rotations. Count decodes on
+the host during four actual follow-ups after seeding
+the sessions. A single slot can only remember the last
+worker to finish verifying a conversation. In the table,
+only order uses the checkpoint reference as its key.
+Per worker keeps the last validation for each of 32
+workers. Compact keeps just ordered ID strings, parent
+requirements and digests.
+
+| Workers × initial entries | Chunk checks per run | Single slot | Order only | Per worker | Compact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 × 4,096 | 1,056 | 131,560 | 65,780 | 16,628 | 16,628 |
+| 8 × 1,024 | 576 | 66,512 | 33,256 | 8,680 | 8,680 |
+| 1 × 10k | 632 | 10,109 | 40,061 | 10,109 | 10,109 |
+
+Every arm read and checked all files. At 4 × 4,096,
+time across four follow-ups went from 2,029 to 1,778 ms
+with compact records. Reject the order-only change.
+It helps when the same manifest is verified twice in
+a row but makes a single long session more expensive.
+
+`lab/p4-lte.sh` adds forced collection between rounds,
+weak references to track how long the records live
+and more worker counts. At four workers and six rounds,
+a 128 Ki limit in UTF-16 code units per worker used
+194,044 units in total after the third round and decoded
+16,872 vs 197,584 entries. Weak references alone decoded
+170,829. At eight workers and five rounds the same limit
+cut decodes from 83,344 to 8,904 but increased pipe p99
+from 14.55 to 18.77 ms. At 36 workers over three rounds
+a 32-worker limit lost the benefit altogether, 58,032
+decodes vs 10,584 with a 64-worker limit. Giving each
+of 64 workers only 64 Ki units cost a single 10k worker
+28,073 decodes vs 10,153 in five rounds. None of the
+per-worker records were still live after close on any
+arm. Both sets of experiments passed in 103 processes.
+Peak 79 descriptors and no observed survivors. The
+parent script reported a failed inspector trial.
+
+`lab/p4-ltn.sh` compares 64 × 128 Ki with a combined
+limit of 4 Mi units and a maximum per session
+of 2 Mi units. Check every digest, a changed parent,
+concurrent reads, reordered chunks, expiry and repair.
+Verify results, idle memory, time to provider and pipe
+delay with and without the records before integration.
+
+#### How much of a prior verification fits?
+
+The session change in d4d02b2 passed 349 focused
+tests, repository checks, API, reference and package.
+See `logs/ltp-restore-*` for these results and the
+smaller reruns on Node 22.19, 24.19 and 26.14.
+
+`lab/p4-ltn.sh` replaces the filesystem with an
+in-memory artifact port. Every round changes the last
+record of each worker, checks all workers once and
+then checks them again in order. The 16- and 8-worker
+cases overlap the first pass. Measure both passes in
+every round, excluding fixture creation. Each arm
+must read and hash all chunks, reject a damaged chunk
+and recover after repair. Two rotations on Node 26.14.
+
+| Workers × entries, rounds | v0.2.2 ms | Branch | Shared limit | 128 Ki each |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 100k, 6 | 1,315 | 313 | 319 | 713 |
+| 4 × 4,096, 8 | 299 | 280 | 71 | 71 |
+| 16 × 10k, 4 | 1,471 | 1,374 | 402 | 407 |
+| 64 × 1,024, 3 | 524 | 429 | 171 | 171 |
+| 80 × 512, 4 | 361 | 389 | 415 | 408 |
+
+At 16 workers the shared limit cut CPU from 1,532
+to 499 ms vs branch. Collected heap rose 9.99 →
+11.28 MiB, then fell to 9.40 after clearing the map.
+The first pass still blocked input. Pipe p99 was
+189 → 196 ms. At 80 workers, a 64-slot limit evicted
+the very record the next worker needed, despite using
+only 414,768 of 4,194,304 code units. All 60 processes
+matched. Peak 44 descriptors, no sampled survivors.
+
+In `lab/p4-lts.sh`, charge the worker key and an
+allowance for each map as well as the links. Raise
+the count limit to 1,024 within the same combined
+space. Try a two ms slice per reader or across all
+readers on one host. Check the time before or after
+file reads. Seek pipe p99 under 16 ms and at least
+twice the speed at 80 workers. Then include the
+filesystem and provider path.
+
+`lab/p4-ltz.sh` puts the worker count and the
+combined limit under pressure separately. Compare
+eviction with keeping only the order and content
+digests for workers that lose their records. Also
+try retaining the first records that fit. In
+`lab/p4-lub.sh` vary the location of the next
+parent, duplicate IDs, shared prefixes, missing
+history and damaged bytes. Include interleaved
+reads of one worker across a cache clear. Require
+the same decisions as v0.2.2 on all three runtimes.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -26975,3 +27236,63 @@ custom theme. Check the content, invalidation and cost
 on real screens before adopting it. First compare
 loops with flattening sections in `lab/p6-lti.sh`.
 Require the end of each long result to remain visible.
+
+The first scroll test confused source lines with
+wrapped rows. The 134,001-line prompt and summary
+occupied over 136k rows. Three checks in `logs/p6-lti`
+missed the final marker. `lab/p6-ltj.sh` uses the
+measured scroll limit and checks the penultimate
+and last screens. The marker appeared for all five
+shapes. The two candidates matched the smaller
+control frames too. 22 processes, peak 44 descriptors,
+no sampled survivors. A separate renderer test in
+the same script failed, as described below.
+
+Thirty expanded draws at 12,288 lines took 538 /
+540 / 538 ms on the branch, with a single flatten
+at the end, and with explicit loops. At 12 lines
+they took 13 / 15 / 13 ms. Keep the single flatten
+for clarity. b9fc9c1 passed the repository checks,
+208 focused tests, API, generated reference and
+package checks. `logs/ltr-inspector-*` also includes
+the long-result tests on Node 22.19, 24.19 and
+26.14. `lab/p6-lto.sh` failed to match the source
+format when generating the next variants. Use the
+formatted control in `lab/p6-ltt.sh`.
+
+#### Refresh a live tool card while typing
+
+The first custom-renderer check in `logs/p6-ltl`
+found 15 stale cards. A renderer can replace the
+function for a file, surface or title without
+changing the palette. In `lab/p6-ltq.sh`, include
+the identity of custom renderers in the layout
+key. Only split cards when the native surface and
+wrapping functions still match, or when showing
+plain lines without a surface. Compare against
+rendering every row, including newlines at the end
+and controls at narrow widths. `ltq-check-*` and
+`ltq-frames-*` matched on Node 22.19, 24.19 and
+26.14. The two candidates passed the focused tests.
+
+`lab/p6-ltg.sh` supplies the presentation directly.
+`lab/p6-ltk.sh` and `lab/p6-ltq.sh` exercise the
+installed coordinator UI with Pi's terminal and
+an in-memory source. Two rotations after fixing
+the renderer. In `ltq-native`, the median per-run
+key-to-PTY p95 was 41 → 4.89 ms against the branch.
+In `ltq-plain-large`, at 4,096 lines without a theme,
+it was 39.71 → 31.15 with card reuse and 4.31 with
+plain paging as well. These are pilot times.
+`lab/p6-ltv.sh` adds release, more trials, a busy
+stream, palette change and reconnect. Check full
+rows, anchoring and memory in `lab/p6-ltw.sh`.
+
+I inspected the 120-, 60- and 30-column frames in
+`ltq-native/ltq-plain-1`. At 120 and 60 the last
+line of the tool result, worker-1/1, shared write
+access and revision 12 fit. At 30, revision 9, the
+last mixed-script result wrapped and the draft
+`z7` stayed in the editor. All 48 keystrokes and
+24 resizes on this variant had a matching frame
+across the three pilot workloads.
