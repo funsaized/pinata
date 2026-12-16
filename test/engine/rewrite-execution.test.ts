@@ -1491,12 +1491,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     const first = await fixture.backend.waitStarted(ref("base"));
     accepted(
       await fixture.runtime.execute(
@@ -1550,12 +1545,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await fixture.backend.waitStarted(ref("base"));
     accepted(
       await fixture.runtime.execute(
@@ -1611,12 +1601,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await fixture.backend.waitStarted(ref("base"));
     const ordinary = fixture.runtime.wait({ workers: ["base"] }, caller);
     const signal = new AbortController();
@@ -1658,12 +1643,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await fixture.backend.waitStarted(ref("base"));
     accepted(
       await fixture.runtime.execute(
@@ -1715,12 +1695,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     const active = await fixture.backend.waitStarted(ref("base"));
     accepted(
       await fixture.runtime.execute(
@@ -1784,12 +1759,7 @@ test(
         artifacts: [],
       });
     };
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await entered.promise;
     accepted(
       await fixture.runtime.execute(
@@ -1893,12 +1863,7 @@ test(
         artifacts: [],
       });
     };
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await preparing.promise;
     assert.equal((await fixture.runtime.close()).status, "closed");
     const state = await fixture.status();
@@ -1993,12 +1958,7 @@ test(
     assert.equal(unsupported.status, "rejected");
     assert.equal(fixture.workspace.prepared.length, 0);
     assert.equal(Object.keys((await fixture.status()).workers).length, 0);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     const active = await fixture.backend.waitStarted(ref("base"));
     accepted(
       await fixture.runtime.execute(
@@ -2020,12 +1980,7 @@ test(
   async (t) => {
     const fixture = await world(t);
     fixture.backend.missingUsage = true;
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await fixture.backend.complete(ref("base"));
     const result = await fixture.runtime.wait({}, caller);
     assert.equal(result.results[0].usage.complete, false);
@@ -2039,12 +1994,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await fixture.backend.complete(ref("base"));
     await fixture.runtime.wait({}, caller);
     const id = `${caller.run}/base/1/completed`;
@@ -2137,12 +2087,7 @@ for (const mode of ["full", "targeted"])
     { timeout: 10_000 },
     async (t) => {
       const fixture = await world(t);
-      accepted(
-        await fixture.runtime.execute(
-          { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-          caller,
-        ),
-      );
+      accepted(await fixture.runtime.execute(createBase, caller));
       await fixture.backend.complete(ref("base"));
       await fixture.runtime.wait({}, caller);
       await fixture.runtime.close();
@@ -2205,12 +2150,7 @@ test(
       },
     };
     const fixture = await world(t, { notifications });
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await fixture.backend.complete(ref("base"));
     await fixture.runtime.wait({}, caller);
     const id = `${caller.run}/base/1/completed`;
@@ -2237,12 +2177,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t, { execution: false });
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await fixture.runtime.close();
     const store = await DurableStore.open({ directory: fixture.directory });
     const attemptId = `${assignmentKey(ref("base"))}/attempt/1`;
@@ -2472,12 +2407,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     const run = await fixture.backend.waitStarted(ref("base"));
     const source = { sourceId: "durable-backend-outbox", ordinal: 1 };
     const started: BackendObservation = {
@@ -2564,12 +2494,7 @@ test(
       entered.resolve();
       await release.promise;
     };
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await entered.promise;
     accepted(
       await fixture.runtime.execute(
@@ -2605,12 +2530,7 @@ test(
       entered.resolve();
       await release.promise;
     };
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     await entered.promise;
     const receipt = await fixture.runtime.execute(
       {
@@ -2784,12 +2704,7 @@ for (const access of ["read", "write"] as const) {
   for (const captureState of ["completed", "failed", "diagnostic"] as const) {
     test(`legacy shared ${access} capture recovery retains ${captureState} evidence`, async (t) => {
       const fixture = await world(t, { access, execution: false });
-      accepted(
-        await fixture.runtime.execute(
-          { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-          caller,
-        ),
-      );
+      accepted(await fixture.runtime.execute(createBase, caller));
       await fixture.runtime.close();
       const store = await DurableStore.open({ directory: fixture.directory });
       if (captureState === "failed")
@@ -2969,12 +2884,7 @@ test(
   { timeout: 10_000 },
   async (t) => {
     const fixture = await world(t, { execution: false });
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
+    accepted(await fixture.runtime.execute(createBase, caller));
     accepted(
       await fixture.runtime.execute(
         {
@@ -4303,6 +4213,21 @@ test(
   },
 );
 
+async function completeNotificationWorkers(
+  fixture: Awaited<ReturnType<typeof world>>,
+  requestId: string,
+  workers: readonly string[],
+) {
+  accepted(
+    await fixture.runtime.execute(
+      { requestId, command: { kind: "create", workers: workers.map((id) => worker(id)) } },
+      caller,
+    ),
+  );
+  for (const id of workers) await fixture.backend.complete(ref(id));
+  await fixture.runtime.wait({}, caller);
+}
+
 for (const lost of ["first", "adjacent"])
   test(
     "losing the " + lost + " intent barrier fences just-written targeted sends",
@@ -4325,18 +4250,7 @@ for (const lost of ["first", "adjacent"])
             throw new Error("lost intent sync");
         },
       });
-      const workers = ["a", "b", "c"];
-      accepted(
-        await fixture.runtime.execute(
-          {
-            requestId: "create",
-            command: { kind: "create", workers: workers.map((id) => worker(id)) },
-          },
-          caller,
-        ),
-      );
-      for (const id of workers) await fixture.backend.complete(ref(id));
-      await fixture.runtime.wait({}, caller);
+      await completeNotificationWorkers(fixture, "create", ["a", "b", "c"]);
       const before = await fixture.status();
       const ids = Object.keys(before.outbox);
       checking = true;
@@ -4438,17 +4352,7 @@ test("an uncertain sync publishes none of the parent receipts and retains every 
     },
   });
   const workers = ["a", "b", "c"];
-  accepted(
-    await fixture.runtime.execute(
-      {
-        requestId: "create",
-        command: { kind: "create", workers: workers.map((id) => worker(id)) },
-      },
-      caller,
-    ),
-  );
-  for (const id of workers) await fixture.backend.complete(ref(id));
-  await fixture.runtime.wait({}, caller);
+  await completeNotificationWorkers(fixture, "create", workers);
   await fixture.runtime.deliverNotifications(caller);
   const before = await fixture.status();
   const checkpoint = await saved.promise;
@@ -4532,18 +4436,7 @@ test(
         }
       },
     });
-    const workers = ["a", "b", "c"];
-    accepted(
-      await fixture.runtime.execute(
-        {
-          requestId: "start",
-          command: { kind: "create", workers: workers.map((id) => worker(id)) },
-        },
-        caller,
-      ),
-    );
-    for (const id of workers) await fixture.backend.complete(ref(id));
-    await fixture.runtime.wait({}, caller);
+    await completeNotificationWorkers(fixture, "start", ["a", "b", "c"]);
     await fixture.reopen({
       notifications: {
         deduplicates: true,
@@ -4642,18 +4535,7 @@ test(
         }
       },
     });
-    const workers = ["a", "b", "c"];
-    accepted(
-      await fixture.runtime.execute(
-        {
-          requestId: "start",
-          command: { kind: "create", workers: workers.map((id) => worker(id)) },
-        },
-        caller,
-      ),
-    );
-    for (const id of workers) await fixture.backend.complete(ref(id));
-    await fixture.runtime.wait({}, caller);
+    await completeNotificationWorkers(fixture, "start", ["a", "b", "c"]);
     const ids = Object.keys((await fixture.status()).outbox);
     await fixture.reopen({
       notifications: {
