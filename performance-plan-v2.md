@@ -9790,6 +9790,32 @@ re-encode to compare with the original file. Padded
 files must also pay for the extra bytes and recovery
 would need to handle the new layout.
 
+Three rotations, Node 26.14 on Btrfs. Replay the
+134,001 revisions, then time the last 24 checkpoints
+at 256-revision intervals after one cold write.
+The byte column estimates writes from process block
+output counts. It does not measure device traffic.
+CPU, elapsed and verification are totals for those
+24 checkpoints in ms. Exclude the last independent
+parse and comparison from the timed operations.
+
+| Layout | Elapsed | CPU | Check clones | Write MiB | Input p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Existing | 716 | 549 | — | 1,093 | 1.23 |
+| Clone, same layout | 1,186 | 922 | 99 | 1,022 | 1.26 |
+| Full rewrite with 1 MiB padding grid | 744 | 574 | — | 1,229 | 1.26 |
+| Clone, 256 KiB grid | 1,095 | 1,026 | 470 | 162 | 1.03 |
+| Clone, 1 MiB grid | 1,219 | 1,156 | 554 | 171 | 1.11 |
+| Omit checks, 1 MiB grid | 557 | 482 | — | 168 | 1.10 |
+
+The small grid reused 965 MiB out of 1,116 MiB
+on paper. The extra read and comparison alone took
+more than the potential saving. Even skipping that
+check saved only 159 ms out of 716. Reject all five.
+The first write took 373–387 ms. All 30 processes
+in `lqb-{shape,final,actual}` passed their comparisons,
+peak 47 descriptors. No survivors observed.
+
 #### Lose 64 acknowledgments after 100,000 prior entries
 
 `lab/p2-kql-notices.sh`, `kql-retry`. Six rotations on
@@ -14780,6 +14806,57 @@ differential cases. All 91 processes exited, peak
 77 descriptors. See `lab/p4-lrl.sh` for a longer
 comparison including release, the later notification
 reader and a test of async context across failures.
+
+#### Repeat the private session restores with concurrent input
+
+`lab/p4-lrl.sh`. Six rotations on Node 26.14,
+Btrfs. Each round opens the previous checkpoint
+in a private session, forks the branch, saves and
+reads the file back. The pipe measures input
+during open through save. No model runs. Compare
+v0.2.2 / `lrl-base` / `lrl-tested` with per-worker
+proofs and a yield between large parses. Times in ms.
+
+| Sessions × entries, rounds | Sum of rounds | Worker p95 | Input p99 | Idle RSS, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 256, 8 | 88 / 73 / 73 | 12.9 / 11.7 / 10.6 | 1.02 / 0.69 / 0.43 | 166 / 163 / 163 |
+| 32 × 256, 4 | 867 / 702 / 664 | 213 / 175 / 167 | 22 / 25 / 14 | 214 / 219 / 214 |
+| 64 × 1,024, 4 | 3,171 / 2,411 / 1,870 | 828 / 631 / 462 | 134 / 140 / 17 | 359 / 355 / 338 |
+| 8 × 10k, 3 | 2,164 / 1,426 / 1,002 | 772 / 497 / 338 | 180 / 68 / 20 | 366 / 369 / 339 |
+| 8 × 10k, 3 serial | 2,204 / 1,583 / 1,095 | 97 / 69 / 50 | 29 / 18 / 19 | 278 / 298 / 329 |
+| 4 × 32k, 2 | 2,255 / 1,544 / 1,103 | 1,133 / 826 / 564 | 303 / 178 / 66 | 440 / 405 / 410 |
+
+At 8 × 10k in parallel, the rounds improved 2.13×
+(2.09–2.28, paired SD 0.08), input p99 8.89×
+(7.95–9.69, 0.59). All six pairs beat release on both.
+Elapsed through verification and exit 4,556 → 3,114 ms
+(1.42×, 1.08–1.50, 0.15), CPU 6,460 → 4,509 ms,
+peak RSS 492 → 464 MiB. At 64 × 1,024, rounds
+improved 1.70× (1.38–2.16, 0.28), input 7.75×
+(6.42–8.66, 0.82), six wins each. Through exit
+5,482 → 4,034 ms, CPU 6,734 → 5,217 ms, peak
+468 → 450 MiB. At 32k entries a single Pi open
+still took 71 ms at the median of process maxima.
+
+Serial 10k peak rose 388 → 406 MiB. Collected heap
+was 38.8 MiB on both, but the candidate lost all
+six idle RSS comparisons. Check a direct read into
+the destination against writing verified chunks with
+the journal's vector writer (`lab/p4-lrp.sh` and
+`lab/p4-lsl.sh`). Test the real host too. `lsm-guard`
+failed at the first follow-up because my provider
+looked for fresh instructions in an optional field.
+The installed SDK carries them in a system message.
+Use `lab/p4-lsn.sh` for the corrected check.
+
+The focused 73 tests and 14 differential cases
+passed on Node 22.19, 24.19 and 26.14. This includes
+failure during an SDK open, worker-specific async
+context, checkpoint identity, a private mutable ID set
+and independent changes to full and prefix digests.
+See `logs/lrl-cases-*` and `lrl-{alias,series,parallel}-*`.
+All 117 processes passed their comparisons. Peak
+109 descriptors, no observed survivors.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -23201,6 +23278,35 @@ checks or assuming a prior Git object is still available.
 Check command and aggregate process CPU, input delay,
 open descriptors, peak memory and cleanup together.
 
+Two rotations, Node 26.14 on Btrfs. Values in ms
+for release / `kmy-ok`. The second use includes a
+fresh check on the worktree. Exclude checking edits
+afterwards from that column. Trace the first and last
+preparation and the median time inside materialization
+(`lab/lqe-trace.py`).
+
+| Input × team | Freeze | Last prepared | Materialize | Release | Next use | Pipe p99 during preparation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dirty 512 × 1 | 927 / 1,106 | 1,710 / 2,236 | 224 / 365 | 2.74 / 2.34 | 331 / 437 | 1.13 / 0.82 |
+| Dirty 512 × 8 | 865 / 784 | 3,198 / 3,139 | 1,181 / 1,063 | 5.64 / 7.04 | 437 / 443 | 4.69 / 3.34 |
+| Dirty 4,096 × 4 | 2,520 / 2,647 | 6,616 / 6,505 | 4,637 / 4,467 | 3.55 / 3.54 | 397 / 375 | 13.48 / 2.83 |
+| Committed 2,048 × 4 | 1,346 / 1,273 | 4,197 / 3,818 | 2,331 / 2,061 | 3.71 / 3.68 | 388 / 362 | 10.70 / 2.80 |
+
+Eight preparations took under twice the time of
+one here, with substantial variation between tests.
+CPU to exit still rose from 3.76 to 21.15 seconds
+on the branch. Median observed family peak went
+from 377 to 1,660 MiB. At 4,096 the first of four
+was ready at 6,494 / 6,485 ms. Each Git worktree
+command took about 13 ms with an active helper.
+The four helper stops per checkout added up to
+393 / 423 ms on average. Through exit this took
+10.27 / 10.25 seconds and 20.44 / 20.08 CPU seconds.
+No evidence of a large throughput win here. All
+18 runs including `lqe-guard` passed, peak 580
+descriptors, no survivors. See `lqe-dirty-*` and
+`lqe-committed-2048-4`.
+
 #### Do workers actually read the same blob at the same time?
 
 `lqe` uses the durable owner's bound reader like the
@@ -23221,6 +23327,26 @@ workspace. The latter two can miss a later change to
 the file. They're timing probes only. Retain the
 existing behavior on custom ports and reject a change
 if the window before the read offers little benefit.
+
+Two rotations on Btrfs. Preparation of all destinations
+in ms. The joins column counts requests saved by waiting a
+turn, against all artifact reads. This includes checking
+Git object IDs before creating a worktree and reading
+the blobs again to populate it after confirmed helper
+cleanup.
+
+| Input × team | Bound reader | Private reader with trace | Wait a turn | Joins | Until reply | Reuse everything |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dirty 512 × 8 | 3,146 | 4,209 | 5,224 | 852 / 9,784 | 4,209 | 3,556 |
+| Dirty 4,096 × 4 | 6,806 | 6,167 | 6,331 | 164 / 33,564 | 8,523 | 6,240 |
+| Committed 2,048 × 4 | 3,894 | 3,906 | 4,069 | 2 / 17,172 | 3,992 | 3,854 |
+
+At 4,096 even reusing 29,376 reads saved little.
+The trace itself and the changing reader make it
+difficult to isolate small effects. No reason to delay
+every read on this evidence. See `lra-{dirty,committed}-*`
+and `lra-smoke`. All 35 processes agreed on results.
+Peak 576 descriptors. No observed survivors.
 
 #### Can the checkout keep its Git helper?
 
@@ -23256,6 +23382,68 @@ time rose from 8.95 to 9.33 s. A promise for another
 process buys little here. `lro-32-1`, `lro-512-1`,
 `lro-2048-4`, `lro-512-8` have the 32 matching
 runs. No observed survivors.
+
+#### Overlap discovery with publication?
+
+`lab/p5-lpx.sh` tried nine capture variants. Start
+metadata checks or reads for the next batch during
+publication, split the batches and try different
+overlap on the verification scan. Include a changed
+file between passes and check the retained bytes.
+`lpx-raw` used an in-memory store, two rotations with
+2,048 files. `kwy-ok` took 514 / 241 ms for the first
+and second captures. No variant beat either number.
+With durable publication (`lpx-full`, three rotations)
+the best first capture read the next 32 files while
+writing the current batch. Time fell from 1,282 / 275
+to 1,164 / 263 ms. Input p99 went from 1.47 to 1.45 ms.
+
+The unchanged dirty Git checkout with setup reversed
+the result. Two rotations of `lpx-real` on Btrfs.
+Release / control / that variant took 1,751 / 1,743 /
+1,887 ms for the first freeze, 758 / 776 / 742 for
+the second and 2,195 / 2,202 / 2,292 to prepare.
+The sum of operations rose from 8,274 to 8,673 ms
+against the branch. The other three alternatives
+took 8,966–9,348 ms. Reject. All 78 processes including
+`lpx-guard` agreed with their controls, peak 163
+descriptors. No survivors observed.
+
+#### Try a separate completion queue for syncs
+
+Linux experiment only. `lab/p5-lru.sh` used liburing
+to issue a full sync per file or directory, one promise
+for each result. Keep the handle open and await the
+same boundaries. The first attempt stalled after the
+first 32 files. A 100 ms timer let it finish
+(`lse-wakes`). Opening a Node callback scope around
+the poll and close callbacks allowed promises to run
+without the timer. `lab/p5-lse.sh` repeated five
+queues, each with 32 writes, a directory, a bad file
+descriptor and a valid file in the same submission.
+Only the bad one failed. The descriptor count returned
+to its original value each time.
+
+Three rotations on Btrfs, ms. Compare Node, Node
+with timing, a submission for each sync and a
+submission per event-loop turn. The last two still
+issue separate syncs. Up to 32 active requests.
+
+| 2,048 files | Plain | Timed | Separate | Per turn |
+| --- | ---: | ---: | ---: | ---: |
+| Materialize | 801 | 767 | 504 | 453 |
+| Across directories | 1,328 | 1,494 | 752 | 692 |
+| Publish small artifacts | 1,031 | 1,095 | 712 | 749 |
+
+CPU on the first row rose from 685 to 799 ms
+with grouped submissions. On the last it rose from
+1,068 to 1,954 ms. Process CPU may omit work in
+kernel threads. See `lse-files`, `lse-artifacts`,
+`lse-owner` and `lse-guard`. All 32 processes
+exited and passed their comparisons. Peak 55
+descriptors. Check the full workspace via
+`lab/p5-lsj.sh` before drawing any conclusion
+about how much this can save a developer.
 
 ## Terminal responsiveness
 
@@ -26293,3 +26481,86 @@ using the count the scheduler already maintains.
 Keep the detailed inspector and check the last
 parent, including cleanup that's still unconfirmed.
 See `lab/p6-lrv.sh`.
+
+With 16,384 blockers, counting them by scanning
+the dependency list reduced the median for 48 draws
+from 868 to 133 ms (`lrv-waiting-16384`, three
+rotations). The scheduling index brought it to 10.09 ms.
+The first prototype imported Pi's text utilities in the
+shared projection. That would make human CLI output
+depend on Pi. Instead the header passes a name formatter.
+The CLI and compact tree continue to use plain labels.
+
+Keep the index lookup for the exact published assignment.
+If the state has no matching index, scan. If names can fit
+or there is just one blocker, still look up each missing
+parent and show the name. An ended parent with unconfirmed
+cleanup keeps the warning. Move the reason down a line
+if necessary. I checked the saved `frames.json` at 120,
+60 and 30 columns for the large join, the last parent of
+1,024 and the read-only worker waiting for three others.
+At 30 the last case shows the worker and read-only flag,
+the count and the full "Ctx 100.0%" on three lines.
+
+Six rotations on Node 26.14. Compare v0.2.2 and
+`lsa-header` using `lab/p6-lsa.sh`. Redraw the queued
+conversation 48 times at alternating widths. No PTY
+or provider here. Ratios are paired p95 speedups with
+range, sample SD and wins. Times in ms.
+
+| Parents | Draw p95 | Ratio | All draws | Pipe p99 | Process elapsed / CPU | Peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 6.67 → 0.231 | 26.96 (22.02–31.97, 3.38, 6) | 209 → 10.68 | 9.12 → 4.10 | 694 / 970 → 462 / 724 | 228 → 218 |
+| 16,384 | 23.08 → 0.215 | 105.84 (92.27–118.43, 10.10, 6) | 910 → 10.38 | 23.84 → 3.97 | 1,965 / 2,723 → 953 / 1,606 | 350 → 332 |
+
+The large run through exit improved 2.04× (1.98–2.14,
+0.052, 6). The release clipped the percent sign in 16
+of 48 frames. An earlier change on this branch already
+fixed that part. With only one parent left of 1,024,
+24 draws took 13.68 / 13.85 / 13.25 ms on release /
+`lrn-verified` / candidate. Pipe p99 rose from 4.13
+to 4.95 ms against the branch. That case still scans.
+
+See `lsa-waiting-*`, `lsa-one-1024` and `lsa-{ready,
+capacity,readonly}-*`. The 66 processes agreed on
+semantic checks with no survivors. Peak 44 descriptors.
+`logs/lsa-branch-*` has check, 255 tests, API, reference,
+package installation and the narrow regression on Node
+22.19, 24.19 and 26.14. The outer script reports the
+earlier PTY scoring error separately below.
+
+#### What costs time after choosing a prerequisite in Fleet?
+
+The inspector wrapped every name even when it only
+showed two lines. A separate pass rebuilt the dependency
+list for focus and drawing. At 16,384, moving between
+the assignment, group and first and last links cost
+567 ms for 12 frames (`lry-move-16384`, profiled).
+Width calculation, grouping links and wrapping took
+82, 70 and 41 ms of self time. A root with the same
+number of dependents took 93 ms. Its inspector had
+no prerequisite names to wrap.
+
+`lab/p6-lsc.sh` compared a short excerpt, reuse on the
+same projection, and both changes. Keep full details
+on expansion. Require matching screen, focus, group
+and scroll results. Median of two rotations, ms for
+12 draws.
+
+| View | `lsa-header` | Excerpt | Reuse | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Move focus, 16,384 | 553 | 93 | 487 | 31 |
+| Move focus, 256 | 43 | 33 | 41 | 32 |
+| Dependents, 16,384 | 89 | 70 | 36 | 36 |
+| Half ended, 4,096 | 132 | 44 | 115 | 29 |
+| One blocker, 4,096 | 57 | 62 | 45 | 40 |
+| Details, 4,096 | 167 | 163 | 150 | 147 |
+
+Keying every reuse on the focused link cost 49 ms on
+the first row. Ignoring focus unconditionally would
+lose automatic expansion of a completed group. The
+faster prototype checks for that case. It retained
+another 1.8 MiB for 16,384 dependents. All 70 processes
+in `lsc-*` agreed. Next test active commits and actual
+keys. Check large lists beyond the argument limit of
+a single array push before deciding.
