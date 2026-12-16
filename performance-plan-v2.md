@@ -8,13 +8,15 @@ release. This study compares each change with the release itself.
 Local evidence paths below start at `bench/results/perf-v2-20261213/`.
 The CI wrapper retains its own batches one directory higher. The original
 evidence remains in `bench/results/perf-20261212/`. All providers in this
-study are scripted or local loopbacks.
+study use scripts or a local loopback connection.
 
 The [follow-up on priorities 2–6](#continuing-priorities-2-to-6)
 starts at `ee04ead`. Its evidence is in
-`bench/results/perf-v2-followup-20261214/`. The time limit
-applied to launch work. The first set of results below describes
-the branch at that point.
+`bench/results/perf-v2-followup-20261214/`. Start with the
+[combined verification](#combined-verification) of `e2aec7c`
+and the [remaining work](#remaining-work-after-verification).
+The [first verification](#final-verification) covers only the
+initial part of the branch.
 
 | Follow-up | Where to start |
 | --- | --- |
@@ -26,15 +28,15 @@ the branch at that point.
 
 ## What to review first
 
-**The strict launch gate still fails.** Work on launch
-stopped at the agreed cutoff. The [first verification](#final-verification)
-and [initial decision](#review-decision) refer to the first
-part of this branch. The later work covers settlement, process
-startup, session history, workspaces and the terminal. It needs
-another pass through the unchanged gates on the combined tree.
+**Ready for review in stages. The strict launch gate still fails.**
+The last attempts on the combined branch measured setup p50
+of 44.1 ms at 32 workers and 78.4 ms at 64. Both exceed 40 ms.
+Launch changes stopped at the agreed cutoff. The later work
+covers settlement, process startup, session history, workspaces
+and the terminal. The branch has no general 10× speedup.
 
 The largest gains come from removing repeated work on the
-same data. Read the two timing columns together. Each row
+same data. Read the middle column with its limitations. Each row
 compares the indicated stage of this branch to v0.2.2, with
 fresh processes in rotating order. The ratios are medians
 of paired ratios. The links give the environments, trial
@@ -43,12 +45,17 @@ nor the elapsed times can be added across rows.
 
 | Operation | Measured interval | Wider cost or limitation |
 | --- | --- | --- |
+| [Steer during launch at 64 workers](#steering-with-64-workers) | Input to provider p95 453 → 165 ms, 2.83×. To committed consumption 960 → 221 ms, 4.41×. | The lead resumed earlier. From then until all workers settled took 547 → 766 ms. Launch through close took 1,323 → 1,243 ms. |
 | [Stop queued assignments while a provider is busy](#run-the-same-stops-with-the-store-on-disk) | Stop to result p95 2,258 → 24.79 ms with two calls outstanding, 85.50× | Control p95 12.01 → 10.56 ms. Whole process 8.15 → 4.14 s. Eight outstanding gave a smaller gain. |
 | [Recover 512 lost acknowledgments](#twelve-pairs-with-the-same-512-lost-replies) | After reopening, retry 15,984 → 156 ms, 103.38× | Process including initial delivery, recovery and exit 36.59 → 3.88 s, 9.46×. No second send. |
+| [Complete 1,000 assignments at eight slots](#back-to-eight-slots-and-1000-assignments) | Disk queue through close 30.07 → 26.44 s, 1.15×. CPU 38.91 → 28.40 s. | First settlement took 977 → 1,049 ms. [Five successive queues](#repeat-the-five-queues-without-a-heap-census) exposed retention through inactive subscriptions. |
+| [Hand off 64 large process inputs](#include-decoding-when-yielding-during-a-large-retry) | Collected heap with replay handles held 270.61 → 13.41 MiB, 20.18× smaller | Heap after close 13.64 → 13.60 MiB. CPU rose 5% and input p99 rose on the first attach. |
 | [Print the installed CLI schema registry](#generate-exact-cli-replies-with-the-package) | Cold through exit 309 → 40 ms on Node 26, 7.89× | The package pays for generation. This tells us little about a [supervised tool](#repeat-the-first-supervised-tool). |
-| [Read a saved Pi conversation](#how-far-paging-a-single-file-gets-us) | Scripted assignment and three sets of queries over 100,000 entries, through exit 15.32 → 1.31 s, 11.62× | Warm files. The first owner query took 786 → 243 ms. Pi still opens a persisted session synchronously. |
+| [Read a saved Pi conversation](#repeat-the-100000-entry-conversation-on-the-final-code) | Scripted assignment and three sets of queries over 100,000 entries, through exit 13.84 → 1.28 s, 10.86× | Final code, warm files. The first owner query took 697 → 231 ms. Pi still opens a persisted session synchronously. |
 | [64 simultaneous reads of an 18 MiB dependency](#scaling-a-simultaneous-read-to-64-callers) | Last identical first page 2,955 → 13.55 ms, 222.26× | One prior read. Through exit, including publication and corruption checks, 3,635 → 451 ms, 8.09×. |
+| [Prepare a dirty 10,000-file checkout](#does-the-preparation-result-hold-up) | Second freeze 1.66 → 1.39 s, 1.18× | First freeze still took five seconds. Preparation with setup took longer in four of six pairs, 4.37 → 4.84 s. |
 | [Respond to input during patch inspection](#input-during-inspection) | Pipe p95 162.91 → 1.54 ms at 10k, 107.35× | Median rose from 0.05 to 0.33 ms. [Preparing the checkout](#does-the-preparation-result-hold-up) still takes seconds. |
+| [Navigate a live Pi Fleet](#eight-streaming-workers-in-pi) | Eight workers, pooled p95 from commit to PTY output 26.75 → 21.38 ms | Pooled key to PTY output p95 rose from 6.07 to 9.77 ms. Both builds met the 100 ms render-request target. |
 | [Type while 64 workers stream](#the-sdk-request-and-the-matching-pty-write) | Key to completed PTY output p95 60.2 → 0.72 ms with 32,768 assignments, 86.8× | In-memory event source. Bytes 74,403 → 120,244. The PTY cannot measure emulator paint. |
 
 The [follow-up plan](#what-to-measure-next) ranks the work.
@@ -12636,6 +12643,52 @@ attachments improves consistently while the
 retained memory saving holds. `lab/p3-luv.sh`
 also extends the Unicode fixtures past this
 threshold.
+
+#### Include decoding when yielding during a large retry
+
+`lab/p3-luv.sh`, Node 26.14 and Btrfs, six rotations
+on the same process workload. Retain `luq-big`
+in `e2aec7c`. It uses the existing journal encoder
+for a transport frame of at least 256 Ki UTF-16
+units. Start the clock before decoding, yield between
+pieces of a very long string, and keep surrogate pairs
+together. The digest and storage format stay the same.
+
+| 64 late 1 Mi inputs | v0.2.2 | Compare text | Also slice |
+| --- | ---: | ---: | ---: |
+| First attach, ms | 224 | 208 | 202 |
+| Second attach, ms | 225 | 220 | 206 |
+| First attach pipe p99, ms | 4.24 | 7.58 | 5.63 |
+| Second attach pipe p99, ms | 4.36 | 10.19 | 4.37 |
+| Repeat large input, ms | 3.01 | 3.36 | 3.44 |
+| Stop and later recover, ms | 184 / 235 | 182 / 230 | 181 / 213 |
+| Held collected heap, MiB | 270.61 | 13.46 | 13.41 |
+| Closed collected heap, MiB | 13.64 | 13.52 | 13.60 |
+| Peak RSS, MiB | 965 | 722 | 726 |
+| CPU through exit, ms | 3,929 | 3,887 | 4,128 |
+| Through exit, ms | 3,578 | 3,514 | 3,515 |
+
+Both pipe tails improved over the middle arm in
+every pair. The second improved 2.26× (1.74–3.74,
+SD 0.70). Against release, first attachment took
+less time in all pairs, 1.11× (1.01–1.21, SD 0.07),
+but input there was slower in five. The large
+input retry and CPU lost in all six. The reason to
+keep this is memory and responsiveness on handoff.
+Held heap fell by a factor of 20.18 (19.80–20.18,
+SD 0.16). Time through exit barely changed, 1.01×
+(0.98–1.04, SD 0.02). A single checkpoint took
+4.21 → 4.30 ms to reattach, 0.33 → 0.49 to retry
+the input and 1,275 → 1,285 through exit.
+
+All 30 process runs matched, peak 107 descriptors,
+no sampled survivors or handles left after release.
+`luv-check-*` repeated the Unicode, epoch and digest
+checks past the larger threshold, 96 checks per
+version on Node 22.19, 24.19 and 26.14. The test
+changes also passed on those three. Node 24 passed
+all 61 storage tests and `npm run check`. See
+`logs/p3-luw` and `logs/luw-*`.
 
 ## Long-running sessions and verified histories
 
@@ -28071,3 +28124,417 @@ of the visible window and complete text across
 widths of 30, 17, 60, 120 and 30. See
 `logs/lur-tests` and `lur-*/paired` for the timed
 cases.
+
+## Combined verification
+
+The final hour covered process replay, paused terminal views
+and checks across priorities 2–6. The last code revision
+is `e2aec7c328eac47ff4ab8dd85cafef1c63a97679`. Results in the
+[review table](#what-to-review-first) come from the stated stages.
+Repeating the entire study on the last commit would take longer
+than the agreed time. Use the following checks for the combined tree.
+
+Use `bench/results/perf-v2-followup-20261214/` as the root here.
+The verification directories are ignored by Git. They stay
+local to the study machine.
+`lab/review-setup.sh` made two clean local clones, `verify/release`
+at v0.2.2 and `verify/chosen` at the code revision above. They
+shared the same dependencies. The lockfile, tracked benchmarks
+and CI wrapper match the release. See `verify/compared.patch`,
+`verify/review-check.sh` and `logs/review-core`. The measurements
+used Linux with scripted providers or a local loopback. No paid calls.
+
+### Original gates on clean sources
+
+Node 24.19.0, Pi 1.5.0, `/dev/shm`, `default-v1`, factor 2.
+These are setup p50s in ms from the original CI wrapper, in
+attempt order. It stops on a pass or after three attempts.
+One release batch followed by one candidate batch checks budgets.
+It cannot establish a paired speedup.
+
+| Workers | v0.2.2 | Combined branch |
+| ---: | --- | --- |
+| 1 | 5.28 | 4.67 |
+| 8 | 21.98 | 16.79 |
+| 32 | 65.61, 62.45, 52.56 | 76.85, 41.55, 44.13 |
+| 64 | 118.23, 116.52, 118.65 | 79.71, 87.41, 78.36 |
+
+Both strict commands exited 1. Only the 32- and 64-worker
+setup budgets failed. Each attempt exceeded 40 ms. At one
+and eight workers the budgets cover spawn, which took 8.25
+and 29.47 ms on the branch. Stress dependent p99 was 24.00 ms
+and UX loop p99 was 5.91 ms. The separate engine, process
+and attached terminal wrappers all exited zero on the branch.
+Those three profiles are advisory.
+
+`verify/logs/audit` and `verify/gates24/matched.audit.json`
+cover 43 cells and 986 assignments, counting retries and both
+sources. The audit checked provenance, the retained copies,
+usage, settlements, successful syncs, runtime closure, leases
+and cell owner shutdown. All passed. See `verify/prior24`
+and `verify/gates24` for commands and logs. Each clone holds
+its own retained reports in `bench/results/`.
+
+### Recovery and lifecycle
+
+The original controlled driver and comparator matched all 43
+cases on the two sources. There were 10 dependency graphs,
+seven interruptions, four multi-worker cases, four nested cases,
+four ordered cases and 14 storage faults. See
+`verify/frozen-cases`, `verify/matched-pv2/diff.txt`
+and the archived stores in `verify/matched-pv2/stores.tar.gz`.
+
+The cancellation matrix used the original 23 cases with
+eight workers, once on each version. Every case verified
+the expected outcomes, confirmed cleanup, matching workspaces,
+zero active tasks, an exact reopened state and no owner.
+There were no sampled survivors. Some cancellations interrupt
+usage reporting. Fewer than eight usage records were complete
+in 12 release cases and 10 candidate cases. Those records
+stay marked partial.
+
+| Across 23 phases, ms | Release median / max | Branch median / max | Lower on branch |
+| --- | ---: | ---: | ---: |
+| Acknowledgment | 8.29 / 28.88 | 7.68 / 31.11 | 13 |
+| Request to drain | 93.52 / 133.93 | 78.89 / 121.65 | 14 |
+| Launch through close | 283.42 / 499.31 | 278.12 / 507.21 | 16 |
+
+Acknowledgment at the first provider request took 28.88 →
+31.11 ms. Drain at finalization took 39.85 → 78.89 ms.
+One observation per phase flags cases to repeat. It gives
+no estimate of timing variance at an individual phase.
+See `verify/cancel-cases`, `verify/abort-pv2/table.txt`
+and `verify/review-summary.py abort`.
+
+Each private Herdr server ran the native Pi smoke with two
+workers. Node 22.19, 24.19 and 26.14 all passed. The smoke
+checked the workers' runtimes. Herdr workspace lists matched
+before and after. Each server exited zero. See
+`verify/logs/herdr-*` and `verify/herdr-*/smoke.log`.
+
+`lab/review-recovery.sh` repeated additional checks on
+Node 26.14 while the functional suite was running. These
+checks contribute no timings. In `pv2-claims-order` the
+two sources returned identical answers across 372 replies
+and reads, with 20 rejections, 34 retained views and 18
+retries. Each wrote 323 frames. Syncs fell from 319 to 117
+in this run.
+
+`pv2-claims-crash` and `pv2-stops` each exercised 36 cases
+per source, first with nine stops, then eight stops and a
+steering command. Throws and abrupt exits covered both sides
+of journal write, sync and directory sync. Recovery preserved
+the committed prefix, required owner reconciliation and
+matched the release state after retries. In
+`pv2-mutations-26.14.0` both sources returned identical
+`cases.json` for 103 cases at 10,000 revisions. They used
+the same 27 checkpoint projections and fell back to the journal
+for the same 76. See `logs/review-recovery` and
+`logs/pv2-*-verify`.
+
+### Packages and test suites
+
+`npm run check` passed on Node 24.19, with the same five
+workspace lint warnings as v0.2.2. The CLI help and unmodified
+Pi PTY smoke passed. The latter visited and disposed of three
+views at 120, 60 and 30 columns, preserving both the parent and
+worker drafts. The separate `verify/terminal` run passed the
+coordinator tools, Fleet navigation, three viewer repetitions
+and all eight `npm run bench` scenarios. With 1,024 historical
+assignments, Fleet p95 key to request was 0.045 ms and key
+to composed output 0.277 ms. These clocks stop before terminal
+output.
+
+| Node | Pi launcher | Passed in `npm test` | Skipped | Failed |
+| --- | --- | ---: | ---: | ---: |
+| 22.19.0 | 1.1.0 | 1,163 | 7 | 0 |
+| 24.19.0 | 1.5.0 | 1,162 | 8 | 0 |
+| 26.14.0 | 1.10.0 | 1,163 | 7 | 0 |
+
+Each suite had 988 engine tests, 13 release and documentation
+checks and 91 application and 78 rollback tests. Seven tests
+require Windows. The Node 24 clone initially lacked the ignored
+Vale binary, so one documentation test skipped. After installing
+the pinned local copy of Vale 3.26.0, the first repeat failed
+in the sandbox. I stopped the stalled Vale process. All 13
+passed with the same permissions as the original suite.
+See `lab/review-vale.sh`, `verify/node24/docs-repeat.log` and
+`verify/node24/vale-complete.log`.
+
+The changed-docs command excludes this study. A direct Vale
+pass over the edited sections flagged technical terms and
+first-person accounts. The plan keeps the spelling of Btrfs
+and describes manual frame inspection separately from the
+automated checks.
+
+All versions passed public API and generated reference checks,
+package installation, the scripted Pi smoke and the native
+backend smoke. Each package ran 40 commands on five assignments.
+In the general suite the private Herdr server inherited Node 26
+for its pane on all three versions. The [separate server checks](#recovery-and-lifecycle)
+used Pi 1.5.0 and explicitly pinned both workers to each version.
+See `verify/node*/env`, `verify/node*/log`, the individual test
+logs and `verify/version-audit.txt`. The only nonzero checks
+in `logs/review-core` were the two strict profiles above.
+
+### Pi terminal captures
+
+`lab/review-pty.sh` used Pi 1.10.0 offline. I inspected
+the six sheets in `pv2-shots/`. At 120 columns Fleet kept
+the selected worker and its details side by side. At 60
+columns the light conversation retained the dark native
+card surfaces with legible text. At 30 the header showed
+`worker-1/1` and `Ctx 12.0%` in full. The command prompt
+showed `/reconnect` and returned to steering with the draft
+intact. All 216 captured states across both sources passed
+the selection and draft checks. The stricter checks for the
+percentage, worker and connection text ran on the candidate.
+The saved read-only case uses a separate fixture. The 30-column
+header and long worker ID tests in
+`test/engine/rewrite-ui-navigation.test.ts` passed on all three
+runtimes. See also `saved-v2/trace.json` and `ui-shots/`.
+
+At 60 columns on One Light, 270 of 324 tool samples, 540
+of 540 code samples and 54 of 162 heading samples were
+below 4.5 on release. None fell below 4.5 on the branch.
+At 120 columns, 108 of 648 inherited tool samples still
+measured 4.464. At 30 the actual default colors depend on
+the terminal. See `pv2-network/checked` and `contrast`.
+
+Six alternating pairs per mode. Times in ms are medians of
+per-session p95s. The request clock starts inside the key
+handler. Activity ends with the synchronized PTY update
+containing the selected worker's marker. Bytes cover each
+whole run. See `pv2-network/paired` and `table` for spread,
+composition, CPU, memory and elapsed time.
+
+| Stream and motion | Request | Activity to PTY | Terminal bytes |
+| --- | ---: | ---: | ---: |
+| Burst, full | 3.04 → 3.05 | 5.07 → 4.90 | 265,535 → 243,476 |
+| Steady, reduced | 3.16 → 3.14 | 3.89 → 3.62 | 189,826 → 172,707 |
+| Background, off | 3.05 → 3.05 | 4.07 → 3.65 | 162,876 → 151,925 |
+
+The full-motion key to next render took 6.08 → 6.32 ms.
+The corresponding whole process took 3.62 → 3.63 s.
+These tests cover navigation with a scripted event source.
+They cannot measure a terminal emulator's paint time.
+
+### Steering with 64 workers
+
+`verify/pv2-launch` and `verify/pv2-together` used
+`bench/steering.ts`, Node 26.14, eight paired trials per
+condition. Eight inputs went to the lead. Each process
+verified all 64 results, 72 provider calls, 1,601 revisions,
+7,182 activity events, confirmed cleanup and one dispatch
+intent with checkpoint proof per input after reopening.
+All 32 processes exited with no sampled survivors.
+
+The table uses the median of each session's p95 in ms.
+For eight inputs the nearest-rank p95 is the slowest.
+Provider means the scripted provider received the text.
+Consumed means the committed inbox update reached the
+subscriber. The last column gives paired release / branch
+ratios with range and sample SD. All eight pairs improved
+for each of these two intervals under both conditions.
+
+| Start | Endpoint | v0.2.2 | Combined | Ratio (range, SD) |
+| --- | --- | ---: | ---: | ---: |
+| During launch | Provider | 453.06 | 165.40 | 2.83× (2.58–2.91, 0.11) |
+| During launch | Consumed | 959.75 | 221.48 | 4.41× (3.93–4.72, 0.23) |
+| All 63 peers streaming | Provider | 64.54 | 44.26 | 1.42× (1.31–1.85, 0.17) |
+| All 63 peers streaming | Consumed | 153.57 | 63.63 | 2.30× (2.03–3.14, 0.34) |
+
+During launch the provider held the lead for 530 → 239 ms.
+The clock from freeing the lead to all results started
+earlier and took 547 → 766 ms, longer in every pair.
+Launch through close still fell from 1,323 to 1,243 ms
+in the medians, seven wins. Through process exit, time
+was 1,986 → 1,927 ms, CPU 2,512 → 2,447 ms and sampled
+peak RSS 237 → 234 MiB.
+
+With all peers active the send started at 663 → 706 ms.
+Time from freeing the lead to all results was 585 → 625 ms.
+Through exit, time was 1,951 → 2,015 ms, CPU 2,389 → 2,346 ms
+and sampled peak 240 → 237 MiB. The median paired elapsed
+ratio was 1.01× (0.90–1.12, SD 0.06), five wins. No reliable
+whole-process gain. See `verify/steering-{launch,together}.txt`
+and `verify/combined.py`.
+
+### Eight streaming workers in Pi
+
+`verify/terminal-pv2` repeats the instrumented viewer
+with real Pi 1.10.0 and a scripted provider, eight alternating
+pairs. `verify/logs/frame-stats` matches each composed frame
+to the synchronized PTY output. The check covered 537 release
+and 528 candidate frames. All 64 arrows moved the selection to the
+expected worker. No sampled survivor.
+
+Pooled p95 in ms across the eight sessions on each build.
+For events, use subscriber entry to the next explicit render
+request, requiring a covering revision for commits. Activity
+can share a later request. For keys use handler entry to the
+request before composition at the same revision. The output
+clock starts with the PTY input write for keys, and ends
+at receipt of the complete matching frame.
+
+| Interval | Samples per build | Release | Combined |
+| --- | ---: | ---: | ---: |
+| Activity to request | 24,000 | 75.62 | 75.18 |
+| Progress to request | 1,280 | 1.52 | 1.35 |
+| Commit to request | 2,184 | 31.27 | 18.77 |
+| Key handler to request | 32 | 0.35 | 0.35 |
+| Commit to covering PTY frame | 2,184 | 26.75 | 21.38 |
+| Key to matching PTY frame | 32 | 6.07 | 9.77 |
+
+The 100 ms request target held. A pending render can already
+cover a commit before another explicit request. The two slowest
+branch keys took 11.88 and 9.77 ms. Of those, 10.64 and
+7.81 ms elapsed before the key handler ran. Each session had
+four keys. The median of the session maxima fell from 5.09
+to 3.48 ms. Five of eight pairs improved, ratio 1.21×
+(0.34–1.94, SD 0.62). The pooled tail regressed. There
+is no reliable key latency win here.
+
+Median output grew from 95,566 to 96,450 bytes. Event loop
+p99 was 8.36 → 6.49 ms. With setup, trace and shutdown the
+process family took 10.59 → 10.43 s, CPU 5.71 → 5.39 s,
+sampled peak RSS 608 → 609 MiB and at most 156 descriptors
+on each build. See `verify/viewer-combined.txt` and
+`verify/combined.py`.
+
+### Repeat the 100,000-entry conversation on the final code
+
+`lab/review-pages.sh` checked that the runner, observer and
+workload matched the [earlier file test](#how-far-paging-a-single-file-gets-us)
+byte for byte. Six alternating pairs compared the two clean
+clones on Node 26.14 and Btrfs with warm files. Each process
+ran a scripted assignment with an existing 25.09 MB Pi session
+file. It read, advanced and refreshed pages of 100 entries,
+opened the saved run, resumed ownership and exited. Both
+changes of reader rejected stale cursors. All 21 page hashes
+per process agreed with the fixture. This exercises a single
+session file. It doesn't measure model generation or speed up
+every reader of the current checkpoint format.
+
+| Measure | Release | Combined | Paired ratio (range, sample SD) |
+| --- | ---: | ---: | ---: |
+| Create through settlement, ms | 132 | 135 | 0.98 (0.91–1.05, 0.05) |
+| First owner query, ms | 697 | 231 | 3.00 (2.82–3.12, 0.13) |
+| Next page, ms | 624 | 11.4 | 54.83 (50.60–55.98, 1.92) |
+| First saved query, ms | 628 | 214 | 2.92 (2.71–3.10, 0.14) |
+| First resumed query, ms | 639 | 210 | 3.05 (2.96–3.27, 0.11) |
+| Process through exit, s | 13.84 | 1.28 | 10.86 (10.26–11.26, 0.33) |
+| CPU through exit, s | 16.85 | 1.61 | 10.49 (9.57–10.84, 0.43) |
+| Peak sampled family RSS, MiB | 487 | 221 | 2.21 (2.04–2.38, 0.13) |
+
+The next-page row uses the driver's nearest-rank p50 of six
+advances. Every pair improved on every row except assignment
+time. The loop p99 during those advances fell from 627 to
+1.18 ms. Input pipe p95 went from 585 to 0.46 ms. The short
+first query gave conflicting signals. Its loop p99 rose from
+1.43 to 3.50 ms while pipe p95 fell from 647 to 2.10 ms.
+A timer can miss a single long pause. The external pipe
+records the wait through that pause.
+
+Held heap plus buffers after first close rose from 13.65
+to 14.88 MiB, then reached 14.11 MiB on both after dropping
+the readers and pages. Peak 46 descriptors, no sampled
+survivors. See `pv2-running-pi-100000-32/paired`,
+`series.json` and `logs/pv2-running-pi-100000-32-verify`.
+
+### Local HTTP provider
+
+`verify/loopback` ran six fresh pairs on Node 26.14, with
+one and eight workers per process. All 24 cells completed.
+Usage, leases, settlement and shutdown checks passed.
+See `loopback.readings`, `loopback.table` and the cell
+reports there. The provider runs on the same machine.
+These times include its work.
+
+| Workers | Cell wall, ms | Paired ratio (range, sample SD) | CPU, ms | Loop p99, ms | Peak RSS, MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 243 → 222 | 1.09 (1.04–1.12, 0.03) | 150 → 133 | 15.10 → 13.06 | 210 → 212 |
+| 8 | 550 → 447 | 1.24 (1.14–1.36, 0.08) | 542 → 468 | 31.27 → 19.83 | 213 → 214 |
+
+Both workloads finished sooner in every pair. Peak RSS
+rose in all six single-worker trials and five of six at
+eight. With startup, warm-up, both cells and exit the median
+was 11.80 → 11.68 s, 1.02× (0.97–1.04, SD 0.03), five
+wins. Total CPU was 7.66 → 7.51 s and peak sampled family
+RSS 589 → 590 MiB. No claim of a faster cold process.
+
+### Evidence and scope
+
+`verify/postflight.py` indexed the combined checks. All 875
+files passed `sha256sum --check verify/final.sha256` from the
+follow-up root. All 162 process records showed successful
+exits with no sampled surviving child. These counts cover the
+instrumented drivers. The gate wrapper results, including the
+two strict failures, appear separately above. See
+`logs/verification-files` for counts by workload.
+
+`index-final/runs.tsv`, `arms.tsv` and `scripts.tsv` index
+the follow-up through the last code change. The index covers
+immediate directories with an `arms` file and numeric trial
+suffixes. It excludes other layouts and these later checks.
+Of 34,142 records, 33,971 had a zero exit and a report, 117
+had a nonzero exit and 54 used other output. These are process
+counts. Only the comparisons and assertions for each workload
+establish correctness. See `index-final/readme.txt` and
+`index-final/sha256`.
+
+The sampler still saw a child process at parent exit in 17
+failed pilots. All 17 PIDs were absent on recheck. Their
+exact exit times are unknown. See `logs/survivor-recheck`
+and the [earlier driver reconstruction](#replaying-the-follow-up-measurements)
+for the missing wrapper log. Cleanup removed 760 disposable
+compile caches totaling 1,704,927,507 bytes from completed
+trials with reports, successful exits and empty survivor lists.
+See `lab/clear-compiled.py` and `logs/cache-prune-final`.
+
+The branch changes 168 tracked paths against the release,
+including 44 test files. Ten paths also changed on
+`feat/coordinator-decisions` at `22b7336`, in the README,
+terminal code and UI tests. The path overlap alone cannot
+predict merge conflicts. That branch stayed untouched.
+No integration, publication or live model evaluation took place.
+
+## Remaining work after verification
+
+1. **Launch and interaction.** The strict setup limit and
+   [550 ms direct Pi target](#direct-pi-and-the-550-ms-target)
+   remain open. Keep the launch cutoff. Any future attempt
+   needs to track first settlement, the next request and
+   cancellation during finalization alongside first request.
+2. **Finish work.** Investigate the slower first result in
+   the [eight-slot queue](#back-to-eight-slots-and-1000-assignments).
+   Repeat the long-lived host test with live views and retained
+   revisions. The [inactive subscription test](#repeat-the-five-queues-without-a-heap-census)
+   shows how to rule out a leaked reference. It doesn't imply
+   constant memory for an open history.
+3. **Processes.** Measure time to the first tool result
+   alongside stop latency. The [idle write reduction](#keep-the-process-observations-reduce-idle-writes)
+   came with a slower first confirmed tool result on a cold
+   start (864 → 884 ms) and cancellation (194 → 200 ms).
+   Recheck input p99 at the first large handoff and the
+   occasional missing answer in the inherited Herdr pane.
+4. **History.** Across [12 pairs of 128 rounds](#recheck-128-rounds-on-eight-live-sessions),
+   the late penalty to the provider was still 37.62 ms,
+   down from 42.81 ms. Waiting for setup accounted for
+   19.53 ms and setup to provider another 16.88 ms. Target
+   writer occupancy during restoration. The [per-worker cache](#restore-several-live-histories-on-the-same-coordinator)
+   hurt later requests under real contention.
+5. **Workspaces.** Check the elapsed time between content
+   verification and setup on other filesystems. Lower CPU
+   didn't reliably reduce preparation time on Btrfs.
+   Recheck copies and supervisor cleanup on macOS and Windows.
+6. **Terminal.** Reduce work on [paused resize](#paused-resize-with-the-same-scroll-position)
+   with varied text, delayed action labels at 32 workers and
+   bytes per frame. Check emulator paint on real terminals,
+   including inherited and low-contrast palettes.
+
+Start review with recovery, process ownership and filesystem
+changes. Review the UI separately, including the overlap with
+the local coordinator work. The branch is suitable for that
+review. The open budgets and platform gaps preclude a release
+recommendation.
