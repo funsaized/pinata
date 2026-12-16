@@ -11950,6 +11950,72 @@ that both values are identical. Compare the resulting
 unique stream to each replay in `lab/p3-lri.sh`.
 The failed pilot left no process alive.
 
+#### Reattach to the same Pi process twice
+
+`lab/p3-lri.sh`, Node 26.14, Btrfs, scripted Pi.
+Record an input before the first answer. Save one,
+128 or 512 real checkpoints. Hand off twice, replay
+each observation and retry the input. Require the
+same receipt and reject changed text. Compare
+enrollment callbacks at ordinal one before comparing
+the unique sequence with each replay. Confirm stop
+and recover the stopped process from its evidence.
+
+Pilot ms on v0.2.2 / `lqw-ok`. One rotation, two
+at 512. The attachment column includes claiming
+ownership. Recovery includes checking that the
+supervisor stopped. Exclude reading the command
+list for a later comparison from both columns.
+
+| Saves | Time saving | Attach | Retry | Live stop | Recover after stop |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 7 / 8 | 3.94 / 4.05 | 0.36 / 0.41 | 173 / 184 | 10.30 / 10.56 |
+| 128 | 664 / 665 | 8.62 / 8.94 | 0.30 / 0.32 | 176 / 176 | 16.62 / 14.68 |
+| 512 | 3,335 / 3,459 | 21.77 / 22.76 | 0.31 / 0.35 | 180 / 188 | 30.98 / 29.04 |
+
+At 512 reading the commands alone took 19.81 /
+20.06 ms. At 128 we profiled the first attachment
+and recovery. Few samples fell in the process
+itself. Check the file IO directly. All eight
+processes passed, up to 106 descriptors, no
+observed survivors. `lri-smoke`, `lri-medium`
+and `lri-long` contain the traces.
+
+#### The cost of rebuilding the command index
+
+`lab/p3-lrj.sh`, one instrumented trial on each
+of release and `lqw-ok`. Write real command frames
+in numbered files on Btrfs. The handle builds a
+map by ID for retries. Terminal recovery needs the
+first stop record but verifies the whole stream too.
+Exclude the original writes. No worker or supervisor
+in this test. All numbers in ms on the branch.
+
+| History | Index | Find stop | Just list | Read bytes, one / four / sixteen at once |
+| --- | ---: | ---: | ---: | ---: |
+| 4,096 mixed | 179 | 162 | 2.27 | 89 / 37 / 24 |
+| 10k checkpoints | 316 | 324 | 5.03 | 194 / 58 / 32 |
+| 512 inputs of about 128 KiB each | 229 | 220 | 0.42 | 52 / 10 / 7 |
+| 32 readers of 128 mixed commands | 95 | 70 | 0.24 | 3 / 1 / 1 |
+
+The last row's raw file controls read one copy.
+The input-heavy map kept the process at 145 MiB
+of collected heap while live. The harness could
+still retain its last map at the next measurement.
+Use a separate scope and weak references to check
+release. The controls agreed on command frames,
+ordinal, digest, shape, missing command, duplicate
+ID rejection and retry. No survivors.
+
+`lab/p3-lrr.sh` tests keeping only ordinal and
+verified frame digest, visiting records in batches
+or independent lanes, and synchronous reads with
+a time slice. Check simultaneous readers and
+descriptor use. A retry must still compare the
+actual command. Keep the original authority and
+durability checks. A faster file scan counts only
+if reattaching a worker also improves.
+
 ## Long-running sessions and verified histories
 
 ### Reproduce the shape of a cold read
@@ -14505,6 +14571,48 @@ After dropping the managers both reached 38.2 MiB.
 With 16 managers of 1,250 entries, dropping the small
 proofs along with the sets cost 513 ms vs 339 with
 proofs. Keep testing weak sets and bounded proofs.
+
+#### Account for the extra resident memory after serial restores
+
+`lab/p4-lqa.sh`, three rotations. Node 26 on Linux with
+a lab-only native probe for glibc. Twenty rounds at
+32 × 1k in parallel or twelve at 8 × 10k in series.
+Each round appends and saves. Either reopen Pi or keep
+the live managers. Check the original and final bytes,
+branches and entries. Then close, collect, wait 100 ms,
+collect again and sample **before** asking glibc to
+return unused pages. All 48 processes reached zero live
+managers and passed their comparisons. Peak 77 descriptors,
+no observed survivors. The failure in the parent log
+belongs to the earlier card experiment.
+
+`lqa-reopen-10000-4`, collect every four rounds.
+Medians in MiB after close. The last column is a separate
+diagnostic, excluded from the optimization.
+
+| Build | RSS | V8 heap used | Live C allocations¹ | Free C allocator space | RSS returned by trim |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v0.2.2 | 298 | 40.32 | 19.30 | 60.77 | 41.77 |
+| Branch control | 308 | 38.62 | 19.45 | 55.63 | 35.09 |
+| Per-worker proofs | 336 | 38.56 | 19.38 | 83.72 | 56.29 |
+| Proofs over 1 MiB | 328 | 38.58 | 19.45 | 74.48 | 52.43 |
+
+¹ `mallinfo2().uordblks`, excludes separate mappings.
+With proofs, idle RSS at rounds 4 and 12 was 324
+and 330. Without forced collections during the work
+(`lqa-reopen-10000-0`), closed RSS versus control
+was 343 vs 302 and trim returned 61 vs 29. Array
+buffers settled at 0.33 MiB on both. Free pages
+explain much of the difference. This is still real
+resident memory. Don't tune the host allocator.
+
+`lqa-reopen-1000-5` and `lqa-held-1000-5`. At 1k
+entries the same comparison after reopening was 331
+vs 331. Keeping managers live cost 56.8 vs 58.0 MiB
+of collected heap. After dropping them that fell to
+38.8 vs 38.6. Total time in the rounds rose 3,885 →
+4,051 ms when keeping managers, versus 7,271 → 5,120
+when reopening. Recheck both cases before adoption.
 
 #### Separate adjacent synchronous SDK opens
 
@@ -25436,6 +25544,52 @@ four queries at the terminal. Reject it. The big
 difference on misses is also available with just
 the current prefix.
 
+#### Keeping a search when a different worker changes
+
+`lab/p6-lrb.sh`, `lrb-{prepare,settle}-mixed-{24576,512}`
+and `lrb-settle-nohit-24576`. Keep the current results
+if the row that changed can't match. Drop the saved prefix
+when one of its hits changes. Typing more after a miss can
+reuse the empty list until admission adds a possible hit.
+When every row is unfinished, that filter can use all hits.
+
+Three builds in rotation. Each cell gives median p95 from
+key to matching PTY write / CPU during the work, in ms.
+Eight trials per large case with 256 events and eight keys,
+twelve per small case with 128 events and four keys.
+
+| Rows and event | v0.2.2 | Before this edit | Keep misses |
+| --- | ---: | ---: | ---: |
+| 24,576 preparing | 110.57 / 3,399 | 16.41 / 511 | 16.77 / 262 |
+| 24,576 settling | 131.66 / 4,045 | 15.32 / 476 | 16.74 / 314 |
+| 24,576 settling, no hits | 54.53 / 1,847 | 36.73 / 1,365 | 3.14 / 65 |
+| 512 preparing | 4.74 / 89 | 4.84 / 49 | 4.92 / 48 |
+| 512 settling | 4.71 / 91 | 4.92 / 58 | 4.90 / 57 |
+
+On misses the paired visible ratio to release was 16.82×
+(12.18–23.01, SD 3.65, 8/8). Median render request
+p95 fell from 6.97 to 0.42 ms, loop p99 from 68.63 to
+1.63 ms. Wall including generation, loading and exit
+fell from 5.22 to 4.44 s, CPU from 6.50 to 4.33 s and
+peak sampled RSS from 701 to 593 MiB. Output rose 1.8%.
+
+Keep it for misses and lower CPU. Mixed searches only
+beat the previous build to the terminal in three of
+eight pairs on each large case. At 512 rows render
+requests cost another 0.2 ms versus release in all
+pairs. Preparing also cost 16.29 vs 10.65 ms at p95
+on resize. The 144 processes delivered all 864 keys
+and 576 resizes. No survivors. The two study builds
+shared the same older notification code, outside
+this workload. See each `paired` report for release
+comparisons and `resources.json` for process costs.
+
+`lrb-diff-*` agreed with a scan on 6,779 observations
+per Node version. `lrb-unicode` agreed too. See
+`logs/lrb-fleet-*` for checks, package, 199 tests and
+the three runtimes. The enclosing script also ran the
+separate failed first enrollment assertion in `lrg-smoke`.
+
 #### Deleting the last character in a narrow search
 
 A manual check of
@@ -25737,6 +25891,48 @@ reuse an unrelated card. Cap any such reuse to
 the newest block and compare to redecoration on
 every visible slice.
 
+#### Keep only the last block of tool results
+
+`lab/p6-lqz.sh` failed to build the body variant.
+The edit caught a different variable with the same
+name. `lab/p6-lrm.sh` fixes the edit. Reuse rows
+only with matching layout, markup, paired call and
+text in the newest block. Recompute reports and
+dependency output. Compare caching the body before
+styling with caching complete rows. Try both raw
+and cleaned text for comparison and both weak
+and strong references. Two rotations of the
+same refresh driver as `lqx`. Total ms for updates.
+
+| Case | Before | Faster wrap | Reuse body too | Reuse rows, clean | Reuse rows, raw | Raw only, original wrap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 mixed | 1,046 | 106 | 98 | 87 | 10 | 9 |
+| Four expanded mixed | 1,730 | 973 | 890 | 56 | 17 | 9 |
+| Also edit and reorder | 2,183 | 2,097 | 1,285 | 965 | 900 | 964 |
+| Eight previews | 62 | 36 | 32 | 18 | 11 | 11 |
+| Change every time | 172 | 29 | 29 | 27 | 27 | 175 |
+| Four expanded reads | 234 | 232 | 87 | 11 | 9 | 9 |
+
+At four expanded mixed results, strong references
+took 19 ms. Keeping a reference to the page for
+that benefit isn't worthwhile. Weak references
+still let Pi reuse the last cards while drawing a
+new page. Heap after close was 42.89 MiB vs 42.99
+before. A first layout still took 106 ms. At 30
+columns the changing order cost 121 ms p95.
+
+All 105 processes agreed within each case on the
+frames. Three smaller cases also compared complete
+row arrays with a fresh layout after every change.
+No survivors. Try matching by call ID in the last
+block, rechecking all relevant inputs and text,
+including changes in the same ID, instead of
+looking only in the old position. Keep the faster
+wrap independent for a new result. See
+`lab/p6-lrq.sh`. A separate header test in
+`lab/p6-lrs.sh` checks where the queued reason
+gets cut off, including a long fan-in.
+
 #### When Fleet keeps losing the selected row
 
 `lqq-profile` attributed 31 ms of sampled CPU to
@@ -25808,3 +26004,71 @@ of the next revision. Check both again in
 `lab/p6-lrh.sh` on the search edit, with the
 original release alongside. Keep the full tree
 for searches, nested workers and dependency reveals.
+
+#### Follow the first outstanding assignment
+
+`308be8c`, `lab/p6-lrn.sh` and `lab/p6-lrh.sh`.
+Compare the first queued row with the first occupied
+row. The earlier sequence wins, including unconfirmed
+cleanup in Unfinished. Queued wins a tie in a restored
+index. Preserve record order for a standalone projection.
+Only use this shortcut when a selection leaves a flat
+queue. Reconnect, a visible ancestor, ties and all
+132 successive departures are in the focused tests.
+Check, API, reference, package, 280 tests and the
+focused cases on Node 22.19, 24.19 and 26.14 passed.
+
+In `lrh-settle-front-8192-16`, six rotations of
+release, `lrl-base` and `lrn-verified`. Time for
+512 settlements including 32 full reads fell from
+601 / 524 to 33 ms. The reads themselves took 2 / 2
+and 15 ms. Median input p99 596 / 520 / 32. On
+256 preparations 310 / 259 / 21 ms. Removing 128
+from the back of 2,048 rows took 45 / 7.64 / 8.08.
+In `lrh-release` eight rotations with 1,024 late
+confirmations took 703 / 162 / 23 ms in the viewer.
+The process including the separate writer and
+cursor tests took 4.41 → 1.56 s vs release.
+
+`lrh-{settle,prepare}-{24576,8192,512}`. Same
+driver as `lrd` above, in-memory events and actual
+terminal IO. Medians of p95s in ms. A key starts
+at the PTY write, an update at emission. Both end
+when the driver reads the matching frame. The three
+columns in each cell follow the same build order.
+The paired ratios compare the change to release.
+
+| Rows and change | Key | Paired ratio, range, SD and wins | Update |
+| --- | ---: | --- | ---: |
+| 24,576 settle | 55.97 / 31.28 / 5.84 | 10.85×, 6.19–16.88, 3.42, 8/8 | 114.68 / 47.79 / 19.20 |
+| 24,576 prepare | 60.16 / 60.07 / 6.26 | 10.53×, 5.46–14.01, 2.99, 8/8 | 114.95 / 86.66 / 19.66 |
+| 8,192 settle | 19.24 / 7.89 / 3.56 | 5.35×, 2.82–14.38, 4.46, 6/6 | 18.19 / 13.33 / 14.69 |
+| 8,192 prepare | 13.25 / 8.48 / 4.26 | 3.24×, 2.44–3.65, 0.46, 6/6 | 18.34 / 15.00 / 16.30 |
+| 512 settle | 3.87 / 4.00 / 3.83 | 1.02×, 0.92–1.12, 0.08, 6/10 | 9.91 / 9.83 / 9.94 |
+| 512 prepare | 3.97 / 3.85 / 3.70 | 1.11×, 1.01–1.55, 0.16, 10/10 | 9.55 / 9.58 / 10.44 |
+
+Keep the shortcut. The larger two cases justify it
+even against the prior branch. Don't assume every
+update will arrive sooner. At 512 rows preparation
+lost nine pairs against release on update p95.
+At 24,576 rows handler to request p95 took another
+0.075 ms on both actions. Resize p95 improved from
+63 → 15 ms on settlement, 69 → 16 on preparation.
+
+While 256 of 24,576 rows settled the driver saw 48 vs 26.5
+frames during the test, with 279 render requests on
+each build. That cost 107,647 vs 62,065 terminal bytes.
+CPU during the work fell 2,329 → 313 ms, loop delay
+p99 75.89 → 8.17 ms. Full process 5.35 → 4.31 s,
+CPU 6.80 → 4.21 s, peak sampled RSS 911 → 649 MiB.
+For preparation it took 3.93 → 3.31 s, CPU 4.59 →
+2.86 s, peak 666 → 487 MiB. Loop p99 68.06 → 9.64
+ms. The output grew from 63,779 to 107,647 bytes.
+
+All 912 keys had distinct frames and all 576 resizes
+arrived across 144 visits. On the final arm no key,
+request, resize or visible revision took over 100 ms.
+The release had 446 updates and two resizes over
+100 ms. Peak 51 descriptors. No observed survivors.
+See `paired`, `visit.json`, `trace.json` and
+`terminal.bin` for the clocks, revisions and bytes.
