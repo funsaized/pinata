@@ -8,14 +8,7 @@ import type { CommandReceipt } from "../../engine/contracts/lifecycle.ts";
 import { fileChildClient, serveFileChildren } from "../../engine/backends/delegation-transport.ts";
 import { numberedPath } from "../../engine/backends/process-transport.ts";
 import { workerMessageRequestSchema } from "../../engine/contracts/messages.ts";
-
-function deferred() {
-  let resolve: () => void = () => {};
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
+import { deferred } from "./deferred.ts";
 
 test(
   "oversized requests leave no ordinal gap before concurrent worker messages",

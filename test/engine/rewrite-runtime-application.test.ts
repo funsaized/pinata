@@ -17,6 +17,7 @@ import {
 } from "../../engine/runtime/index.ts";
 import { applicationFixture } from "./rewrite-application-fixture.ts";
 import { openSavedSource } from "../../engine/sources/saved.ts";
+import { deferred } from "./deferred.ts";
 
 const caller: CallerAuthority = {
   id: "coordinator",
@@ -32,13 +33,6 @@ const caller: CallerAuthority = {
   },
 };
 const ref = { run: caller.run, worker: "worker", assignment: 1 };
-function deferred() {
-  let release = () => {};
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
-}
 
 async function fixture(t: TestContext, port?: RuntimeApplicationPort) {
   const f = await applicationFixture();
@@ -282,7 +276,7 @@ test("application wait leaves status and stop commands responsive and exact retr
   const f = await fixture(t, {
     async execute(intent) {
       calls++;
-      started.release();
+      started.resolve();
       await finish.promise;
       return {
         status: "applied",
@@ -307,7 +301,7 @@ test("application wait leaves status and stop commands responsive and exact retr
     caller,
   );
   assert.equal(stop.status, "accepted");
-  finish.release();
+  finish.resolve();
   assert.deepEqual(await repeated, await pending);
   assert.equal(calls, 1);
 });

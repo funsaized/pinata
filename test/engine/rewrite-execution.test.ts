@@ -38,6 +38,7 @@ import type { RuntimeEvent } from "../../engine/contracts/runtime.ts";
 import { Runtime, type NotificationPort, type WorkerResolver } from "../../engine/runtime/index.ts";
 import type { FaultHook } from "../../engine/storage/io.ts";
 import { DurableStore, inspectStore } from "../../engine/storage/index.ts";
+import { deferred } from "./deferred.ts";
 
 const grants: Grants = {
   access: "write",
@@ -64,14 +65,6 @@ const worker = (id: string, after: unknown[] = []) => ({
   task: `Work on ${id}`,
   after,
 });
-
-function deferred<T>() {
-  let resolve = (_value: T): void => {};
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 
 type ScriptRun = {
   launch: BackendLaunch;

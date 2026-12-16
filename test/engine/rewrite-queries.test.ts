@@ -33,14 +33,7 @@ import { DurableStore } from "../../engine/storage/index.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { piFixture } from "./rewrite-pi-fixture.ts";
 import { UiSource, uiState } from "./rewrite-ui-fixture.ts";
-
-function deferred() {
-  let resolve: () => void = () => {};
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
+import { deferred } from "./deferred.ts";
 
 function conversationArtifacts() {
   const values = new Map<string, Uint8Array>();
