@@ -1,4 +1,4 @@
-import { constants, type BigIntStats } from "node:fs";
+import { constants } from "node:fs";
 import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -14,6 +14,7 @@ import {
   type ArtifactRef,
   type AssignmentRef,
 } from "../contracts/index.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
 import {
   digestBytes,
   isExisting,
@@ -23,7 +24,7 @@ import {
   type FaultHook,
 } from "../storage/io.ts";
 import { GitCommands, nulPaths } from "./git.ts";
-import { canonicalWorkspace, validateManifestPath, workspacePath } from "./paths.ts";
+import { canonicalWorkspace, sameFileState, validateManifestPath, workspacePath } from "./paths.ts";
 
 const maxFiles = 1000;
 const maxFileBytes = 16 * 1024 * 1024;
@@ -55,17 +56,6 @@ const includeIntentSchema = z.strictObject({
 });
 export type IncludeIntent = z.infer<typeof includeIntentSchema>;
 
-function sameFile(left: BigIntStats, right: BigIntStats): boolean {
-  return (
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.mode === right.mode &&
-    left.size === right.size &&
-    left.mtimeNs === right.mtimeNs &&
-    left.ctimeNs === right.ctimeNs
-  );
-}
-
 async function regular(path: string): Promise<{ bytes: Buffer; mode: number }> {
   const before = await lstat(path, { bigint: true });
   if (!before.isFile() || before.isSymbolicLink())
@@ -82,12 +72,12 @@ async function regular(path: string): Promise<{ bytes: Buffer; mode: number }> {
   );
   try {
     const opened = await file.stat({ bigint: true });
-    if (!opened.isFile() || !sameFile(before, opened))
+    if (!opened.isFile() || !sameFileState(before, opened))
       throw new DomainError("conflict", "Included file identity changed before reading");
     const bytes = await file.readFile();
     if (
-      !sameFile(before, await file.stat({ bigint: true })) ||
-      !sameFile(before, await lstat(path, { bigint: true })) ||
+      !sameFileState(before, await file.stat({ bigint: true })) ||
+      !sameFileState(before, await lstat(path, { bigint: true })) ||
       BigInt(bytes.length) !== before.size
     )
       throw new DomainError("conflict", "Included file changed during its observation");
@@ -184,11 +174,12 @@ export async function freezeIncluded(
   return artifacts.put(Buffer.from(canonicalJson(observation)));
 }
 
-async function readArtifact(reference: ArtifactRef, artifacts: ArtifactPort): Promise<Buffer> {
-  const bytes = await artifacts.read(reference);
-  if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
-    throw new DomainError("conflict", "Included-file evidence integrity failure");
-  return Buffer.from(bytes);
+function readArtifact(reference: ArtifactRef, artifacts: ArtifactPort): Promise<Buffer> {
+  return readVerifiedBytes(
+    reference,
+    artifacts,
+    () => new DomainError("conflict", "Included-file evidence integrity failure"),
+  );
 }
 
 export async function readIncluded(

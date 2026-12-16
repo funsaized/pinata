@@ -103,6 +103,30 @@ export async function observeProcesses(): Promise<ProcessIdentity[]> {
   }
 }
 
+// A scan in progress may have already passed a guardian that is now
+// stopping. Only callers waiting before enumeration starts can share it.
+export class StopObservations {
+  private queued?: Promise<ProcessIdentity[]>;
+  private previous = Promise.resolve();
+
+  scan(): Promise<ProcessIdentity[]> {
+    if (this.queued) return this.queued;
+    const scan = this.previous.then(async () => {
+      await setImmediate();
+      this.queued = undefined;
+      return observeProcesses();
+    });
+    this.queued = scan;
+    // Return errors to every caller of this scan. A later group still
+    // needs its own fresh observation, even after an enumeration error.
+    this.previous = scan.then(
+      () => undefined,
+      () => undefined,
+    );
+    return scan;
+  }
+}
+
 async function processRows(): Promise<ProcessIdentity[]> {
   const { stdout } = await executeFile("ps", ["-axo", "pid=,ppid=,pgid=,stat=,lstart="], {
     maxBuffer: 16 * 1024 * 1024,

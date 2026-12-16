@@ -138,7 +138,7 @@ async function discovery(args: CliArguments, io: CliIO): Promise<number> {
     return 0;
   }
   if (args.command === "tools") {
-    const { coordinatorTools } = await import("../pi/tools.ts");
+    const { coordinatorTools } = await import("../pi/operations.ts");
     const { workerToolSchemas } = await import("../agent/tool-schemas.ts");
     output(args, io, [
       ...coordinatorTools.map((tool) => ({

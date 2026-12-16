@@ -16,6 +16,56 @@ import { openHost } from "./fixtures/rewrite-cli-factory.ts";
 const cli = fileURLToPath(new URL("../../bin/pinata.mjs", import.meta.url));
 const execute = promisify(execFile);
 
+test("the host defers live dependencies until needed and rejects a conflicting run before loading Pi", async (t) => {
+  const { directory, workspace } = await fixture(t);
+  const store = join(directory, "saved");
+  await mkdir(store);
+  await writeFile(
+    join(store, "run.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      run: "first",
+      workspace,
+      store,
+      createdAt: "2026-10-01T00:00:00Z",
+    }),
+  );
+  const entry = new URL("../../engine/host/public.mjs", import.meta.url).href;
+  await execute(process.execPath, [
+    "--input-type=module",
+    "--eval",
+    `
+      import assert from "node:assert/strict";
+      import { registerHooks } from "node:module";
+      const loaded = [];
+      const live = ["/engine/runtime/", "/engine/backends/", "/engine/workspace/", "/@earendil-works/"];
+      registerHooks({
+        load(url, context, next) {
+          if (live.some((part) => url.includes(part))) loaded.push(url);
+          return next(url, context);
+        },
+      });
+      const host = await import(${JSON.stringify(entry)});
+      const agent = host.defineAgent({
+        name: "check",
+        handoffDescription: "Inspect a file",
+        instructions: "Read the file",
+        tools: ["read"],
+      });
+      assert.equal(agent.definition.name, "check");
+      assert.equal(host.builtinTools.read.access, "read");
+      assert.equal(typeof host.openHost, "function");
+      assert.deepEqual(loaded, []);
+      await assert.rejects(host.openHost({ directory: process.argv[1], run: "second" }), {
+        code: "conflict",
+      });
+      assert.deepEqual(loaded.filter((url) => url.includes("/@earendil-works/")), []);
+    `,
+    store,
+  ]);
+  assert.deepEqual(await readdir(store), ["run.json"]);
+});
+
 async function invoke(args: string[]) {
   let code = 0;
   let stdout: string;

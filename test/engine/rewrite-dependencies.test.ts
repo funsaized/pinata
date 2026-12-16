@@ -25,6 +25,209 @@ import {
   installDependencyProvider,
 } from "./fixtures/rewrite-dependency-provider.ts";
 
+test("an index without its source rechecks the full dependency and its identity", async (t) => {
+  const result: AssignmentResult = {
+    ref: { run: "run", worker: "base", assignment: 1 },
+    summary: "é🍬" + "a".repeat(16 * 1024 * 1024) + "last",
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+    artifacts: [],
+    usage: { expectedAttempts: [], observations: [], complete: true },
+  };
+  const bytes = Buffer.from(canonicalJson(result));
+  const artifact = { digest: createHash("sha256").update(bytes).digest("hex"), size: bytes.length };
+  const other = { ...result.ref, assignment: 2 };
+  let reads = 0;
+  const launch = {
+    brief: {
+      task: "consume",
+      context: [],
+      dependencies: [result.ref, other].map((ref) => ({ ref, artifact, result })),
+    },
+    artifacts: {
+      put: async () => artifact,
+      read: async () => {
+        reads++;
+        return bytes;
+      },
+    },
+  };
+  const read = (offset: number, ref = result.ref) =>
+    readDependency(launch, { kind: "result", ref, offset });
+  const page = await read(0);
+  assert(page.kind === "result");
+  const offset = page.total - 200;
+  const tail = await read(offset);
+  assert(tail.kind === "result");
+  assert.equal(tail.text, bytes.toString().slice(offset));
+  await assert.rejects(read(offset, other), /different assignment identity/);
+  bytes[1] ^= 1;
+  await assert.rejects(read(offset), /integrity failure/);
+  bytes[1] ^= 1;
+  assert.deepEqual(await read(offset), tail);
+  assert.equal(reads, 5);
+
+  const directory = await mkdtemp(join(tmpdir(), "pinata-dependency-window-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const files = processArtifacts(directory);
+  assert.deepEqual(await files.put(bytes), artifact);
+  const fromFile = (offset: number, ref = result.ref) =>
+    readDependency({ ...launch, artifacts: files }, { kind: "result", ref, offset });
+  assert.deepEqual(await fromFile(0), page);
+  assert.deepEqual(await fromFile(offset), tail);
+  assert.deepEqual(await Promise.all([fromFile(offset), fromFile(0)]), [tail, page]);
+  await assert.rejects(fromFile(page.text.indexOf("🍬") + 1), { code: "invalid_input" });
+  await assert.rejects(fromFile(page.total + 1, other), /different assignment identity/);
+  await assert.rejects(fromFile(page.total + 1), { code: "invalid_input" });
+  const end = await fromFile(page.total);
+  assert(end.kind === "result");
+  assert.equal(end.text, "");
+  assert.equal(end.next, undefined);
+  bytes[1] ^= 1;
+  await writeFile(join(directory, "artifacts", artifact.digest), bytes);
+  await assert.rejects(fromFile(offset), { code: "conflict" });
+});
+
+test("large results retain exact offsets across split pairs, escaped pages and edits", async () => {
+  const result: AssignmentResult = {
+    ref: { run: "run", worker: "base", assignment: 1 },
+    summary: "",
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+    artifacts: [],
+    usage: { expectedAttempts: [], observations: [], complete: true },
+  };
+  const marker = '"summary":"';
+  const prefix = canonicalJson(result).indexOf(marker) + marker.length;
+  // Put a pair across two successive 12,000-unit boundaries. Escapes and
+  // three-byte characters force a smaller page to fit the wire limit.
+  result.summary =
+    "a".repeat(11_999 - prefix) +
+    "🍬" +
+    "é".repeat(11_998) +
+    "🍬" +
+    "\\".repeat(600) +
+    "漢".repeat(14_000) +
+    "abc".repeat(2_000_000);
+  const text = canonicalJson(result);
+  const bytes = Buffer.from(text);
+  const artifact = { digest: createHash("sha256").update(bytes).digest("hex"), size: bytes.length };
+  const launch = {
+    brief: { task: "consume", context: [], dependencies: [{ ref: result.ref, result, artifact }] },
+    artifacts: { put: async () => artifact, read: async () => bytes },
+  };
+  const read = (offset: number) =>
+    readDependency(launch, { kind: "result", ref: result.ref, offset });
+  for (const offset of [
+    0,
+    1,
+    11_998,
+    11_999,
+    12_001,
+    23_999,
+    24_001,
+    40_123,
+    text.length - 1,
+    text.length,
+  ]) {
+    const page = await read(offset);
+    assert(page.kind === "result");
+    assert.equal(page.offset, offset);
+    assert.equal(page.total, text.length);
+    assert.equal(page.text, text.slice(offset, page.next));
+    assert(Buffer.byteLength(canonicalJson(page)) <= 32_768);
+    assert.equal(Buffer.from(page.text).toString(), page.text);
+    if (offset === 0) assert.equal(page.next, 11_999);
+    if (offset === 24_001) assert.equal(page.next, offset + 6_000);
+    if (offset === text.length) assert.equal(page.next, undefined);
+  }
+  for (const offset of [12_000, 24_000, text.length + 1])
+    await assert.rejects(read(offset), { code: "invalid_input" });
+  bytes[bytes.length - 1] ^= 1;
+  await assert.rejects(read(0), /integrity failure/);
+  bytes[bytes.length - 1] ^= 1;
+  bytes[prefix] = 0xff;
+  artifact.digest = createHash("sha256").update(bytes).digest("hex");
+  const historical = await read(1);
+  assert(historical.kind === "result");
+  assert.equal(historical.text, bytes.toString("utf8").slice(1, historical.next));
+});
+
+test("dependency lists fill the exact wire limit including a wider next offset", () => {
+  const dependencies = Array.from({ length: 11 }, (_, index) => ({
+    ref: { run: "run", worker: "base", assignment: index + 1 },
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" } as const,
+    summary: '漢🍬"\u0001'.repeat(25),
+    summaryComplete: true,
+    artifact: { digest: "0".repeat(64), size: 1 },
+  }));
+  const expected = {
+    kind: "list",
+    offset: 8,
+    total: 11,
+    entries: dependencies.slice(8, 10),
+    next: 10,
+  };
+  const second = dependencies[9].ref;
+  second.run += "x".repeat(32_768 - Buffer.byteLength(canonicalJson(expected)));
+  const full = dependencyList(dependencies, 8);
+  assert.equal(Buffer.byteLength(canonicalJson(full)), 32_768);
+  assert.deepEqual(full, expected);
+  second.run += "x";
+  const shorter = dependencyList(dependencies, 8);
+  assert.deepEqual(shorter, { ...expected, entries: [dependencies[8]], next: 9 });
+  assert.deepEqual(dependencyList(dependencies, 11), {
+    kind: "list",
+    offset: 11,
+    total: 11,
+    entries: [],
+  });
+});
+
+test("dependency reads select the first current match before asking for any bytes", async () => {
+  const ref = { run: 'run-"🍬', worker: "base", assignment: 3 };
+  const artifacts = new Map<string, Buffer>();
+  function publish(summary: string) {
+    const result: AssignmentResult = {
+      ref,
+      summary,
+      execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+      artifacts: [],
+      usage: { expectedAttempts: [], observations: [], complete: true },
+    };
+    const bytes = Buffer.from(canonicalJson(result));
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    artifacts.set(digest, bytes);
+    return { ref, result, artifact: { digest, size: bytes.length } };
+  }
+  const first = publish("first");
+  const last = publish("last");
+  const dependencies = [{ ...first, ref: { ...ref, run: "elsewhere" } }, last];
+  const reads: string[] = [];
+  const launch = {
+    brief: { task: "consume", context: [], dependencies },
+    artifacts: {
+      async put(): Promise<never> {
+        assert.fail("unexpected publication");
+      },
+      async read({ digest }: { digest: string }) {
+        reads.push(digest);
+        const bytes = artifacts.get(digest);
+        assert(bytes);
+        return bytes;
+      },
+    },
+  };
+  const read = () => readDependency(launch, { kind: "result", ref });
+  await read();
+  dependencies[0] = first;
+  await read();
+  dependencies.pop();
+  for (const other of [{ worker: "other" }, { assignment: 1 }, { run: "other" }]) {
+    dependencies[0] = { ...first, ref: { ...ref, ...other } };
+    await assert.rejects(read(), { code: "capability_denied" });
+  }
+  assert.deepEqual(reads, [last.artifact.digest, first.artifact.digest]);
+});
+
 test("dependency fan-in previews stay bounded while every exact result remains readable", async () => {
   const summary = 'Evidence 🙂 \\"\u0001 with a long retained answer. '.repeat(3000);
   const result: AssignmentResult = {

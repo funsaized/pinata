@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, open, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { z } from "zod";
+import {
+  cursorPayload,
+  resumeDigest,
+  tailSchema,
+} from "../../engine/contracts/conversation-cursor.ts";
 import {
   canonicalJson,
   definitionSchema,
@@ -17,6 +22,7 @@ import {
   type ArtifactRef,
   type CallerAuthority,
 } from "../../engine/contracts/index.ts";
+import { processArtifacts } from "../../engine/backends/process-transport.ts";
 import { Runtime } from "../../engine/runtime/index.ts";
 import { ConversationQueries } from "../../engine/runtime/queries.ts";
 import { bindRuntime } from "../../engine/sources/runtime.ts";
@@ -333,6 +339,254 @@ test("conversation cache bounds retained source bytes and still pages oversized 
   assert.equal(reads.length, 2, "Oversized snapshots remain readable but are not retained in RAM");
 });
 
+test("single-file transcripts preserve the effective root array and JSON normalization across pages", async () => {
+  const { artifacts } = conversationArtifacts();
+  const ref = { run: "pages", worker: "reader", assignment: 1 };
+  const request = { kind: "conversation" as const, ref };
+  const metadata = '"schemaVersion":1,"ref":' + JSON.stringify(ref);
+  const special = [
+    JSON.stringify({ text: '}],\\"\\\\"\\\\\\"[,"🍬', other: [{ entries: ["[]"] }] }),
+    '{"__proto__":1,"safe":[-0,{"\\u005f_proto__":true,"constructor":"own"}]}',
+    '[null,false,"\\u0000",1.0e-3,{"key":2,"key":3}]',
+    "[".repeat(135) + "1" + "]".repeat(135),
+  ];
+  const values = Array.from({ length: 201 }, (_, i) => special[i % special.length]).join(",\n");
+  const rows = "[" + " ".repeat(132 * 1024) + values + "]";
+  const variants = [
+    '{"entries" \r\n :\t' + rows + "," + metadata + "}",
+    "{" + metadata + ',"entries":' + rows + ',"entries":[null]}',
+    '{"nested":{"entries":[1]},"entries":' + rows + "," + metadata + "}",
+    "{" + metadata + ',"\\u0065ntries":' + rows + "}",
+    "{" + metadata + ',"entries":' + rows + ',"extra":"' + "x".repeat(65536) + '"}',
+  ];
+  for (const text of variants) {
+    const queries = new ConversationQueries(artifacts);
+    const artifact = await artifacts.put(Buffer.from(text));
+    const expected = z.array(z.json()).parse(JSON.parse(text).entries);
+    let page = await queries.query(request, { source: "assignment", artifact });
+    const entries = [...page.entries];
+    while (page.cursor) {
+      page = await queries.query({ ...request, cursor: page.cursor });
+      entries.push(...page.entries);
+    }
+    assert(page.complete);
+    assert.deepEqual(entries, expected);
+  }
+
+  for (const last of ["", "1e999", "[}", "not-json", '{"bad":1,}']) {
+    const text =
+      "{" + metadata + ',"entries":[' + " ".repeat(132 * 1024) + "0,".repeat(200) + last + "]}";
+    const artifact = await artifacts.put(Buffer.from(text));
+    await assert.rejects(
+      new ConversationQueries(artifacts).query(request, { source: "assignment", artifact }),
+      { code: "context_unavailable" },
+    );
+  }
+});
+
+test("oversized Pi cursors share only the active read and check corruption outside their page", async () => {
+  const ref = { run: "pages", worker: "reader", assignment: 1 };
+  const request = { kind: "conversation" as const, ref };
+  const records = Array.from({ length: 201 }, (_, i) => ({
+    id: "m" + i,
+    type: "message",
+    parentId: i ? "m" + (i - 1) : null,
+    data: { i },
+  }));
+  const source = Buffer.from(
+    '{"type":"session","id":"large"}\r\n' +
+      records.map((v) => JSON.stringify(v)).join("\r\n") +
+      " ".repeat(16 * 1024 * 1024) +
+      "\r\n",
+  );
+  const artifact = { size: source.length, digest: digestBytes(source) };
+  const snapshot = { source: "checkpoint" as const, artifact };
+  let reads = 0;
+  const queries = new ConversationQueries({
+    async read(target) {
+      assert.deepEqual(target, artifact);
+      reads++;
+      return source;
+    },
+  });
+  const first = await queries.query(request, snapshot);
+  assert(first.cursor);
+  const next = { ...request, cursor: first.cursor };
+  const [a, b, again] = await Promise.all([
+    queries.query(next),
+    queries.query(next),
+    queries.query(request, snapshot),
+  ]);
+  assert.equal(reads, 2);
+  assert.deepEqual(a.entries, records.slice(100, 200));
+  assert.deepEqual(b.entries, a.entries);
+  assert.deepEqual(again.entries, first.entries);
+  assert.notEqual(a.entries[0], b.entries[0]);
+  source[source.length - 1] = 32;
+  await assert.rejects(queries.query(next), { code: "context_unavailable" });
+  await assert.rejects(queries.query(request, snapshot), { code: "context_unavailable" });
+  source[source.length - 1] = 10;
+  assert(a.cursor);
+  queries.clear();
+  const tail = await queries.query({ ...request, cursor: a.cursor });
+  assert(tail.complete);
+  assert.deepEqual(tail.entries, records.slice(200));
+  await assert.rejects(
+    new ConversationQueries({
+      async read() {
+        return source;
+      },
+    }).query(next),
+    { code: "invalid_input" },
+  );
+});
+
+test("a later indexed cursor cannot join a read that already captured old bytes", async () => {
+  const ref = { run: "pages", worker: "reader", assignment: 1 };
+  const request = { kind: "conversation" as const, ref };
+  const bytes = Buffer.from(
+    '{"entries":[' +
+      " ".repeat(16 * 1024 * 1024) +
+      "0,".repeat(100) +
+      '"end"],"ref":' +
+      JSON.stringify(ref) +
+      ',"schemaVersion":1}',
+  );
+  const artifact = { size: bytes.length, digest: digestBytes(bytes) };
+  const started = deferred();
+  const release = deferred();
+  let reads = 0;
+  const queries = new ConversationQueries({
+    async read() {
+      if (++reads === 2) {
+        const earlier = Buffer.from(bytes);
+        started.resolve();
+        await release.promise;
+        return earlier;
+      }
+      return bytes;
+    },
+  });
+  const first = await queries.query(request, { source: "assignment", artifact });
+  assert(first.cursor);
+  const next = { ...request, cursor: first.cursor };
+  const before = queries.query(next);
+  await started.promise;
+  bytes[1000] = 9;
+  const after = assert.rejects(queries.query(next), { code: "context_unavailable" });
+  release.resolve();
+  assert.deepEqual((await before).entries, ["end"]);
+  await after;
+  assert.equal(reads, 3);
+  bytes[1000] = 32;
+  assert.deepEqual((await queries.query(next)).entries, ["end"]);
+});
+
+test("indexed file reads check the whole artifact and EOF even when the requested page is unchanged", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-transcript-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifacts = processArtifacts(directory);
+  const ref = { run: "pages", worker: "reader", assignment: 1 };
+  const bytes = Buffer.from(
+    '{"entries":[' +
+      " ".repeat(16 * 1024 * 1024) +
+      "0,".repeat(100) +
+      '"end"],"ref":' +
+      JSON.stringify(ref) +
+      ',"schemaVersion":1}',
+  );
+  const artifact = await artifacts.put(bytes);
+  const queries = new ConversationQueries(artifacts);
+  const page = await queries.query(
+    { kind: "conversation", ref },
+    { source: "assignment", artifact },
+  );
+  assert(page.cursor);
+  const request = { kind: "conversation" as const, ref, cursor: page.cursor };
+  const [tail, fresh] = await Promise.all([
+    queries.query(request),
+    queries.query({ kind: "conversation", ref }, { source: "assignment", artifact }),
+  ]);
+  assert.deepEqual(tail.entries, ["end"]);
+  assert.deepEqual(fresh.entries, page.entries);
+  const file = await open(join(directory, "artifacts", artifact.digest), "r+");
+  try {
+    await file.write(Buffer.from("\t"), 0, 1, 1024);
+    await assert.rejects(queries.query(request), { code: "context_unavailable" });
+    await file.write(Buffer.from(" "), 0, 1, 1024);
+    await file.write(Buffer.from(" "), 0, 1, bytes.length);
+    await assert.rejects(queries.query(request), { code: "context_unavailable" });
+    await file.truncate(bytes.length - 1);
+    await assert.rejects(queries.query(request), { code: "context_unavailable" });
+    await file.write(bytes.subarray(-1), 0, 1, bytes.length - 1);
+    assert.deepEqual((await queries.query(request)).entries, ["end"]);
+  } finally {
+    await file.close();
+  }
+});
+
+test("a fresh file query verifies cached entries again and drops them on failure", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-cached-entries-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifacts = processArtifacts(directory);
+  const ref = { run: "pages", worker: "reader", assignment: 1 };
+  const entries = Array.from({ length: 101 }, (_, id) => ({ id, note: ["original"] }));
+  const raw = JSON.stringify({ schemaVersion: 1, ref, entries }) + " ".repeat(2 * 1024 * 1024);
+  const artifact = await artifacts.put(Buffer.from(raw));
+  const queries = new ConversationQueries(artifacts);
+  const request = { kind: "conversation" as const, ref };
+  const snapshot = { source: "assignment" as const, artifact };
+  const first = await queries.query(request, snapshot);
+  assert(first.cursor);
+  const head = first.entries[0];
+  assert(head && typeof head === "object" && "note" in head && Array.isArray(head.note));
+  head.note.push("caller edit");
+  assert.deepEqual((await queries.query(request, snapshot)).entries, entries.slice(0, 100));
+  const file = await open(join(directory, "artifacts", artifact.digest), "r+");
+  try {
+    // Still valid JSON with the same entries and length. Only the digest differs.
+    await file.write(Buffer.from("\n"), 0, 1, artifact.size - 1);
+    await assert.rejects(queries.query(request, snapshot), { code: "context_unavailable" });
+    await assert.rejects(queries.query({ ...request, cursor: first.cursor }), {
+      code: "context_unavailable",
+    });
+    await file.write(Buffer.from(" "), 0, 1, artifact.size - 1);
+    assert.deepEqual(
+      (await queries.query({ ...request, cursor: first.cursor })).entries,
+      entries.slice(100),
+    );
+  } finally {
+    await file.close();
+  }
+});
+
+test("a single-file Pi first page validates late records across page boundaries", async () => {
+  const { artifacts } = conversationArtifacts();
+  const ref = { run: "pages", worker: "reader", assignment: 1 };
+  const header = '{"type":"session","id":"large"}\n';
+  const lines = Array.from({ length: 200 }, (_, i) =>
+    JSON.stringify({ id: "m" + i, type: "message", parentId: i ? "m" + (i - 1) : null }),
+  );
+  const prefix = header + lines.join("\n") + "\n" + " ".repeat(132 * 1024);
+  for (const tail of [
+    '{"id":"m200","type":"message","parentId":"missing"}\n',
+    '{"id":"m99","type":"message","parentId":"m199"}\n',
+    '{"id":"m200","type":"message","parentId":null}',
+    '{"id":"m200","type":"","parentId":null}\n',
+    '{"id":"m200","type":"message",\n"parentId":null}\n',
+    '{"id":"m200","type":"message","parentId":null,"bad":1e999}\n',
+  ]) {
+    const artifact = await artifacts.put(Buffer.from(prefix + tail));
+    await assert.rejects(
+      new ConversationQueries(artifacts).query(
+        { kind: "conversation", ref },
+        { source: "checkpoint", artifact },
+      ),
+      { code: "context_unavailable" },
+    );
+  }
+});
+
 test("freshly parsed conversation chunks preserve JSON schema normalization and errors", async () => {
   const { artifacts } = conversationArtifacts();
   const ref = { run: "read", worker: "worker", assignment: 1 };
@@ -556,6 +810,7 @@ test(
       assert.equal(preview.kind, "conversation_preview");
       if (preview.kind !== "conversation_preview") throw new Error("Expected a preview");
       assert.equal(preview.source, "assignment", "live previews carry an assignment transcript");
+      assert(preview.artifact && previewReads.includes(preview.artifact.digest));
       assert.equal(
         preview.message,
         undefined,
@@ -791,6 +1046,119 @@ test("following a verified transcript skips only shared chunks with an independe
   await refresh(5);
 });
 
+test("following a verified suffix rechecks the complete file chain and signs both boundaries", async (t) => {
+  const { artifacts, values, reads } = conversationArtifacts();
+  const queries = new ConversationQueries(artifacts);
+  const source = new UiSource(uiState(1));
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  const ref = router.selected;
+  assert(ref);
+  const rows = Array.from({ length: 2050 }, (_, i) => ({ id: i, text: "candy " + i }));
+  const store = () =>
+    storeConversation(
+      Buffer.from(rows.map((row) => JSON.stringify(row) + "\n").join("")),
+      { kind: "assignment", ref, session: "one", fromEntry: null, throughEntry: "last" },
+      artifacts,
+    );
+  const snapshot = { source: "assignment" as const, artifact: await store() };
+  const original = snapshot.artifact;
+  let forge = false;
+  let disconnect = false;
+  let first: string | undefined;
+  let resumed: string | undefined;
+  source.respond = async (input) => {
+    const call = surfaceCallSchema.parse(input);
+    assert(call.method === "query");
+    const request = runtimeQuerySchema.parse(call.input);
+    assert(request.kind === "conversation");
+    const result = await queries.query(request, snapshot);
+    if (!request.cursor) {
+      first = result.cursor;
+      if (forge) {
+        assert(first);
+        const [payload, signature] = first.split(".");
+        const decoded = z
+          .looseObject({ tail: tailSchema })
+          .parse(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")));
+        assert.equal(decoded.tail.from, 128);
+        decoded.tail.from = 1;
+        decoded.tail.prefix = resumeDigest(original.digest, snapshot.artifact.digest, 1);
+        result.cursor = cursorPayload(decoded) + "." + signature;
+      }
+    } else {
+      if (disconnect && result.complete)
+        throw new DomainError("context_unavailable", "Viewer disconnected");
+      resumed = request.cursor;
+    }
+    return { status: "ok", response: { method: "query", result: structuredClone(result) } };
+  };
+  async function refresh(calls: number) {
+    source.calls.length = 0;
+    await router.loadConversation();
+    const view = router.conversation();
+    assert(!view.error, view.error);
+    assert(view.page?.complete);
+    assert.deepEqual(view.page.entries, rows);
+    assert.equal(source.calls.length, calls);
+  }
+  await refresh(21);
+  const prior = router.conversation().page;
+  rows[117].text = "changed beyond page one";
+  snapshot.artifact = await store();
+  const manifest = parseConversationManifest(await artifacts.read(snapshot.artifact));
+  assert(manifest);
+  const middle = manifest.chunks[9].artifact;
+  const bytes = values.get(middle.digest);
+  assert(bytes);
+  values.set(middle.digest, Buffer.alloc(bytes.length));
+  await router.loadConversation();
+  assert.match(router.conversation().error ?? "", /cannot be read/);
+  assert.equal(router.conversation().page, prior);
+  values.set(middle.digest, bytes);
+
+  forge = true;
+  await router.loadConversation();
+  assert.match(router.conversation().error ?? "", /invalid for this runtime/);
+  assert.equal(router.conversation().page, prior);
+  forge = false;
+  reads.length = 0;
+  await refresh(3);
+  for (const chunk of manifest.chunks) assert(reads.includes(chunk.artifact.digest));
+  assert(first && resumed && first !== resumed);
+  const page = (cursor: string) => ({ kind: "conversation" as const, ref, cursor });
+  assert.deepEqual((await queries.query(page(first))).entries, rows.slice(100, 200));
+  const end = await queries.query(page(resumed));
+  assert(end.complete);
+  assert.deepEqual(end.entries, []);
+  await assert.rejects(queries.query(page(resumed + "!")), /invalid for this runtime/);
+  await assert.rejects(
+    queries.query({ ...page(resumed), ref: { ...ref, worker: "someone-else" } }),
+    /invalid for this runtime/,
+  );
+  await assert.rejects(
+    new ConversationQueries(artifacts).query(page(resumed)),
+    /invalid for this runtime/,
+  );
+  const displayed = router.conversation().page;
+  rows[531].text = "middle beyond an unchanged prefix";
+  snapshot.artifact = await store();
+  disconnect = true;
+  await router.loadConversation();
+  assert.match(router.conversation().error ?? "", /Viewer disconnected/);
+  assert.equal(router.conversation().page, displayed);
+  disconnect = false;
+  await refresh(4);
+  rows[0].text = "new beginning";
+  rows[2049].text = "new end";
+  snapshot.artifact = await store();
+  await refresh(21);
+  rows[0].text = "another beginning";
+  rows.push({ id: rows.length, text: "longer" });
+  snapshot.artifact = await store();
+  await refresh(21);
+});
+
 test("chunked first pages validate Pi parent links beyond the requested page", async () => {
   const { artifacts } = conversationArtifacts();
   const header = { type: "session", id: "session", version: 3 };
@@ -811,6 +1179,70 @@ test("chunked first pages validate Pi parent links beyond the requested page", a
     ),
     /broken entry chain/,
   );
+});
+
+test("conversation pages and previews decode the exact bytes checked for a custom reader", async () => {
+  const ref = { run: "read", worker: "worker", assignment: 1 };
+  const entry = (content: string) => ({ type: "message", message: { role: "assistant", content } });
+  const encode = (text: string) =>
+    Buffer.from(JSON.stringify({ schemaVersion: 1, ref, entries: [entry(text)] }));
+  const original = encode("right");
+  const wrong = encode("wrong");
+  const artifact = { digest: digestBytes(original), size: original.length };
+  const snapshot = { source: "assignment" as const, artifact };
+  const view = new Uint8Array(original);
+  Object.defineProperty(view, "valueOf", { value: () => wrong });
+  const queries = new ConversationQueries({
+    async read() {
+      return view;
+    },
+  });
+  const request = { kind: "conversation" as const, ref };
+  assert.deepEqual((await queries.query(request, snapshot)).entries, [entry("right")]);
+  assert.equal((await queries.preview(ref, snapshot)).message?.text, "right");
+
+  view.set(wrong);
+  await assert.rejects(queries.query(request, snapshot), { code: "context_unavailable" });
+  queries.clear();
+  await assert.rejects(queries.preview(ref, snapshot), { code: "context_unavailable" });
+});
+
+test("a custom conversation reader cannot substitute the requested artifact", async () => {
+  const ref = { run: "read", worker: "worker", assignment: 1 };
+  const bytes = (text: string) =>
+    Buffer.from(JSON.stringify({ schemaVersion: 1, ref, entries: [text] }));
+  const { artifacts } = conversationArtifacts();
+  const original = await artifacts.put(bytes("initial"));
+  const other = await artifacts.put(bytes("changed"));
+  const snapshot = { source: "assignment" as const, artifact: { ...original } };
+  const queries = new ConversationQueries({
+    async read(target) {
+      Object.assign(target, other);
+      return artifacts.read(target);
+    },
+  });
+  await assert.rejects(queries.query({ kind: "conversation", ref }, snapshot), {
+    code: "context_unavailable",
+  });
+  await assert.rejects(queries.preview(ref, snapshot), { code: "context_unavailable" });
+  assert.deepEqual(snapshot.artifact, original);
+});
+
+test("a preview retains its requested assignment and reference across a delayed read", async () => {
+  const ref = { run: "read", worker: "worker", assignment: 1 };
+  const { artifacts } = conversationArtifacts();
+  const bytes = Buffer.from(JSON.stringify({ schemaVersion: 1, ref, entries: [] }));
+  const artifact = await artifacts.put(bytes);
+  const snapshot = { source: "assignment" as const, artifact: { ...artifact } };
+  const queries = new ConversationQueries(artifacts);
+  const target = { ...ref };
+  const pending = queries.preview(target, snapshot);
+  target.worker = "other";
+  snapshot.artifact.digest = "a".repeat(64);
+  const preview = await pending;
+  assert.deepEqual(preview.ref, ref);
+  assert.deepEqual(preview.artifact, artifact);
+  assert(preview.complete);
 });
 
 test("assistant previews exclude thinking, tool data and other assignments and cache immutable excerpts", async () => {

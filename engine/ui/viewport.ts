@@ -1,15 +1,21 @@
+// A page can have a known height before it is painted. Materialize
+// those rows only when they intersect the viewport.
+export type TranscriptPage = string[] | { length: number; render(): string[] };
 type Layout = (
   from: number,
   end: number,
   measuring: boolean,
+  defer?: (pages: Generator<TranscriptPage>) => void,
 ) => { rows: string[]; skipped: number };
-type Block = { from: number; end: number; length: number; rows?: string[] };
 
 // Lay out a suffix of complete entries. Align blocks to the start of
 // the transcript so appending an entry doesn't move earlier boundaries.
 export class TranscriptRows {
   private readonly layout: Layout;
-  private readonly blocks: Block[] = [];
+  private readonly blocks: TranscriptPage[] = [];
+  // A block can contain several large results. Consume their pages
+  // from newest to oldest before asking for the preceding entries.
+  private readonly earlier: Generator<TranscriptPage>[] = [];
   private remaining: number;
   length = 0;
 
@@ -19,12 +25,31 @@ export class TranscriptRows {
   }
 
   ensure(lines: number, purpose: "display" | "measure" = "display"): void {
-    while (this.remaining && this.length < lines) {
+    while ((this.remaining || this.earlier.length) && this.length < lines) {
+      const pages = this.earlier.at(-1);
+      if (pages) {
+        const page = pages.next();
+        if (page.done) {
+          this.earlier.pop();
+          continue;
+        }
+        this.blocks.push(page.value);
+        this.length += page.value.length;
+        continue;
+      }
       const end = this.remaining;
       const from = end - 1 - ((end - 1) % 24);
-      const { rows, skipped } = this.layout(from, end, purpose === "measure");
+      const defer =
+        purpose === "measure" || lines !== Infinity
+          ? (pages: Generator<TranscriptPage>) => {
+              this.earlier.push(pages);
+            }
+          : undefined;
+      const { rows, skipped } = this.layout(from, end, purpose === "measure", defer);
       const length = rows.length + skipped;
-      this.blocks.push({ from, end, length, rows: skipped ? undefined : rows });
+      this.blocks.push(
+        skipped ? { length, render: () => this.layout(from, end, false).rows } : rows,
+      );
       this.length += length;
       this.remaining = from;
     }
@@ -35,9 +60,10 @@ export class TranscriptRows {
     for (let index = this.blocks.length - 1; index >= 0 && end > 0; index--) {
       const block = this.blocks[index];
       if (start < block.length) {
-        block.rows ??= this.layout(block.from, block.end, false).rows;
+        const rows = Array.isArray(block) ? block : block.render();
+        this.blocks[index] = rows;
         const until = Math.min(block.length, end);
-        for (let row = Math.max(0, start); row < until; row++) visible.push(block.rows[row]);
+        for (let row = Math.max(0, start); row < until; row++) visible.push(rows[row]);
       }
       start -= block.length;
       end -= block.length;

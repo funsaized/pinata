@@ -434,6 +434,114 @@ test(
 );
 
 test(
+  "Pi records saved steering during a blocked usage observation and drains both before settlement",
+  { timeout: 20_000 },
+  async (t) => {
+    function latch() {
+      let release = (): void => {};
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { ready, release };
+    }
+    const entered = latch();
+    const queued = latch();
+    const proof = latch();
+    const pending = latch();
+    const usage = latch();
+    const world = await piFixture(t, async (_context, _options, state) => {
+      if (state.callCount === 1) {
+        entered.release();
+        await queued.ready;
+      }
+      return fauxAssistantMessage("Complete");
+    });
+    const start = world.backend.start.bind(world.backend);
+    const seen: string[] = [];
+    const blocked: typeof world.backend.start = (launch, observe, signal) =>
+      start(
+        launch,
+        async (event) => {
+          if (event.kind === "usage") {
+            seen.push("pending");
+            pending.release();
+            await usage.ready;
+          }
+          await observe(event);
+          if (event.kind === "usage") seen.push("saved");
+          if (event.kind === "input_consumed" && event.messageId === "live") proof.release();
+        },
+        signal,
+      );
+    t.mock.method(world.backend, "start", blocked);
+    t.after(
+      world.runtime.subscribe({}, world.caller, (event) => {
+        if (
+          event.kind === "committed" &&
+          event.transition.kind === "inbox_state" &&
+          event.transition.state === "transport_queued" &&
+          event.transition.messageId === "live"
+        )
+          queued.release();
+      }),
+    );
+    const deadline = AbortSignal.timeout(10_000);
+    const release = () => {
+      entered.release();
+      queued.release();
+      usage.release();
+      pending.release();
+      proof.release();
+    };
+    deadline.addEventListener("abort", release, { once: true });
+    try {
+      const created = await world.runtime.execute(
+        {
+          requestId: "first",
+          command: {
+            kind: "create",
+            workers: [{ id: "worker", agent: "fixture", task: "Accept an input" }],
+          },
+        },
+        world.caller,
+      );
+      assert.equal(created.status, "accepted");
+      await entered.ready;
+      const sent = await world.runtime.execute(
+        {
+          requestId: "live",
+          command: {
+            kind: "steer",
+            worker: "worker",
+            messageId: "live",
+            text: "Check the last change",
+          },
+        },
+        world.caller,
+      );
+      assert.equal(sent.status, "accepted");
+      await Promise.all([pending.ready, proof.ready]);
+      deadline.throwIfAborted();
+      const status = await world.runtime.query({ kind: "status" }, world.caller);
+      assert(status.kind === "status");
+      assert.equal(status.state.inbox.live.state, "consumed");
+      assert(status.state.inbox.live.attempts.at(-1)?.checkpoint);
+      assert.deepEqual(Object.keys(status.state.results), []);
+      assert.deepEqual(seen, ["pending"]);
+    } finally {
+      deadline.removeEventListener("abort", release);
+      release();
+    }
+    const result = await world.runtime.wait({}, world.caller, deadline);
+    assert.equal(result.status, "settled");
+    assert.equal(result.results[0].usage.complete, true);
+    assert.equal(result.results[0].execution.phase, "ended");
+    assert.equal(result.results[0].execution.cleanup, "confirmed");
+    assert.deepEqual(seen, ["pending", "saved", "pending", "saved"]);
+  },
+);
+
+test(
   "Pi drains a group of consumed inputs before retrying a lost receipt at shutdown",
   { timeout: 20_000 },
   async (t) => {

@@ -18,7 +18,7 @@ import {
   type SupervisorIdentity,
   type SupervisorStatus,
 } from "./contracts.ts";
-import { retainEvidence, writeProjection } from "./evidence.ts";
+import { retainEvidence, writeEnrollment, writeProjection } from "./evidence.ts";
 import { observeProcess, observeProcesses, observeScope } from "./processes.ts";
 import { WindowsJob } from "./windows-job.ts";
 
@@ -59,6 +59,7 @@ let status: SupervisorStatus = {
   escaped: [],
 };
 let outputQueue: Promise<void> = Promise.resolve();
+let enrollmentQueue = Promise.resolve();
 let outputDrain: Promise<void> = Promise.resolve();
 let stopping: Promise<{ stopId: string; evidence: { digest: string; size: number } }> | undefined;
 let terminationStarted = false;
@@ -152,7 +153,7 @@ async function consumeOutput(stream: "stdout" | "stderr", source: Readable): Pro
   }
 }
 
-async function refreshEnrollment(): Promise<void> {
+async function refreshEnrollment(inspection = false): Promise<void> {
   if (windowsJob) {
     if (!windowsProof) {
       const snapshot = await windowsJob.inspect();
@@ -165,14 +166,17 @@ async function refreshEnrollment(): Promise<void> {
     const observed = observeScope(await observeProcesses(), process.pid, status.enrolled);
     status = { ...status, ...observed };
   }
-  await writeProjection(directory, "enrollment.json", {
-    ...enrollmentSchema.parse({
-      schemaVersion: 1,
-      supervisor: bootstrap.id,
-      enrolled: status.enrolled,
-      escaped: status.escaped,
-    }),
+  const record = enrollmentSchema.parse({
+    schemaVersion: 1,
+    supervisor: bootstrap.id,
+    enrolled: status.enrolled,
+    escaped: status.escaped,
   });
+  // An overlapping inspect must not reuse bytes an older write is
+  // about to replace. Each request owns the failure of its own write.
+  const publish = () => writeEnrollment(directory, record, inspection);
+  enrollmentQueue = enrollmentQueue.then(publish, publish);
+  await enrollmentQueue;
 }
 
 async function startPayload(spec: Payload): Promise<SupervisorStatus> {
@@ -401,7 +405,7 @@ async function handleRequest(socket: Socket, input: unknown): Promise<void> {
         break;
       }
       case "inspect":
-        await refreshEnrollment();
+        await refreshEnrollment(true);
         value = status;
         break;
       case "start":

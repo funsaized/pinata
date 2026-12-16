@@ -19,7 +19,7 @@ import {
 import { bootstrapSchema, supervisorIdentitySchema } from "../backends/supervision/contracts.ts";
 import { readEvidence } from "../backends/supervision/evidence.ts";
 import { digestBytes, isMissing, publishImmutable } from "../storage/io.ts";
-import { gitCommandResultSchema, gitRequestSchema } from "./git-protocol.ts";
+import { gitCommandResultSchema, gitRequestSchema, type BlobInput } from "./git-protocol.ts";
 
 export type GitReply = {
   code: number | null;
@@ -49,10 +49,12 @@ export class GitCommands {
   readonly evidence: ArtifactRef[] = [];
   private readonly nodeCommand?: string;
   private handle?: Promise<SupervisedProcess>;
-  private queue: Promise<unknown> = Promise.resolve();
+  private service?: SupervisedProcess;
+  private queue: Promise<void> = Promise.resolve();
   private closing?: Promise<CleanupReceipt>;
   private buffer = "";
-  private readonly pending = new Map<string, () => void>();
+  private serviceFailure?: string;
+  private pending?: { id: string; finish: (failure?: string) => void };
 
   constructor(options: {
     directory: string;
@@ -99,7 +101,7 @@ export class GitCommands {
             const line = this.buffer.slice(0, index);
             this.buffer = this.buffer.slice(index + 1);
             const id: unknown = JSON.parse(line);
-            if (typeof id === "string") this.pending.get(id)?.();
+            if (typeof id === "string" && this.pending?.id === id) this.pending.finish();
           }
         },
       });
@@ -107,19 +109,29 @@ export class GitCommands {
     return this.handle;
   }
 
+  // Only completion belongs to the queue. Holding the reply here would
+  // also hold the last Git or setup output after the caller dropped it.
+  private enqueue(command: () => Promise<GitReply>): Promise<GitReply> {
+    const reply = this.queue.then(command);
+    this.queue = reply.then(
+      () => undefined,
+      () => undefined,
+    );
+    return reply;
+  }
+
   run(
     cwd: string,
     args: readonly string[],
     options: {
       input?: string;
+      blobs?: BlobInput;
       env?: Record<string, string>;
       signal?: AbortSignal;
       allowFailure?: boolean;
     } = {},
   ): Promise<GitReply> {
-    const operation = this.queue.then(() => this.command(cwd, args, options));
-    this.queue = operation.catch(() => undefined);
-    return operation;
+    return this.enqueue(() => this.command(cwd, args, options));
   }
 
   // Host-only setup execution shares this operation's guardian. The persisted
@@ -136,15 +148,25 @@ export class GitCommands {
       allowFailure?: boolean;
     },
   ): Promise<GitReply> {
-    const operation = this.queue.then(() =>
+    return this.enqueue(() =>
       this.command(cwd, args, options, {
         executable,
         passEnv: [...options.passEnv],
         sourceRoot: options.sourceRoot,
       }),
     );
-    this.queue = operation.catch(() => undefined);
-    return operation;
+  }
+
+  // A promise race per command leaves reactions attached until the whole
+  // service exits. Either exit or disconnect can end a pending command.
+  private watch(handle: SupervisedProcess): void {
+    this.service = handle;
+    const fail = (message: string) => {
+      this.serviceFailure ??= message;
+      this.pending?.finish(message);
+    };
+    void handle.closed.then(() => fail("Git guardian disconnected before command completion"));
+    void handle.exit.then(() => fail("Git command service exited before command completion"));
   }
 
   private async command(
@@ -152,6 +174,7 @@ export class GitCommands {
     args: readonly string[],
     options: {
       input?: string;
+      blobs?: BlobInput;
       env?: Record<string, string>;
       signal?: AbortSignal;
       allowFailure?: boolean;
@@ -169,6 +192,7 @@ export class GitCommands {
     options.signal?.addEventListener("abort", aborted, { once: true });
     try {
       const handle = await this.start();
+      if (!this.service) this.watch(handle);
       options.signal?.throwIfAborted();
       const request = gitRequestSchema.parse({
         id,
@@ -194,30 +218,29 @@ export class GitCommands {
             ],
         env: options.env ?? {},
         ...(options.input !== undefined ? { input: options.input } : {}),
+        ...(options.blobs ? { blobs: options.blobs } : {}),
       });
       await publishImmutable(
         join(this.directory, "requests", `${id}.json`),
         Buffer.from(canonicalJson(request)),
         "git-request",
       );
-      const completed = new Promise<void>((resolve) => {
-        this.pending.set(id, resolve);
+      options.signal?.throwIfAborted();
+      if (this.closing) throw new Error("Git command scope is closed");
+      if (this.serviceFailure) throw new Error(this.serviceFailure);
+      const completed = new Promise<string | undefined>((finish) => {
+        this.pending = { id, finish };
       });
-      await handle.writeInput(JSON.stringify(id) + "\n");
-      await Promise.race([
-        completed,
-        handle.closed.then(() => {
-          throw new Error("Git guardian disconnected before command completion");
-        }),
-        handle.exit.then(() => {
-          throw new Error("Git command service exited before command completion");
-        }),
-      ]);
+      const requestDigest = digestValue(request);
+      const notice = request.blobs ? { id, requestDigest } : id;
+      await handle.writeInput(JSON.stringify(notice) + "\n");
+      const failure = await completed;
+      if (failure) throw new Error(failure);
       const resultDirectory = join(this.directory, "results", id);
       const result = gitCommandResultSchema.parse(
         JSON.parse(await readFile(join(resultDirectory, "result.json"), "utf8")),
       );
-      if (result.id !== id || result.requestDigest !== digestValue(request))
+      if (result.id !== id || result.requestDigest !== requestDigest)
         throw new Error("Git result belongs to a different immutable request");
       const [stdout, stderr] = await Promise.all([
         readFile(join(resultDirectory, "stdout.bin")),
@@ -244,7 +267,7 @@ export class GitCommands {
       if (result.error) throw new Error(result.error);
       if (reply.code !== 0 && !options.allowFailure)
         throw new Error(
-          `${program?.executable ?? "git"} ${args[0]} failed (${reply.code}): ${reply.stderr.trim()}`,
+          `${program?.executable ?? "git"} ${request.blobs ? "fast-import" : args[0]} failed (${reply.code}): ${reply.stderr.trim()}`,
         );
       return reply;
     } catch (cause) {
@@ -253,7 +276,7 @@ export class GitCommands {
         cause,
       });
     } finally {
-      this.pending.delete(id);
+      this.pending = undefined;
       options.signal?.removeEventListener("abort", aborted);
     }
   }
@@ -269,9 +292,10 @@ export class GitCommands {
           evidence: this.evidence,
         };
       try {
-        cleanup = await (
-          await this.handle
-        ).stop({ reason: "Git operation scope finished", graceMs: 0 });
+        // Begin stopping a live service before the abort listener returns.
+        // Awaiting even a resolved promise would still permit dispatch.
+        const service = this.service ?? (await this.handle);
+        cleanup = await service.stop({ reason: "Git operation scope finished", graceMs: 0 });
       } catch (error) {
         cleanup =
           error instanceof SupervisorLaunchError

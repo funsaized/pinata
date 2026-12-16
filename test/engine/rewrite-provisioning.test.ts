@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -13,14 +22,17 @@ import {
   frozenWorkerSchema,
   PreparationFailure,
   resultSchema,
+  workspacePlanSchema,
   workspaceSnapshotSchema,
   type ArtifactPort,
   type CleanupReceipt,
   type WorkspaceRequest,
 } from "../../engine/contracts/index.ts";
+import { artifactReader } from "../../engine/storage/artifact-reader.ts";
 import { type FaultHook } from "../../engine/storage/io.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { readManifest } from "../../engine/workspace/capture.ts";
+import { prepareWorkspaceFiles } from "../../engine/workspace/paths.ts";
 import { ApplicationLock } from "../../engine/application/lock.ts";
 import { ApplicationStore } from "../../engine/application/index.ts";
 import { workspaceRefPrefix } from "../../engine/workspace/checkpoints.ts";
@@ -1005,5 +1017,207 @@ test(
       world.layer.prepare({ ...request, ref: { ...request.ref, assignment: 2 } }, signal),
       /incomplete/,
     );
+  },
+);
+
+test(
+  "worktree preparation refuses a parent link installed just before a small file write",
+  { skip: process.platform === "win32", timeout: 30_000 },
+  async (t) => {
+    let replaced = false;
+    const world = await fixture(t, {
+      async fault(point) {
+        if (point !== "workspace.file.src/value.txt.before") return;
+        await rename(parent, join(world.directory, "saved"));
+        await symlink(other, parent, "dir");
+        replaced = true;
+      },
+    });
+    const other = join(world.directory, "other");
+    await mkdir(other);
+    await writeFile(join(other, "user.txt"), "user\n");
+    await mkdir(join(world.root, "src"));
+    await writeFile(join(world.root, "src", "value.txt"), "new\n");
+    const request = await world.request("replace-parent", "worktree");
+    assert(request.worker.workspacePlan);
+    const plan = workspacePlanSchema.parse(
+      JSON.parse(Buffer.from(await world.artifacts.read(request.worker.workspacePlan)).toString()),
+    );
+    const parent = join(plan.destination, "src");
+    const signal = new AbortController().signal;
+    const error = await world.layer.prepare(request, signal).catch((error: unknown) => error);
+    assert(replaced);
+    assert(error instanceof PreparationFailure && error.prepared);
+    assert.match(error.message, /traverses a link/);
+    assert.equal(error.cleanup.status, "stopped");
+    await assert.rejects(readFile(join(other, "value.txt")), { code: "ENOENT" });
+    assert.equal(await readFile(join(other, "user.txt"), "utf8"), "user\n");
+    await world.layer.release({
+      ref: request.ref,
+      prepared: error.prepared,
+      cleanup: error.cleanup,
+      artifacts: world.artifacts,
+    });
+    await assert.rejects(
+      world.layer.prepare({ ...request, ref: { ...request.ref, assignment: 2 } }, signal),
+      /incomplete/,
+    );
+  },
+);
+
+for (const conversion of [false, true]) {
+  test(
+    "worktree preparation owns the verified bytes across a delayed write" +
+      (conversion ? " with a custom valueOf" : ""),
+    { timeout: 30_000 },
+    async (t) => {
+      const returned = conversion ? Buffer.alloc(5, "base\n") : Buffer.from("base\n");
+      if (conversion) Object.defineProperty(returned, "valueOf", { value: () => returned.buffer });
+      let provided = false;
+      const world = await fixture(t, {
+        fault(point) {
+          if (point === "workspace.file.file.txt.before") {
+            assert(provided);
+            returned.fill(0);
+          }
+        },
+      });
+      const request = await world.request("reader-reuse", "worktree");
+      const artifacts: ArtifactPort = {
+        put: world.artifacts.put.bind(world.artifacts),
+        async read(ref) {
+          const bytes = await world.artifacts.read(ref);
+          if (!returned.equals(bytes)) return bytes;
+          provided = true;
+          return returned;
+        },
+      };
+      const prepared = await world.layer.prepare(
+        { ...request, artifacts },
+        new AbortController().signal,
+      );
+      await world.layer.release({ ref: request.ref, prepared, cleanup: world.cleanup, artifacts });
+      assert.deepEqual(returned, Buffer.alloc(5));
+      assert.equal(await readFile(join(prepared.cwd, "file.txt"), "utf8"), "base\n");
+    },
+  );
+}
+
+test(
+  "worktree preparation verifies large files and respects a wrapped reader",
+  { timeout: 30000 },
+  async (t) => {
+    const events: string[] = [];
+    const world = await fixture(t, {
+      fault(point) {
+        if (point.startsWith("workspace.file.large.bin.")) events.push(point);
+      },
+    });
+    const bytes = Buffer.alloc(2 * 1024 * 1024 + 31, 65);
+    await writeFile(join(world.root, "large.bin"), bytes);
+    const signal = new AbortController().signal;
+    const request = await world.request("large", "worktree");
+    const read = artifactReader(world.directory);
+    const artifacts = { read, put: world.artifacts.put.bind(world.artifacts) };
+    const prepared = await world.layer.prepare({ ...request, artifacts }, signal);
+    await world.layer.release({ ref: request.ref, prepared, cleanup: world.cleanup, artifacts });
+    assert.deepEqual(events, ["workspace.file.large.bin.before", "workspace.file.large.bin.after"]);
+    assert.deepEqual(await readFile(join(prepared.cwd, "large.bin")), bytes);
+    await writeFile(join(prepared.cwd, "large.bin"), "worker edit");
+    assert.deepEqual(await readFile(join(world.root, "large.bin")), bytes);
+    const next = await world.request("wrapped", "worktree");
+    let reads = 0;
+    const wrapped: ArtifactPort = {
+      ...artifacts,
+      async read(ref) {
+        if (ref.size === bytes.length && ++reads === 2) throw new Error("Reader denied checkout");
+        return read(ref);
+      },
+    };
+    const error = await world.layer
+      .prepare({ ...next, artifacts: wrapped }, signal)
+      .catch((e: unknown) => e);
+    assert(error instanceof PreparationFailure && error.prepared);
+    assert.match(error.message, /Reader denied checkout/);
+    assert.equal(reads, 2);
+    await assert.rejects(readFile(join(error.prepared.cwd, "large.bin")), { code: "ENOENT" });
+    await world.layer.release({
+      ref: next.ref,
+      prepared: error.prepared,
+      cleanup: error.cleanup,
+      artifacts: wrapped,
+    });
+  },
+);
+
+test("materialization drains independent writes and reports failures in manifest order", async (t) => {
+  const world = await fixture(t, { git: false });
+  const entries = [{ path: "a/first" }, { path: "file.txt/child" }, { path: "b/last" }];
+  const firstError = new Error("write failed");
+  const signal = new AbortController().signal;
+  await assert.rejects(
+    prepareWorkspaceFiles(world.root, entries, signal, async (entry, path) => {
+      if (entry === entries[0]) {
+        assert.equal(await realpath(join(world.root, "b")), join(world.root, "b"));
+        throw firstError;
+      }
+      await writeFile(path, "written", { flag: "wx" });
+    }),
+    (error) => error === firstError,
+  );
+  assert.equal(await readFile(join(world.root, "b", "last"), "utf8"), "written");
+  assert.equal(await readFile(join(world.root, "file.txt"), "utf8"), "base\n");
+  await assert.rejects(
+    prepareWorkspaceFiles(world.root, entries.slice(1, 2), signal, async () => assert.fail()),
+    /Workspace parent is not a directory/,
+  );
+});
+
+test(
+  "materialization rechecks parents after a completed batch is moved",
+  { skip: process.platform === "win32", timeout: 30_000 },
+  async (t) => {
+    let complete = 0;
+    let moved = false;
+    const world = await fixture(t, {
+      async fault(point) {
+        if (!point.startsWith("workspace.file.batch/") || !point.endsWith(".after")) return;
+        if (++complete !== 32) return;
+        await rename(parent, saved);
+        await symlink(other, parent, "dir");
+        moved = true;
+      },
+    });
+    const saved = join(world.directory, "saved");
+    const other = join(world.directory, "other");
+    await mkdir(other);
+    await writeFile(join(other, "personal"), "keep\n");
+    await mkdir(join(world.root, "batch"));
+    for (let i = 0; i < 33; i++) {
+      const name = String(i).padStart(2, "0");
+      await writeFile(join(world.root, "batch", name), name);
+    }
+    const request = await world.request("recheck-batch", "worktree");
+    assert(request.worker.workspacePlan);
+    const plan = workspacePlanSchema.parse(
+      JSON.parse(Buffer.from(await world.artifacts.read(request.worker.workspacePlan)).toString()),
+    );
+    const parent = join(plan.destination, "batch");
+    const signal = new AbortController().signal;
+    const error = await world.layer.prepare(request, signal).catch((error: unknown) => error);
+    assert(moved);
+    assert(error instanceof PreparationFailure && error.prepared);
+    assert.equal(error.cleanup.status, "stopped");
+    assert.match(error.message, /traverses a link/);
+    assert.equal(complete, 32);
+    assert.equal(await readFile(join(saved, "31"), "utf8"), "31");
+    assert.equal(await readFile(join(other, "personal"), "utf8"), "keep\n");
+    await assert.rejects(readFile(join(other, "32")), { code: "ENOENT" });
+    await world.layer.release({
+      ref: request.ref,
+      prepared: error.prepared,
+      cleanup: error.cleanup,
+      artifacts: world.artifacts,
+    });
   },
 );

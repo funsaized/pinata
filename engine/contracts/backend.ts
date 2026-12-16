@@ -172,6 +172,18 @@ export const backendObservationSchema = z.discriminatedUnion("kind", [
   progressObservationSchema,
 ]);
 export type BackendObservation = z.infer<typeof backendObservationSchema>;
+
+export const activityLimit = 4096;
+
+// Both the relay offset and the display excerpt count UTF-16 code units.
+// Copy a large delta's tail so a tiny excerpt can't retain the whole string,
+// even when the cut falls between two halves of a surrogate pair.
+export function activityTail(previous: string, text: string): string {
+  if (text.length > activityLimit)
+    return Buffer.from(text.slice(-activityLimit), "utf16le").toString("utf16le");
+  return (previous + text).slice(-activityLimit);
+}
+
 export const backendObservationSourceSchema = z.strictObject({
   sourceId: identitySchema,
   ordinal: revisionSchema,
@@ -219,6 +231,9 @@ export type BackendLaunch = {
 export type BackendHandle = {
   identity: BackendIdentity;
   done: Promise<BackendOutcome>;
+  // Only for a local FIFO that enqueues each input before returning its
+  // promise. Other transports need a durable receipt before the next call.
+  readonly queuesInputsSynchronously?: true;
   input(message: InboxMessage): Promise<TransportReceipt>;
   stop(
     reason: string,

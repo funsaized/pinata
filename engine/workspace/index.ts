@@ -18,6 +18,7 @@ import {
   type CleanupReceipt,
   type PreparedWorkspace,
   type WorkspaceCapture,
+  type WorkspaceEntry,
   type WorkspaceManifest,
   type WorkspacePlan,
   type WorkspacePort,
@@ -25,15 +26,11 @@ import {
   type Worktree,
 } from "../contracts/index.ts";
 import { ApplicationStore } from "../application/index.ts";
-import {
-  digestBytes,
-  isMissing,
-  replaceProjection,
-  syncDirectory,
-  type FaultHook,
-} from "../storage/io.ts";
-import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { captureManifest, readManifest, writeTree } from "./capture.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
+import { isMissing, replaceProjection, syncDirectory, type FaultHook } from "../storage/io.ts";
+import { fileBatches } from "../storage/file-batches.ts";
+import { manifestBytes, readManifest } from "./manifest.ts";
+import { captureManifest, writeTree } from "./capture.ts";
 import { GitCommands, gitLine } from "./git.ts";
 import { WorkspaceOperations } from "./operations.ts";
 import { resolveSetup, setupKey, SetupJournal } from "./setup.ts";
@@ -45,7 +42,8 @@ import {
   readIncluded,
 } from "./include.ts";
 import { completionCheckpoint, retainWorktreeHead, workspaceRefPrefix } from "./checkpoints.ts";
-import { canonicalWorkspace, workspacePath } from "./paths.ts";
+import { CheckoutBuffer, copyLargeFile } from "./copy.ts";
+import { canonicalWorkspace, prepareWorkspaceFiles, workspacePath } from "./paths.ts";
 import { repository } from "./location.ts";
 import { manifestAtTree } from "./tree.ts";
 
@@ -78,6 +76,25 @@ async function plannedPath(path: string): Promise<string> {
     if (!isMissing(error)) throw error;
     return join(await plannedPath(dirname(path)), path.slice(dirname(path).length + 1));
   }
+}
+
+async function readPlan(ref: ArtifactRef, artifacts: ArtifactPort): Promise<WorkspacePlan> {
+  const bytes = await readVerifiedBytes(
+    ref,
+    artifacts,
+    () => new DomainError("conflict", "Workspace plan artifact content changed"),
+  );
+  return workspacePlanSchema.parse(JSON.parse(bytes.toString("utf8")));
+}
+
+async function saveManifest(
+  manifest: WorkspaceManifest,
+  artifacts: ArtifactPort,
+  signal?: AbortSignal,
+): Promise<ArtifactRef> {
+  const bytes = await manifestBytes(manifest);
+  signal?.throwIfAborted();
+  return artifacts.put(bytes);
 }
 
 function emptyManifest(current: WorkspaceManifest): WorkspaceManifest {
@@ -190,7 +207,7 @@ export class WorkspaceLayer implements WorkspacePort {
           "conflict",
           "Workspace changed during base capture; retry after the edits settle",
         );
-      const base = await artifacts.put(Buffer.from(canonicalJson(manifest)));
+      const base = await saveManifest(manifest, artifacts, signal);
       const baseTree = await writeTree(root, manifest, git, artifacts, signal);
       const parent = await plannedPath(
         resolve(this.options.worktreeRoot ?? join(repo.commonDirectory, "pinata", "worktrees")),
@@ -227,9 +244,7 @@ export class WorkspaceLayer implements WorkspacePort {
     const artifact = request.worker.workspacePlan;
     if (!artifact)
       throw new DomainError("context_unavailable", "Worker has no frozen workspace plan");
-    const plan = workspacePlanSchema.parse(
-      JSON.parse(Buffer.from(await request.artifacts.read(artifact)).toString("utf8")),
-    );
+    const plan = await readPlan(artifact, request.artifacts);
     const root = await canonicalWorkspace(this.options.root);
     if (
       plan.run !== request.ref.run ||
@@ -364,6 +379,7 @@ export class WorkspaceLayer implements WorkspacePort {
             if (!isMissing(error)) throw error;
           }
           const base = await readManifest(plan.base, request.artifacts);
+          signal.throwIfAborted();
           git = this.scope(request.artifacts, request.ownerEpoch, request.ref);
           await operations.retainHelper("provision", git);
           const baseTree = await writeTree(plan.source, base, git, request.artifacts, signal);
@@ -551,13 +567,14 @@ export class WorkspaceLayer implements WorkspacePort {
         }
       }
       if (plan.mode === "worktree" && request.worker.access === "write") {
-        const config = request.worker.config
-          ? configSchema.parse(
-              JSON.parse(
-                Buffer.from(await request.artifacts.read(request.worker.config)).toString("utf8"),
-              ),
+        const bytes = request.worker.config
+          ? await readVerifiedBytes(
+              request.worker.config,
+              request.artifacts,
+              () => new DomainError("conflict", "Workspace configuration artifact content changed"),
             )
-          : configSchema.parse({});
+          : undefined;
+        const config = configSchema.parse(bytes ? JSON.parse(bytes.toString("utf8")) : {});
         let selection = await resolveSetup(config.setup, plan.destination);
         const shellTool = process.platform === "win32" ? "powershell" : "bash";
         if (selection.command && !request.worker.grants.tools.includes(shellTool)) {
@@ -848,40 +865,73 @@ export class WorkspaceLayer implements WorkspacePort {
     artifacts: ArtifactPort,
     signal: AbortSignal,
   ): Promise<void> {
+    const copies = new CheckoutBuffer();
+    const sizeOf = (entry: WorkspaceEntry) => (entry.mode === "160000" ? 0 : entry.blob.size);
     // Never race link creation against another path's parent checks, even
     // on a filesystem with case or normalization aliases. Drain all writes
     // and syncs before advancing or recovering this phase.
     for (const batch of fileBatches(manifest.entries, {
       maxFiles: 32,
       isolate: (entry) => entry.mode === "120000",
-      sizeOf: (entry) => (entry.mode === "160000" ? 0 : entry.blob.size),
+      sizeOf,
     })) {
-      await mapFileBatch(batch, async (entry) => {
-        signal.throwIfAborted();
-        const path = await workspacePath(root, entry.path);
-        await mkdir(dirname(path), { recursive: true });
-        await workspacePath(root, entry.path);
+      copies.beginBatch(batch.reduce((total, entry) => total + sizeOf(entry), 0));
+      await prepareWorkspaceFiles(root, batch, signal, async (entry, path) => {
+        const checkPath = async () => {
+          if ((await workspacePath(root, entry.path)) !== path)
+            throw new DomainError("conflict", "Workspace moved during preparation");
+          signal.throwIfAborted();
+        };
         if (entry.mode === "160000") {
+          await checkPath();
           await mkdir(path);
           return;
         }
-        const bytes = await artifacts.read(entry.blob);
-        if (bytes.length !== entry.blob.size || digestBytes(bytes) !== entry.blob.digest)
-          throw new DomainError("conflict", `Captured file bytes do not match ${entry.path}`);
-        await this.options.fault?.(`workspace.file.${entry.path}.before`);
-        signal.throwIfAborted();
-        if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
-        else {
-          const file = await open(
+        const mode = entry.mode === "100755" ? 0o755 : 0o644;
+        // A failed clone can fall back to a normal write. Notify once but
+        // recheck the destination after every read and before each attempt.
+        let notified = false;
+        const beforeWrite = async () => {
+          if (!notified) await this.options.fault?.(`workspace.file.${entry.path}.before`);
+          notified = true;
+          await checkPath();
+        };
+        let copied = false;
+        if (entry.mode !== "120000" && entry.blob.size >= 2 * 1024 * 1024) {
+          await checkPath();
+          copied = await copyLargeFile({
+            read: artifacts.read,
+            blob: entry.blob,
             path,
-            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-            entry.mode === "100755" ? 0o755 : 0o644,
-          );
-          try {
-            await file.writeFile(bytes);
-            await file.sync();
-          } finally {
-            await file.close();
+            mode,
+            signal,
+            beforeWrite,
+          });
+        }
+        if (!copied) {
+          const bytes = await copies.snapshot({
+            artifacts,
+            blob: entry.blob,
+            path: entry.path,
+            signal,
+          });
+          await beforeWrite();
+          if (entry.mode === "120000") await symlink(Buffer.from(bytes).toString("utf8"), path);
+          else {
+            const file = await open(
+              path,
+              constants.O_WRONLY |
+                constants.O_CREAT |
+                constants.O_EXCL |
+                (constants.O_NOFOLLOW ?? 0),
+              mode,
+            );
+            try {
+              await file.writeFile(bytes);
+              await file.sync();
+            } finally {
+              await file.close();
+            }
           }
         }
         await syncDirectory(dirname(path));
@@ -924,9 +974,7 @@ export class WorkspaceLayer implements WorkspacePort {
       const operation = await operations.read();
       if (!operation)
         throw new DomainError("context_unavailable", "Capture has no retained workspace plan");
-      const plan = workspacePlanSchema.parse(
-        JSON.parse(Buffer.from(await artifacts.read(operation.plan)).toString()),
-      );
+      const plan = await readPlan(operation.plan, artifacts);
       if (plan.destination !== prepared.cwd || plan.run !== ref.run || plan.worker !== ref.worker)
         throw new DomainError(
           "capability_denied",
@@ -944,7 +992,7 @@ export class WorkspaceLayer implements WorkspacePort {
           "conflict",
           "Workspace changed during final capture; retained edits need another observation",
         );
-      const current = await artifacts.put(Buffer.from(canonicalJson(manifest)));
+      const current = await saveManifest(manifest, artifacts, signal);
       let base: ArtifactRef;
       let baseTree: string | undefined;
       let mode: "shared" | "worktree" = "shared";
@@ -966,7 +1014,7 @@ export class WorkspaceLayer implements WorkspacePort {
         const original = manifest.repository
           ? await manifestAtTree(prepared.cwd, manifest.repository.head, git, artifacts, signal)
           : emptyManifest(manifest);
-        base = await artifacts.put(Buffer.from(canonicalJson(original)));
+        base = await saveManifest(original, artifacts, signal);
       }
       const tree =
         manifest.repository && manifest.repository.root === prepared.cwd

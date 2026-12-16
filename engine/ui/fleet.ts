@@ -7,17 +7,20 @@ import {
   type StoredWorkerMessage,
   type WorkerProgress,
 } from "../contracts/index.ts";
+import { queuedCount } from "../core/indexes.ts";
 import {
   assignmentDecisions,
   assignmentDetails,
   executionLabel,
+  decisionGroups,
   fleetFilters,
   matchesFleetFilter,
   queueLabel,
   modelSelection,
+  showsProgress,
   type FleetFilter,
 } from "./projection.ts";
-import { agentAccent, type Paint } from "./palette.ts";
+import { agentAccent, nativeRows, type Paint } from "./palette.ts";
 import type { DependencyRow, ScreenRouter } from "./router.ts";
 import { recoveryDetails } from "./inspection.ts";
 import { safePreview, safePreviewBlock } from "../sources/preview.ts";
@@ -30,6 +33,7 @@ import {
   padded,
   productName,
   workerLabel,
+  searchTail,
   uiText,
   asciiMode,
 } from "./text.ts";
@@ -53,6 +57,8 @@ type FleetOptions = {
   hitRows?: Map<number, AssignmentRef>;
   fleetRegions?: FleetRegions;
 };
+
+type FleetFrame = FleetOptions & { now: number };
 
 const filterLabels: Record<FleetFilter, string> = {
   unfinished: "Unfinished",
@@ -104,15 +110,21 @@ function actionDuration(ms: number): string {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
-export function currentAction(progress?: WorkerProgress, ascii = asciiMode()): string | undefined {
+function actionName({ action, count }: NonNullable<WorkerProgress["current"]>): string {
+  if (action.kind === "model") return `Model turn ${action.turn}`;
+  if (count > 1) return `Running ${count} tools`;
+  return safePreview(action.name);
+}
+
+export function currentAction(
+  progress?: WorkerProgress,
+  ascii = asciiMode(),
+  now = Date.now(),
+): string | undefined {
   const current = progress?.current;
   if (!current) return;
-  const { action, count, startedAt } = current;
-  let label: string;
-  if (action.kind === "model") label = `Model turn ${action.turn}`;
-  else if (count > 1) label = `Running ${count} tools`;
-  else label = safePreview(action.name);
-  return `${label}${uiText(" · ", ascii)}${actionDuration(Math.max(0, Date.now() - startedAt))}`;
+  const elapsed = actionDuration(Math.max(0, now - current.startedAt));
+  return `${actionName(current)}${uiText(" · ", ascii)}${elapsed}`;
 }
 
 function excerpt(rows: string[], width: number, limit: number, paint: Paint): string[] {
@@ -165,7 +177,7 @@ function decisionRows(
   return rows;
 }
 
-function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): string[] {
+function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): string[] {
   const ref = router.selected;
   if (!ref) return [];
   const assignment = router.viewState.assignments[assignmentKey(ref)];
@@ -196,7 +208,10 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
       preview = `Preview incomplete. ${enterHint}`;
   }
   const sectionLimit = Math.max(1, Math.floor((height - 8) / 2));
-  const markdown = (value: string) => conversationMarkdown(value, width, paint, presentation);
+  const markdown = (value: string) => {
+    const rows = conversationMarkdown(value, width, paint, presentation);
+    return presentation ? nativeRows(rows, paint) : rows;
+  };
   const waiting = assignmentDecisions(router.viewState, ref)?.open[0]?.decision === "wait";
   const agent = worker.agent === worker.id ? "" : worker.agent;
   const { model, source } = modelSelection(worker, ascii);
@@ -221,40 +236,37 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
     ),
     paint("muted", ellipsis(caption, width, ascii)),
   ];
-  const content: string[] = [];
+  // Large results can exceed the argument limit of push(...rows).
+  const sections: (string | string[])[] = [];
   if (router.recovery && assignmentKey(router.recovery.ref) === assignmentKey(ref))
-    content.push(
-      ...recoveryDetails(router.recovery, width, paint).slice(0, router.details ? Infinity : 3),
+    sections.push(
+      recoveryDetails(router.recovery, width, paint).slice(0, router.details ? Infinity : 3),
     );
   if (height <= 6) {
-    content.push(...header.splice(1));
+    sections.push(header.splice(1));
   }
 
   if (header.length >= 3 && !visibleWidth(header[2])) {
     const handoff = router.handoff(Boolean(ascii));
     if (handoff) header[2] = paint("accent.pink", fit(handoff, width));
   }
-  if (assignment.execution.phase === "queued")
-    content.push(
-      ...excerpt(
-        lines(queueLabel(router.viewState, assignment), width),
-        width,
-        router.details ? Infinity : 2,
-        paint,
-      ),
-    );
+  if (assignment.execution.phase === "queued") {
+    const limit = router.details ? Infinity : 2;
+    const reason = queueLabel(router.viewState, assignment, { previewCells: width * limit });
+    sections.push(excerpt(lines(reason, width), width, limit, paint));
+  }
   if (assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed")
-    content.push(...lines("Cleanup unconfirmed", width).map((line) => paint("error", line)));
+    sections.push(lines("Cleanup unconfirmed", width).map((line) => paint("error", line)));
 
   if (result && assignment.execution.phase === "ended") {
-    content.push(
+    sections.push(
       "",
-      ...(assignment.execution.outputTruncated
+      assignment.execution.outputTruncated
         ? lines("Partial output - model output limit reached", width).map((line) =>
             paint("warning", line),
           )
-        : [paint("strong", result.report ? "Worker report" : "Result")]),
-      ...excerpt(
+        : [paint("strong", result.report ? "Worker report" : "Result")],
+      excerpt(
         markdown(
           safePreviewBlock(result.summary) ||
             "No summary. Open the conversation for retained output.",
@@ -265,52 +277,50 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
       ),
     );
     if (result.reportingError && !router.details)
-      content.push(
-        ...lines(safePreviewBlock(result.reportingError), width).map((line) =>
-          paint("error", line),
-        ),
+      sections.push(
+        lines(safePreviewBlock(result.reportingError), width).map((line) => paint("error", line)),
       );
     if (
       assignment.execution.reason === "interrupted" ||
       assignment.execution.cleanup === "unconfirmed"
     )
-      content.push(
-        ...lines(
+      sections.push(
+        lines(
           `Evidence${sep}${result.artifacts.length} retained artifacts${router.source.capabilities.recover ? sep + "recover from Actions" : ""}`,
           width,
         ),
       );
-    if (worker.workspace === "worktree") content.push(paint("accent.cyan", "p inspect changes"));
+    if (worker.workspace === "worktree") sections.push(paint("accent.cyan", "p inspect changes"));
   }
-  for (const row of decisionRows(router, ref, width, options)) content.push(row);
-  const current = assignment.execution.phase === "running" && currentAction(progress, ascii);
-  if (current) content.push(...lines(current, width).map((line) => paint("strong", line)));
+  sections.push(decisionRows(router, ref, width, options));
+  const current = showsProgress(assignment) && currentAction(progress, ascii, options.now);
+  if (current) sections.push(lines(current, width).map((line) => paint("strong", line)));
   if (progress?.last) {
     const { action, durationMs, failed } = progress.last;
     const name = action.kind === "model" ? `Model turn ${action.turn}` : safePreview(action.name);
-    content.push(
-      ...lines(
+    sections.push(
+      lines(
         `Last action${sep}${name} ${failed ? "failed" : "finished"} in ${actionDuration(durationMs)}`,
         width,
       ),
     );
   }
-  if (message && !duplicate) content.push("", paint("strong", paint(color, "Last message")));
+  if (message && !duplicate) sections.push("", paint("strong", paint(color, "Last message")));
   if (!router.connectionAvailable || (view.error && message))
-    content.push(paint("warning", "Retained preview" + sep + "connection unavailable"));
+    sections.push(paint("warning", "Retained preview" + sep + "connection unavailable"));
   if (preview) {
     const previewRows = message
       ? markdown(preview)
       : lines(preview, width).map((line) => paint("muted", line));
-    content.push(
-      ...excerpt(previewRows, width, router.details ? Infinity : Math.min(4, sectionLimit), paint),
+    sections.push(
+      excerpt(previewRows, width, router.details ? Infinity : Math.min(4, sectionLimit), paint),
     );
   }
   if (router.details || assignment.execution.phase !== "ended")
-    content.push(
+    sections.push(
       "",
       paint("strong", paint(color, "Prompt")),
-      ...excerpt(
+      excerpt(
         lines(safePreviewBlock(assignment.task), width).map((line) => paint("text", line)),
         width,
         router.details ? Infinity : Math.min(8, sectionLimit),
@@ -318,13 +328,14 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
       ),
     );
   if (router.details)
-    content.push(
+    sections.push(
       "",
-      ...detailRows(assignmentDetails(router.viewState, assignment, ascii), width, paint),
-      ...lines("Observed time starts when this viewer sees execution begin.", width).map((line) =>
+      detailRows(assignmentDetails(router.viewState, assignment, ascii), width, paint),
+      lines("Observed time starts when this viewer sees execution begin.", width).map((line) =>
         paint("muted", line),
       ),
     );
+  const content = sections.flat();
   router.inspectorPageSize = Math.max(1, height - header.length - 1);
   router.inspectorMaxScroll = Math.max(0, content.length - router.inspectorPageSize);
   router.inspectorScroll = Math.min(router.inspectorScroll, router.inspectorMaxScroll);
@@ -347,26 +358,21 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetOptions): str
   return [...header, ...visibleLines].slice(0, height);
 }
 
-// A match array belongs to one assignment and worker snapshot. Only
-// attention can change without replacing it, e.g. when a question closes.
+// Decisions and dependent work can change without adding a search hit.
+// Check the sequence too. The live cursor may reuse the latest table.
 const countsByMatch = new WeakMap<
   Assignment[],
   {
-    messages: CoreState["messages"];
-    cancelled: CoreState["cancelled"];
-    latest: CoreState["latest"];
+    decisions: ReturnType<typeof decisionGroups>;
+    nextSequence: number;
     counts: Record<FleetFilter, number>;
   }
 >();
 function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilter, number> {
-  const { messages, cancelled, latest } = state;
+  const decisions = decisionGroups(state);
+  const { nextSequence } = state;
   const cached = countsByMatch.get(matched);
-  if (
-    cached &&
-    cached.messages === messages &&
-    cached.cancelled === cancelled &&
-    cached.latest === latest
-  )
+  if (cached && cached.decisions === decisions && cached.nextSequence === nextSequence)
     return cached.counts;
   const counts = { unfinished: 0, working: 0, queued: 0, attention: 0, finished: 0 };
   for (const assignment of matched) {
@@ -374,20 +380,32 @@ function filterCounts(state: CoreState, matched: Assignment[]): Record<FleetFilt
     else counts.unfinished++;
     if (assignment.execution.phase === "queued") counts.queued++;
     else if (assignment.execution.phase !== "ended") counts.working++;
-    if (matchesFleetFilter(state, assignment, "attention")) counts.attention++;
+    if (
+      (decisions.bySender.size || assignment.execution.phase === "ended") &&
+      matchesFleetFilter(state, assignment, "attention")
+    )
+      counts.attention++;
   }
 
-  countsByMatch.set(matched, { messages, cancelled, latest, counts });
+  countsByMatch.set(matched, { decisions, nextSequence, counts });
   return counts;
 }
+function fleetCounts(router: ScreenRouter): Record<FleetFilter, number> {
+  const state = router.viewState;
+  if (router.search) return filterCounts(state, router.matchingAssignments());
+  const size = router.assignmentCount;
+  if (queuedCount(state) === size && !decisionGroups(state).bySender.size)
+    return { queued: size, working: 0, unfinished: size, attention: 0, finished: 0 };
+
+  const open = router.unfinishedAssignments();
+  const counts = { ...filterCounts(state, open), finished: size - open.length };
+  if (counts.finished) counts.attention += router.finishedAttentionCount;
+  return counts;
+}
+
 function filterStrip(router: ScreenRouter, options: FleetOptions, row: number): string {
   const { width, paint } = options;
-  const matched = router.search ? router.matchingAssignments() : router.unfinishedAssignments();
-  const counts = { ...filterCounts(router.viewState, matched) };
-  if (!router.search) {
-    counts.finished = router.assignmentCount - matched.length;
-    counts.attention += router.finishedAttentionCount;
-  }
+  const counts = fleetCounts(router);
   const labels = fleetFilters.map((filter) => ({
     filter,
     text: `${filterLabels[filter]} ${counts[filter]}`,
@@ -456,18 +474,22 @@ function renderDependencyRow(
 ): string {
   const { paint, width, selected, ascii } = options;
   const prefix = cursor(paint, selected, ascii);
+  const connector = paint("border", width < 50 ? branch.slice(-3) : branch);
   let text: string;
   if (row.kind === "group") {
     const disclosure = row.expanded ? (ascii ? "-" : "▾") : ascii ? "+" : "▸";
     const title = row.group === "prerequisites" ? "Depends on" : "Needed by";
     const complete = row.completed === row.total ? row.total : `${row.completed}/${row.total}`;
-    const attention = row.attention
-      ? `${uiText(" · ", ascii)}${row.attention} ${row.attention === 1 ? "needs" : "need"} attention`
-      : "";
+    let attention = "";
+    if (row.attention)
+      attention =
+        width < 50
+          ? ` ! ${row.attention}`
+          : `${uiText(" · ", ascii)}${row.attention} ${row.attention === 1 ? "needs" : "need"} attention`;
     text =
       prefix +
       (width < 50 ? " " : "       ") +
-      paint("border", branch) +
+      connector +
       paint("strong", disclosure + " " + title) +
       paint("muted", width < 40 ? ` ${complete}` : `   ${complete} complete`) +
       paint("warning", attention);
@@ -476,21 +498,17 @@ function renderDependencyRow(
     const question = assignmentDecisions(state, assignment.ref)?.open[0];
     const style = question && questionStyle(question);
     const color = statusColor(assignment);
-    const label =
-      assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed"
-        ? "Cleanup unconfirmed"
-        : status(assignment);
-    const name = paint(
-      "text",
-      `${displayText(assignment.ref.worker)}/${assignment.ref.assignment}`,
-    );
+    const lead = prefix + (options.track ?? "") + (width < 50 ? "" : "  ") + connector;
+    const gap = width < 50 ? " " : "   ";
+    const room = width - visibleWidth(lead) - gap.length;
+    let label = status(assignment);
+    if (assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed")
+      label = room >= "Cleanup unconfirmed".length + 6 ? "Cleanup unconfirmed" : "Cleanup !";
+    const name = paint("text", workerLabel(assignment.ref, room - label.length, ascii));
     text =
-      prefix +
-      (options.track ?? "") +
-      (width < 50 ? "" : "  ") +
-      paint("border", width < 50 ? branch.slice(-3) : branch) +
+      lead +
       (selected ? paint("strong", name) : name) +
-      "   " +
+      gap +
       paint(color, label) +
       (style ? paint(style.color, uiText(" · ? ", ascii) + style.label) : "");
   }
@@ -501,6 +519,7 @@ function renderDependencyRow(
 function activityLabel(
   router: ScreenRouter,
   assignment: Assignment,
+  now: number,
   question?: StoredWorkerMessage,
   ascii = false,
 ): string {
@@ -515,15 +534,19 @@ function activityLabel(
         safePreview(router.viewState.results[key]?.result.summary ?? "") || "Enter for transcript"
       );
     case "queued":
-      return queueLabel(router.viewState, assignment, true);
-    case "preparing":
-      return "Preparing workspace";
+      return queueLabel(router.viewState, assignment, { compact: true });
+    case "preparing": {
+      // The first model turn can precede the running revision. Show
+      // its name now and keep the live timer in the inspector.
+      const current = router.progress.get(key)?.current;
+      return current ? actionName(current) : "Preparing workspace";
+    }
     case "finalizing":
       return "Saving result";
     case "stopping":
       return "Waiting for cleanup";
     case "running":
-      return currentAction(router.progress.get(key), ascii) ?? "In progress";
+      return currentAction(router.progress.get(key), ascii, now) ?? "In progress";
   }
 }
 
@@ -537,40 +560,57 @@ function widestName(nodes: FleetNodes): number {
     const ref = assignment.ref;
     width = Math.max(
       width,
-      Math.max(0, prefix.length - 3) + visibleWidth(ref.worker) + 1 + String(ref.assignment).length,
+      // Worker IDs and ordinals only contain single-column ASCII.
+      Math.max(0, prefix.length - 3) + ref.worker.length + 1 + String(ref.assignment).length,
     );
   }
   widths.set(nodes, width);
   return width;
 }
+
+function emptyList(router: ScreenRouter, width: number): string {
+  if (router.search) {
+    const message = "No matching assignments.";
+    if (!router.searching) return message + (width < 40 ? "\n" : " ") + "/ change search";
+    // At 30 columns only Apply and Cancel fit in the footer.
+    return width < "Ctrl+U clear Enter apply Esc cancel".length
+      ? message + "\nCtrl+U clear"
+      : message;
+  }
+  if (router.filter === "unfinished") return "No unfinished work. h show finished";
+  return `No ${filterLabels[router.filter].toLowerCase()} work. Tab for next status`;
+}
+
 function list(
   router: ScreenRouter,
   pane: Pane,
-  options: FleetOptions,
+  options: FleetFrame,
   nodes: FleetNodes,
-  dependencies: DependencyRow[],
+  dependencies: readonly DependencyRow[],
 ): string[] {
   const { paint, ascii } = options;
   const { width, height } = pane;
   if (!height) return [];
   const compact = (options.outerWidth ?? options.width) < 60;
-  const statusWidth = compact ? Math.min(12, Math.floor(width * 0.4)) : 13;
+  const statusWidth = 13;
   // Two cells for focus, five for motion, two for the gutter and two for disclosure.
   const nameColumn = 11;
   const identityWidth = compact
-    ? Math.max(1, width - statusWidth - 1)
+    ? 0
     : Math.min(
         nameColumn + widestName(nodes),
         Math.min(40, Math.max(nameColumn + 6, Math.floor(width * 0.45))),
       );
-  const infoWidth = width - identityWidth - statusWidth - 3;
-  const heading =
-    padded(" ".repeat(nameColumn) + "Worker", identityWidth) +
-    " " +
-    padded("Status", statusWidth) +
-    (infoWidth >= 8 ? "  Activity" : "");
-  const output =
-    !nodes.length || compact || height < 3 ? [] : [fit(paint("muted", heading), width)];
+  const infoWidth = compact ? 0 : width - identityWidth - statusWidth - 3;
+  const output: string[] = [];
+  if (nodes.length && !compact && height >= 3) {
+    const heading =
+      padded(" ".repeat(nameColumn) + "Worker", identityWidth) +
+      " " +
+      padded("Status", statusWidth) +
+      (infoWidth >= 8 ? "  Activity" : "");
+    output.push(fit(paint("muted", heading), width));
+  }
   const selection = router.selected && assignmentKey(router.selected);
   const anchor = router.fleetIndex(router.selected, nodes);
   const dependencyCount = anchor < 0 ? 0 : dependencies.length;
@@ -581,7 +621,10 @@ function list(
   const resized = router.fleetPageSize !== available;
   router.fleetPageSize = available;
   let first = Math.min(router.fleetScroll, Math.max(0, rowCount - available));
-  const focusedRow = dependencies.findIndex((row) => row.key === router.focusedDependency);
+  const focusedRow =
+    router.focusedDependency === undefined
+      ? -1
+      : dependencies.findIndex((row) => row.key === router.focusedDependency);
   const index = anchor < 0 ? -1 : anchor + focusedRow + 1;
   const focusKey = selection && `${selection}:${router.focusedDependency ?? ""}:${index}`;
   if (focusKey !== router.fleetRenderedSelection || resized) {
@@ -651,7 +694,7 @@ function list(
     const key = assignmentKey(assignment.ref);
     const worker = router.viewState.workers[assignment.ref.worker];
     const color = worker.color ?? agentAccent(worker.agent);
-    const selected = assignmentKey(assignment.ref) === selection;
+    const selected = key === selection;
     const question = assignmentDecisions(router.viewState, assignment.ref)?.open[0];
     const questionColor = question && questionStyle(question).color;
     const marker = track(assignment);
@@ -665,14 +708,21 @@ function list(
       marker +
       (compact ? "" : "  ") +
       paint("border", compact ? disclosure.trim() || " " : branch + disclosure);
-    const nameWidth = Math.max(1, identityWidth - visibleWidth(identity));
-    const name = paint(color, workerLabel(assignment.ref, nameWidth, ascii));
-    const context = activityLabel(router, assignment, question, ascii);
+    // In compact mode, align statuses at the right edge. Give each
+    // identity the space left by its own status and keep the ordinal.
     const rowStatus = question?.decision === "wait" ? "Waiting" : status(assignment);
+    const statusCells = compact ? Math.min(rowStatus.length, Math.floor(width / 2)) : statusWidth;
+    const nameCells = compact ? Math.max(1, width - statusCells - 1) : identityWidth;
+    const nameWidth = Math.max(1, nameCells - visibleWidth(identity));
+    const name = paint(color, workerLabel(assignment.ref, nameWidth, ascii));
+    const context =
+      double || infoWidth >= 8
+        ? activityLabel(router, assignment, options.now, question, ascii)
+        : "";
     const text =
-      padded(identity + (selected ? paint("strong", name) : name), identityWidth, router) +
+      padded(identity + (selected ? paint("strong", name) : name), nameCells, router) +
       " " +
-      paint(questionColor ?? statusColor(assignment), padded(rowStatus, statusWidth)) +
+      paint(questionColor ?? statusColor(assignment), padded(rowStatus, statusCells)) +
       (infoWidth >= 8
         ? "  " + paint(questionColor ?? "text", ellipsis(context, infoWidth, ascii))
         : "");
@@ -694,14 +744,7 @@ function list(
   }
   if (!nodes.length)
     output.push(
-      ...lines(
-        router.search
-          ? "No matching assignments. / change search"
-          : router.filter === "unfinished"
-            ? "No unfinished work. h show finished"
-            : `No ${filterLabels[router.filter].toLowerCase()} work. Tab for next status`,
-        width,
-      )
+      ...lines(emptyList(router, width), width)
         .slice(0, available)
         .map((line) => paint("muted", line)),
     );
@@ -715,7 +758,8 @@ function list(
   return output.slice(0, height);
 }
 
-export function renderFleet(router: ScreenRouter, options: FleetOptions): string[] {
+export function renderFleet(router: ScreenRouter, settings: FleetOptions): string[] {
+  const options = { ...settings, now: Date.now() };
   const { width, height, paint, ascii } = options;
   if (height < 1) {
     router.completions.clear();
@@ -763,13 +807,16 @@ export function renderFleet(router: ScreenRouter, options: FleetOptions): string
     );
   }
   if (height >= 3) output.push(filterStrip(router, options, output.length));
-  if (router.search || router.searching)
-    output.push(
-      fit(
-        paint("accent.cyan", `Search: ${displayText(router.search)}${router.searching ? "_" : ""}`),
-        width,
-      ),
+  if (router.search || router.searching) {
+    const label = width < 12 ? "" : "Search: ";
+    const cursor = router.searching ? "_" : "";
+    const query = searchTail(
+      displayText(router.search),
+      width - label.length - cursor.length,
+      ascii,
     );
+    output.push(fit(paint("accent.cyan", label + query + cursor), width));
+  }
   if (height >= 5) output.push(paint("border", (ascii ? "-" : "─").repeat(width)));
   const available = Math.max(0, height - output.length);
   const outerWidth = options.outerWidth ?? width;

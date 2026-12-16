@@ -19,8 +19,13 @@ import {
 import {
   canonicalJson,
   type ArtifactPort,
+  type CallerAuthority,
   type SessionCheckpoint,
 } from "../../engine/contracts/index.ts";
+import { captureSession } from "../../engine/pi/session-capture.ts";
+import { parentBranchArtifact, coordinatorSeeds } from "../../engine/pi/parent.ts";
+import { processArtifacts } from "../../engine/backends/process-transport.ts";
+import { materializeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 
 async function fixture(t: TestContext) {
@@ -169,6 +174,109 @@ test("instruction discovery checks edits during publication and retries with fre
   );
   assert(changed);
   assert.equal((await f.snapshot()).files.at(-1)?.content, "edited");
+});
+
+test("a parent seed reader receives a private copy of the requested reference", async (t) => {
+  const f = await fixture(t);
+  const manager = SessionManager.inMemory(f.workspace);
+  manager.appendMessage({ role: "user", content: "First", timestamp: 1 });
+  const first = await freezeConversationSeed({
+    checkpoint: await f.checkpoint(manager),
+    artifacts: f.artifacts,
+  });
+  manager.appendMessage({ role: "user", content: "Next", timestamp: 2 });
+  const second = await freezeConversationSeed({
+    checkpoint: await f.checkpoint(manager),
+    artifacts: f.artifacts,
+  });
+  const requested = { ...first.artifact };
+  await assert.rejects(
+    readConversationSeed(requested, {
+      put: (bytes) => f.artifacts.put(bytes),
+      async read(ref) {
+        Object.assign(ref, second.artifact);
+        return f.artifacts.read(ref);
+      },
+    }),
+    { code: "context_unavailable" },
+  );
+  assert.deepEqual(requested, first.artifact);
+});
+
+test("parent projection snapshots redactions, branch and publisher before the first read", async (t) => {
+  const f = await fixture(t);
+  const source = SessionManager.inMemory(f.workspace);
+  const first = source.appendMessage({ role: "user", content: "secret", timestamp: 1 });
+  source.appendMessage({ role: "user", content: "second", timestamp: 2 });
+  const checkpoint = await f.checkpoint(source);
+  const original = structuredClone(checkpoint);
+  const options = { checkpoint, artifacts: f.artifacts, redactValues: ["secret"] };
+  const pending = freezeConversationSeed(options);
+  checkpoint.branch = first;
+  checkpoint.artifact.size++;
+  options.redactValues.length = 0;
+  options.artifacts = {
+    ...f.artifacts,
+    async put() {
+      throw new Error("replaced");
+    },
+  };
+  const { artifact, seed } = await pending;
+  assert.deepEqual(seed.source, original);
+  assert.equal(seed.messages.length, 2);
+  assert.deepEqual(seed.messages[0].content, [{ type: "text", text: "[redacted]" }]);
+  assert.equal(Buffer.from(await f.artifacts.read(artifact)).toString(), canonicalJson(seed));
+});
+
+test("large parent imports stop before another append after cancellation or a file edit", async (t) => {
+  const f = await fixture(t);
+  const parent = SessionManager.inMemory(f.workspace);
+  parent.appendMessage({ role: "user", content: "large", timestamp: 1 });
+  const source = await f.checkpoint(parent);
+  const part = { type: "text", text: "x".repeat(24 * 1024) };
+  const messages = Array.from({ length: 384 }, (_, i) => ({
+    role: "user",
+    source: "item-" + i,
+    content: [part],
+  }));
+  const ref = await f.artifacts.put(
+    Buffer.from(
+      canonicalJson({ schemaVersion: 1, source, messages, summaries: [], omissions: [] }),
+    ),
+  );
+  assert(ref.size > 8 * 1024 * 1024);
+  let clock = performance.now();
+  t.mock.method(performance, "now", () => (clock += 10));
+  for (const action of ["edit", "cancel"]) {
+    const manager = SessionManager.create(f.workspace, join(f.directory, "sessions"));
+    const path = manager.getSessionFile();
+    assert(path);
+    const controller = new AbortController();
+    let interruptedAt = 0;
+    const append = manager.appendMessage.bind(manager);
+    t.mock.method(manager, "appendMessage", (message: Parameters<typeof append>[0]) => {
+      const id = append(message);
+      if (manager.getEntryCount() === 1)
+        setImmediate(() => {
+          interruptedAt = manager.getEntryCount();
+          if (action === "cancel") controller.abort();
+          else writeFileSync(path, "keep my edit");
+        });
+      return id;
+    });
+    await assert.rejects(
+      initializeConversationSeed(manager, {
+        ref,
+        artifacts: f.artifacts,
+        model: { api: "openai-responses", provider: "local", id: "child" },
+        signal: controller.signal,
+      }),
+      action === "cancel" ? { name: "AbortError" } : { code: "context_unavailable" },
+    );
+    assert(interruptedAt > 0 && interruptedAt < messages.length);
+    assert.equal(manager.getEntryCount(), interruptedAt);
+    if (action === "edit") assert.equal(await readFile(path, "utf8"), "keep my edit");
+  }
 });
 
 test("siblings project one parent checkpoint per command and verify the seed on every import", async (t) => {
@@ -462,4 +570,154 @@ test("parent compaction projection preserves summary provenance and fails missin
     freezeConversationSeed({ checkpoint: { ...saved, artifact: corrupt }, artifacts: f.artifacts }),
     { code: "context_unavailable" },
   );
+});
+
+test("coordinator inheritance verifies the live branch and republishes the exact seed", async (t) => {
+  const { directory, workspace } = await fixture(t);
+  const sessionManager = SessionManager.inMemory(workspace);
+  const context = { sessionManager };
+  const caller: CallerAuthority = {
+    id: "test",
+    kind: "coordinator",
+    run: "test",
+    grants: {
+      access: "read",
+      tools: ["read"],
+      workspaces: ["shared"],
+      inheritContext: true,
+      memory: { scope: "none", access: "read" },
+      delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
+    },
+  };
+  const first = sessionManager.appendMessage({ role: "user", content: "keep", timestamp: 1 });
+  for (let i = 0; i < 256; i++) sessionManager.appendCustomEntry("history", i);
+  const branch = sessionManager.appendMessage({ role: "user", content: "original", timestamp: 2 });
+  const inherit = coordinatorSeeds();
+  const reference = await inherit(context, caller, directory);
+  const path = join(directory, "artifacts", reference.digest);
+  const seed = await readConversationSeed(reference, processArtifacts(directory));
+  assert.equal(seed.source.branch, branch);
+  const parent = join(directory, "artifacts", seed.source.artifact.digest);
+  const prior = await readFile(parent);
+  const again = await inherit(context, caller, directory);
+  assert.deepEqual(again, reference);
+  again.digest = "0".repeat(64);
+  await rm(path);
+  await rm(parent);
+  assert.deepEqual(await inherit(context, caller, directory), reference);
+  assert.deepEqual(await readFile(parent), prior);
+  assert.equal(digestBytes(await readFile(path)), reference.digest);
+  const current = sessionManager.getEntries().at(-1);
+  assert(current?.type === "message" && current.message.role === "user");
+  current.message.content = "modified";
+  const changed = await inherit(context, caller, directory);
+  assert.notEqual(changed.digest, reference.digest);
+  const updated = await readConversationSeed(changed, processArtifacts(directory));
+  assert.equal(updated.source.branch, branch);
+  assert.deepEqual(updated.messages.at(-1)?.content, [{ type: "text", text: "modified" }]);
+  sessionManager.branch(first);
+  const switched = await inherit(context, caller, directory);
+  const selected = await readConversationSeed(switched, processArtifacts(directory));
+  assert.equal(selected.source.branch, first);
+  assert.equal(selected.messages.length, 1);
+  const conflict = join(directory, "artifacts", switched.digest);
+  const broken = Buffer.alloc(switched.size, 0);
+  await writeFile(conflict, broken);
+  await assert.rejects(inherit(context, caller, directory), { code: "context_unavailable" });
+  assert.deepEqual(await readFile(conflict), broken);
+});
+
+test("parent capture preserves field order, array holes and line boundaries across blocks", async () => {
+  const entries = Array.from({ length: 257 }, (_, n) => ({
+    n,
+    extra: n === 126 ? "x".repeat(134_000) : null,
+    data: {
+      nested: [{ b: "π", a: n / -2, unused: undefined }],
+      primitive: [-0, NaN, Infinity, undefined] as unknown[],
+    },
+  }));
+  await assert.rejects(captureSession(entries), /Value is not JSON data/);
+  for (const row of entries) {
+    const { primitive } = row.data;
+    delete primitive[3];
+    primitive[4] = row.n % 2 === 0 ? ["😀", "\ud800"] : [];
+  }
+  const expected = Buffer.from(entries.map(canonicalJson).join("\n") + "\n");
+  const captured = captureSession(entries);
+  for (const row of entries) {
+    row.data.primitive[3] = "changed";
+    row.data.nested[0].b = "changed";
+  }
+  assert.deepEqual(await captured, expected);
+  const invalid = [...entries, { bad: BigInt(1) }];
+  await assert.rejects(captureSession(invalid), TypeError);
+});
+
+test("parent capture keeps the exact live branch even if Pi edits it before publication", async (t) => {
+  const { artifacts, workspace } = await fixture(t);
+  const sessionManager = SessionManager.inMemory(workspace);
+  const context = { sessionManager };
+  await assert.rejects(parentBranchArtifact(context, artifacts), /no saved conversation/);
+  for (let i = 0; i < 256; i++) sessionManager.appendCustomEntry("history", { index: i });
+  let reads = 0;
+  const data = {
+    words: ["old", "🪅", "\ud800"],
+    metadata: JSON.parse('{"2":"two","11":"eleven","__proto__":true}'),
+    mapped: new Proxy([1, 2], {
+      get(target, key, receiver) {
+        if (key === "map") return (encode: (value: number) => string) => [encode(target[1]) + "0"];
+        return Reflect.get(target, key, receiver);
+      },
+      getPrototypeOf() {
+        throw new Error("canonical encoding doesn't inspect the prototype");
+      },
+    }),
+    get z() {
+      return ++reads;
+    },
+    get a() {
+      return ++reads;
+    },
+    omitted: undefined,
+  };
+  const branch = sessionManager.appendCustomEntry("current", data);
+  function expected() {
+    reads = 0;
+    const records = [sessionManager.getHeader(), ...sessionManager.getEntries()];
+    const bytes = Buffer.from(records.map(canonicalJson).join("\n") + "\n");
+    reads = 0;
+    return bytes;
+  }
+  const original = expected();
+  const pending = parentBranchArtifact(context, artifacts);
+  data.words[0] = "edited";
+  data.mapped[1] = 3;
+  const next = sessionManager.appendCustomEntry("next", null);
+  const captured = await pending;
+  assert.equal(reads, 2);
+  assert.equal(captured.branch, branch);
+  assert.equal(captured.id, sessionManager.getSessionId());
+  assert.deepEqual(await materializeConversation(captured.artifact, artifacts), original);
+  const later = expected();
+  const checkpoint = await parentBranchArtifact(context, artifacts);
+  assert.equal(checkpoint.branch, next);
+  assert.deepEqual(await materializeConversation(checkpoint.artifact, artifacts), later);
+});
+
+test("parent capture rejects malformed entries before publishing even the first chunk", async (t) => {
+  const { artifacts, workspace } = await fixture(t);
+  const sessionManager = SessionManager.inMemory(workspace);
+  for (let i = 0; i < 256; i++) sessionManager.appendCustomEntry("history", i);
+  const last = sessionManager.getEntries().at(-1);
+  assert(last);
+  last.id = "";
+  const port: ArtifactPort = {
+    ...artifacts,
+    async put() {
+      assert.fail("unexpected publication");
+    },
+  };
+  await assert.rejects(parentBranchArtifact({ sessionManager }, port), {
+    code: "context_unavailable",
+  });
 });

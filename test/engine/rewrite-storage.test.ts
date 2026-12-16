@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -31,6 +32,11 @@ import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import { initialState } from "../../engine/core/state.ts";
 import { parseConversationManifest, storeConversation } from "../../engine/storage/conversation.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import {
+  inspectSavedStore,
+  recheckSavedStore,
+  verifyChunkReferences,
+} from "../../engine/storage/journal.ts";
 import { assertNoReconciliation } from "../../engine/storage/owner.ts";
 import { DurableStore, inspectStore, reconcileStore } from "../../engine/storage/index.ts";
 
@@ -277,6 +283,205 @@ test("rewrite store: exact request retries are stable and conflicting payloads a
   } finally {
     await store.close();
   }
+});
+
+test("journal verification matches canonical hashes for flat records and reordered history", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const proof = await store.putArtifact(Buffer.from("extra evidence"));
+  const ids = ['quote"\\\t\n', "鳴🪅", "e\u0301", "\ud800", "__proto__", "1"];
+  const frames = await store.appendBatch([
+    ...ids.map((id, index) => ({
+      requestId: id,
+      payloadDigest: digestValue(id),
+      transition: {
+        responseId: id,
+        attemptId: "attempt-" + id,
+        kind: "response_observed" as const,
+        status: (["started", "completed", "interrupted"] as const)[index % 3],
+      },
+    })),
+    ...[1, null, Number.MAX_SAFE_INTEGER].map((maxConcurrent) => ({
+      requestId: "limit-" + maxConcurrent,
+      payloadDigest: digestValue(maxConcurrent),
+      transition: { kind: "capacity_changed" as const, maxConcurrent },
+    })),
+    {
+      requestId: "with-artifact",
+      payloadDigest: digestValue(proof),
+      transition: { kind: "capacity_changed", maxConcurrent: 3 },
+      artifacts: [proof],
+    },
+    entry(),
+  ]);
+  await store.close();
+  const path = join(directory, "journal.jsonl");
+  const lines = frames.map(({ record, digest, commit }) => {
+    assert.equal(digest, digestValue(record));
+    const reversed: Record<string, unknown> = Object.fromEntries(Object.entries(record).reverse());
+    reversed.transition = Object.fromEntries(Object.entries(record.transition).reverse());
+    if (!record.artifacts.length) delete reversed.artifacts;
+    return JSON.stringify({ commit, digest, record: reversed }) + "\n";
+  });
+  await writeFile(path, lines.slice(0, 3).join(""));
+  const prefix = await inspectSavedStore(directory);
+  await appendFile(path, lines.slice(3).join(""));
+  assert.deepEqual((await recheckSavedStore(prefix.check))?.frames, frames.slice(3));
+  assert.deepEqual((await inspectStore(directory)).frames, frames);
+});
+
+test("large team records retain the canonical digest across batches and saved prefixes", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const ids = ['"\\\t\n', "鳴🪅", "e\u0301", "\ud800", "__proto__", "1"];
+  const refs = Array.from({ length: 513 }, (_, i) => ({
+    run: "storage-run",
+    worker: "worker-" + i,
+    assignment: i + 1,
+  }));
+  const resolved = refs.map((ref, i) => ({
+    ref,
+    workspace: "shared",
+    backend: "in-process",
+    lifetime: "attached",
+    grants: {
+      access: "read",
+      tools: ids.slice(0, i % ids.length),
+      workspaces: ["shared"],
+      inheritContext: Boolean(i % 2),
+      memory: { scope: "none", access: "read" },
+      delegation: {
+        maxDepth: 1,
+        agents: [],
+        tools: [],
+        workspaces: [],
+        models:
+          i % 2 ? [{ provider: "local", id: ids[i % ids.length], thinking: "high" }] : undefined,
+      },
+    },
+  }));
+  function request(kind: "accepted" | "control_accepted", revision: number) {
+    const requestId = kind + ids[revision];
+    const payloadDigest = digestValue(requestId);
+    const receipt = { status: "accepted", requestId, revision, assignments: refs, resolved };
+    const details =
+      kind === "accepted"
+        ? {
+            workers: [],
+            assignments: [],
+            messages: [],
+            maxConcurrent: null,
+            modelLayers: { "10": "project", "2": "personal", constructor: "run" },
+          }
+        : { action: { kind: "cancel", targets: refs } };
+    const transition = validatedTransition({ kind, requestId, payloadDigest, receipt, ...details });
+    return { transition, payloadDigest, requestId };
+  }
+  const [initial] = await store.appendBatch([request("accepted", 1)], { shareTransitions: true });
+  const prefix = await inspectSavedStore(directory);
+  const control = await store.append(request("control_accepted", 2));
+  await store.close();
+  for (const frame of [initial, control]) assert.equal(frame.digest, digestValue(frame.record));
+  const suffix = await recheckSavedStore(prefix.check);
+  assert.equal(suffix?.frames[0].digest, control.digest);
+  const path = join(directory, "journal.jsonl");
+  const lines = [initial, control].map((frame) =>
+    JSON.stringify({
+      ...frame,
+      record: Object.fromEntries(Object.entries(frame.record).reverse()),
+    }),
+  );
+  await writeFile(path, lines.join("\n") + "\n");
+  assert.deepEqual(
+    (await inspectStore(directory)).frames.map((frame) => frame.digest),
+    [initial.digest, control.digest],
+  );
+  assert.equal(await recheckSavedStore(prefix.check), undefined);
+  lines[0] = JSON.stringify(initial);
+  lines[1] = lines[1].replace("worker-512", "worker-513");
+  await writeFile(path, lines.join("\n") + "\n");
+  await assert.rejects(inspectStore(directory), /Corrupt committed journal frame/);
+  await assert.rejects(recheckSavedStore(prefix.check), /Corrupt committed journal frame/);
+});
+
+test("full and incremental journal verification reject malformed links and extra fields", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  await store.append(entry());
+  await store.close();
+  const path = join(directory, "journal.jsonl");
+  const original = await readFile(path);
+  const { check } = await inspectSavedStore(directory);
+  const transition = { kind: "capacity_changed", maxConcurrent: 1 };
+  const valid = {
+    schemaVersion: 1,
+    revision: 2,
+    requestId: "next",
+    previousDigest: check.previousDigest,
+    payloadDigest: digestValue(transition),
+    transition,
+    artifacts: [],
+  };
+  for (const changes of [
+    { previousDigest: "" },
+    { previousDigest: "x".repeat(64) },
+    { revision: 1.5 },
+    { revision: "2" },
+    { revision: Number.MAX_SAFE_INTEGER + 1 },
+    { payloadDigest: "?" },
+    { transition: { ...transition, extra: true } },
+    { extra: true },
+  ]) {
+    const record = { ...valid, ...changes };
+    const frame = { record, digest: digestValue(record), commit: "pinata.commit.v1" };
+    await writeFile(path, original);
+    await appendFile(path, JSON.stringify(frame) + "\n");
+    await assert.rejects(inspectStore(directory), { code: "conflict" });
+    await assert.rejects(recheckSavedStore(check), { code: "conflict" });
+  }
+  assert.equal(await recheckSavedStore({ ...check, previousDigest: "?" }), undefined);
+});
+
+test("owner recovery checks request uniqueness across the full journal before serving retries", async (t) => {
+  const directory = await temporaryStore(t);
+  const path = join(directory, "journal.jsonl");
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const requests = Array.from({ length: 257 }, (_, index) => {
+    const requestId = index === 0 ? "__proto__" : "set-" + index;
+    const transition = { kind: "capacity_changed" as const, maxConcurrent: index + 1 };
+    return { requestId, payloadDigest: digestValue(transition), transition };
+  });
+  const frames = await store.appendBatch(requests);
+  await store.close();
+  const original = await readFile(path);
+  const reopened = await DurableStore.open({ directory });
+  try {
+    const order = [256, 128, 0, 127, 1, 256];
+    const retried = await reopened.appendBatch(order.map((i) => requests[i]));
+    assert.deepEqual(
+      retried,
+      order.map((i) => frames[i]),
+    );
+    assert.equal(reopened.restore().state.revision, requests.length);
+  } finally {
+    await reopened.close();
+  }
+  assert.deepEqual(await readFile(path), original);
+
+  // The last frame still has a valid revision, link, content and digest.
+  const last = frames[frames.length - 1];
+  last.record.requestId = frames[0].record.requestId;
+  last.digest = digestValue(last.record);
+  const offset = original.lastIndexOf(10, original.length - 2) + 1;
+  const damaged = Buffer.concat([
+    original.subarray(0, offset),
+    Buffer.from(JSON.stringify(last) + "\n"),
+  ]);
+  await writeFile(path, damaged);
+  const error = { code: "conflict", message: new RegExp("frame at byte " + offset + ";") };
+  await assert.rejects(inspectSavedStore(directory), error);
+  await assert.rejects(DurableStore.open({ directory }), error);
+  assert.deepEqual(await readFile(path), damaged);
 });
 
 test("rewrite store: incomplete tails remain evidence and committed corruption is never skipped", async (t) => {
@@ -696,6 +901,52 @@ test("rewrite store: retrying existing artifact bytes resyncs their file and dir
   }
 });
 
+test("a closed store serves verified history but never publishes again", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const bytes = Buffer.from("recorded bytes");
+  const artifact = await store.putArtifact(bytes);
+  const request = entry();
+  const frame = await store.append({ ...request, artifacts: [artifact] });
+  const identity = store.requestIdentity(request.requestId);
+  assert(identity);
+  const checkpoint = store.checkpoint();
+  const closing = store.close();
+  const late = store.checkpoint();
+  await Promise.all([
+    checkpoint,
+    closing,
+    assert.rejects(late, { code: "owner_unconfirmed" }),
+    assert.rejects(store.putArtifact(bytes), { code: "owner_unconfirmed" }),
+  ]);
+  assert.deepEqual(store.framesSince(0), [frame]);
+  assert.deepEqual(store.requestIdentity(request.requestId), identity);
+  assert.deepEqual(await store.readArtifact(artifact), bytes);
+  const reader = await DurableStore.open({ directory });
+  try {
+    assert.deepEqual(reader.frames, [frame]);
+    assert.deepEqual(reader.replayWarnings, []);
+  } finally {
+    await reader.close();
+  }
+  await writeFile(join(directory, "artifacts", artifact.digest), Buffer.alloc(bytes.length));
+  await assert.rejects(store.readArtifact(artifact), { code: "conflict" });
+});
+
+test("queued publication owns the caller's typed array before returning", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  try {
+    const view = new Uint8Array([1, 2, 3]);
+    Object.defineProperty(view, "valueOf", { value: () => view.buffer });
+    const published = store.putArtifact(view);
+    view.fill(0);
+    assert.deepEqual(await store.readArtifact(await published), Buffer.from([1, 2, 3]));
+  } finally {
+    await store.close();
+  }
+});
+
 test("rewrite store: repeated bytes reuse only this owner's completed durable publication", async (t) => {
   const directory = await temporaryStore(t);
   const phases: string[] = [];
@@ -1072,6 +1323,106 @@ test("persistent journal handles fence external edits and replacements without o
   }
 });
 
+test("shared artifact verification ends with the journal group and checks each size", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const bytes = Buffer.from("one checkpoint");
+  const artifact = await store.putArtifact(bytes);
+  const requests = (prefix: string) =>
+    ["first", "second"].map((key) => ({
+      ...entry(prefix + key),
+      artifacts: [{ ...artifact }],
+    }));
+  try {
+    const invalid = requests("bad");
+    invalid[1].artifacts[0].size++;
+    await assert.rejects(store.appendBatch(invalid), { code: "conflict" });
+    assert.equal(store.frames.length, 0);
+    const frames = await store.appendBatch(requests("accepted"));
+    assert.deepEqual(
+      frames.map((frame) => frame.record.artifacts),
+      [[artifact], [artifact]],
+    );
+    await writeFile(join(directory, "artifacts", artifact.digest), Buffer.alloc(bytes.length));
+    await assert.rejects(store.appendBatch(requests("changed")), { code: "conflict" });
+    assert.deepEqual(store.frames, frames);
+  } finally {
+    await store.close();
+  }
+});
+
+test("journal checks shared chunks by size and drains siblings in failure order", async () => {
+  const first = { digest: digestBytes(Buffer.from("a")), size: 1 };
+  const last = { digest: digestBytes(Buffer.from("b")), size: 1 };
+  const verified = new Set<string>();
+  const calls: string[] = [];
+  const check = async (ref: typeof first) => {
+    calls.push(ref.digest);
+  };
+  await verifyChunkReferences([first, first], verified, check);
+  await verifyChunkReferences([first, last], verified, check);
+  assert.deepEqual(calls, [first.digest, last.digest]);
+  await verifyChunkReferences([{ ...first, size: 2 }], verified, check);
+  assert.equal(calls.length, 3);
+  verified.clear();
+  let drained = false;
+  await assert.rejects(
+    verifyChunkReferences([first, last, { ...last, size: 2 }], verified, async (ref) => {
+      if (ref.size === 2) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        drained = true;
+        return;
+      }
+      if (ref === first) await Promise.resolve();
+      throw new Error(ref.digest);
+    }),
+    { message: first.digest },
+  );
+  assert(drained);
+  assert.equal(verified.size, 0);
+});
+
+test("journal batches recheck shared conversation chunks after publication and repair", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  try {
+    const publish = (length: number) =>
+      storeConversation(
+        Buffer.from(
+          Array.from({ length }, (_, index) => JSON.stringify({ index }) + "\n").join(""),
+        ),
+        { kind: "pi", session: "same" },
+        { put: (bytes) => store.putArtifact(bytes), read: (ref) => store.readArtifact(ref) },
+      );
+    const refs = [await publish(550), await publish(560)];
+    const group = (prefix: string) =>
+      refs.map((ref, index) => ({
+        ...entry(prefix + index),
+        artifacts: [ref],
+      }));
+    await store.appendBatch(group("original"));
+    const saved = parseConversationManifest(await store.readArtifact(refs[0]));
+    assert(saved);
+    const [early, late] = saved.chunks.slice(1, 3).map(({ artifact }) => artifact);
+    const path = (digest: string) => join(directory, "artifacts", digest);
+    const a = await readFile(path(early.digest));
+    const b = await readFile(path(late.digest));
+    await writeFile(path(early.digest), Buffer.alloc(a.length));
+    await truncate(path(late.digest));
+    await assert.rejects(store.appendBatch(group("retry")), new RegExp(early.digest));
+    assert.equal(store.frames.length, 2);
+    await writeFile(path(early.digest), a);
+    await assert.rejects(store.appendBatch(group("retry")), new RegExp(late.digest));
+    assert.equal(store.frames.length, 2);
+    await writeFile(path(late.digest), b);
+    await store.appendBatch(group("retry"));
+    assert.equal(store.frames.length, 4);
+  } finally {
+    await store.close();
+  }
+  assert.equal((await inspectStore(directory)).frames.length, 4);
+});
+
 test("journal replay verifies chunks referenced by conversation manifests", async (t) => {
   const directory = await temporaryStore(t);
   const store = await DurableStore.open({ directory, manifest: manifest(directory) });
@@ -1095,6 +1446,21 @@ test("journal replay verifies chunks referenced by conversation manifests", asyn
   await store.append({ ...entry(), artifacts: [artifact] });
   const saved = parseConversationManifest(await artifacts.read(artifact));
   assert(saved);
+  const chunk = saved.chunks[1].artifact;
+  const path = join(directory, "artifacts", chunk.digest);
+  const original = await readFile(path);
+  await writeFile(path, Buffer.alloc(original.length));
+  await assert.rejects(
+    store.appendBatch(
+      ["one", "two"].map((id) => ({
+        ...entry(id),
+        artifacts: [artifact],
+      })),
+    ),
+    { code: "conflict" },
+  );
+  assert.equal(store.frames.length, 1);
+  await writeFile(path, original);
   await store.close();
   await rm(join(directory, "artifacts", saved.chunks[1].artifact.digest));
   await assert.rejects(inspectStore(directory), /Corrupt committed journal frame/);
@@ -1465,6 +1831,146 @@ test("sliced checkpoints yield between batches and keep exact v1 bytes after edi
   }
 });
 
+test("a new projection owner cannot inherit proof for a changed row", async () => {
+  const encoder = new CheckpointEncoder();
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  const state = initialState("storage-run");
+  state.effects.shared = { effect: entry().transition.effect, status: "intent" };
+  const first = await encoder.captureForWrite(state, new StateSnapshots(state));
+  const original = first.encode(header);
+
+  state.effects.shared.status = "completed";
+  const next = await encoder.captureForWrite(state, new StateSnapshots(state));
+  assert.deepEqual(next.encode(header), encoder.capture(state).encode(header));
+  assert.notDeepEqual(next.encode(header), original);
+  assert.deepEqual(first.encode(header), original);
+  Object.assign(state.effects.shared, { status: "invalid" });
+  await assert.rejects(encoder.captureForWrite(state, new StateSnapshots(state)), {
+    name: "ZodError",
+  });
+});
+
+test("checkpoint vectors finish short writes and preserve the old file on a failed retry", async (t) => {
+  const directory = await temporaryStore(t);
+  const path = join(directory, "latest.json");
+  const state = initialState("storage-run");
+  for (let i = 0; i < 4100; i++) state.latest[`id-${i}🪅`] = i + 1;
+  const header = {
+    schemaVersion: 1 as const,
+    revision: 0,
+    digest: "",
+    projection: "core" as const,
+  };
+  const expected = () =>
+    Buffer.from(JSON.stringify({ ...header, snapshot: coreStateSchema.parse(state) }));
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const first = await encoder.captureForWrite(snapshots.capture(state));
+  const original = expected();
+  const handle = await open(path, "w");
+  const prototype: FileHandle = Object.getPrototypeOf(handle);
+  await handle.close();
+  const write = prototype.writev;
+  let fail = false;
+  let calls = 0;
+  t.mock.method(prototype, "writev", async function (this: FileHandle, blocks: Buffer[]) {
+    if (++calls === 1) return { bytesWritten: 0, buffers: blocks };
+    const result = await write.call(this, [blocks[0], blocks[1].subarray(0, 1)]);
+    if (fail) throw Object.assign(new Error("partial checkpoint"), { code: "EIO" });
+    return result;
+  });
+
+  await first.publish(header, path);
+  assert(calls >= 2);
+  assert.deepEqual(await readFile(path), original);
+  state.latest["id-63🪅"]++;
+  state.latest["id-64🪅"]++;
+  state.latest["id-4099🪅"]++;
+  const next = await encoder.captureForWrite(snapshots.capture(state));
+  fail = true;
+  await assert.rejects(next.publish(header, path), /partial checkpoint/);
+  assert.deepEqual(await readFile(path), original);
+  fail = false;
+  await assert.rejects(
+    next.publish(header, path, (point) => {
+      if (point === "checkpoint.sync.before") throw new Error("checkpoint sync");
+    }),
+    /checkpoint sync/,
+  );
+  assert.deepEqual(await readFile(path), original);
+  next.encode(header).fill(0);
+  await next.publish(header, path);
+  assert.deepEqual(await readFile(path), expected());
+  assert.deepEqual(first.encode(header), original);
+  state.latest.invalid = 0;
+  await assert.rejects(encoder.captureForWrite(snapshots.capture(state)), { name: "ZodError" });
+  delete state.latest.invalid;
+  state.latest["2"] = 3;
+  assert.deepEqual(encoder.capture(snapshots.capture(state)).encode(header), expected());
+  Object.assign(state, { latest: [] });
+  assert.throws(() => encoder.capture(snapshots.capture(state)), { name: "ZodError" });
+});
+
+test("a checkpoint cannot mix rows from two publications across a yield", async (t) => {
+  const state = initialState("storage-run");
+  state.effects.original = { effect: entry().transition.effect, status: "intent" };
+  const snapshots = new StateSnapshots();
+  const change = { kind: "capacity_changed" as const, maxConcurrent: 3 };
+  snapshots.published(state, change);
+  const encoder = new CheckpointEncoder();
+  let clock = 0;
+  const now = t.mock.method(performance, "now", () => (clock += 10));
+  try {
+    const pending = encoder.captureForWrite(state, snapshots);
+    const later = { ...state, revision: 1, maxConcurrent: 3 };
+    snapshots.published(later, change);
+    await assert.rejects(pending, { code: "conflict" });
+    await assert.rejects(encoder.captureForWrite(state, snapshots), { code: "conflict" });
+    const saved = await encoder.captureForWrite(later, snapshots);
+    const header = { schemaVersion: 1 as const, revision: 1, digest: digestValue(change) };
+    assert.deepEqual(saved.encode(header), encoder.capture(later).encode(header));
+  } finally {
+    now.mock.restore();
+  }
+});
+
+test("recovery checks the owner's claim after yielding during tail replay", async (t) => {
+  const directory = await temporaryStore(t);
+  const writer = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const requests = Array.from({ length: 129 }, (_, i) => {
+    const transition = { kind: "capacity_changed" as const, maxConcurrent: i + 1 };
+    return { requestId: "change-" + i, payloadDigest: digestValue(transition), transition };
+  });
+  await writer.appendBatch(requests);
+  await writer.close();
+  const store = await DurableStore.open({ directory });
+  const path = join(directory, "owner", "claim.json");
+  const original = await readFile(path);
+  const claim = await retainedOwner(directory);
+  const replacement = JSON.stringify({ ...claim, token: randomUUID() });
+  let clock = 0;
+  const now = t.mock.method(performance, "now", () => (clock += 10));
+  const turn = setImmediate(() => writeFileSync(path, replacement));
+  try {
+    await assert.rejects(store.resume(), { code: "owner_unconfirmed" });
+    assert.equal(await readFile(path, "utf8"), replacement);
+    assert.deepEqual(
+      store.frames.map((frame) => frame.record.requestId),
+      requests.map((r) => r.requestId),
+    );
+  } finally {
+    clearImmediate(turn);
+    now.mock.restore();
+    await writeFile(path, original);
+    await store.close();
+  }
+});
+
 test("the writer checks its claim after cooperative encoding before replacing the projection", async (t) => {
   const directory = await temporaryStore(t);
   const store = await DurableStore.open({ directory, manifest: manifest(directory) });
@@ -1574,6 +2080,33 @@ test("a failed combined journal write fences the writer before any acknowledgmen
     ["first"],
   );
   assert.deepEqual(saved.tail, Buffer.from('{"record'));
+});
+
+test("a committed transition cannot expose a mutable journal row", async (t) => {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  try {
+    const input = entry();
+    Object.freeze(input.transition);
+    const appended = await store.append(input);
+    const read = store.committedTransition(1);
+    assert.equal(read.digest, appended.digest);
+    assert.deepEqual(read.transition, appended.record.transition);
+    assert(read.transition.kind === "effect_intent");
+    const ref = read.transition.effect.ref;
+    assert.throws(() => {
+      ref.assignment = 9;
+    }, TypeError);
+    input.transition.effect.ref.assignment = 7;
+    const [copy] = store.framesSince(0);
+    assert(copy.record.transition.kind === "effect_intent");
+    copy.record.transition.effect.ref.assignment = 3;
+    assert.equal(ref.assignment, 1);
+    assert.deepEqual(store.frames, [appended]);
+    assert.equal(store.committedTransition(1).transition, read.transition);
+  } finally {
+    await store.close();
+  }
 });
 
 test("shared journal inputs retain only a validated and deeply frozen transition", async (t) => {

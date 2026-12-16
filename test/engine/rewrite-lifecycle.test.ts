@@ -5,6 +5,7 @@ import {
   backendOutcomeSchema,
   commandEnvelopeSchema,
   contextUsageSchema,
+  coreStateSchema,
   digestValue,
   frozenWorkerSchema,
   reportedResultSchema,
@@ -18,17 +19,31 @@ import {
   type UsageObservation,
   type CoreState,
 } from "../../engine/contracts/index.ts";
-import { prepareCommand, steeringTargets, steerTarget } from "../../engine/core/accept.ts";
+import {
+  messageTarget,
+  prepareCommand,
+  steeringTargets,
+  steerTarget,
+} from "../../engine/core/accept.ts";
 import { prepareControl } from "../../engine/core/control.ts";
+import { descendantWorkers, isDescendant } from "../../engine/core/delegation.ts";
+import { MessageQueries } from "../../engine/core/messages.ts";
 import {
   initialState,
   ProjectionCursor,
   ProjectionWriter,
   reduce,
+  replaySaved,
   replayTail,
   replayTransitions,
 } from "../../engine/core/state.ts";
-import { StateSnapshots } from "../../engine/core/snapshot.ts";
+import {
+  isValidatedTransition,
+  StateSnapshots,
+  validatedTransition,
+  validateInSteps,
+} from "../../engine/core/snapshot.ts";
+import { CheckpointEncoder } from "../../engine/storage/checkpoint.ts";
 import {
   occupiedAssignments,
   readiness,
@@ -41,6 +56,12 @@ import {
   assignmentEffects,
   assignmentInputs,
   assignmentOrder,
+  assignmentCount,
+  firstAssignmentKey,
+  blockedDependencyCount,
+  firstOutstandingAssignment,
+  cancelledQueue,
+  assignmentsForWorkers,
   childCompletionId,
   dependentAssignments,
   indexSnapshot,
@@ -205,6 +226,52 @@ function fixture(
   };
 }
 
+test("targeted child checks agree with enumeration in both worker orders", () => {
+  const names = Array.from({ length: 96 }, (_, index) => "w" + index);
+  const state = structuredClone(fixture(names.map((id) => ({ id }))).state);
+  for (let index = 3; index < names.length; index++)
+    state.workers[names[index]].parentAssignment = ref(names[Math.floor(index / 3) - 1]);
+  for (const order of [names, names.toReversed()]) {
+    state.workers = Object.fromEntries(order.map((id) => [id, state.workers[id]]));
+    for (const parent of names) {
+      const descendants = descendantWorkers(state, parent);
+      for (const id of names) assert.equal(isDescendant(state, parent, id), descendants.has(id));
+      assert.equal(isDescendant(state, parent, "missing"), false);
+      assert.equal(isDescendant(state, parent, "constructor"), false);
+    }
+  }
+  state.workers.w0.parentAssignment = ref("w3");
+  assert.equal(isDescendant(state, "w1", "w3"), false);
+  assert.equal(isDescendant(state, "w0", "w0"), false);
+});
+
+test("acceptance and control verify ordered targets and exact model grants on replay", () => {
+  const world = fixture([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  const created = world.state;
+  world.command("stop", { kind: "cancel", scope: "run" });
+  for (const original of world.history) {
+    assert.ok(original.kind === "accepted" || original.kind === "control_accepted");
+    const state = original.kind === "accepted" ? initialState("run") : created;
+    const apply = (transition: Transition) => reduce(state, transition, state.revision + 1);
+    const omitted = structuredClone(original);
+    omitted.receipt.resolved[1].grants.delegation.models = undefined;
+    assert.equal(apply(omitted).revision, original.receipt.revision);
+
+    const reordered = structuredClone(original);
+    reordered.receipt.assignments.reverse();
+    assert.throws(() => apply(reordered), /targets disagree/);
+    const changed = structuredClone(original);
+    changed.receipt.resolved[2].grants.delegation.models = [
+      { provider: "local", id: "other", thinking: "off" },
+    ];
+    assert.throws(() => apply(changed), /settings disagree/);
+    const missing = structuredClone(original);
+    missing.receipt.resolved.pop();
+    assert.throws(() => apply(missing), /disagree/);
+  }
+  assert.deepEqual(world.state.receipts.create.receipt.assignments, [ref("a"), ref("b"), ref("c")]);
+});
+
 test("replacement readiness keeps FIFO, dependency and capacity waits distinct", () => {
   const world = fixture(
     [{ id: "base" }, { id: "independent" }, { id: "dependent", after: ["base"] }],
@@ -237,6 +304,55 @@ test("replacement readiness keeps FIFO, dependency and capacity waits distinct",
   assert.deepEqual(
     readyAssignments(world.state).map((entry) => entry.ref),
     [ref("independent"), ref("dependent"), ref("base", 2)],
+  );
+});
+
+test("late cleanup publishes one confirmed assignment at a time and keeps prior evidence", () => {
+  const world = fixture([{ id: "one" }, { id: "two" }, { id: "waiting", after: ["one", "two"] }]);
+  const targets = [ref("one"), ref("two")];
+  for (const target of targets) {
+    world.start(target);
+    world.cleanup(target, "unconfirmed");
+    world.settle(target, "interrupted", "unconfirmed");
+  }
+  const base = world.state;
+  const receipts = targets.map((target) => {
+    world.cleanup(target);
+    return validatedTransition(world.history[world.history.length - 1]);
+  });
+  const snapshots = new StateSnapshots();
+  let committed = indexSnapshot(structuredClone(base));
+  const initial = snapshots.capture(committed);
+  const writer = new ProjectionWriter(committed, snapshots);
+  const publish = receipts.map((receipt) => writer.stage(receipt));
+  assert.deepEqual(committed, base);
+  assert.equal(occupiedCount(committed), 2);
+  const cursor = new ProjectionCursor(base);
+  let expected = base;
+  for (const [index, receipt] of receipts.entries()) {
+    expected = reduce(expected, receipt, expected.revision + 1);
+    const replaced = cursor.advance(receipt, expected.revision);
+    assert.equal(replaced, base.assignments[assignmentKey(targets[index])]);
+    committed = publish[index]();
+    assert.deepEqual(cursor.current, expected);
+    assert.deepEqual(snapshots.capture(committed), expected);
+    assert.deepEqual(readiness(committed), readiness(expected));
+    assert.deepEqual(committed.results, base.results);
+    assert.equal(occupiedCount(committed), 1 - index);
+  }
+  assert.deepEqual(initial, base);
+  assert.deepEqual(
+    readyAssignments(committed).map((row) => row.ref),
+    [ref("waiting")],
+  );
+  assert.deepEqual(
+    replayTail(
+      base,
+      receipts.map((transition, i) => ({
+        record: { revision: base.revision + i + 1, transition },
+      })),
+    ),
+    world.state,
   );
 });
 
@@ -777,6 +893,108 @@ function scannedReadiness(state: CoreState): Record<string, ReadinessReason> {
   return reasons;
 }
 
+test("the first outstanding row follows both queues, ties and retained cleanup", () => {
+  const world = fixture([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  const check = (state: CoreState) => {
+    const rows = outstandingAssignments(state);
+    assert.equal(firstOutstandingAssignment(state, "unfinished"), rows[0]);
+    assert.equal(
+      firstOutstandingAssignment(state, "queued"),
+      rows.find((row) => row.execution.phase === "queued"),
+    );
+  };
+  check(initialState("run"));
+  check(indexSnapshot(initialState("run")));
+  check(world.state);
+  world.start(ref("b"));
+  check(world.state);
+  world.start(ref("a"));
+  world.outcome(ref("a"));
+  world.cleanup(ref("a"), "unconfirmed");
+  world.settle(ref("a"), "interrupted", "unconfirmed");
+  check(world.state);
+  const wire = structuredClone(world.state);
+  wire.assignments[assignmentKey(ref("c"))].sequence =
+    wire.assignments[assignmentKey(ref("a"))].sequence;
+  check(wire);
+  check(indexSnapshot(wire));
+  world.start(ref("c"));
+  check(world.state);
+});
+
+test("scoped assignment selection preserves order and unconfirmed cleanup", () => {
+  const world = fixture(Array.from({ length: 256 }, (_, index) => ({ id: "w" + index })));
+  for (const id of ["w1", "w0"]) {
+    world.start(ref(id));
+    world.outcome(ref(id));
+    world.cleanup(ref(id), id === "w1" ? "unconfirmed" : "stopped");
+    if (id === "w1") world.settle(ref(id), "interrupted", "unconfirmed");
+    else world.settle(ref(id));
+    world.command("more-" + id, { kind: "follow_up", worker: id, messageId: id, text: "again" });
+  }
+  const wire = structuredClone(world.state);
+  const selected = new Set(["w2", "w1", "w0", "constructor"]);
+  for (const state of [world.state, wire, indexSnapshot(wire)]) {
+    for (const workers of [selected, new Set(Object.keys(state.workers)), new Set<string>()]) {
+      const expected = Object.values(state.assignments).filter((row) =>
+        workers.has(row.ref.worker),
+      );
+      assert.deepEqual(assignmentsForWorkers(state, workers, "all"), expected);
+      assert.deepEqual(
+        assignmentsForWorkers(state, workers, "outstanding"),
+        expected.filter(
+          ({ execution }) => execution.phase !== "ended" || execution.cleanup === "unconfirmed",
+        ),
+      );
+    }
+  }
+  const reads = new Set<string>();
+  const measured = indexSnapshot({
+    ...wire,
+    assignments: new Proxy(wire.assignments, {
+      get(rows, key, receiver) {
+        if (typeof key === "string") reads.add(key);
+        return Reflect.get(rows, key, receiver);
+      },
+    }),
+  });
+  reads.clear();
+  assert.deepEqual(
+    assignmentsForWorkers(measured, selected, "outstanding").map((row) => row.ref),
+    [ref("w1"), ref("w2"), ref("w1", 2), ref("w0", 2)],
+  );
+  assert.equal(reads.size, 5);
+});
+
+test("a named wait can scan a short queue without reading the worker's ended assignments", () => {
+  const world = fixture(Array.from({ length: 64 }, (_, index) => ({ id: "w" + index })));
+  for (let i = 1; i <= 12; i++) {
+    const current = ref("w0", i);
+    world.start(current);
+    world.outcome(current);
+    world.cleanup(current);
+    world.settle(current);
+    world.command("more-" + i, {
+      kind: "follow_up",
+      worker: "w0",
+      messageId: "m" + i,
+      text: "again",
+    });
+  }
+  const state = indexSnapshot(structuredClone(world.state));
+  const first = assignmentKey(ref("w0"));
+  Object.defineProperty(state.assignments, first, {
+    get() {
+      assert.fail("Unexpected access to completed work");
+    },
+  });
+  const rows = assignmentsForWorkers(state, new Set(["w0"]), "outstanding");
+  assert.deepEqual(
+    rows.map((row) => row.ref),
+    [ref("w0", 13)],
+  );
+});
+
 test("indexed inputs follow record order across steering, dispatch and snapshot rebuilds", () => {
   const world = fixture([{ id: "listener" }, { id: "peer" }]);
   const key = assignmentKey(ref("listener"));
@@ -929,6 +1147,18 @@ test("rebuilt evidence keeps record and attempt order through the next edit", ()
   assert.equal(readinessFor(before, key), "effect_unconfirmed");
   assert.equal(readinessFor(after, key), "ready");
   assert.equal(before.effects["__proto__"].status, "uncertain");
+  const recovered = indexSnapshot(structuredClone(before));
+  for (const view of [
+    new StateSnapshots(recovered).capture(recovered),
+    new StateSnapshots().capture(before),
+  ]) {
+    assert.equal(Object.getPrototypeOf(view.effects), Object.prototype);
+    assert(Object.isFrozen(view.effects));
+    assert.deepEqual(Object.keys(view.effects), Object.keys(before.effects));
+    assert.deepEqual(view.effects, before.effects);
+    assert(Object.hasOwn(view.effects, "__proto__"));
+    assert(Object.isFrozen(view.effects["__proto__"].effect));
+  }
   for (const snapshot of [before, after, indexSnapshot(structuredClone(after))]) {
     assert.deepEqual(
       assignmentAttempts(snapshot, key).map(({ attempt }) => attempt.ordinal),
@@ -938,6 +1168,169 @@ test("rebuilt evidence keeps record and attempt order through the next edit", ()
     assert.deepEqual(assignmentEffects(snapshot, assignmentKey(ref("empty"))), []);
     assert.deepEqual(readiness(snapshot), scannedReadiness(snapshot));
   }
+});
+
+test("a live checkpoint matches a full parse at each publication, including staged edits", async () => {
+  const world = fixture(Array.from({ length: 129 }, (_, i) => ({ id: `worker-${i}` })));
+  for (const id of ["a", "2", "constructor", "__proto__", "λ"]) {
+    world.command(id, { kind: "steer", worker: "worker-0", messageId: id, text: id });
+  }
+  world.start(ref("worker-0"));
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const writer = new ProjectionWriter(initialState("run"), snapshots);
+  const publish = world.history.map((change) => writer.stage(validatedTransition(change)));
+  const retained = [];
+  for (const apply of publish) {
+    const current = apply();
+    const header = {
+      schemaVersion: 1 as const,
+      revision: current.revision,
+      digest: digestValue(current.revision),
+      projection: "core" as const,
+    };
+    const expected = Buffer.from(
+      JSON.stringify({ ...header, snapshot: coreStateSchema.parse(current) }),
+    );
+    const saved = await encoder.captureForWrite(current, snapshots);
+    assert.deepEqual(saved.encode(header), expected);
+    assert.deepEqual(encoder.capture(snapshots.capture(current)).encode(header), expected);
+    retained.push({ saved, header, expected });
+  }
+  for (const { saved, header, expected } of retained)
+    assert.deepEqual(saved.encode(header), expected);
+});
+
+test("large acceptance and control receipts keep schema order across checkpoint slices", async () => {
+  const world = fixture(Array.from({ length: 257 }, (_, i) => ({ id: `worker-${i}` })));
+  world.command("cancel-all", { kind: "cancel", scope: "run" });
+  const encoder = new CheckpointEncoder();
+  const snapshots = new StateSnapshots();
+  const writer = new ProjectionWriter(initialState("run"), snapshots);
+  const publish = world.history.map((change) => writer.stage(validatedTransition(change)));
+  for (const apply of publish) {
+    const state = apply();
+    const header = {
+      schemaVersion: 1 as const,
+      revision: state.revision,
+      digest: digestValue(state.revision),
+      projection: "core" as const,
+    };
+    const expected = Buffer.from(
+      JSON.stringify({ ...header, snapshot: coreStateSchema.parse(state) }),
+    );
+    const first = await encoder.captureForWrite(state, snapshots);
+    assert.deepEqual(first.encode(header), expected);
+    first.encode(header).fill(0);
+    const again = await encoder.captureForWrite(state, snapshots);
+    assert.deepEqual(again.encode(header), expected);
+  }
+  assert.equal(world.state.receipts["cancel-all"].receipt.resolved.length, 257);
+});
+
+test("checkpoint validation applies only to the exact typed row and receipt", async () => {
+  const transition = validatedTransition(fixture([{ id: "example" }]).history[0]);
+  assert(transition.kind === "accepted");
+  const snapshots = new StateSnapshots();
+  const encoder = new CheckpointEncoder();
+  const original = reduce(initialState("run"), transition, 1);
+  snapshots.published(original, transition);
+  await encoder.captureForWrite(original, snapshots);
+  const wrongTable = { ...original, inbox: {} };
+  Object.assign(wrongTable.inbox, { bad: transition.workers[0] });
+  const changedWorker = { ...original, workers: {} };
+  Object.assign(changedWorker.workers, {
+    example: Object.freeze({ ...transition.workers[0], depth: -1 }),
+  });
+  const invalidReceipt = {
+    ...original,
+    receipts: { create: { ...original.receipts.create, payloadDigest: "bad" } },
+  };
+  const extra = {
+    ...original,
+    receipts: { create: { ...original.receipts.create, extra: true } },
+  };
+  for (const state of [wrongTable, changedWorker, invalidReceipt, extra]) {
+    assert.throws(() => coreStateSchema.parse(state));
+    snapshots.published(state, transition);
+    await assert.rejects(encoder.captureForWrite(state, snapshots), { name: "ZodError" });
+  }
+});
+
+test("validation detaches a large team before yielding and registers only the frozen result", () => {
+  const input = structuredClone(
+    fixture(Array.from({ length: 64 }, (_, i) => ({ id: "worker-" + i }))).history[0],
+  );
+  assert(input.kind === "accepted");
+  const expected = validatedTransition(input);
+  const steps = validateInSteps(input);
+  assert.equal(steps.next().done, false);
+  assert.equal(isValidatedTransition(input), false);
+  input.workers[0].grants.tools.length = 0;
+  input.assignments[0].task = "changed after validation";
+  input.receipt.resolved.pop();
+  const result = steps.next();
+  assert(result.done);
+  assert.deepEqual(result.value, expected);
+  assert(isValidatedTransition(result.value));
+  assert(result.value.kind === "accepted");
+  assert(Object.isFrozen(result.value.workers[0].grants.tools));
+  assert(Object.isFrozen(result.value.receipt.resolved));
+  const malformed = { ...input, workers: [...input.workers, null] };
+  assert.throws(() => validateInSteps(malformed).next(), { name: "ZodError" });
+  assert.equal(isValidatedTransition(malformed), false);
+});
+
+test("a settlement group publishes one notice at a time and preserves older inboxes", () => {
+  const children = ["one", "two", "three", "four"];
+  const world = fixture(["lead", ...children].map((id) => ({ id })));
+  world.command("stop", { kind: "cancel", scope: "run" });
+  const base = structuredClone(world.state);
+  for (const id of children) {
+    base.workers[id].parentAssignment = ref("lead");
+    base.workers[id].depth = 1;
+  }
+  for (const id of children) world.settle(ref(id), "cancelled");
+  const frames = world.history.map((transition, index) => ({
+    record: { transition, revision: index + 1 },
+  }));
+  const tail = frames.slice(base.revision);
+  const key = assignmentKey(ref("lead"));
+  const snapshots = new StateSnapshots();
+  const committed = structuredClone(base);
+  const writer = new ProjectionWriter(committed, snapshots);
+  const cursor = new ProjectionCursor(structuredClone(base));
+  const publish = tail.map(({ record }) => writer.stage(record.transition));
+  assert.deepEqual(committed, base);
+  const check = (value: CoreState, expected: CoreState) => {
+    assert.deepEqual(value, expected);
+    assert.deepEqual(
+      assignmentInputs(value, key),
+      Object.values(expected.inbox).filter((message) => message.target.worker === "lead"),
+    );
+  };
+  let expected = base;
+  const history = [];
+  for (const [index, { record }] of tail.entries()) {
+    expected = reduce(expected, record.transition, record.revision);
+    cursor.advance(record.transition, record.revision);
+    const current = publish[index]();
+    check(current, expected);
+    check(cursor.current, expected);
+    history.push({ snapshot: snapshots.capture(current), cursor: cursor.retain(), expected });
+  }
+  for (const old of history) {
+    check(old.snapshot, old.expected);
+    check(old.cursor, old.expected);
+  }
+  assert.equal(
+    assignmentInputs(expected, key).filter((message) => message.kind === "notice").length,
+    children.length,
+  );
+  check(writer.current, expected);
+  check(replayTransitions(base.run, frames, { from: base }), expected);
+  check(replayTail(base, tail), expected);
+  assert.equal(Object.keys(base.results).length, 0);
 });
 
 test("a rejected child settlement restores private assignment and result edits", () => {
@@ -1052,6 +1445,12 @@ test("assignment indexes match scans across generated histories, cancellation an
     assert.deepEqual(outstandingAssignments(structuredClone(next)), outstanding);
     for (const key of Object.keys(next.assignments)) {
       assert.equal(readinessFor(next, key), expected[key]);
+      const blocked = next.assignments[key].after.filter((ref) => {
+        const parent = next.assignments[assignmentKey(ref)];
+        return parent.execution.phase !== "ended" || parent.execution.cleanup !== "confirmed";
+      }).length;
+      assert.equal(blockedDependencyCount(next, key), blocked);
+      assert.equal(blockedDependencyCount(cursor.current, key), blocked);
       assert.deepEqual(
         assignmentInputs(next, key),
         Object.values(next.inbox).filter((message) => assignmentKey(message.target) === key),
@@ -1123,6 +1522,179 @@ test("assignment indexes match scans across generated histories, cancellation an
     assert.deepEqual(assignmentInputs(reopened, key), assignmentInputs(world.state, key));
   }
   assert.deepEqual(replay, world.state);
+});
+
+test("private replay checks every response and capacity change without deep copying each event", (t) => {
+  const world = fixture([{ id: "one" }, { id: "two" }]);
+  const attemptId = world.start(ref("one"));
+  const checkpoint = world.state;
+  for (let i = 0; i < 32; i++) {
+    const responseId = i === 0 ? "constructor" : String(i);
+    world.commit({ kind: "response_observed", attemptId, responseId, status: "started" });
+    world.commit({ kind: "capacity_changed", maxConcurrent: i % 2 ? null : 1 });
+    world.commit({ kind: "response_observed", attemptId, responseId, status: "completed" });
+  }
+  const frames = world.history.map((transition, index) => ({
+    record: { revision: index + 1, transition },
+  }));
+  const saved = structuredClone(checkpoint);
+  const copies = t.mock.method(globalThis, "structuredClone");
+  const state = replayTransitions("run", frames, { from: checkpoint });
+  assert.equal(copies.mock.callCount(), 1, "only the starting state needs a deep copy");
+  copies.mock.restore();
+  assert.deepEqual(state, world.state);
+  assert.deepEqual(readiness(state), readiness(world.state));
+  assert.deepEqual(assignmentAttempts(state, assignmentKey(ref("one"))), [
+    state.attempts[attemptId],
+  ]);
+  const { transition, revision } = frames[checkpoint.revision].record;
+  const partial = frames.slice(0, checkpoint.revision);
+  const replay = (last: Transition, at: number) =>
+    replayTransitions("run", [...partial, { record: { transition: last, revision: at } }], {
+      from: checkpoint,
+    });
+  assert(transition.kind === "response_observed");
+  assert.throws(() => replay(transition, revision + 1), /not contiguous/);
+  assert.throws(() => replay({ ...transition, status: "completed" }, revision), /not ordered/);
+  const limit: Transition = { kind: "capacity_changed", maxConcurrent: 1 };
+  const limited = replay(limit, revision);
+  limit.maxConcurrent = null;
+  assert.equal(limited.maxConcurrent, 1);
+  assert.deepEqual(readyAssignments(limited), []);
+  assert.deepEqual(checkpoint, saved);
+});
+
+test("suspending, abandoning or rejecting a saved suffix leaves earlier attempts intact", () => {
+  const world = fixture([{ id: "one" }]);
+  const attemptId = world.start(ref("one"));
+  world.commit({ kind: "response_observed", attemptId, responseId: "r", status: "started" });
+  const prefix = world.state;
+  const original = structuredClone(prefix);
+  world.commit({ kind: "response_observed", attemptId, responseId: "r", status: "completed" });
+  for (let i = 0; i < 140; i++) world.commit({ kind: "capacity_changed", maxConcurrent: i + 1 });
+  const tail = world.history.slice(prefix.revision).map((transition, i) => ({
+    record: { revision: prefix.revision + i + 1, transition },
+  }));
+  const abandoned = replaySaved("run", tail, prefix);
+  assert.equal(abandoned.next().done, false);
+  assert.deepEqual(prefix, original);
+  const resumed = replaySaved("run", tail, prefix);
+  let next = resumed.next();
+  while (!next.done) {
+    assert.deepEqual(prefix, original);
+    next = resumed.next();
+  }
+  assert.deepEqual(next.value, world.state);
+  assert.throws(() => Array.from(replaySaved("run", [...tail, tail[0]], prefix)), /not contiguous/);
+  assert.throws(() => replaySaved("another", tail, prefix).next(), /another run/);
+  assert.deepEqual(prefix, original);
+});
+
+test("initial and updated snapshots keep opaque IDs as own keys in ordinary frozen records", () => {
+  const world = fixture([{ id: "listener" }]);
+  const ids = ["4294967295", "__proto__", "constructor", "0", "003", "toString", "1"];
+  for (const id of ids)
+    world.command(id, { kind: "steer", worker: "listener", messageId: id, text: "next" });
+  const before = world.state;
+  const saved = indexSnapshot(structuredClone(before));
+  const snapshots = new StateSnapshots(saved);
+  const first = snapshots.capture(saved);
+  const writer = new ProjectionWriter(saved, snapshots);
+  const extra = "hasOwnProperty";
+  world.command(extra, { kind: "steer", worker: "listener", messageId: extra, text: "last" });
+  const updated = snapshots.capture(writer.stage(world.history[before.revision])());
+  for (const [view, original] of [
+    [first, before],
+    [updated, world.state],
+  ]) {
+    for (const name of ["receipts", "inbox"] as const) {
+      const table = view[name];
+      assert.equal(Object.getPrototypeOf(table), Object.prototype);
+      assert(Object.isFrozen(table));
+      assert.deepEqual(Object.keys(table), Object.keys(original[name]));
+      for (const key of ids) {
+        assert(Object.hasOwn(table, key));
+        assert(Object.isFrozen(table[key]));
+        assert.deepEqual(table[key], original[name][key]);
+      }
+    }
+  }
+  assert(!Object.hasOwn(first.inbox, extra));
+  assert(Object.hasOwn(updated.inbox, extra));
+});
+
+test("a synchronous snapshot finishes a pending recovery slice without exposing a staged edit", () => {
+  const world = fixture(Array.from({ length: 130 }, (_, index) => ({ id: "peer-" + index })));
+  const before = world.state;
+  const state = indexSnapshot(structuredClone(before));
+  const snapshots = new StateSnapshots(state);
+  world.command("later", { kind: "steer", worker: "peer-0", messageId: "later", text: "Wait" });
+  const writer = new ProjectionWriter(state, snapshots);
+  const publish = writer.stage(world.history[before.revision]);
+  const pending = snapshots.prepareRecovered(state);
+  assert(pending);
+  assert.equal(pending.next().done, false);
+  const receipt = snapshots.receipt(state.receipts.create);
+  const original = snapshots.capture(state);
+  assert(pending.next().done);
+  assert.equal(snapshots.prepareRecovered(state), undefined);
+  assert.equal(original.receipts.create.receipt, receipt);
+  assert.equal(Object.keys(original.workers).length, 130);
+  for (const worker of Object.values(original.workers))
+    assert(Object.isFrozen(worker.grants.tools));
+  const next = snapshots.capture(publish());
+  assert.deepEqual(next, world.state);
+  assert.equal(next.workers, original.workers);
+  assert.notEqual(next.inbox, original.inbox);
+  assert.deepEqual(original, before);
+});
+
+test("a recovered snapshot keeps its tables and nested responses across staged edits", () => {
+  const world = fixture([{ id: "one" }, { id: "two", after: ["one"] }]);
+  const first = ref("one");
+  const attemptId = world.start(first);
+  const response = { kind: "response_observed" as const, attemptId, responseId: "__proto__" };
+  world.commit({ ...response, status: "started" });
+  const before = world.state;
+  const state = indexSnapshot(structuredClone(before));
+  Object.freeze(state.attempts[attemptId]);
+  const snapshots = new StateSnapshots(state);
+  const original = snapshots.capture(state);
+  assert.notEqual(original.workers, state.workers);
+  assert.equal(original.workers.one, state.workers.one);
+  assert.notEqual(original.attempts, state.attempts);
+  assert.notEqual(original.attempts[attemptId].responses, state.attempts[attemptId].responses);
+  assert(!Object.isFrozen(state.attempts[attemptId].responses));
+  assert(Object.isFrozen(original.attempts[attemptId].responses));
+  assert(Object.isFrozen(original.workers.one.grants.tools));
+  assert(!snapshots.validated(original.workers.one, "workers"));
+  world.commit({ ...response, status: "completed" });
+  world.outcome(first);
+  world.cleanup(first);
+  world.settle(first);
+  const writer = new ProjectionWriter(state, snapshots);
+  const tail = world.history.slice(before.revision);
+  const staged = tail.map((change) => writer.stage(change));
+  assert.deepEqual(original, before);
+  const retained = [];
+  let expected = before;
+  for (const [index, publish] of staged.entries()) {
+    expected = reduce(expected, tail[index], expected.revision + 1);
+    const current = publish();
+    assert.deepEqual(current, expected);
+    assert.deepEqual(readiness(current), readiness(expected));
+    retained.push({ snapshot: snapshots.capture(current), expected });
+  }
+  for (const entry of retained) {
+    assert.deepEqual(entry.snapshot, entry.expected);
+    assert.equal(entry.snapshot.workers, original.workers);
+    assert.notEqual(
+      entry.snapshot.attempts[attemptId].responses,
+      original.attempts[attemptId].responses,
+    );
+  }
+  assert.deepEqual(original, before);
+  assert.deepEqual(writer.current, world.state);
 });
 
 test("private replay isolates caller records and previous checkpoints through errors", () => {
@@ -1254,6 +1826,83 @@ test("cancellation follows the exact parent assignment through a settled ancesto
   );
 });
 
+test("an exact stop skips other assignments of the same worker when there are no descendants", () => {
+  const world = fixture([{ id: "base" }]);
+  for (const id of ["second", "third"])
+    world.command(id, { kind: "follow_up", worker: "base", text: id, messageId: id });
+  const first = ref("base");
+  world.start(first);
+  world.outcome(first);
+  world.cleanup(first, "unconfirmed");
+  world.settle(first, "interrupted", "unconfirmed");
+  const uncertain = world.state;
+  world.cleanup(first);
+
+  for (const state of [uncertain, world.state]) {
+    const indexed = indexSnapshot(structuredClone(state));
+    Object.defineProperty(indexed.assignments, assignmentKey(ref("base", 2)), {
+      get() {
+        assert.fail("A different ordinal cannot match this exact cancellation");
+      },
+    });
+    for (const descendants of [true, false]) {
+      for (const assignment of [1, 3]) {
+        const request = commandEnvelopeSchema.parse({
+          requestId: "stop",
+          command: { kind: "cancel", scope: "assignment", worker: "base", assignment, descendants },
+        });
+        const transition = prepareControl(indexed, request, caller);
+        assert.deepEqual(transition, prepareControl(state, request, caller));
+        const expected = assignment === 1 && state !== uncertain ? [] : [ref("base", assignment)];
+        assert.deepEqual(transition.receipt.assignments, expected);
+      }
+    }
+  }
+});
+
+test("a targeted cancellation skips unrelated roots and checks each candidate's exact parent", () => {
+  const world = fixture(Array.from({ length: 192 }, (_, index) => ({ id: "w" + index })));
+  world.command("next", { kind: "follow_up", worker: "w0", messageId: "next", text: "again" });
+  const state = structuredClone(world.state);
+  for (const [id, parent] of [
+    ["w2", ref("w0")],
+    ["w3", ref("w0", 2)],
+    ["w4", ref("w2")],
+    ["w5", ref("w1")],
+  ] as const) {
+    state.workers[id].parentAssignment = parent;
+    state.workers[id].depth = state.workers[parent.worker].depth + 1;
+  }
+  const select = (snapshot: CoreState, command: object) =>
+    prepareControl(
+      snapshot,
+      commandEnvelopeSchema.parse({
+        requestId: "stop",
+        command: { kind: "cancel", worker: "w0", ...command },
+      }),
+      caller,
+    ).receipt;
+  const indexed = indexSnapshot(structuredClone(state));
+  Object.defineProperty(indexed.assignments, assignmentKey(ref("w191")), {
+    get() {
+      assert.fail("Unrelated root cannot be a cancellation target");
+    },
+  });
+  for (const command of [
+    { scope: "worker" },
+    { scope: "worker", descendants: false },
+    { scope: "assignment", assignment: 1 },
+    { scope: "assignment", assignment: 2 },
+    { scope: "assignment", assignment: 1, descendants: false },
+  ])
+    assert.deepEqual(select(indexed, command), select(state, command));
+  assert.deepEqual(select(indexed, { scope: "assignment", assignment: 1 }).assignments, [
+    ref("w0"),
+    ref("w2"),
+    ref("w4"),
+  ]);
+});
+
 test("steering follows active work, queued ordinals and cleanup through replay", () => {
   const world = fixture([{ id: "listener" }, { id: "idle" }]);
   const target = ref("listener");
@@ -1281,6 +1930,11 @@ test("steering follows active work, queued ordinals and cleanup through replay",
     wire.assignments = Object.fromEntries(Object.entries(wire.assignments).reverse());
     for (const copy of [state, wire, indexSnapshot(wire)]) {
       assert.deepEqual(steerTarget(copy, target.worker), expected);
+      const recipient = { worker: target.worker };
+      if (expected) assert.deepEqual(messageTarget(copy, ref("idle"), recipient), expected);
+      else
+        assert.throws(() => messageTarget(copy, ref("idle"), recipient), /no pending assignment/);
+      assert.deepEqual(messageTarget(copy, ref("idle"), { ...recipient, assignment: 1 }), target);
       const targets = steeringTargets(copy);
       assert.deepEqual(targets.get(target.worker)?.ref, expected);
       assert.deepEqual(targets.get("idle")?.ref, ref("idle"));
@@ -1288,6 +1942,429 @@ test("steering follows active work, queued ordinals and cleanup through replay",
       assert.equal(steerTarget(copy, "unknown"), undefined);
     }
   }
+});
+
+test("worker sends publish one message and one delivery at a time across a decision batch", () => {
+  const world = fixture([{ id: "sender" }, { id: "peer" }]);
+  const from = ref("sender");
+  world.start(from);
+  const base = world.state;
+  const snapshots = new StateSnapshots();
+  const committed = structuredClone(base);
+  const writer = new ProjectionWriter(committed, snapshots);
+  const cursor = new ProjectionCursor(structuredClone(base));
+  for (const [i, id] of ["question", "7", "__proto__", "003", "0", "constructor"].entries()) {
+    world.commit({
+      kind: "message_sent",
+      message: {
+        id,
+        requestDigest: digestValue(id),
+        revision: world.state.revision + 1,
+        from,
+        to: i % 2 ? ref("peer") : "coordinator",
+        text: id,
+        ...(i % 2 ? {} : { decision: "continue" }),
+      },
+    });
+  }
+  world.command("answer", {
+    kind: "answer_decisions",
+    answers: ["0", "__proto__", "question"].map((decisionId) => ({ decisionId, text: "ok" })),
+  });
+  const frames = world.history.map((transition, i) => ({
+    record: { revision: i + 1, transition },
+  }));
+  const tail = frames.slice(base.revision);
+  const publish = tail.map(({ record }) => writer.stage(record.transition));
+  assert.deepEqual(committed, base);
+  const retained = [];
+  let expected = base;
+  const live = new MessageQueries();
+  assert.deepEqual(live.query(base, { since: 0 }).messages, []);
+  for (const [i, { record }] of tail.entries()) {
+    expected = reduce(expected, record.transition, record.revision);
+    cursor.advance(record.transition, record.revision);
+    const current = publish[i]();
+    live.committed(current, record.transition);
+    assert.deepEqual(live.query(current, { since: 0 }).messages, Object.values(expected.messages));
+    assert.deepEqual(current, expected);
+    assert.deepEqual(cursor.current, expected);
+    retained.push({ snapshot: snapshots.capture(current), previous: cursor.retain(), expected });
+  }
+  for (const entry of retained) {
+    assert.deepEqual(entry.snapshot, entry.expected);
+    assert.deepEqual(entry.previous, entry.expected);
+  }
+  for (const state of [world.state, writer.current, cursor.current, replayTail(base, tail)]) {
+    const reader = new MessageQueries();
+    for (let since = 0; since <= state.revision + 1; since++) {
+      const expected = Object.values(state.messages).filter(
+        (message) => (message.answer?.revision ?? message.revision) > since,
+      );
+      assert.deepEqual(
+        reader.query(state, { since, worker: "peer" }).messages,
+        expected.filter((message) => message.to !== "coordinator"),
+      );
+      assert.deepEqual(reader.query(state, { since }).messages, expected);
+    }
+  }
+  assert.deepEqual(replayTransitions("run", frames), world.state);
+  assert.deepEqual(replayTail(base, tail), world.state);
+  assert.deepEqual(Object.keys(base.messages), []);
+});
+
+test("message cursors preserve wide answers and restored key order at the history boundary", () => {
+  const world = fixture([{ id: "sender" }]);
+  const from = ref("sender");
+  world.start(from);
+  const questions = Array.from({ length: 70 }, (_, i) => `question-${i}`);
+  const live = new MessageQueries();
+  live.query(world.state, { since: world.state.revision });
+  for (const id of questions) {
+    world.commit({
+      kind: "message_sent",
+      message: {
+        id,
+        requestDigest: digestValue(id),
+        revision: world.state.revision + 1,
+        from,
+        to: "coordinator",
+        text: id,
+        decision: "continue",
+      },
+    });
+    const transition = world.history.at(-1);
+    assert(transition);
+    live.committed(world.state, transition);
+  }
+  const since = world.state.revision;
+  const restored = structuredClone(world.state);
+  restored.messages = Object.fromEntries(Object.entries(restored.messages).reverse());
+  const cursor = new ProjectionCursor(restored);
+  const reader = new MessageQueries();
+  reader.query(cursor.current, { since: since - 64 });
+  for (const ids of [questions.slice(0, 3), questions.slice(3)]) {
+    const previous = world.state.revision;
+    world.command(ids[0], {
+      kind: "answer_decisions",
+      answers: ids.toReversed().map((decisionId) => ({ decisionId, text: "yes" })),
+    });
+    const transition = world.history.at(-1);
+    assert(transition);
+    cursor.advance(transition, world.state.revision);
+    for (const [state, queries] of [
+      [world.state, live],
+      [cursor.current, reader],
+    ] as const) {
+      queries.committed(state, transition);
+      for (const start of [
+        previous,
+        since - 65,
+        since - 64,
+        since - 63,
+        since,
+        previous,
+        state.revision,
+      ]) {
+        const expected = Object.values(state.messages).filter(
+          (message) => (message.answer?.revision ?? message.revision) > start,
+        );
+        assert.deepEqual(queries.query(state, { since: start }).messages, expected);
+      }
+    }
+  }
+});
+
+test("capacity, cancellation and dependent order survive partial pages and new admissions", () => {
+  const root = ref("root");
+  const world = fixture([{ id: root.worker }], 129);
+  const parent = assignmentKey(root);
+  const leaves = Array.from({ length: 417 }, (_, index) => "leaf-" + index);
+  const views = [world.state];
+  for (let offset = 0; offset < leaves.length; offset += 31) {
+    const ids = leaves.slice(offset, offset + 31);
+    const request = commandEnvelopeSchema.parse({
+      requestId: "group-" + offset,
+      command: {
+        kind: "add",
+        workers: ids.map((id) => ({
+          id,
+          task: "Check " + id,
+          agent: "builder",
+          after: [root.worker],
+        })),
+      },
+    });
+    world.commit(
+      prepareCommand(world.state, request, caller, {
+        workers: ids.map((id) => ({ ...world.state.workers.root, id })),
+      }),
+    );
+    views.push(world.state);
+  }
+  const names = leaves.map((name) => assignmentKey(ref(name)));
+  const queued = world.state;
+  const order = assignmentOrder(queued);
+  assert(Object.isFrozen(order));
+  assert.deepEqual(order, [parent, ...names]);
+  assert.equal(assignmentCount(queued), order.length);
+  assert.equal(firstAssignmentKey(queued), parent);
+  assert.equal(firstAssignmentKey(initialState("run")), undefined);
+  world.start(root);
+  world.outcome(root);
+  world.cleanup(root);
+  world.settle(root);
+  const released = world.state;
+  for (const count of [-3, 0, 0.5, 2.5, 127, 128, 129, 130, NaN, Infinity]) {
+    const expected = names.slice(0, Math.max(0, Math.min(129, count)));
+    assert.deepEqual(
+      readyAssignments(released, count).map((row) => assignmentKey(row.ref)),
+      expected,
+    );
+  }
+  for (const limit of [300, 3, 388, 128, 129, null, 129]) {
+    world.commit(
+      prepareControl(
+        world.state,
+        commandEnvelopeSchema.parse({
+          requestId: "capacity-" + world.state.revision,
+          command: { kind: "capacity", maxConcurrent: limit },
+        }),
+        caller,
+      ),
+    );
+    const expected = scannedReadiness(world.state);
+    for (const key of order) assert.equal(readinessFor(world.state, key), expected[key]);
+  }
+  world.start(ref(leaves[0]));
+  const stopped = [401, 126, 127, 128, 255, 24, 416, 214, 7];
+  for (const i of stopped)
+    world.command("stop-" + i, {
+      kind: "cancel",
+      scope: "assignment",
+      worker: leaves[i],
+      assignment: 1,
+      descendants: false,
+    });
+  const stops = names.filter((_, index) => stopped.includes(index));
+  for (const state of [world.state, indexSnapshot(structuredClone(world.state))]) {
+    assert.deepEqual(cancelledQueue(state), stops);
+    for (const limit of [0, 1, 4, 8, 16]) {
+      const head = cancelledQueue(state, limit);
+      assert(Object.isFrozen(head));
+      assert.deepEqual(head, stops.slice(0, limit));
+    }
+    const expected = scannedReadiness(state);
+    assert.deepEqual(readiness(state), expected);
+    for (const key of order) assert.equal(readinessFor(state, key), expected[key]);
+    assert.deepEqual(
+      readyAssignments(state).map((row) => assignmentKey(row.ref)),
+      names.filter((name) => expected[name] === "ready"),
+    );
+  }
+
+  for (const [index, view] of views.entries()) {
+    const children = names.slice(0, index * 31);
+    assert.deepEqual(assignmentOrder(view), [parent, ...children]);
+    assert.deepEqual(
+      dependentAssignments(view, parent).map((row) => assignmentKey(row.ref)),
+      children,
+    );
+    assert.deepEqual(readyAssignments(view), [view.assignments[parent]]);
+    assert.deepEqual(cancelledQueue(view), []);
+  }
+  assert.deepEqual(assignmentOrder(released), order);
+  assert.deepEqual(cancelledQueue(released), []);
+});
+
+test("restored indexes keep messages and dependencies by key across missing and repeated sequences", () => {
+  const world = fixture([{ id: "first" }, { id: "second" }, { id: "after", after: ["second"] }], 1);
+  world.command("note", { kind: "steer", worker: "second", text: "A note", messageId: "note" });
+  const first = assignmentKey(ref("first"));
+  const second = assignmentKey(ref("second"));
+  const last = assignmentKey(ref("after"));
+  const absent = ref("absent");
+  for (const mode of ["gap", "orphan", "duplicate"]) {
+    const snapshot = structuredClone(world.state);
+    if (mode === "gap") {
+      snapshot.assignments[second].sequence = 2 ** 39;
+      snapshot.assignments[last].sequence = 2 ** 39 + 1;
+      snapshot.nextSequence = 2 ** 39 + 2;
+    }
+    if (mode === "duplicate") snapshot.assignments[second].sequence = 1;
+    if (mode === "orphan")
+      snapshot.inbox.orphan = { ...snapshot.inbox.note, id: "orphan", target: absent };
+    const before = indexSnapshot(snapshot);
+    const command = commandEnvelopeSchema.parse({
+      requestId: "next",
+      command: { kind: "follow_up", worker: "second", text: "Next", messageId: "again" },
+    });
+    const added = reduce(before, prepareCommand(before, command, caller), before.revision + 1);
+    const request = commandEnvelopeSchema.parse({
+      requestId: "cancel",
+      command: {
+        kind: "cancel",
+        scope: "assignment",
+        worker: "second",
+        assignment: 1,
+        descendants: false,
+      },
+    });
+    const stopped = reduce(added, prepareControl(added, request, caller), added.revision + 1);
+    for (const state of [before, added, stopped, indexSnapshot(structuredClone(stopped))]) {
+      const order = Object.keys(state.assignments);
+      assert.deepEqual(assignmentOrder(state), order);
+      assert.equal(assignmentCount(state), order.length);
+      const expected = scannedReadiness(state);
+      assert.deepEqual(readiness(state), expected);
+      for (const key of order) assert.equal(readinessFor(state, key), expected[key]);
+      for (const key of [first, second, assignmentKey(absent), "__proto__", "constructor"]) {
+        assert.deepEqual(
+          assignmentInputs(state, key),
+          Object.values(state.inbox).filter((row) => assignmentKey(row.target) === key),
+        );
+        assert.deepEqual(
+          dependentAssignments(state, key),
+          Object.values(state.assignments).filter((row) =>
+            row.after.some((ref) => assignmentKey(ref) === key),
+          ),
+        );
+      }
+    }
+    assert.deepEqual(cancelledQueue(before), []);
+    assert.deepEqual(cancelledQueue(stopped), [second]);
+  }
+});
+
+test("batch admissions keep earlier receipts, inboxes and dependency views through publication and retry", () => {
+  const world = fixture([{ id: "root" }]);
+  const first = world.state;
+  const base = structuredClone(first);
+  const snapshots = new StateSnapshots(base);
+  const original = snapshots.capture(base);
+  const writer = new ProjectionWriter(base, snapshots);
+  const cursor = new ProjectionCursor(first);
+  const staged = [];
+  for (const [i, id] of ["constructor", "left", "right", "last"].entries()) {
+    // Switch from new tables to entry updates and back before publishing.
+    const names = [id, "next-" + i];
+    if (i === 2) names.push("extra-a", "extra-b", "extra-c");
+    const request = commandEnvelopeSchema.parse({
+      requestId: i === 1 ? "__proto__" : "team-" + i,
+      command: {
+        kind: "add",
+        workers: names.map((worker, j) => ({
+          id: worker,
+          agent: "builder",
+          task: "Check " + worker,
+          after: [j === 0 ? "root" : id],
+          messageId: j === 0 ? String(i) : i === 0 ? "__proto__" : `group-${i}-${j}`,
+        })),
+      },
+    });
+    const transition = prepareCommand(world.state, request, caller, {
+      workers: names.map((worker) => ({ ...first.workers.root, id: worker })),
+    });
+    const before = structuredClone(world.state);
+    const revision = before.revision + 1;
+    // This check fails after inserting the final message and receipt.
+    const invalid = { ...transition, maxConcurrent: 2 };
+    assert.throws(() => cursor.advance(invalid, revision), /Initial capacity/);
+    assert.throws(() => reduce(world.state, invalid, revision), /Initial capacity/);
+    assert.deepEqual(cursor.current, before);
+    assert.deepEqual(world.state, before);
+    world.commit(transition);
+    assert.deepEqual(before, cursor.current);
+    const publish = writer.stage(validatedTransition(transition));
+    cursor.advance(transition, revision);
+    assert.deepEqual(writer.current, world.state);
+    assert.deepEqual(cursor.current, world.state);
+    assert.deepEqual(base, original);
+    staged.push({ publish, expected: world.state });
+  }
+  const views = staged.map(({ publish, expected }) => {
+    const current = publish();
+    assert.deepEqual(current, expected);
+    assert.deepEqual(readiness(current), scannedReadiness(expected));
+    const root = assignmentKey(ref("root"));
+    assert.deepEqual(dependentAssignments(current, root), dependentAssignments(expected, root));
+    return snapshots.capture(current);
+  });
+  for (const [i, view] of views.entries()) {
+    assert.deepEqual(view, staged[i].expected);
+    assert.equal(Object.keys(view.workers).length, [3, 5, 10, 12][i]);
+    assert(Object.hasOwn(view.workers, "constructor"));
+    assert(Object.hasOwn(view.inbox, "__proto__"));
+    assert.equal(Object.hasOwn(view.receipts, "__proto__"), i > 0);
+  }
+  const frames = world.history.map((transition, i) => ({
+    record: { revision: i + 1, transition },
+  }));
+  assert.deepEqual(replayTransitions(first.run, frames), world.state);
+  assert.deepEqual(replayTail(first, frames.slice(first.revision)), world.state);
+  assert.deepEqual(first, original);
+});
+
+test("a staged control group publishes each receipt and cancellation at its own revision", () => {
+  const world = fixture([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  world.command("follow", { kind: "follow_up", worker: "a", messageId: "more", text: "Later" });
+  const before = world.state;
+  const base = structuredClone(before);
+  const snapshots = new StateSnapshots(base);
+  const writer = new ProjectionWriter(base, snapshots);
+  const original = snapshots.capture(base);
+  const cursor = new ProjectionCursor(before);
+  const pending = [];
+  for (const [requestId, command] of [
+    ["__proto__", { kind: "cancel", scope: "worker", worker: "a" }],
+    ["0", { kind: "capacity", maxConcurrent: 2 }],
+    ["constructor", { kind: "cancel", scope: "assignment", worker: "b", assignment: 1 }],
+    ["back", { kind: "background" }],
+    ["all", { kind: "cancel", scope: "run" }],
+    ["repeat", { kind: "cancel", scope: "worker", worker: "a" }],
+  ] as const) {
+    const envelope = commandEnvelopeSchema.parse({ requestId, command });
+    const transition = prepareControl(world.state, envelope, caller);
+    world.commit(transition);
+    const publish = writer.stage(validatedTransition(transition));
+    assert.deepEqual(base, before);
+    assert.deepEqual(snapshots.capture(base), original);
+    assert.deepEqual(writer.current, world.state);
+    cursor.advance(transition, world.state.revision);
+    pending.push({ publish, view: cursor.retain(), expected: world.state });
+  }
+  const invalid = structuredClone(world.history.at(-1));
+  assert(invalid?.kind === "control_accepted");
+  invalid.requestId = "wrong";
+  invalid.receipt.requestId = "wrong";
+  invalid.receipt.revision++;
+  invalid.receipt.resolved.reverse();
+  assert.throws(() => cursor.advance(invalid, world.state.revision + 1), /settings disagree/);
+  const views = [];
+  for (const { publish, view, expected } of pending) {
+    const state = publish();
+    assert.deepEqual(state, expected);
+    assert.deepEqual(view, expected);
+    assert.deepEqual(readiness(state), readiness(expected));
+    assert.deepEqual(queuedAssignments(state, true), queuedAssignments(expected, true));
+    views.push(snapshots.capture(state));
+  }
+  assert.equal(views[0].cancelled[assignmentKey(ref("a", 2))].requestId, "__proto__");
+  assert.equal(views[4].cancelled[assignmentKey(ref("a", 2))].requestId, "all");
+  assert.equal(views[5].cancelled[assignmentKey(ref("a", 2))].requestId, "repeat");
+  assert(Object.hasOwn(views[0].receipts, "__proto__"));
+  for (const [i, view] of views.entries()) {
+    assert.deepEqual(view, pending[i].expected);
+    assert(Object.isFrozen(view.cancelled));
+    assert(Object.isFrozen(view.receipts));
+  }
+  const frames = world.history.map((transition, index) => ({
+    record: { revision: index + 1, transition },
+  }));
+  assert.deepEqual(replayTransitions(before.run, frames), world.state);
+  assert.deepEqual(replayTail(before, frames.slice(before.revision)), world.state);
+  assert.deepEqual(before, original);
+  assert.deepEqual(cursor.retain(), world.state);
 });
 
 test("staging messages leaves committed tables untouched and preserves inbox and receipt order", () => {
@@ -1330,6 +2407,42 @@ test("staging messages leaves committed tables untouched and preserves inbox and
   );
   assert.equal(before.revision, 1);
   assert.equal(Object.keys(before.receipts).length, 1);
+});
+
+test("a long inbox preserves old projections, late numeric keys and current dispatch state", () => {
+  const world = fixture([{ id: "listener" }, { id: "peer" }]);
+  const key = assignmentKey(ref("listener"));
+  const check = (state: CoreState) => {
+    const expected = Object.values(state.inbox).filter((row) => row.target.worker === "listener");
+    const rows = assignmentInputs(state, key);
+    assert.deepEqual(rows, expected);
+    rows.reverse();
+    assert.deepEqual(assignmentInputs(state, key), expected);
+  };
+  const send = (id: string) =>
+    world.command(id, { kind: "steer", worker: "listener", messageId: id, text: id });
+  for (let i = 0; i < 390; i++) send("first-" + i);
+  const retained = world.state;
+  const messageId = "first-1";
+  world.commit({ kind: "inbox_state", messageId, attemptId: "one", state: "dispatch_intent" });
+  check(world.state);
+  for (const id of ["__proto__", "003", "4294967294", "2", "0", "constructor"]) send(id);
+  for (let i = 0; i < 150; i++) send("next-" + i);
+  check(retained);
+  assert.equal(retained.inbox[messageId].state, "recorded");
+  assert.equal(world.state.inbox[messageId].state, "dispatch_intent");
+  const frames = world.history.map((transition, i) => ({
+    record: { transition, revision: i + 1 },
+  }));
+  for (const state of [
+    world.state,
+    indexSnapshot(structuredClone(world.state)),
+    replayTail(retained, frames.slice(retained.revision)),
+    replayTransitions("run", frames),
+  ]) {
+    check(state);
+    assert.deepEqual(assignmentInputs(state, key), assignmentInputs(world.state, key));
+  }
 });
 
 test("a rejected follow-up restores the cursor's private edits before a retry", () => {

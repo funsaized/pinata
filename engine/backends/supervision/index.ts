@@ -24,7 +24,12 @@ import {
   type SupervisorStatus,
 } from "./contracts.ts";
 import { readEvidence, retainEvidence, writeProjection } from "./evidence.ts";
-import { observeProcess, observeProcesses, remainingActivity } from "./processes.ts";
+import {
+  observeProcess,
+  observeProcesses,
+  remainingActivity,
+  StopObservations,
+} from "./processes.ts";
 import { windowsHelperExecutable } from "./windows-helper.ts";
 
 export type { SupervisorEvent, SupervisorIdentity, SupervisorStatus } from "./contracts.ts";
@@ -162,6 +167,9 @@ async function cleanupReceipt(
     };
   }
 }
+
+const stopObservations = new StopObservations();
+const confirmationIntervalMs = 20;
 
 export class SupervisedProcess {
   readonly identity: SupervisorIdentity;
@@ -439,8 +447,18 @@ export class SupervisedProcess {
     const deadline = performance.now() + graceMs + confirmationMs;
     let last: unknown;
     try {
+      const windows = this.identity.scope.kind === "windows-job";
+      if (!windows) {
+        // POSIX guardians wait out the grace interval before arming the
+        // stop record. Disconnect can wake us early, never confirm exit.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const fallback = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, graceMs + Math.min(confirmationMs, confirmationIntervalMs));
+        });
+        await Promise.race([this.closed, fallback]);
+        clearTimeout(timer);
+      }
       for (;;) {
-        const windows = this.identity.scope.kind === "windows-job";
         const observedGuardian = windows
           ? await observeProcess(this.identity.process.pid)
           : undefined;
@@ -448,7 +466,7 @@ export class SupervisedProcess {
           ? observedGuardian
             ? [observedGuardian]
             : []
-          : await observeProcesses();
+          : await stopObservations.scan();
         const activeGuardian = observations.some(
           (process) => process.pid === this.identity.process.pid && !process.state.startsWith("Z"),
         );
@@ -490,7 +508,7 @@ export class SupervisedProcess {
           }
         } else last = { guardian: "still-observed" };
         if (performance.now() >= deadline) break;
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise((resolve) => setTimeout(resolve, confirmationIntervalMs));
       }
       this.client?.close();
       return cleanupReceipt(

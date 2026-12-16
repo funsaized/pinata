@@ -11,7 +11,7 @@ import {
   errorCodeSchema,
   versions,
 } from "../engine/contracts/index.ts";
-import { coordinatorTools } from "../engine/pi/tools.ts";
+import { coordinatorTools } from "../engine/pi/operations.ts";
 import { usage } from "../engine/headless/arguments.ts";
 import { workerToolSchemas } from "../engine/agent/tool-schemas.ts";
 

@@ -47,6 +47,7 @@ import {
   completionMessageType,
   workerMessageType,
   noticeId,
+  piNotifications,
 } from "../../engine/pi/notifications.ts";
 import { parseMention, routeMention } from "../../engine/pi/mentions.ts";
 import { readMentionIntent } from "../../engine/pi/mention-input.ts";
@@ -67,7 +68,291 @@ import {
   CoordinatorCompletion,
 } from "../../engine/pi/completion.ts";
 import { request as extensionRequest } from "../../examples/integrations/rpc-client.ts";
+import { FixtureArtifacts } from "./rewrite-application-fixture.ts";
 import { surfaceFixture } from "./rewrite-surface-fixture.ts";
+
+async function noticeParent(t: TestContext) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-notices-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manager = SessionManager.create(directory, join(directory, "parent"));
+  manager.appendMessage({ role: "user", content: "Request", timestamp: Date.now() });
+  const path = manager.getSessionFile();
+  assert(path);
+  const ref = { run: "session", worker: "scout", assignment: 1 };
+  const input = (id: string) => ({ kind: "message" as const, id, ref, text: "Update" });
+  const options = {
+    artifacts: new FixtureArtifacts(join(directory, "artifacts")),
+    signal: t.signal,
+  };
+  return { manager, path, input, options };
+}
+
+test("notices share the current parent check and verify the saved file again on retry", async (t) => {
+  const { manager, path, input, options } = await noticeParent(t);
+  const checks = t.mock.method(manager, "getEntries");
+  let sent = 0;
+  const port = piNotifications(
+    {
+      sendMessage(message) {
+        sent++;
+        manager.appendCustomMessageEntry(
+          message.customType,
+          message.content,
+          message.display,
+          message.details,
+        );
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const ids = ["first", "second", "third", "first"];
+  const deliver = () => ids.map((id) => port.deliver(input(id), options));
+  const expected = ids.map(() => ({ status: "delivered" }));
+  assert.deepEqual(await Promise.all(deliver()), expected);
+  assert.equal(sent, 3);
+  assert.equal(checks.mock.callCount(), 2);
+  const original = await readFile(path, "utf8");
+  const invalid = original.replace('"custom_message"', '"broken_message"');
+  assert.notEqual(invalid, original);
+  assert.equal(invalid.length, original.length);
+  for (const bytes of [invalid, original.slice(0, -1)]) {
+    await writeFile(path, bytes);
+    for (const record of await Promise.allSettled(deliver())) {
+      assert.equal(record.status, "rejected");
+      assert.equal(record.reason.code, "context_unavailable");
+    }
+  }
+  await writeFile(path, original);
+  assert.deepEqual(await Promise.all(deliver()), expected);
+  assert.equal(sent, 3);
+});
+
+test("duplicates wait for their own send when Pi yields between appends", async (t) => {
+  const { manager, input, options } = await noticeParent(t);
+  const checks = t.mock.method(manager, "getEntries");
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  const sent: (string | undefined)[] = [];
+  const port = piNotifications(
+    {
+      sendMessage(message) {
+        sent.push(noticeId({ type: "custom_message", ...message }));
+        manager.appendCustomMessageEntry(
+          message.customType,
+          message.content,
+          message.display,
+          message.details,
+        );
+        clock += 10;
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const ids = ["first", "second", "second", "first"];
+  const receipts = await Promise.all(ids.map((id) => port.deliver(input(id), options)));
+  assert.deepEqual(sent, ["first", "second"]);
+  assert.deepEqual(
+    receipts,
+    ids.map(() => ({ status: "delivered" })),
+  );
+  assert.equal(checks.mock.callCount(), 2);
+});
+
+test("cancelling a duplicate leaves the sender and other receipts independent", async (t) => {
+  const { manager, input, options } = await noticeParent(t);
+  const source = new AbortController();
+  let sent = 0;
+  const port = piNotifications(
+    {
+      sendMessage(message) {
+        sent++;
+        source.abort();
+        manager.appendCustomMessageEntry(
+          message.customType,
+          message.content,
+          message.display,
+          message.details,
+        );
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const notice = input("shared");
+  const sender = port.deliver(notice, options);
+  const cancelled = port.deliver(notice, { ...options, signal: source.signal });
+  const observer = port.deliver(notice, options);
+  await assert.rejects(cancelled, { name: "AbortError" });
+  assert.deepEqual(await sender, { status: "delivered" });
+  assert.deepEqual(await observer, { status: "delivered" });
+  assert.equal(sent, 1);
+});
+
+test("a saved notice needs a complete parent even across long records", async (t) => {
+  const { manager, path, input, options } = await noticeParent(t);
+  const ids = ["before", "after"];
+  manager.appendCustomMessageEntry(workerMessageType, "first", true, input(ids[0]));
+  manager.appendCustomEntry("history", { text: "🍬".repeat(70_000) });
+  manager.appendCustomMessageEntry(workerMessageType, "last", true, input(ids[1]));
+  manager.appendCustomEntry("tail", { complete: true });
+  const port = piNotifications({ sendMessage: () => assert.fail("Already appended") }, () => ({
+    sessionManager: manager,
+  }));
+  const check = () => ids.map((id) => port.deliver(input(id), options));
+  const expected = ids.map(() => ({ status: "delivered" }));
+  const original = await readFile(path, "utf8");
+  assert.deepEqual(await Promise.all(check()), expected);
+  const end = original.lastIndexOf("\n", original.length - 2);
+  await writeFile(path, original.slice(0, end + 1) + "{bad}\n");
+  for (const receipt of await Promise.allSettled(check())) {
+    assert.equal(receipt.status, "rejected");
+    assert.equal(receipt.reason.code, "context_unavailable");
+  }
+  await writeFile(path, original);
+  assert.deepEqual(await Promise.all(check()), expected);
+});
+
+test("a failed append leaves its siblings independent and retries only the missing message", async (t) => {
+  const { manager, input, options } = await noticeParent(t);
+  let fail = true;
+  const sent: unknown[] = [];
+  const port = piNotifications(
+    {
+      sendMessage(message) {
+        const id = noticeId({ type: "custom_message", ...message });
+        if (fail && id === "second") {
+          fail = false;
+          throw new Error("parent unavailable");
+        }
+        sent.push(id);
+        manager.appendCustomMessageEntry(
+          message.customType,
+          message.content,
+          message.display,
+          message.details,
+        );
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const send = (id: string) => port.deliver(input(id), options);
+  const receipts = await Promise.all([
+    send("first"),
+    assert.rejects(send("second"), /parent unavailable/),
+    send("third"),
+    send("second"),
+  ]);
+  assert.deepEqual(receipts[3], { status: "undelivered" });
+  assert.deepEqual(sent, ["first", "third"]);
+  for (const id of ["first", "second", "third"])
+    assert.deepEqual(await send(id), { status: "delivered" });
+  assert.deepEqual(sent, ["first", "third", "second"]);
+});
+
+test("a notice arriving during a parent scan gets its own observation", async (t) => {
+  const { manager, input, options } = await noticeParent(t);
+  const first = input("first"),
+    second = input("second");
+  manager.appendCustomMessageEntry(workerMessageType, "saved", true, first);
+  const sent: unknown[] = [];
+  const port = piNotifications(
+    {
+      sendMessage(message) {
+        sent.push(message.details);
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const entries = manager.getEntries.bind(manager);
+  let later: Promise<unknown> | undefined;
+  t.mock.method(
+    manager,
+    "getEntries",
+    () => {
+      const snapshot = entries();
+      manager.appendCustomMessageEntry(workerMessageType, "new", true, second);
+      later = port.deliver(second, options);
+      return snapshot;
+    },
+    { times: 1 },
+  );
+  assert.deepEqual(await port.deliver(first, options), { status: "delivered" });
+  assert.deepEqual(await later, { status: "delivered" });
+  assert.deepEqual(sent, []);
+});
+
+test("cancellation during a pending parent check prevents the send and permits retry", async (t) => {
+  const { manager, input, options } = await noticeParent(t);
+  const source = new AbortController();
+  const notice = input("late");
+  let sent = 0;
+  const port = piNotifications(
+    {
+      sendMessage(message) {
+        sent++;
+        manager.appendCustomMessageEntry(
+          message.customType,
+          message.content,
+          message.display,
+          message.details,
+        );
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const pending = port.deliver(notice, { ...options, signal: source.signal });
+  source.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(sent, 0);
+  assert.deepEqual(await port.deliver(notice, options), { status: "delivered" });
+  assert.equal(sent, 1);
+});
+
+test("queued notices need membership in memory and on disk for the same parent", async (t) => {
+  const { manager, path, input, options } = await noticeParent(t);
+  let sent = 0;
+  const port = piNotifications(
+    {
+      sendMessage() {
+        sent++;
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const notice = input("queued");
+  const send = () => port.deliver(notice, options);
+  const held = { status: "undelivered" };
+  assert.deepEqual(await send(), held);
+  const original = await readFile(path, "utf8");
+  manager.appendCustomMessageEntry(workerMessageType, "pending", true, notice);
+  const saved = await readFile(path, "utf8");
+  await writeFile(path, original);
+  assert.deepEqual(await send(), held);
+  await writeFile(path, saved.replace(manager.getSessionId(), "different-parent"));
+  assert.deepEqual(await send(), held);
+  await writeFile(path, saved);
+  assert.deepEqual(await send(), { status: "delivered" });
+  assert.equal(sent, 1);
+  // A fresh transport has no local record of the send. It must still
+  // wait for durable proof without appending the in-memory entry twice.
+  await writeFile(path, original);
+  const fresh = piNotifications(
+    {
+      sendMessage() {
+        sent++;
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  assert.deepEqual(await fresh.deliver(notice, options), held);
+  assert.equal(sent, 1);
+  await writeFile(path, saved);
+  assert.deepEqual(await fresh.deliver(notice, options), { status: "delivered" });
+
+  const switched = port.deliver(input("other"), options);
+  manager.newSession();
+  assert.deepEqual(await switched, held);
+  assert.equal(sent, 1);
+});
 
 function deferred() {
   let resolve = (): void => {};
@@ -1748,6 +2033,8 @@ test(
   "Pi delivers worker progress once and continues through the final report",
   { timeout: 30_000 },
   async (t) => {
+    const consumed: string[] = [];
+    let atRequest: string[] = [];
     const f = await fixture(t, {
       respond: (_context, _options, state) => {
         if (state.callCount === 1)
@@ -1763,6 +2050,7 @@ test(
               summary: "Implementation finished after the progress message.",
             }),
           ]);
+        atRequest = consumed.slice();
         return fauxAssistantMessage("Coordinator read the retained update.");
       },
     });
@@ -1793,7 +2081,25 @@ test(
     const state = host.source.snapshot().snapshot;
     assert.equal(Object.keys(state.messages).length, 1);
     assert.equal(Object.keys(state.results).length, 1);
-    await f.session.prompt("Read the worker update");
+    const unsubscribe = host.runtime.subscribe({}, host.caller, (event) => {
+      if (
+        event.kind === "committed" &&
+        event.transition.kind === "outbox_state" &&
+        event.transition.state === "consumed"
+      )
+        consumed.push(event.transition.notificationId);
+    });
+    try {
+      await f.session.prompt("Read the worker update");
+    } finally {
+      unsubscribe();
+    }
+    assert.deepEqual(atRequest, entries.map(noticeId));
+    const proofs = Object.values(host.source.snapshot().snapshot.outbox).map(
+      (entry) => entry.attempts.at(-1)?.checkpoint,
+    );
+    assert(proofs[0]);
+    assert.deepEqual(proofs[1], proofs[0]);
     assert.equal(f.faux.state.callCount, 3);
     assert(
       Object.values(host.source.snapshot().snapshot.outbox).every(

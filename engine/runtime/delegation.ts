@@ -15,8 +15,13 @@ import {
 } from "../contracts/common.ts";
 import { type CoreState } from "../contracts/lifecycle.ts";
 import { type CommandEnvelope } from "../contracts/commands.ts";
-import { childAuthority, descendantWorkers } from "../core/delegation.ts";
-import { occupiedAssignments, outstandingAssignments } from "../core/indexes.ts";
+import { childAuthority, descendantWorkers, isDescendant } from "../core/delegation.ts";
+import {
+  assignmentInputs,
+  assignmentsForWorkers,
+  nestedWorkerIds,
+  occupiedAssignments,
+} from "../core/indexes.ts";
 import { type Runtime } from "./index.ts";
 import { immutable } from "./immutable.ts";
 
@@ -104,13 +109,19 @@ export class ChildBindings {
           return this.read((state) => {
             childAuthority(state, bound);
             const descendants = descendantWorkers(state, bound.worker);
+            // A status query includes notices from earlier assignments, in
+            // delivery order even when an older child finishes last.
+            const inbox =
+              state.latest[bound.worker] === 1
+                ? assignmentInputs(state, assignmentKey(bound))
+                : Object.values(state.inbox);
             return immutable({
               kind: "status" as const,
-              workers: Object.values(state.workers).filter((worker) => descendants.has(worker.id)),
-              assignments: Object.values(state.assignments).filter((assignment) =>
-                descendants.has(assignment.ref.worker),
-              ),
-              notices: Object.values(state.inbox).filter(
+              workers: nestedWorkerIds(state)
+                .filter((id) => descendants.has(id))
+                .map((id) => state.workers[id]),
+              assignments: assignmentsForWorkers(state, descendants, "all"),
+              notices: inbox.filter(
                 (message) => message.kind === "notice" && message.target.worker === bound.worker,
               ),
               maxConcurrent: state.maxConcurrent,
@@ -118,7 +129,7 @@ export class ChildBindings {
           });
         const caller = await this.read((state) => {
           const authority = childAuthority(state, bound);
-          if (!descendantWorkers(state, bound.worker).has(query.ref.worker))
+          if (!isDescendant(state, bound.worker, query.ref.worker))
             throw new DomainError(
               "capability_denied",
               "Child query targets a worker outside its parent's descendants",
@@ -166,16 +177,15 @@ export class ChildBindings {
   ): ChildWaitResult | { workers: string[]; caller: CallerAuthority } {
     const parentKey = assignmentKey(parent);
     const caller = childAuthority(state, parent);
-    const descendants = descendantWorkers(state, parent.worker);
-    const workers = requested ?? [...descendants];
-    if (workers.some((worker) => !descendants.has(worker)))
+    const wanted = requested ? new Set(requested) : descendantWorkers(state, parent.worker);
+    if (requested?.some((worker) => !isDescendant(state, parent.worker, worker)))
       throw new DomainError(
         "capability_denied",
         "Child wait targets a worker outside its parent's descendants",
       );
-    const wanted = requested ? new Set(requested) : descendants;
-    const selected = outstandingAssignments(state).filter(
-      (assignment) => wanted.has(assignment.ref.worker) && assignment.execution.phase !== "ended",
+    const workers = requested ?? [...wanted];
+    const selected = assignmentsForWorkers(state, wanted, "outstanding").filter(
+      (assignment) => assignment.execution.phase !== "ended",
     );
     const queued = selected.filter((assignment) => assignment.execution.phase === "queued");
     // All roots ask about the same parent in one revision. A successful

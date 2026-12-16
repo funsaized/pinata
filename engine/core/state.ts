@@ -13,7 +13,12 @@ import { reduceApplication } from "./application.ts";
 import { validateAcceptance } from "./invariants.ts";
 import { reduceLifecycle, type UpdateEntry } from "./lifecycle.ts";
 import { validateExecutionTransition, validateSettlement } from "./execution.ts";
-import { isValidatedTransition, type StateSnapshots } from "./snapshot.ts";
+import {
+  freezeOwned,
+  isLargeAcceptance,
+  isValidatedTransition,
+  type StateSnapshots,
+} from "./snapshot.ts";
 import { childCompletionId, indexPublished, indexSnapshot, indexTransition } from "./indexes.ts";
 
 export type { CoreState, EffectState } from "../contracts/index.ts";
@@ -67,17 +72,39 @@ const setOwned: UpdateEntry = (record, key, value) => {
   return record;
 };
 
-// No intermediate revision escapes. The ordinary reducer still detaches
-// transitions and validates them in order. Index maintenance observes each
-// change before the next transition, just as it does on a live run.
-export function replayTransitions(
-  run: string,
-  frames: readonly { record: { revision: number; transition: Transition } }[],
-  // A starting projection must come from earlier semantic replay.
-  options: { through?: number; from?: CoreState } = {},
+type ReplayFrame = { record: { revision: number; transition: Transition } };
+type ReplayRange = { through?: number; from?: CoreState };
+type ReplayInput = "copy" | "consume" | "share";
+
+function replayRecord(
+  state: CoreState,
+  { transition, revision }: ReplayFrame["record"],
+  update: UpdateEntry,
+  input: ReplayInput,
 ): CoreState {
-  let state = indexSnapshot(options.from ? structuredClone(options.from) : initialState(run));
-  const through = options.through ?? frames.length;
+  // Only a full replay owns every table. These events retain scalar
+  // values and leave every scheduling index and table identity intact.
+  if (
+    update === setOwned &&
+    ((transition.kind === "capacity_changed" &&
+      (typeof transition.maxConcurrent === "number" || transition.maxConcurrent === null)) ||
+      (transition.kind === "response_observed" && typeof transition.status === "string"))
+  )
+    return reduceTransition(state, transition, revision, update, "in-place");
+  // A recovering owner retains both the journal and its projection. They
+  // can share a row only after all nested values have become immutable.
+  if (input === "share") freezeOwned(transition);
+  return indexTransition(state, transition, () =>
+    reduceTransition(state, transition, revision, update, input === "copy" ? "copy" : "consume"),
+  );
+}
+
+function replayLimit(
+  run: string,
+  state: CoreState,
+  frames: readonly ReplayFrame[],
+  through = frames.length,
+): number {
   if (
     state.run !== run ||
     !Number.isSafeInteger(through) ||
@@ -85,34 +112,116 @@ export function replayTransitions(
     through > frames.length
   )
     throw new DomainError("conflict", "Replay cursor does not belong to this journal");
-  for (let index = state.revision; index < through; index++) {
-    const { transition, revision } = frames[index].record;
-    state = indexTransition(state, transition, () =>
-      reduceTransition(state, transition, revision, setOwned),
-    );
-  }
+  return through;
+}
+
+// No intermediate revision escapes. The ordinary reducer still detaches
+// transitions and validates them in order. Index maintenance observes each
+// change before the next transition, just as it does on a live run.
+export function replayTransitions(
+  run: string,
+  frames: readonly ReplayFrame[],
+  // A starting projection must come from earlier semantic replay.
+  options: ReplayRange = {},
+): CoreState {
+  let state = indexSnapshot(options.from ? structuredClone(options.from) : initialState(run));
+  const through = replayLimit(run, state, frames, options.through);
+  for (let index = state.revision; index < through; index++)
+    state = replayRecord(state, frames[index].record, setOwned, "copy");
   return state;
+}
+
+// Transfer the private checkpoint into the owner's projection. No caller
+// may observe or reuse its mutable tables after this point.
+export function replayForOwner(
+  run: string,
+  frames: readonly ReplayFrame[],
+  options: ReplayRange = {},
+): Generator<void, CoreState> {
+  const state = options.from ?? indexSnapshot(initialState(run));
+  const through = replayLimit(run, state, frames, options.through);
+  return replayPrivate(state, frames, {
+    start: state.revision,
+    through,
+    update: setOwned,
+    input: "share",
+  });
 }
 
 // The starting projection may still have readers. Copy each table only
 // on its first change, including response tables nested inside attempts.
-export function replayTail(
-  previous: CoreState,
-  frames: readonly { record: { revision: number; transition: Transition } }[],
-): CoreState {
+function copyOnWrite(): UpdateEntry {
   const owned = new WeakSet<object>();
-  const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
-    const next = owned.has(table) ? table : { ...table };
+  return <T>(table: Record<string, T>, key: string, value: T) => {
+    if (owned.has(table)) return setOwned(table, key, value);
+    const next = { ...table };
     owned.add(next);
     return setOwned(next, key, value);
   };
+}
+
+export function replayTail(previous: CoreState, frames: readonly ReplayFrame[]): CoreState {
+  const update = copyOnWrite();
   let state = previous;
-  for (const { record } of frames) {
-    state = indexTransition(state, record.transition, () =>
-      reduceTransition(state, record.transition, record.revision, update),
-    );
+  for (const { record } of frames) state = replayRecord(state, record, update, "copy");
+  return state;
+}
+
+// The saved source owns the scanned frames. It can share rows between
+// its private history and projection, freezing them before publication.
+// A previous view can still be read at any suspension point.
+export function* replaySaved(
+  run: string,
+  frames: readonly ReplayFrame[],
+  previous?: CoreState,
+): Generator<void, CoreState> {
+  const state = previous ?? indexSnapshot(initialState(run));
+  if (state.run !== run) throw new DomainError("conflict", "Replay belongs to another run");
+  return yield* replayPrivate(state, frames, {
+    start: 0,
+    through: frames.length,
+    input: "consume",
+    update: previous ? copyOnWrite() : setOwned,
+  });
+}
+
+type PrivateReplay = {
+  start: number;
+  through: number;
+  input: "consume" | "share";
+  update: UpdateEntry;
+};
+
+function* replayPrivate(
+  state: CoreState,
+  frames: readonly ReplayFrame[],
+  { start, through, update, input }: PrivateReplay,
+): Generator<void, CoreState> {
+  for (let i = start; i < through; i++) {
+    const { record } = frames[i];
+    const large = isLargeAcceptance(record.transition);
+    if (large) yield;
+    state = replayRecord(state, record, update, input);
+    if (large || (i + 1) % 64 === 0) yield;
   }
   return state;
+}
+
+// Staging one edit per row costs more than copying the tables when a
+// batch doubles the team. Check revisions too, since an inbox or receipt
+// table can grow long before the second assignment. Private replay needs
+// neither undo records nor a publication step.
+function stageRevision(
+  state: CoreState,
+  transition: Transition,
+  revision: number,
+  update: UpdateEntry,
+): CoreState {
+  const count = transition.kind === "accepted" ? transition.assignments.length : 0;
+  const replace = count > 1 && count >= Math.max(state.nextSequence - 1, state.revision);
+  return indexTransition(state, transition, () =>
+    reduceTransition(state, transition, revision, replace ? copyOnWrite() : update),
+  );
 }
 
 // A subscriber can read the current projection synchronously between events.
@@ -135,9 +244,16 @@ export class ProjectionCursor {
     return this.projection;
   }
 
-  advance(transition: Transition, revision: number): void {
+  // Admission can insert several assignments. A lifecycle transition can
+  // replace one existing row. Return the prior row so a subscriber
+  // can refresh its view even when the table is reused.
+  advance(transition: Transition, revision: number): Assignment | undefined {
+    const state = this.projection;
+    let replaced: Assignment | undefined;
     const undo: Array<() => void> = [];
     const update: UpdateEntry = <T>(table: Record<string, T>, key: string, value: T) => {
+      if (table === state.assignments && Object.hasOwn(state.assignments, key))
+        replaced = state.assignments[key];
       if (!this.editable?.has(table)) {
         const next = copyAndSet(table, key, value);
         this.editable ??= new WeakSet();
@@ -152,11 +268,9 @@ export class ProjectionCursor {
       });
       return setOwned(table, key, value);
     };
-    const state = this.projection;
     try {
-      this.projection = indexTransition(state, transition, () =>
-        reduceTransition(state, transition, revision, update),
-      );
+      this.projection = stageRevision(state, transition, revision, update);
+      return replaced;
     } catch (error) {
       for (const restore of undo.reverse()) restore();
       throw error;
@@ -215,9 +329,7 @@ export class ProjectionWriter {
       return setOwned(draft, key, value);
     };
     const state = this.draft;
-    this.draft = indexTransition(state, transition, () =>
-      reduceTransition(state, transition, state.revision + 1, update),
-    );
+    this.draft = stageRevision(state, transition, state.revision + 1, update);
     const projection = indexPublished(this.forPublication(this.draft), this.draft);
     return () => {
       for (const edit of edits) edit();
@@ -229,7 +341,10 @@ export class ProjectionWriter {
 
 // Transition validation happens once at the journal boundary. The reducer never performs IO.
 export function reduce(state: CoreState, value: Transition, revision: number): CoreState {
-  return indexTransition(state, value, () => reduceTransition(state, value, revision, copyAndSet));
+  // An admission or cancellation can change thousands of rows in the same table.
+  const update =
+    value.kind === "accepted" || value.kind === "control_accepted" ? copyOnWrite() : copyAndSet;
+  return indexTransition(state, value, () => reduceTransition(state, value, revision, update));
 }
 
 function reduceTransition(
@@ -237,15 +352,17 @@ function reduceTransition(
   value: Transition,
   revision: number,
   update: UpdateEntry,
+  mode: "copy" | "consume" | "in-place" = "copy",
 ): CoreState {
   if (revision !== state.revision + 1)
     throw new DomainError("conflict", "Journal revision is not contiguous");
-  const next = { ...state };
-  const transition = isValidatedTransition(value) ? value : structuredClone(value);
+  const next = mode === "in-place" ? state : { ...state };
+  const transition =
+    mode !== "copy" || isValidatedTransition(value) ? value : structuredClone(value);
   next.revision = revision;
   switch (transition.kind) {
     case "message_sent":
-      return recordMessage(state, transition.message, revision);
+      return recordMessage(state, transition.message, next, update);
     case "schedule_changed":
     case "schedule_occurrence":
       return reduceSchedule(state, transition, revision, reduce);
@@ -260,25 +377,10 @@ function reduceTransition(
           next.messages[decisionId] = { ...state.messages[decisionId], answer: { text, revision } };
         }
       }
-      // Single additions and sends use the writer's point updates. Copy
-      // each affected table once for a batch, even in the public reducer.
-      const batch =
-        transition.workers.length > 1 ||
-        transition.assignments.length > 1 ||
-        transition.messages.length > 1;
-      const insert = batch ? setOwned : update;
-      if (batch) {
-        if (transition.workers.length) next.workers = { ...state.workers };
-        if (transition.assignments.length) {
-          next.assignments = { ...state.assignments };
-          next.latest = { ...state.latest };
-        }
-        if (transition.messages.length) next.inbox = { ...state.inbox };
-      }
       for (const worker of transition.workers) {
         if (Object.hasOwn(next.workers, worker.id))
           throw new DomainError("conflict", `Worker already accepted: ${worker.id}`);
-        next.workers = insert(next.workers, worker.id, worker);
+        next.workers = update(next.workers, worker.id, worker);
       }
       for (const assignment of transition.assignments) {
         const key = assignmentKey(assignment.ref);
@@ -293,15 +395,15 @@ function reduceTransition(
           assignment.sequence !== next.nextSequence
         )
           throw new DomainError("conflict", `Invalid accepted assignment: ${key}`);
-        next.assignments = insert(next.assignments, key, assignment);
-        next.latest = insert(next.latest, assignment.ref.worker, assignment.ref.assignment);
+        next.assignments = update(next.assignments, key, assignment);
+        next.latest = update(next.latest, assignment.ref.worker, assignment.ref.assignment);
         next.nextSequence += 1;
       }
       for (const message of transition.messages) {
         if (Object.hasOwn(next.inbox, message.id))
           throw new DomainError("conflict", `Message already accepted: ${message.id}`);
         requireAssignment(next, assignmentKey(message.target));
-        next.inbox = insert(next.inbox, message.id, message);
+        next.inbox = update(next.inbox, message.id, message);
       }
       next.receipts = update(state.receipts, transition.requestId, {
         payloadDigest: transition.payloadDigest,
@@ -389,7 +491,7 @@ function reduceTransition(
         };
         if (Object.hasOwn(state.inbox, message.id))
           throw new DomainError("conflict", "Child completion notice identity is already used");
-        next.inbox = { ...state.inbox, [message.id]: message };
+        next.inbox = update(state.inbox, message.id, message);
       }
       next.outbox = update(state.outbox, transition.notificationId, {
         ref: transition.result.ref,
@@ -453,7 +555,7 @@ function reduceTransition(
       next.maxConcurrent = transition.maxConcurrent;
       return next;
     default:
-      return reduceLifecycle(state, transition, revision, update);
+      return reduceLifecycle(state, transition, next, update);
   }
 }
 

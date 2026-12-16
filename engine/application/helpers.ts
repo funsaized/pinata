@@ -11,7 +11,7 @@ import { canonicalJson, digestValue } from "../contracts/digest.ts";
 import type { ApplicationLease } from "../contracts/application.ts";
 import { isMissing, replaceProjection, type FaultHook } from "../storage/io.ts";
 import { GitCommands, recoverGitCleanup } from "../workspace/git.ts";
-import { verifiedArtifact } from "./files.ts";
+import { verifiedArtifact } from "./artifacts.ts";
 
 const helperRecordSchema = z.strictObject({
   schemaVersion: z.literal(1),

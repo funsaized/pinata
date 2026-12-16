@@ -134,7 +134,7 @@ export function describeReply(reply: SurfaceReply): string {
               "  " +
               excerpt(decision.text);
           else if (assignment.execution.phase === "queued")
-            detail = queueLabel(state, assignment, true);
+            detail = queueLabel(state, assignment, { compact: true });
           const { model, source } = modelSelection(state.workers[assignment.ref.worker], true);
           const observed = modelDiscrepancy(state, assignment, true);
           return [

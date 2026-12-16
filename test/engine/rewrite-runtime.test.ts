@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  link,
+  lstat,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -20,7 +31,10 @@ import { dependencyResults, initialState, reduce } from "../../engine/core/state
 import { assignmentUsage } from "../../engine/core/usage.ts";
 import { Runtime, type RuntimeOptions, type WorkerResolver } from "../../engine/runtime/index.ts";
 import { openSavedSource } from "../../engine/sources/saved.ts";
+import { checkpointCursor, matchesCheckpoint } from "../../engine/storage/checkpoint.ts";
 import { DurableStore, readOwner, reconcileStore } from "../../engine/storage/index.ts";
+import { SerialQueue } from "../../engine/storage/serial-queue.ts";
+import { finishReplay } from "../../engine/storage/replay.ts";
 
 const executeFile = promisify(execFile);
 const runtimeUrl = new URL("../../engine/runtime/index.ts", import.meta.url).href;
@@ -217,6 +231,10 @@ test("an exact retry shares only the authorized immutable receipt of its run", a
   assert.deepEqual(replay.receipt, receipt);
   assert.notEqual(replay.receipt, receipt);
   assert.equal(await world.runtime.execute(create, caller), replay.receipt);
+  const recovered = await world.runtime.query({ kind: "status" }, caller);
+  assert(recovered.kind === "status");
+  assert.equal(recovered.state.receipts.create.receipt, replay.receipt);
+  assert.equal(await world.runtime.execute(create, caller), replay.receipt);
 });
 
 test("lost acceptance replies and concurrent exact retries preserve one receipt and inbox message", async (t) => {
@@ -312,6 +330,44 @@ test("steering and follow-up messages commit atomically and duplicate message ID
   assert.equal(status.state.revision, 2);
 });
 
+test("large acceptance and queued cancellation publish only after their own sync barriers", async (t) => {
+  const visible: number[] = [];
+  const committed: number[] = [];
+  const world = await fixture(t, {
+    fault(point) {
+      if (point !== "journal.sync.before") return;
+      const stop = world.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "snapshot") visible.push(event.snapshot.revision);
+      });
+      stop();
+    },
+  });
+  const workers = Array.from({ length: 513 }, (_, i) => worker("peer-" + i));
+  const stop = world.runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind === "committed") committed.push(event.revision);
+  });
+  const [first, middle, last] = await Promise.all([
+    world.runtime.execute({ requestId: "all", command: { kind: "create", workers } }, caller),
+    world.runtime.query({ kind: "status" }, caller),
+    world.runtime.execute({ requestId: "stop", command: { kind: "cancel", scope: "run" } }, caller),
+  ]);
+  stop();
+  accepted(first);
+  accepted(last);
+  assert.equal(first.assignments.length, workers.length);
+  assert.deepEqual(last.resolved, first.resolved);
+  assert.deepEqual(visible, [0, 1]);
+  assert.deepEqual(committed, [1, 2]);
+  assert(middle.kind === "status");
+  assert.equal(middle.state.revision, 1);
+  assert.deepEqual(middle.state.cancelled, {});
+  await world.reopen();
+  const final = await world.runtime.query({ kind: "status" }, caller);
+  assert(final.kind === "status");
+  assert.equal(Object.keys(final.state.cancelled).length, workers.length);
+  assert.deepEqual(final.state.receipts.stop.receipt, last);
+});
+
 test("subscriptions replay committed IDs, isolate failing hooks and preserve immutable state", async (t) => {
   const world = await fixture(t);
   accepted(await world.runtime.execute(create, caller));
@@ -369,6 +425,112 @@ test("subscriptions replay committed IDs, isolate failing hooks and preserve imm
   );
   assert.equal(suffix.length, 2);
   stopReplay();
+});
+
+test("history readers share only immutable transitions within an owner", async (t) => {
+  const world = await fixture(t);
+  const live: Transition[] = [];
+  const stop = world.runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind === "committed") live.push(event.transition);
+  });
+  accepted(await world.runtime.execute(create, caller));
+  accepted(
+    await world.runtime.execute(
+      {
+        requestId: "capacity",
+        command: { kind: "capacity", maxConcurrent: 2 },
+      },
+      caller,
+    ),
+  );
+  stop();
+  const read = async () => {
+    const result = await world.runtime.query({ kind: "events", since: 0 }, caller);
+    assert(result.kind === "events");
+    assert(Object.isFrozen(result) && Object.isFrozen(result.events));
+    assert.equal(result.cursor, 2);
+    const first = result.events[0];
+    assert(first.kind === "committed" && first.transition.kind === "accepted");
+    assert(Object.isFrozen(first));
+    const tools = first.transition.workers[0].tools;
+    assert.throws(() => tools.push("forged"), TypeError);
+    assert.deepEqual(tools, ["read", "write"]);
+    return first;
+  };
+  const original = await read();
+  assert.equal(live.length, 2);
+  assert.equal(original.transition, live[0]);
+  await world.reopen();
+
+  const seen: Transition[] = [];
+  const visits = t.mock.method(DurableStore.prototype, "committedTransition");
+  world.runtime.subscribe({ since: 0 }, caller, (event) => {
+    if (event.kind === "committed") seen.push(event.transition);
+    throw new Error("viewer left");
+  })();
+  assert.equal(visits.mock.callCount(), 1);
+  assert.equal(seen.length, 1);
+  assert.equal(world.runtime.diagnostics().length, 1);
+  const replay = await read();
+  assert.equal(replay.id, original.id);
+  assert.notEqual(replay.ownerEpoch, original.ownerEpoch);
+  assert.notEqual(replay.transition, original.transition);
+  assert.equal(replay.transition, seen[0]);
+  assert.equal((await read()).transition, seen[0]);
+  assert.deepEqual(replay.transition, original.transition);
+});
+
+test("detached subscriptions still report pending failures after shutdown", async (t) => {
+  const observed: string[] = [];
+  const world = await fixture(t, {
+    onDiagnostic(diagnostic) {
+      observed.push(diagnostic.message);
+      if (diagnostic.message === "view detached") throw new Error("diagnostic failed");
+    },
+  });
+  const reject: Array<(error: Error) => void> = [];
+  let calls = 0;
+  function pending(): Promise<void> {
+    calls++;
+    return new Promise((_, fail) => {
+      reject.push(fail);
+    });
+  }
+  const remove = world.runtime.subscribe({}, caller, pending);
+  remove();
+  remove();
+  accepted(await world.runtime.execute(create, caller));
+  const afterClose = world.runtime.subscribe({}, caller, pending);
+  await world.runtime.close();
+  assert.equal(calls, 2);
+  reject[0](new Error("view detached"));
+  reject[1](new Error("host closed"));
+  await Promise.resolve();
+  afterClose();
+  assert.deepEqual(observed, ["view detached", "host closed"]);
+  assert.deepEqual(world.runtime.diagnostics(), [
+    { kind: "subscriber_failed", message: "view detached" },
+    { kind: "subscriber_failed", message: "Diagnostic observer failed: diagnostic failed" },
+    { kind: "subscriber_failed", message: "host closed" },
+  ]);
+});
+
+test("a failing diagnostic observer shares the runtime's recent error limit", async (t) => {
+  const world = await fixture(t, {
+    onDiagnostic() {
+      throw new Error("observer failed");
+    },
+  });
+  for (let i = 0; i < 150; i++) {
+    world.runtime.subscribe({}, caller, () => {
+      throw new Error(`view ${i}`);
+    });
+  }
+  const errors = world.runtime.diagnostics();
+  assert.equal(errors.length, 100);
+  assert.equal(errors[0].message, "view 100");
+  assert.equal(errors.at(-2)?.message, "view 149");
+  assert.equal(errors.at(-1)?.message, "Diagnostic observer failed: observer failed");
 });
 
 test("a committed effect intent is never automatically replayed or repeated by the inert dispatcher", async (t) => {
@@ -456,6 +618,44 @@ test("fresh-process replay and exact retry return the same committed follow-up",
   await world.reopen();
 });
 
+test("a failed writer releases just its turn and each queued operation runs in its own context", async () => {
+  const callers = new AsyncLocalStorage<string>();
+  const queue = new SerialQueue();
+  const steps: string[] = [];
+  let resume = () => {};
+  const blocked = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const run = (id: string) =>
+    callers.run(id, () =>
+      queue.run(async () => {
+        assert.equal(callers.getStore(), id);
+        steps.push(id);
+        if (id === "failed") throw new Error("failed write");
+        if (id === "held") await blocked;
+        assert.equal(callers.getStore(), id);
+      }),
+    );
+  try {
+    const first = run("failed");
+    const second = run("held");
+    await assert.rejects(first, /failed write/);
+    const third = run("next");
+    const completed = queue.pending;
+    await Promise.resolve();
+    assert.deepEqual(steps, ["failed", "held"]);
+    resume();
+    await completed;
+    assert.deepEqual(steps, ["failed", "held", "next"]);
+    await Promise.all([second, third]);
+    assert.equal(callers.getStore(), undefined);
+    await run("later");
+  } finally {
+    resume();
+    callers.disable();
+  }
+});
+
 test("an interrupted commit reports uncertainty and recovers one receipt after owner reconciliation", async (t) => {
   const world = await fixture(t);
   accepted(await world.runtime.execute(create, caller));
@@ -480,8 +680,14 @@ test("an interrupted commit reports uncertainty and recovers one receipt after o
     const caller = ${JSON.stringify(caller)};
     const receipt = await runtime.execute(${JSON.stringify(followUp)}, caller);
     const status = await runtime.query({ kind: "status" }, caller);
-    try { await runtime.close(); } catch (error) {
+    const pending = [runtime.close(),runtime.close()];
+    const attempts=await Promise.allSettled(pending);
+    attempts.push(...await Promise.allSettled([runtime.close()]));
+    for (const attempt of attempts) {
+      if(attempt.status!=="rejected")throw new Error("Expected uncertain shutdown");
+      const error=attempt.reason;
       if (!(error instanceof Error) || !("code" in error) || error.code !== "commit_unknown") throw error;
+      if(error!==attempts[0].reason)throw new Error("Repeated shutdown lost its original failure");
     }
     await writeFile(join(process.argv[1], "child-result.json"), JSON.stringify({ receipt, status }));
   `;
@@ -818,6 +1024,231 @@ test("reduced state checkpoints preserve replayed tails, exact receipts and sema
   assert.deepEqual(await world.runtime.query({ kind: "status" }, caller), expected);
 });
 
+test("recovery checks every group of a large checkpoint before using it with a tail", async (t) => {
+  const world = await fixture(t);
+  const directory = world.directory;
+  const workers = Array.from({ length: 129 }, (_, i) => ({
+    ...worker("worker-" + i),
+    task: "Task " + i + " " + '🪅"\n'.repeat(300),
+  }));
+  const request = { requestId: "team", command: { kind: "create", workers } };
+  const receipt = await world.runtime.execute(request, caller);
+  accepted(receipt);
+  const original = await world.runtime.query({ kind: "status" }, caller);
+  assert(original.kind === "status");
+  await world.runtime.close();
+
+  const path = join(directory, "checkpoints", "latest.json");
+  const bytes = await readFile(path);
+  const store = await DurableStore.open({ directory });
+  try {
+    assert.deepEqual(store.replayWarnings, []);
+    const saved = store.replayState;
+    assert(saved);
+    assert.deepEqual(saved, original.state);
+    const cursor = checkpointCursor(bytes, store.frames);
+    assert(cursor);
+    let clock = 0;
+    const now = t.mock.method(performance, "now", () => (clock += 10));
+    let yielded = false;
+    const turn = setImmediate(() => {
+      yielded = true;
+    });
+    try {
+      assert(await finishReplay(matchesCheckpoint(bytes, cursor, saved)));
+      assert(yielded);
+    } finally {
+      clearImmediate(turn);
+      now.mock.restore();
+    }
+    saved.workers["worker-128"].tools.push("forged");
+    assert.equal(await finishReplay(matchesCheckpoint(bytes, cursor, saved)), false);
+    assert.deepEqual(store.restore().state, original.state);
+    const transition = { kind: "capacity_changed" as const, maxConcurrent: 7 };
+    await store.append({ requestId: "tail", transition, payloadDigest: digestValue(transition) });
+  } finally {
+    await store.close();
+  }
+
+  const journal = await readFile(join(directory, "journal.jsonl"));
+  const text = bytes.toString("utf8");
+  const changed = text.replace("Task 128 ", "Fake 128 ");
+  assert.notEqual(changed, text);
+  assert.equal(Buffer.byteLength(changed), bytes.length);
+  const reordered = canonicalJson(JSON.parse(text));
+  assert.notEqual(reordered, text);
+  const damaged = [
+    changed,
+    text.replace(/"digest":"[0-9a-f]{64}"/, '"digest":""'),
+    text.slice(0, -1),
+    text + "x",
+    text.slice(0, -1) + ',"unexpected":true}',
+  ];
+  for (const encoding of [text, reordered, text + "\n", ...damaged]) {
+    await writeFile(path, encoding);
+    const reader = await DurableStore.open({ directory });
+    try {
+      const invalid = damaged.includes(encoding);
+      assert.equal(reader.replayWarnings.length, invalid ? 1 : 0);
+      assert.deepEqual(reader.replayState, invalid ? undefined : original.state);
+      const detached = reader.restore();
+      const resumed = await reader.resume();
+      assert.deepEqual(resumed, detached);
+      assert.equal(resumed.checkpointRevision, invalid ? 0 : receipt.revision);
+      assert.equal(resumed.state.maxConcurrent, 7);
+      assert.equal(resumed.state.revision, receipt.revision + 1);
+      assert.equal(reader.replayState, undefined);
+      detached.state.workers["worker-128"].tools.push("edited");
+      assert.throws(() => resumed.state.workers["worker-128"].tools.push("edited"), TypeError);
+      assert.deepEqual(reader.restore().state, resumed.state);
+    } finally {
+      await reader.close();
+    }
+    assert.equal(await readFile(path, "utf8"), encoding);
+    assert.deepEqual(await readFile(join(directory, "journal.jsonl")), journal);
+  }
+  await writeFile(path, bytes);
+  await world.reopen();
+  assert.deepEqual(await world.runtime.execute(request, caller), receipt);
+  accepted(
+    await world.runtime.execute(
+      { requestId: "extra", command: { kind: "add", workers: [worker("later", ["worker-128"])] } },
+      caller,
+    ),
+  );
+  const latest = await world.runtime.query({ kind: "status" }, caller);
+  assert(latest.kind === "status");
+  assert.equal(latest.state.maxConcurrent, 7);
+  assert.equal(latest.state.latest.later, 1);
+  assert.equal(Object.hasOwn(original.state.latest, "later"), false);
+});
+
+test("closing a recovered owner rechecks the last checkpoint through EOF and repairs stale bytes", async (t) => {
+  const world = await fixture(t);
+  const workerRequest = { ...worker("large"), task: "start " + "x".repeat(1024 * 1024) + " end" };
+  const request = { requestId: "first", command: { kind: "create", workers: [workerRequest] } };
+  const receipt = await world.runtime.execute(request, caller);
+  accepted(receipt);
+  await world.runtime.close();
+  const path = join(world.directory, "checkpoints", "latest.json");
+  const before = await readFile(path, "utf8");
+  const changed = before.replace(" end", " bad");
+  assert(before.indexOf(" end") > 1024 * 1024);
+  assert.equal(Buffer.byteLength(before), Buffer.byteLength(changed));
+  const phases: string[] = [];
+  const reopen = async () => {
+    phases.length = 0;
+    await world.reopen({
+      fault: (point) => {
+        if (point.startsWith("checkpoint.")) phases.push(point);
+      },
+    });
+  };
+  const close = async () => {
+    assert.equal((await world.runtime.close()).status, "closed");
+    assert.deepEqual(world.runtime.diagnostics(), []);
+    assert.equal(await readOwner(world.directory), undefined);
+  };
+
+  await reopen();
+  assert.deepEqual(await world.runtime.execute(request, caller), receipt);
+  await close();
+  if (process.platform === "linux") {
+    assert.deepEqual(phases, [
+      "checkpoint.sync.before",
+      "checkpoint.sync.after",
+      "checkpoint.directory-sync.before",
+      "checkpoint.directory-sync.after",
+    ]);
+  } else assert(phases.includes("checkpoint.publish.after"));
+  assert.equal(await readFile(path, "utf8"), before);
+
+  for (const replace of [
+    () => writeFile(path, changed),
+    () => writeFile(path, before + "x"),
+    () => unlink(path),
+  ]) {
+    await reopen();
+    await replace();
+    await close();
+    assert(phases.includes("checkpoint.publish.after"));
+    assert.equal(await readFile(path, "utf8"), before);
+  }
+  await reopen();
+  accepted(
+    await world.runtime.execute(
+      { requestId: "next", command: { kind: "capacity", maxConcurrent: 3 } },
+      caller,
+    ),
+  );
+  await close();
+  assert(phases.includes("checkpoint.publish.after"));
+  const updated = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(updated.revision, receipt.revision + 1);
+  assert.equal(updated.snapshot.maxConcurrent, 3);
+});
+
+test(
+  "an unchanged Linux checkpoint must stay private and pass both flushes",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const world = await fixture(t);
+    const workers = [{ ...worker("large"), task: "x".repeat(300 * 1024) }];
+    accepted(
+      await world.runtime.execute(
+        { requestId: "team", command: { kind: "create", workers } },
+        caller,
+      ),
+    );
+    await world.runtime.close();
+    const path = join(world.directory, "checkpoints", "latest.json");
+    const other = join(world.directory, "other");
+    const original = await readFile(path);
+    await world.reopen();
+    await link(path, other);
+    await world.runtime.close();
+    assert.equal((await lstat(path)).nlink, 1);
+    assert.deepEqual(await readFile(other), original);
+
+    const phases: string[] = [];
+    await world.reopen({
+      fault: async (point) => {
+        if (!point.startsWith("checkpoint.")) return;
+        phases.push(point);
+        if (point === "checkpoint.sync.after" && !phases.includes("checkpoint.write.before")) {
+          await writeFile(other, "unverified");
+          await rename(other, path);
+        }
+      },
+    });
+    await world.runtime.close();
+    assert(phases.includes("checkpoint.publish.after"));
+    assert.deepEqual(await readFile(path), original);
+
+    for (const failed of ["checkpoint.sync.before", "checkpoint.directory-sync.before"]) {
+      await world.reopen({
+        fault: (point) => {
+          if (point === failed) throw new Error("injected failure at " + point);
+        },
+      });
+      // The projection is rebuildable. The confirmed close must still
+      // report a failed checkpoint and leave the durable journal readable.
+      assert.equal((await world.runtime.close()).status, "closed");
+      assert(
+        world.runtime
+          .diagnostics()
+          .some((entry) => entry.message.includes("injected failure at " + failed)),
+      );
+      assert.deepEqual(await readFile(path), original);
+      assert.equal(await readOwner(world.directory), undefined);
+    }
+    await world.reopen();
+    const status = await world.runtime.query({ kind: "status" }, caller);
+    assert(status.kind === "status");
+    assert.equal(status.state.latest.large, 1);
+  },
+);
+
 for (const fail of [false, true]) {
   test(
     "reads and exact retries can pass a pending checkpoint but writes and close drain it, failure=" +
@@ -922,6 +1353,57 @@ for (const fail of [false, true]) {
   );
 }
 
+for (const timing of ["before", "during"] as const) {
+  test(`the first restored snapshot stays immutable ${timing} the first new write`, async (t) => {
+    const world = await fixture(t);
+    accepted(await world.runtime.execute(create, caller));
+    const views: ReturnType<typeof initialState>[] = [];
+    const capture = () => {
+      const stop = world.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "snapshot") views.push(event.snapshot);
+      });
+      stop();
+    };
+    const runtime = await world.reopen({
+      fault(point) {
+        if (point === "journal.sync.before") capture();
+      },
+    });
+    if (timing === "before") capture();
+    for (const id of ["a", "b"]) {
+      const request = {
+        requestId: id,
+        command: { kind: "follow_up", worker: "base", messageId: id, text: "Continue" },
+      };
+      const receipt = await runtime.execute(request, caller);
+      accepted(receipt);
+      assert.equal(await runtime.execute(request, caller), receipt);
+    }
+    if (timing === "before") {
+      assert.equal(views[0], views[1]);
+      views.shift();
+    }
+    const status = await runtime.query({ kind: "status" }, caller);
+    assert(status.kind === "status");
+    assert.deepEqual(
+      views.map((view) => view.revision),
+      [1, 2],
+    );
+    const [prior, middle] = views;
+    assert.equal(prior.workers, status.state.workers);
+    assert.throws(() => prior.workers.base.tools.push("extra"), TypeError);
+    assert.equal(prior.latest.base, 1);
+    assert.equal(middle.latest.base, 2);
+    assert.equal(status.state.latest.base, 3);
+    assert(!Object.hasOwn(prior.inbox, "a"));
+    assert(Object.hasOwn(middle.inbox, "a"));
+    assert(!Object.hasOwn(middle.inbox, "b"));
+    assert(Object.hasOwn(status.state.inbox, "b"));
+    const reopened = await world.reopen();
+    assert.deepEqual(await reopened.query({ kind: "status" }, caller), status);
+  });
+}
+
 test("readers share immutable snapshots until the next published revision", async (t) => {
   const world = await fixture(t);
   const { runtime } = world;
@@ -1014,6 +1496,64 @@ test("only the exact published snapshot shares private scheduling indexes", asyn
     assert.deepEqual(assignmentOrder(indexSnapshot(original)), keys.slice(1));
     assert.deepEqual(assignmentOrder(snapshot), keys);
   }
+});
+
+test("large saved views freeze events even before the first snapshot and isolate later readers", async (t) => {
+  const world = await fixture(t);
+  const workers = Array.from({ length: 257 }, (_, i) => worker("w" + i));
+  accepted(
+    await world.runtime.execute(
+      { requestId: "start", command: { kind: "create", workers } },
+      caller,
+    ),
+  );
+  const first = await openSavedSource(world.directory);
+  const events = await first.request({ method: "query", input: { kind: "events", since: 0 } });
+  assert(
+    events.status === "ok" &&
+      events.response.method === "query" &&
+      events.response.result.kind === "events",
+  );
+  const event = events.response.result.events[0];
+  assert(event.kind === "committed" && event.transition.kind === "accepted");
+  const acceptedWorker = event.transition.workers[256];
+  assert.throws(() => acceptedWorker.grants.tools.push("extra"), TypeError);
+  const receipt = await first.request({
+    method: "query",
+    input: { kind: "receipt", requestId: "start" },
+  });
+  assert(
+    receipt.status === "ok" &&
+      receipt.response.method === "query" &&
+      receipt.response.result.kind === "receipt",
+  );
+  const copy = receipt.response.result.receipt;
+  assert(copy?.status === "accepted");
+  copy.resolved[256].grants.tools.push("extra");
+  accepted(
+    await world.runtime.execute(
+      { requestId: "stop", command: { kind: "cancel", scope: "run" } },
+      caller,
+    ),
+  );
+  const [second, third] = await Promise.all([
+    openSavedSource(world.directory),
+    openSavedSource(world.directory),
+  ]);
+  const previous = first.snapshot().snapshot;
+  assert.equal(previous.revision, 1);
+  assert.deepEqual(previous.cancelled, {});
+  const stored = previous.receipts.start.receipt;
+  assert.deepEqual(stored.resolved[256].grants.tools, grants.tools);
+  const current = second.snapshot().snapshot;
+  assert.equal(current, third.snapshot().snapshot);
+  assert.equal(current.revision, 2);
+  assert.equal(Object.keys(current.cancelled).length, workers.length);
+  assert.equal(current.workers.w256, acceptedWorker);
+  assert.throws(() => current.receipts.stop.receipt.assignments.pop(), TypeError);
+  const live = await world.runtime.query({ kind: "status" }, caller);
+  assert(live.kind === "status");
+  assert.deepEqual(current, live.state);
 });
 
 test("saved snapshots and tail queries share only frozen data and preserve live event identities", async (t) => {

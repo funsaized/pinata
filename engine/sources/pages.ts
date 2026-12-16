@@ -21,7 +21,21 @@ import { VerifiedPages } from "../storage/page-cache.ts";
 export const toolContentBytes = 32 * 1024;
 const cursorSchema = z.strictObject({ artifact: artifactRefSchema, offset: revisionSchema });
 type PageCursor = z.infer<typeof cursorSchema>;
-const verified = new VerifiedPages((bytes) => ({ value: bytes, decodedBytes: 0 }));
+// Tool cursors already give byte offsets. Even the first continuation
+// can discard unrelated bytes while verifying an oversized file.
+const toolIndex = {
+  window(offset: number, size: number) {
+    if (offset >= size) return;
+    return { start: offset, end: Math.min(size, offset + toolContentBytes) };
+  },
+  reopen(bytes: Buffer, origin = 0) {
+    return { bytes, origin };
+  },
+};
+const verified = new VerifiedPages(
+  (bytes) => ({ value: toolIndex.reopen(bytes), decodedBytes: 0 }),
+  toolIndex,
+);
 
 // A page cursor grants access only to bytes already exposed by this presentation
 // adapter. Every continuation checks the retained artifact.
@@ -84,9 +98,9 @@ export class ToolPages {
         "cursor",
       );
     const value = this.decode(request.data.cursor);
-    let bytes: Buffer;
+    let slice;
     try {
-      bytes = await verified.read(this.artifacts, value.artifact);
+      slice = await verified.read(this.artifacts, value.artifact, value.offset);
     } catch (cause) {
       const error = new DomainError(
         "context_unavailable",
@@ -95,9 +109,11 @@ export class ToolPages {
       error.cause = cause;
       throw error;
     }
-    if (value.offset >= bytes.length || (bytes[value.offset] & 0xc0) === 0x80)
+    const { bytes, origin } = slice;
+    const offset = value.offset - origin;
+    if (offset >= bytes.length || (bytes[offset] & 0xc0) === 0x80)
       throw new DomainError("invalid_input", "Tool page cursor has an invalid byte boundary");
-    return this.page(bytes, value).page;
+    return this.page(bytes, value, origin).page;
   }
 
   private verify(bytes: Buffer, artifact: ArtifactRef): void {
@@ -105,24 +121,26 @@ export class ToolPages {
       throw new DomainError("context_unavailable", "Tool output artifact integrity failure");
   }
 
-  private page(bytes: Buffer, cursor: PageCursor): { page: ToolPage; content: string } {
-    let length = Math.min(toolContentBytes - 1024, bytes.length - cursor.offset);
+  private page(bytes: Buffer, cursor: PageCursor, origin = 0): { page: ToolPage; content: string } {
+    const offset = cursor.offset - origin;
+    let length = Math.min(toolContentBytes - 1024, bytes.length - offset);
     for (;;) {
-      let end = cursor.offset + length;
+      let end = offset + length;
       while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
-      const complete = end === bytes.length;
+      const nextOffset = origin + end;
+      const complete = nextOffset === cursor.artifact.size;
       const page = toolPageSchema.parse({
         schemaVersion: 1,
         kind: "tool_output_page",
         encoding: "json-utf8",
         digest: cursor.artifact.digest,
-        totalBytes: bytes.length,
+        totalBytes: cursor.artifact.size,
         offset: cursor.offset,
-        nextOffset: end,
+        nextOffset,
         complete,
-        text: bytes.subarray(cursor.offset, end).toString("utf8"),
+        text: bytes.subarray(offset, end).toString("utf8"),
         ...(!complete
-          ? { nextCursor: this.encode({ ...cursor, offset: end }), readNext: "pinata_page" }
+          ? { nextCursor: this.encode({ ...cursor, offset: nextOffset }), readNext: "pinata_page" }
           : {}),
       });
       const content = canonicalJson(page);

@@ -1,7 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { artifactRefSchema, type ArtifactRef } from "../../contracts/common.ts";
-import { digestBytes, publishImmutable, replaceProjection } from "../../storage/io.ts";
+import {
+  digestBytes,
+  publishImmutable,
+  replaceProjection,
+  syncExistingProjection,
+} from "../../storage/io.ts";
 
 export async function retainEvidence(directory: string, value: unknown): Promise<ArtifactRef> {
   const bytes = Buffer.from(JSON.stringify(value));
@@ -32,4 +37,15 @@ export async function writeProjection(
     Buffer.from(JSON.stringify(value)),
     "supervisor-projection",
   );
+}
+
+export async function writeEnrollment(
+  directory: string,
+  value: unknown,
+  inspection: boolean,
+): Promise<void> {
+  const path = join(directory, "enrollment.json");
+  const bytes = Buffer.from(JSON.stringify(value));
+  if (inspection && (await syncExistingProjection(path, bytes, "supervisor-projection"))) return;
+  await replaceProjection(path, bytes, "supervisor-projection");
 }

@@ -1,4 +1,4 @@
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { WorkerExtension } from "./resources.ts";
 import { canonicalJson, type BackendLaunch } from "../contracts/index.ts";
 import { MemoryStore } from "../memory/index.ts";
 import { piParameters } from "../pi/schema.ts";
@@ -10,7 +10,7 @@ export async function memoryTools(
 ): Promise<{
   names: string[];
   prompt: string;
-  extension: ExtensionFactory;
+  extension: WorkerExtension;
 }> {
   const store = await MemoryStore.open({ project, run: launch.ref.run, worker: launch.worker });
   const snapshot = await store.read();

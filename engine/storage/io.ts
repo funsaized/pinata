@@ -1,8 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
-import { stat, type Stats } from "node:fs";
-import { link, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { constants, stat, type Stats } from "node:fs";
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+  type FileHandle,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
+import { fileBatches } from "./file-batches.ts";
 
 export type FaultHook = (point: string) => void | Promise<void>;
 
@@ -18,6 +28,21 @@ export class StorageError extends Error {
 
 export function digestBytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+// The caller must own these bytes for the entire digest. Incremental
+// updates let other work run during a large file or Git blob hash.
+export async function digestFileBytes(
+  bytes: Uint8Array,
+  hash = createHash("sha256"),
+): Promise<string> {
+  const step = 1024 * 1024;
+  if (bytes.length < 2 * step) return hash.update(bytes).digest("hex");
+  for (let offset = 0; offset < bytes.length; offset += step) {
+    if (offset) await setImmediate();
+    hash.update(bytes.subarray(offset, offset + step));
+  }
+  return hash.digest("hex");
 }
 
 export function isMissing(error: unknown): boolean {
@@ -61,16 +86,39 @@ export async function syncDirectory(path: string): Promise<void> {
   }
 }
 
+// Avoid copying a long journal or checkpoint into one contiguous buffer.
+// A short vector write can stop inside a block. Resume at the file's current
+// position and let writeFile finish the suffix, even on zero progress.
+async function writeBlocks(file: FileHandle, blocks: Buffer[]): Promise<void> {
+  for (const batch of fileBatches(blocks, { maxFiles: 64, sizeOf: (block) => block.length })) {
+    if (batch.length === 1) {
+      await file.writeFile(batch[0]);
+      continue;
+    }
+    const { bytesWritten } = await file.writev(batch);
+    let skip = bytesWritten;
+    for (const block of batch) {
+      if (skip >= block.length) {
+        skip -= block.length;
+        continue;
+      }
+      await file.writeFile(block.subarray(skip));
+      skip = 0;
+    }
+  }
+}
+
 export async function writeSynced(
   path: string,
-  bytes: Uint8Array,
+  bytes: Uint8Array | Buffer[],
   phase: string,
   fault?: FaultHook,
 ): Promise<void> {
   const file = await open(path, "wx", 0o600);
   try {
     await fault?.(`${phase}.write.before`);
-    await file.writeFile(bytes);
+    if (Array.isArray(bytes)) await writeBlocks(file, bytes);
+    else await file.writeFile(bytes);
     await fault?.(`${phase}.write.after`);
     await fault?.(`${phase}.sync.before`);
     await file.sync();
@@ -125,9 +173,84 @@ export async function publishImmutable(
   await unlink(staged);
 }
 
+type ProjectionContent = Buffer | { size: number; digest: string };
+
+async function matchesFile(file: FileHandle, expected: ProjectionContent): Promise<boolean> {
+  if (Buffer.isBuffer(expected)) {
+    const actual = Buffer.alloc(expected.length);
+    const { bytesRead } = await file.read(actual, 0, actual.length, 0);
+    return bytesRead === expected.length && actual.equals(expected);
+  }
+
+  const block = Buffer.allocUnsafe(Math.min(1024 * 1024, expected.size));
+  const hash = createHash("sha256");
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await file.read(block, 0, block.length, offset);
+    if (!bytesRead) return offset === expected.size && hash.digest("hex") === expected.digest;
+    if (offset + bytesRead > expected.size) return false;
+    hash.update(block.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+}
+
+// An exact private file still needs both flushes. On Linux we can check
+// the whole file without following links or updating its access time.
+// A different name binding or any change during the flush needs replacement.
+export async function syncExistingProjection(
+  path: string,
+  expected: ProjectionContent,
+  phase: string,
+  fault?: FaultHook,
+): Promise<boolean> {
+  if (process.platform !== "linux") return false;
+  const before = await lstat(path, { bigint: true }).catch(() => undefined);
+  if (
+    !before?.isFile() ||
+    before.nlink !== 1n ||
+    (before.mode & 0o7777n) !== 0o600n ||
+    Number(before.uid) !== process.geteuid?.() ||
+    before.size !== BigInt(Buffer.isBuffer(expected) ? expected.length : expected.size)
+  )
+    return false;
+
+  const flags =
+    constants.O_RDONLY |
+    constants.O_NOATIME |
+    constants.O_NOFOLLOW |
+    constants.O_NONBLOCK |
+    constants.O_NOCTTY;
+  const file = await open(path, flags).catch(() => undefined);
+  if (!file) return false;
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (opened.dev !== before.dev || opened.ino !== before.ino || !opened.isFile()) return false;
+    if (!(await matchesFile(file, expected))) return false;
+    await fault?.(`${phase}.sync.before`);
+    await file.sync();
+    await fault?.(`${phase}.sync.after`);
+    await fault?.(`${phase}.directory-sync.before`);
+    await syncDirectory(dirname(path));
+    await fault?.(`${phase}.directory-sync.after`);
+    const after = await lstat(path, { bigint: true }).catch(() => undefined);
+    return (
+      after?.dev === before.dev &&
+      after.ino === before.ino &&
+      after.mode === before.mode &&
+      after.uid === before.uid &&
+      after.nlink === before.nlink &&
+      after.size === before.size &&
+      after.ctimeNs === before.ctimeNs &&
+      after.mtimeNs === before.mtimeNs
+    );
+  } finally {
+    await file.close();
+  }
+}
+
 export async function replaceProjection(
   path: string,
-  bytes: Uint8Array,
+  bytes: Uint8Array | Buffer[],
   phase: string,
   fault?: FaultHook,
 ): Promise<void> {
@@ -156,4 +279,17 @@ export async function replaceProjection(
   await fault?.(`${phase}.directory-sync.before`);
   await syncDirectory(dirname(path));
   await fault?.(`${phase}.directory-sync.after`);
+}
+
+// Copy only fully encoded private blocks, leaving a turn between large slices.
+export function* joinBlocks(parts: Buffer[]): Generator<void, Buffer> {
+  if (parts.length === 1) return parts[0];
+  const joined = Buffer.alloc(parts.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+    yield;
+  }
+  return joined;
 }

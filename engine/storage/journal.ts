@@ -1,16 +1,21 @@
-import { createHash, type Hash } from "node:crypto";
+import { createHash, hash, type Hash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ArtifactPort } from "../contracts/backend.ts";
+import { setImmediate } from "node:timers/promises";
+import { z } from "zod";
 import { digestValue } from "../contracts/digest.ts";
+import { isLargeAcceptance } from "../core/snapshot.ts";
+import { digestLargeRecord } from "./large-record.ts";
 import {
+  digestSchema,
   journalFrameSchema,
   manifestSchema,
   type ArtifactRef,
   type JournalFrame,
   type Manifest,
 } from "../contracts/index.ts";
-import { digestBytes, isMissing, StorageError } from "./io.ts";
+import { isMissing, StorageError } from "./io.ts";
+import { verifyArtifactBytes } from "./artifact-reader.ts";
 import { fileBatches, mapFileBatch } from "./file-batches.ts";
 import { parseConversationManifest, type ConversationManifest } from "./conversation.ts";
 import { readOwner, type OwnerClaim } from "./owner.ts";
@@ -36,25 +41,41 @@ export async function verifyArtifact(
   return bytes;
 }
 
-async function verifyChunks(
+function verifyChunks(
   directory: string,
   manifest: ConversationManifest,
   verified: Set<string>,
 ): Promise<void> {
+  return verifyChunkReferences(
+    manifest.chunks.map(({ artifact }) => artifact),
+    verified,
+    (child) => verifyArtifactBytes(directory, child),
+  );
+}
+
+export async function verifyChunkReferences(
+  children: readonly ArtifactRef[],
+  verified: Set<string> | undefined,
+  verify: (child: ArtifactRef) => Promise<unknown>,
+): Promise<void> {
+  if (!verified && children.length <= 2) {
+    for (const child of children) await verify(child);
+    return;
+  }
   const needed = new Map<string, ArtifactRef>();
-  for (const { artifact } of manifest.chunks) {
+  for (const artifact of children) {
     const key = `${artifact.digest}/${artifact.size}`;
-    if (!verified.has(key)) needed.set(key, artifact);
+    if (!verified?.has(key)) needed.set(key, artifact);
   }
   for (const batch of fileBatches(needed.values(), {
     maxFiles: verificationWidth,
     sizeOf: (ref) => ref.size,
   })) {
     await mapFileBatch(batch, async (artifact) => {
-      await verifyArtifactBytes(directory, artifact);
+      await verify(artifact);
     });
   }
-  for (const key of needed.keys()) verified.add(key);
+  if (verified) for (const key of needed.keys()) verified.add(key);
 }
 
 function corruptFrame(start: number, cause: unknown): StorageError {
@@ -67,6 +88,7 @@ function corruptFrame(start: number, cause: unknown): StorageError {
 
 type Reference = { artifact: ArtifactRef; start: number };
 type JournalRead = { hash: Hash; requests: Set<string>; size: number; references: Reference[] };
+type OwnerIndex = { requests: Map<string, JournalFrame> };
 
 async function verifyReferences(
   directory: string,
@@ -95,89 +117,6 @@ async function verifyReferences(
       }
     }
   }
-}
-
-// Only a reader created here can hand raw file bytes directly to a verifier.
-// Custom ports, including wrappers, must still perform their own read.
-const fileReaders = new WeakMap<ArtifactPort["read"], string>();
-
-export function artifactReader(directory: string): ArtifactPort["read"] {
-  const read = (ref: ArtifactRef) => verifyArtifactBytes(directory, ref);
-  fileReaders.set(read, directory);
-  return read;
-}
-
-export async function readForVerification(
-  port: ArtifactPort,
-  ref: ArtifactRef,
-  previous?: FileComparison,
-): Promise<{ bytes: Uint8Array; fromFile: boolean }> {
-  const read = port.read;
-  const directory = fileReaders.get(read);
-  if (directory === undefined) return { bytes: await read.call(port, ref), fromFile: false };
-  return { bytes: await readBytes(directory, ref, previous), fromFile: true };
-}
-
-// A cursor cannot pin the path or trust a timestamp. Reopen it for every
-// page and compare through EOF, including short reads and appended bytes.
-export class FileComparison {
-  static readonly blockSize = 512 * 1024;
-  readonly bytes: Buffer;
-  private block?: Buffer;
-
-  constructor(bytes: Buffer) {
-    this.bytes = bytes;
-  }
-
-  async matches(path: string): Promise<boolean> {
-    const { bytes } = this;
-    const block = this.block ?? Buffer.allocUnsafe(FileComparison.blockSize);
-    // Concurrent cursors need separate storage until each read has drained.
-    this.block = undefined;
-    const file = await open(path, "r");
-    try {
-      let offset = 0;
-      for (;;) {
-        const { bytesRead } = await file.read(block, 0, block.length, null);
-        if (!bytesRead) return offset === bytes.length;
-        const end = offset + bytesRead;
-        if (end > bytes.length || block.compare(bytes, offset, end, 0, bytesRead) !== 0)
-          return false;
-        offset = end;
-      }
-    } finally {
-      this.block = block;
-      await file.close();
-    }
-  }
-}
-
-async function readBytes(
-  directory: string,
-  artifact: ArtifactRef,
-  previous?: FileComparison,
-): Promise<Buffer> {
-  try {
-    const path = join(directory, "artifacts", artifact.digest);
-    if (!previous || previous.bytes.length !== artifact.size) return await readFile(path);
-    if (await previous.matches(path)) return previous.bytes;
-  } catch (cause) {
-    throw new StorageError("conflict", `Referenced artifact is unavailable: ${artifact.digest}`, {
-      cause,
-    });
-  }
-  throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);
-}
-
-export async function verifyArtifactBytes(
-  directory: string,
-  artifact: ArtifactRef,
-): Promise<Buffer> {
-  const bytes = await readBytes(directory, artifact);
-  if (bytes.length !== artifact.size || digestBytes(bytes) !== artifact.digest) {
-    throw new StorageError("conflict", `Referenced artifact is corrupt: ${artifact.digest}`);
-  }
-  return bytes;
 }
 
 // Read through the size observed on open, even while a live run appends.
@@ -220,23 +159,68 @@ export function readJournal(directory: string): Promise<{ frames: JournalFrame[]
   return scanJournal(directory);
 }
 
+// Only the scanner can use this schema. It checks the exact revision, prior
+// digest and freshly computed SHA-256 below. Keep all record refinements,
+// including receipt identity and the inventory of referenced artifacts.
+const linkedFrame = journalFrameSchema.safeExtend({
+  digest: z.string(),
+  record: journalFrameSchema.shape.record.safeExtend({
+    previousDigest: z.string(),
+    revision: z.number(),
+  }),
+});
+
+function recordDigest(record: JournalFrame["record"]): string {
+  // These two flat records dominate long histories. Construct their keys in
+  // canonical order so JSON.stringify can encode the whole record in one pass.
+  // Fall back if a future schema introduces any additional fields.
+  const { artifacts, payloadDigest, previousDigest, requestId, revision, schemaVersion } = record;
+  const event = record.transition;
+  if (artifacts.length || Object.keys(record).length !== 7) return digestValue(record);
+  let transition;
+  if (event.kind === "capacity_changed" && Object.keys(event).length === 2)
+    transition = { kind: event.kind, maxConcurrent: event.maxConcurrent };
+  else if (event.kind === "response_observed" && Object.keys(event).length === 4)
+    transition = {
+      attemptId: event.attemptId,
+      kind: event.kind,
+      responseId: event.responseId,
+      status: event.status,
+    };
+  else return digestValue(record);
+  return hash(
+    "sha256",
+    JSON.stringify({
+      artifacts,
+      payloadDigest,
+      previousDigest,
+      requestId,
+      revision,
+      schemaVersion,
+      transition,
+    } satisfies JournalFrame["record"]),
+  );
+}
+
 async function scanJournal(
   directory: string,
-  capture?: JournalRead,
+  reader?: JournalRead | OwnerIndex,
   prefix?: { check: SavedCheck; verified: Set<string>; blocks: AsyncIterable<Buffer> },
 ): Promise<{ frames: JournalFrame[]; tail: Buffer }> {
+  const capture = reader && "hash" in reader ? reader : undefined;
   const pieces: Buffer[] = [];
   const frames: JournalFrame[] = [];
   let start = prefix?.check.size ?? 0;
   let previousDigest = prefix?.check.previousDigest ?? "";
   const priorRevisions = prefix?.check.requests.size ?? 0;
-  const requests = capture?.requests ?? new Set<string>();
+  const requests = reader?.requests ?? new Set<string>();
   const verified = prefix?.verified ?? new Set<string>();
   const referenced = new Set<string>();
   if (prefix)
     for (const { artifact } of prefix.check.references)
       referenced.add(`${artifact.digest}/${artifact.size}`);
   const pending: Reference[] = [];
+  let until = performance.now() + 2;
   for await (const bytes of prefix?.blocks ?? journalBlocks(join(directory, "journal.jsonl"))) {
     if (capture) {
       capture.hash.update(bytes);
@@ -257,9 +241,12 @@ async function scanJournal(
       }
       let frame: JournalFrame;
       try {
-        frame = journalFrameSchema.parse(JSON.parse(line.toString("utf8")));
+        frame = linkedFrame.parse(JSON.parse(line.toString("utf8")));
+        const digest = isLargeAcceptance(frame.record.transition)
+          ? await digestLargeRecord(frame.record)
+          : recordDigest(frame.record);
         if (
-          frame.digest !== digestValue(frame.record) ||
+          frame.digest !== digest ||
           frame.record.previousDigest !== previousDigest ||
           frame.record.revision !== priorRevisions + frames.length + 1 ||
           prefix?.check.requests.has(frame.record.requestId) ||
@@ -284,10 +271,17 @@ async function scanJournal(
         }
       }
       frames.push(frame);
-      requests.add(frame.record.requestId);
+      if (requests instanceof Map) requests.set(frame.record.requestId, frame);
+      else requests.add(frame.record.requestId);
       previousDigest = frame.digest;
       start += line.length + 1;
       offset = newline + 1;
+      // A single block can hold thousands of short records. Let other
+      // readers and input handlers run without shrinking the IO blocks.
+      if (frames.length % 128 === 0 && performance.now() >= until) {
+        await setImmediate();
+        until = performance.now() + 2;
+      }
     }
   }
   if (pending.length) await verifyReferences(directory, pending, verified);
@@ -315,9 +309,20 @@ export function inspectStore(directory: string): Promise<StoreInspection> {
   return inspect(directory);
 }
 
-async function inspect(directory: string, capture?: JournalRead): Promise<StoreInspection> {
+// The owner needs the same uniqueness check as every reader, plus a lookup
+// by request ID. Build that lookup once, private until verification succeeds.
+export async function inspectForOwner(directory: string): Promise<StoreInspection & OwnerIndex> {
+  const requests = new Map<string, JournalFrame>();
+  const inspection = await inspect(directory, { requests });
+  return { ...inspection, requests };
+}
+
+async function inspect(
+  directory: string,
+  reader?: JournalRead | OwnerIndex,
+): Promise<StoreInspection> {
   const manifest = await readManifest(directory);
-  const journal = await scanJournal(directory, capture);
+  const journal = await scanJournal(directory, reader);
   const owner = await readOwner(directory);
   return { manifest, ...journal, ...(owner ? { owner } : {}) };
 }
@@ -364,6 +369,12 @@ export async function recheckSavedStore(
   check: SavedCheck,
 ): Promise<(StoreInspection & { check: SavedCheck }) | undefined> {
   const { directory } = check;
+  if (
+    check.requests.size
+      ? !digestSchema.safeParse(check.previousDigest).success
+      : check.previousDigest !== ""
+  )
+    return undefined;
   const manifest = await readManifest(directory);
   if (digestValue(manifest) !== digestValue(check.manifest)) return undefined;
   const hash = createHash("sha256");

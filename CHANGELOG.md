@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.3
+
+- Steering messages reach workers sooner during team launch and while other
+  workers stream. Stopping queued assignments and retrying completion notices
+  take less time on large runs.
+- Concurrent retries of the same notice wait for Pi to finish sending it
+  before checking delivery. This prevents a false `undelivered` result when
+  Pi pauses between messages.
+- Reattaching to a process worker uses less memory when its command history
+  contains large inputs. Closing a run releases more of its cached history.
+- Read successive pages of long saved conversations and large dependency
+  results faster by reusing verified work.
+- Inspect, apply and roll back large worktree patches with fewer file copies.
+  Conflict checks and recovery journals still protect local edits.
+- Run `pinata schema` and `pinata tools` without installing Pi. Defining an
+  agent no longer loads the worker runtime.
+- Fleet reuses unchanged rows during searches. Conversations render long tool
+  output a page at a time and keep the worker ID, read-only status and context
+  percentage visible at 30 columns.
+- Named palettes improve contrast for code and native tool cards. Choose
+  `inherit` to keep Pi's colors.
+
 ## 0.2.2
 
 - If a parent sets `model` in `pinata_children`, the host must now grant that

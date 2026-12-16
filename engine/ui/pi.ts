@@ -201,7 +201,7 @@ export function installCoordinatorUi(
       const unsubscribe = binding.router.onChange(() => tui.requestRender());
       return {
         render: (width) =>
-          fleetWidget(binding.router.state, {
+          fleetWidget(binding.router.viewState, {
             width,
             paint: paint(binding.context, binding.router.palette),
             mode: binding.router.mode,

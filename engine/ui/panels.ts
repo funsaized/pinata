@@ -335,7 +335,7 @@ export function actionsPanel(
   height: number,
   paint: Paint,
 ): string[] {
-  const worker = router.selected ? router.state.workers[router.selected.worker] : undefined;
+  const worker = router.selected ? router.viewState.workers[router.selected.worker] : undefined;
   const color = worker ? (worker.color ?? agentAccent(worker.agent)) : "muted";
   const target = router.selected
     ? `${router.selected.worker}/${router.selected.assignment}`

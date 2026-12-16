@@ -107,29 +107,29 @@ export function inspectRows(
   paint: Paint,
 ): string[] {
   const { ref, content } = inspection;
-  const output: string[] = [];
+  let output: string[];
   switch (content.kind) {
     case "patch":
-      output.push(...patchRows(state, ref, content.patch, width, paint));
+      output = patchRows(state, ref, content.patch, width, paint);
       break;
     case "recovery":
-      output.push(...recoveryDetails(content.receipt, width, paint));
+      output = recoveryDetails(content.receipt, width, paint);
       break;
     case "changes":
-      output.push(paint("strong", "Retained snapshot changes"));
+      output = [paint("strong", "Retained snapshot changes")];
       if (content.source === "unavailable") output.push("No retained snapshot");
       else if (!content.changes.length) output.push("No file changes");
       else
         for (const change of content.changes) {
           const status = change.before ? (change.after ? "Modified" : "Deleted") : "Added";
-          output.push(...lines(status + "  " + change.path, width));
+          for (const line of lines(status + "  " + change.path, width)) output.push(line);
         }
       break;
     case "result":
-      output.push(
+      output = [
         paint("strong", "Retained result"),
         ...lines(JSON.stringify(content, null, 2), width),
-      );
+      ];
       break;
   }
   // Recovery already names the assignment immediately after the outcome.

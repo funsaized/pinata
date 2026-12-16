@@ -9,9 +9,14 @@ import {
   type FrozenWorker,
   type ModelRef,
   type StoredWorkerMessage,
+  type Transition,
 } from "../contracts/index.ts";
 import { steerTarget } from "../core/accept.ts";
-import { assignmentAttempts, dependentAssignments } from "../core/indexes.ts";
+import {
+  assignmentAttempts,
+  blockedDependencyCount,
+  dependentAssignments,
+} from "../core/indexes.ts";
 import { isOpenDecision } from "../core/messages.ts";
 import { readinessFor } from "../core/readiness.ts";
 import { assignmentUsage } from "../core/usage.ts";
@@ -24,6 +29,12 @@ export { steerTarget };
 export function executionLabel(assignment: Assignment): string {
   const execution = assignment.execution;
   return execution.phase === "ended" ? execution.reason : execution.phase;
+}
+// The first live turn can arrive before the running revision commits.
+// Keep the recorded phase visible, and stop showing activity on shutdown.
+export function showsProgress(assignment?: Assignment): boolean {
+  const phase = assignment?.execution.phase;
+  return phase === "preparing" || phase === "running";
 }
 export function resultStatus(execution: ExecutionState): string {
   if (execution.phase !== "ended") return execution.phase;
@@ -181,35 +192,86 @@ type FleetDecisions = {
   open: StoredWorkerMessage[];
   closed: StoredWorkerMessage[];
 };
+type DecisionGroups = { bySender: ReadonlyMap<string, readonly StoredWorkerMessage[]> };
+const questionsByState = new WeakMap<CoreState, DecisionGroups>();
 const decisionViews = new WeakMap<CoreState, Map<string, FleetDecisions>>();
+
+// The cursor can append to a private message table without replacing it.
+// Give the questions their own identity so a new sender invalidates both
+// the Attention rows and the tab counts, even after an ordinary note.
+export function decisionGroups(state: CoreState): DecisionGroups {
+  const prior = questionsByState.get(state);
+  if (prior) return prior;
+  const groups = new Map<string, StoredWorkerMessage[]>();
+  for (const message of Object.values(state.messages)) {
+    if (!message.decision) continue;
+    const key = assignmentKey(message.from);
+    const group = groups.get(key) ?? [];
+    group.push(message);
+    groups.set(key, group);
+  }
+  const decisions = { bySender: groups };
+  questionsByState.set(state, decisions);
+  return decisions;
+}
+
+export function projectDecisions(previous: CoreState, state: CoreState, change: Transition): void {
+  const prior = questionsByState.get(previous);
+  if (!prior) return;
+  if (change.kind === "message_sent" && change.message.decision) {
+    const question = state.messages[change.message.id];
+    const key = assignmentKey(question.from);
+    const groups = new Map(prior.bySender);
+    groups.set(key, [...(prior.bySender.get(key) ?? []), question]);
+    questionsByState.set(state, { bySender: groups });
+  } else if (
+    change.kind === "control_accepted" &&
+    change.action.kind === "cancel" &&
+    prior.bySender.size > 0 &&
+    change.action.targets.some((ref) => prior.bySender.has(assignmentKey(ref)))
+  ) {
+    // The cursor can reuse its cancellation table. Keep the questions
+    // but refresh the Attention rows and counts when a sender stops.
+    questionsByState.set(state, { bySender: prior.bySender });
+  } else if (change.kind === "message_sent" || previous.messages === state.messages) {
+    questionsByState.set(state, prior);
+  }
+  // Answers replace the table. Rebuild on demand in table order to keep
+  // the tie break for several questions answered at the same revision.
+}
 
 export function assignmentDecisions(
   state: CoreState,
   ref: AssignmentRef,
 ): FleetDecisions | undefined {
-  let byAssignment = decisionViews.get(state);
-  if (!byAssignment) {
-    byAssignment = new Map<string, FleetDecisions>();
-    for (const message of Object.values(state.messages)) {
-      if (!message.decision) continue;
-      const key = assignmentKey(message.from);
-      const group = byAssignment.get(key) ?? { open: [], closed: [] };
-      if (isOpenDecision(state, message)) group.open.push(message);
-      else group.closed.push(message);
-      byAssignment.set(key, group);
-    }
-    for (const { open, closed } of byAssignment.values()) {
-      open.sort(
-        (a, b) =>
-          Number(b.decision === "wait") - Number(a.decision === "wait") || a.revision - b.revision,
-      );
-      closed.sort(
-        (a, b) => (b.answer?.revision ?? b.revision) - (a.answer?.revision ?? a.revision),
-      );
-    }
-    decisionViews.set(state, byAssignment);
+  const groups = decisionGroups(state).bySender;
+  if (!groups.size) return;
+  const key = assignmentKey(ref);
+  const questions = groups.get(key);
+  if (!questions) return;
+
+  // An assignment can stop or be cancelled without changing its messages.
+  let views = decisionViews.get(state);
+  if (!views) {
+    views = new Map();
+    decisionViews.set(state, views);
   }
-  return byAssignment.size ? byAssignment.get(assignmentKey(ref)) : undefined;
+  const cached = views.get(key);
+  if (cached) return cached;
+  const open: StoredWorkerMessage[] = [];
+  const closed: StoredWorkerMessage[] = [];
+  for (const message of questions) {
+    if (isOpenDecision(state, message)) open.push(message);
+    else closed.push(message);
+  }
+  open.sort(
+    (a, b) =>
+      Number(b.decision === "wait") - Number(a.decision === "wait") || a.revision - b.revision,
+  );
+  closed.sort((a, b) => (b.answer?.revision ?? b.revision) - (a.answer?.revision ?? a.revision));
+  const group = { open, closed };
+  views.set(key, group);
+  return group;
 }
 
 export function needsAttention(state: CoreState, assignment: Assignment): boolean {
@@ -248,33 +310,81 @@ export function matchesFleetFilter(
   }
 }
 
-export function queueLabel(state: CoreState, assignment: Assignment, compact = false): string {
+type QueueOptions = {
+  previewCells?: number;
+  compact?: boolean;
+  header?: { width: number; label: (ref: AssignmentRef, width: number) => string };
+};
+
+function waitingLabel(state: CoreState, assignment: Assignment, options: QueueOptions): string {
+  const { compact, header } = options;
+  const width = header?.width ?? Infinity;
+  const prefix = "Waiting on ";
+  const countLabel = (count: number) => {
+    const label = prefix + count + " assignments";
+    return label.length <= width ? label : prefix + count;
+  };
+  // Each name needs at least "a/1 (queued)". Keep full details in
+  // the inspector. A clipped header can use the scheduler's count.
+  if (compact || header) {
+    const key = assignmentKey(assignment.ref);
+    const count =
+      state.assignments[key] === assignment ? blockedDependencyCount(state, key) : undefined;
+    if (count !== undefined && count > 1 && (compact || count * "a/1 (queued)".length > width))
+      return countLabel(count);
+  }
+  const blocked: AssignmentRef[] = [];
+  for (const ref of assignment.after) {
+    const parent = state.assignments[assignmentKey(ref)];
+    if (parent && isFinished(parent)) continue;
+    blocked.push(ref);
+    // Each ASCII reference alone takes at least three cells (a/1).
+    // Keep the complete word crossing the cutoff for Pi's line wrap.
+    if (options.previewCells !== undefined && 3 * blocked.length > options.previewCells) break;
+  }
+  if (!blocked.length) return "Waiting on dependencies";
+  if (compact && blocked.length > 1) return countLabel(blocked.length);
+  const labels = blocked.map((ref) => {
+    const name = ref.worker + "/" + ref.assignment;
+    if (compact) return name;
+    const parent = state.assignments[assignmentKey(ref)];
+    const phase = parent ? executionLabel(parent) : "unavailable";
+    const warning = parent?.execution.phase === "ended" ? "; cleanup unconfirmed" : "";
+    return name + " (" + phase + warning + ")";
+  });
+  const full = prefix + labels.join(", ");
+  if (!header || full.length <= width) return full;
+  if (blocked.length > 1) return countLabel(blocked.length);
+  const [ref] = blocked;
+  if (state.assignments[assignmentKey(ref)]?.execution.phase === "ended") {
+    const warning = " cleanup unconfirmed";
+    return header.label(ref, width - warning.length) + warning;
+  }
+  return prefix + header.label(ref, width - prefix.length);
+}
+
+export function queueLabel(
+  state: CoreState,
+  assignment: Assignment,
+  options: QueueOptions = {},
+): string {
+  const width = options.header?.width ?? Infinity;
   const reason = readinessFor(state, assignmentKey(assignment.ref)) ?? "dependency";
   switch (reason) {
-    case "dependency": {
-      const blocked = assignment.after.filter((ref) => {
-        const dependency = state.assignments[assignmentKey(ref)];
-        return !dependency || !isFinished(dependency);
-      });
-      if (!blocked.length) return "Waiting on dependencies";
-      if (compact && blocked.length > 1) return `Waiting on ${blocked.length} assignments`;
-      const labels = blocked.map((ref) => {
-        const name = `${ref.worker}/${ref.assignment}`;
-        if (compact) return name;
-        const dependency = state.assignments[assignmentKey(ref)];
-        const phase = dependency ? executionLabel(dependency) : "unavailable";
-        return `${name} (${phase}${dependency?.execution.phase === "ended" ? "; cleanup unconfirmed" : ""})`;
-      });
-      return "Waiting on " + labels.join(", ");
-    }
+    case "dependency":
+      return waitingLabel(state, assignment, options);
     case "ready":
       return "Ready to start";
     case "capacity":
-      return compact ? "Waiting for slot" : "Waiting for a free execution slot";
+      return options.compact || width < "Waiting for a free execution slot".length
+        ? "Waiting for slot"
+        : "Waiting for a free execution slot";
     case "cancelled":
       return "Cancellation pending";
     case "effect_unconfirmed":
-      return "Waiting for execution recovery";
+      return width < "Waiting for execution recovery".length
+        ? "Waiting for recovery"
+        : "Waiting for execution recovery";
     default:
       return reason.replaceAll("_", " ");
   }

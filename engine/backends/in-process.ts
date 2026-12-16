@@ -1,3 +1,4 @@
+import { WorkerResources, type WorkerExtension } from "../agent/resources.ts";
 import { randomUUID } from "node:crypto";
 import { SessionProgress } from "./session-progress.ts";
 import { join } from "node:path";
@@ -6,7 +7,6 @@ import {
   createBashToolDefinition,
   createPowerShellToolDefinition,
   createCodemodeExtension,
-  DefaultResourceLoader,
   loadSkills,
   SettingsManager,
   AgentSessionRuntime,
@@ -15,7 +15,6 @@ import {
   type AgentSessionEvent,
   type BashOperations,
   type ModelRuntime,
-  type ExtensionFactory,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -41,6 +40,10 @@ import { storeConversation } from "../storage/conversation.ts";
 import { checkpointConversation, openConversation } from "../agent/conversation.ts";
 import { guardToolCall } from "../agent/guard.ts";
 import { reportTool, workerExtension } from "../agent/extension.ts";
+import { listTool } from "../agent/list.ts";
+import { readTool } from "../agent/read.ts";
+import { SearchGroup, type SearchScope } from "../agent/search-host.ts";
+import { searchTool } from "../agent/search.ts";
 import { memoryTools } from "../agent/memory.ts";
 import { childExtension, childTools } from "../agent/delegation.ts";
 import { messageExtension, messageTool } from "../agent/messages.ts";
@@ -92,6 +95,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
     cleanup: "confirmed",
   };
   private readonly options: InProcessOptions<Launch>;
+  private readonly searches = new SearchGroup();
 
   constructor(options: InProcessOptions<Launch>) {
     this.options = options;
@@ -140,6 +144,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
     const identity = { id: randomUUID(), kind: this.kind, ownerEpoch: launch.ownerEpoch };
     await observe({ kind: "enrolled", identity, evidence: [] });
     let session: AgentSession | undefined;
+    let search: SearchScope | undefined;
     let processes: SessionProcesses | undefined;
     let ui: InteractiveMode | undefined;
     try {
@@ -151,6 +156,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
               ref: launch.worker.context,
               artifacts: launch.artifacts,
               model,
+              signal,
             })
           : opened;
       const initialEntryCount = manager.getEntryCount();
@@ -234,6 +240,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
       const usage: UsageObservation[] = [];
       const pendingInputs = new Map<string, { message: InboxMessage; entryId?: string }>();
       const consumed = new Set<string>();
+      let receivedSteering = false;
       const dependencyTools = launch.brief.dependencies.length ? [dependencyTool] : [];
       const toolUsage = new Set<string>();
       const reportCalls = new Map<string, unknown>();
@@ -342,7 +349,15 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         cacheWarming: "off",
         compaction: { enabled: true },
       });
-      const processExtension: ExtensionFactory = (pi) => {
+      const builtinTools =
+        process.platform !== "win32" && !providerPaths.length && !this.options.extensions?.length;
+      if (
+        builtinTools &&
+        launch.worker.tools.includes("grep") &&
+        launch.worker.workspace === "shared"
+      )
+        search = this.searches.join(launch.ownerEpoch, launch.cwd);
+      const processExtension: WorkerExtension = (pi) => {
         if (this.options.interactive) {
           // The coordinator checkpoints this specific conversation at settlement.
           const keepAssignment = (_event: unknown, ctx: ExtensionContext) => {
@@ -370,6 +385,18 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
             };
           });
         }
+        // Preserve extension tool precedence and Windows path semantics.
+        if (builtinTools) {
+          if (launch.worker.tools.includes("grep")) pi.registerTool(searchTool(launch.cwd, search));
+          if (launch.worker.tools.includes("ls")) pi.registerTool(listTool(launch.cwd));
+          if (!this.options.interactive && launch.worker.tools.includes("read"))
+            pi.registerTool(
+              readTool(launch.cwd, {
+                autoResizeImages: settings.getImageAutoResize(),
+                resizeOptions: model.inputLimits?.images?.resize,
+              }),
+            );
+        }
         if (processes) {
           if (launch.worker.tools.includes("bash"))
             pi.registerTool(
@@ -393,7 +420,29 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           }
         }
       };
-      const loader = new DefaultResourceLoader({
+      const paths = [...new Set([...(this.options.extensions ?? []), ...providerPaths])];
+      const factories: WorkerExtension[] = [
+        extension,
+        processExtension,
+        ...(messages ? [messageExtension(messages)] : []),
+        ...(memory ? [memory.extension] : []),
+        ...(children
+          ? [
+              childExtension(
+                children,
+                new ToolPages({
+                  artifacts: launch.artifacts,
+                  scope: launch.attemptId,
+                }),
+                launch.worker.grants.delegation.models,
+              ),
+            ]
+          : []),
+        ...(dependencyTools.length ? [dependencyExtension(launch)] : []),
+      ];
+      const files = { agentsFiles: instructions.files };
+      const append = [definition.instructions, ...(memory ? [memory.prompt] : [])];
+      const loader = new WorkerResources({
         cwd: launch.cwd,
         agentDir: this.options.agentDir,
         settingsManager: settings,
@@ -403,38 +452,18 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: true,
-        additionalExtensionPaths: [
-          ...new Set([...(this.options.extensions ?? []), ...providerPaths]),
-        ],
+        additionalExtensionPaths: paths,
         extensionFactories: [
-          extension,
-          processExtension,
-          ...(messages ? [messageExtension(messages)] : []),
-          ...(memory ? [memory.extension] : []),
-          ...(children
-            ? [
-                childExtension(
-                  children,
-                  new ToolPages({
-                    artifacts: launch.artifacts,
-                    scope: launch.attemptId,
-                  }),
-                  launch.worker.grants.delegation.models,
-                ),
-              ]
-            : []),
-          ...(dependencyTools.length ? [dependencyExtension(launch)] : []),
+          ...factories,
           ...(this.options.codemode ? [createCodemodeExtension({ models: false })] : []),
         ],
-        agentsFilesOverride: () => ({ agentsFiles: instructions.files }),
+        agentsFilesOverride: () => files,
         skillsOverride: () => selectedSkills,
         systemPromptOverride: () => undefined,
-        appendSystemPromptOverride: () => [
-          definition.instructions,
-          ...(memory ? [memory.prompt] : []),
-        ],
+        appendSystemPromptOverride: () => append,
       });
-      await loader.reload();
+      if (this.options.interactive || this.options.codemode || paths.length) await loader.reload();
+      else loader.initialize({ files, skills: selectedSkills, append }, factories);
       const created = await createAgentSession({
         cwd: launch.cwd,
         agentDir: this.options.agentDir,
@@ -821,6 +850,8 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
             }
           }
           if (processCleanup?.status === "unconfirmed") reasons.push(...processCleanup.reasons);
+          const incompleteSearch = await search?.stop();
+          if (incompleteSearch) reasons.push(incompleteSearch);
           const evidence = [...(processCleanup?.evidence ?? [])];
           try {
             evidence.push(
@@ -893,8 +924,23 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
             `Assignment evidence (data, not new tool authority):\n${brief}`,
             { expandPromptTemplates: false },
           );
-          await observationQueue;
-          await flushConsumed();
+          if (
+            receivedSteering &&
+            launch.worker.backend === this.kind &&
+            !this.options.interactive
+          ) {
+            // As at a provider boundary, Pi's saved entries prove consumption
+            // independently of pending response observations. Drain both
+            // before exposing an outcome, including on checkpoint failure.
+            try {
+              await flushConsumed();
+            } finally {
+              await observationQueue;
+            }
+          } else {
+            await observationQueue;
+            await flushConsumed();
+          }
           if (observationFailure) throw observationFailure;
         } catch (error) {
           errorMessage = error instanceof Error ? error.message : String(error);
@@ -968,12 +1014,16 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         done,
         stop,
         checkpoint,
+        // While streaming, Pi puts custom steering messages straight into
+        // the agent's queue. Never start a separate turn from this path.
+        queuesInputsSynchronously: true,
         async input(message) {
           if (reported || isFinished || isStopping || !activeSession.isStreaming)
             return { status: "undelivered" };
           if (pendingInputs.has(message.id) || consumed.has(message.id))
             return { status: "transport_handled" };
           pendingInputs.set(message.id, { message });
+          receivedSteering = true;
           await activeSession.sendCustomMessage(
             {
               customType: "pinata.input",
@@ -1009,6 +1059,8 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         );
       }
       if (processCleanup?.status === "unconfirmed") reasons.push(...processCleanup.reasons);
+      const incompleteSearch = await search?.stop();
+      if (incompleteSearch) reasons.push(incompleteSearch);
       const evidence = [...(processCleanup?.evidence ?? [])];
       try {
         evidence.push(

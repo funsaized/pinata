@@ -1,5 +1,7 @@
+import { SerialQueue } from "../storage/serial-queue.ts";
 import type { LaunchInfo } from "../contracts/runtime.ts";
 import { randomUUID } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { ZodError } from "zod";
 import type { BackendObservation, SessionCheckpoint } from "../contracts/backend.ts";
 import {
@@ -14,6 +16,7 @@ import {
 import {
   commandEnvelopeSchema,
   type CommandEnvelope,
+  type RuntimeCommand,
   type FrozenWorker,
   type WorkerRequest,
 } from "../contracts/commands.ts";
@@ -30,6 +33,8 @@ import {
   notificationAcknowledgmentRequestSchema,
   type NotificationAcknowledgmentReceipt,
   type CommandReceipt,
+  type AssignmentResult,
+  type CoreState,
   type Effect,
   type Transition,
 } from "../contracts/lifecycle.ts";
@@ -45,28 +50,40 @@ import {
   type RuntimeEvent,
   type ShutdownReceipt,
   type ShutdownRequest,
+  type WaitRequest,
   type WaitResult,
 } from "../contracts/runtime.ts";
 import { exportSchemas } from "../contracts/schemas.ts";
-import type { JournalFrame, Manifest } from "../contracts/storage.ts";
+import type { Manifest } from "../contracts/storage.ts";
 import type { DefinitionSummary } from "../contracts/definition.ts";
-import { prepareCommand, resolveCommand } from "../core/accept.ts";
+import { messageTarget, prepareCommand, resolveCommand } from "../core/accept.ts";
 import { prepareControl } from "../core/control.ts";
-import { StateSnapshots, validatedTransition } from "../core/snapshot.ts";
-import { outstandingAssignments, snapshotProjection } from "../core/indexes.ts";
+import {
+  validateInSteps,
+  isLargeAcceptance,
+  StateSnapshots,
+  validatedTransition,
+} from "../core/snapshot.ts";
+import {
+  assignmentsForWorkers,
+  nestedWorkerIds,
+  outstandingAssignments,
+  snapshotProjection,
+} from "../core/indexes.ts";
 import { initialState, ProjectionWriter } from "../core/state.ts";
-import { artifactReader } from "../storage/journal.ts";
+import { artifactReader } from "../storage/artifact-reader.ts";
 import { DurableStore, type AppendRequest } from "../storage/index.ts";
 import { StorageError, type FaultHook } from "../storage/io.ts";
+import { artifactWriter } from "../storage/file-batches.ts";
+import { finishReplay } from "../storage/replay.ts";
 import { RuntimeApplications, type RuntimeApplicationPort } from "./application.ts";
-import { readChanges } from "./changes.ts";
+import { ChangeQueries } from "./changes.ts";
 import { ChildBindings } from "./delegation.ts";
 import {
   decisionInScope,
   isOpenDecision,
   messageReceipt,
-  messageTarget,
-  queryMessages,
+  MessageQueries,
   validateMessage,
 } from "../core/messages.ts";
 import {
@@ -125,7 +142,27 @@ export type InertEffectPort = {
 export type RuntimeDiagnostic = { kind: "subscriber_failed" | "execution_failed"; message: string };
 export type { QueryResult } from "../contracts/runtime.ts";
 
-type Subscriber = { active: boolean; consume: (event: RuntimeEvent) => void | Promise<void> };
+type Subscriber = {
+  listener?: {
+    owner: Set<Subscriber>;
+    consume: (event: RuntimeEvent) => void | Promise<void>;
+  };
+};
+
+// An immediate scheduled during a timer can run in the same turn.
+// Cross a poll phase without holding input for a fixed timer.
+async function pollInput(): Promise<void> {
+  await setImmediate();
+  await setImmediate();
+}
+
+// Disposers can outlive both the view and the run. Retain only the empty
+// subscriber after removal, even when a callback fails during replay.
+function unsubscribe(subscriber: Subscriber): void {
+  subscriber.listener?.owner.delete(subscriber);
+  subscriber.listener = undefined;
+}
+
 type ConfigResolution = Config | { config: Config; modelLayers: ModelLayers };
 
 export type RuntimeOptions = {
@@ -143,6 +180,38 @@ export type RuntimeOptions = {
   onDiagnostic?: (diagnostic: RuntimeDiagnostic) => void;
 };
 
+// A rejected delivery still reports its failure after close. A pending
+// promise needs the diagnostic sink, never the runtime or its history.
+function diagnosticSink(failures: RuntimeDiagnostic[], observe: RuntimeOptions["onDiagnostic"]) {
+  function remember(diagnostic: RuntimeDiagnostic): void {
+    failures.push(diagnostic);
+    if (failures.length > 100) failures.shift();
+  }
+  return (diagnostic: RuntimeDiagnostic): void => {
+    remember(diagnostic);
+    try {
+      observe?.(immutable(diagnostic));
+    } catch (cause) {
+      remember({
+        kind: "subscriber_failed",
+        message: `Diagnostic observer failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      });
+    }
+  };
+}
+
+function subscriberFailed(
+  subscriber: Subscriber,
+  report: (diagnostic: RuntimeDiagnostic) => void,
+  error: unknown,
+): void {
+  unsubscribe(subscriber);
+  report({
+    kind: "subscriber_failed",
+    message: error instanceof Error ? error.message : String(error),
+  });
+}
+
 function requestFor(
   transition: Transition,
   identity?: { requestId: string; payloadDigest: string },
@@ -158,10 +227,35 @@ type Plan = (state: ReturnType<typeof initialState>) => readonly AppendRequest[]
 type WriteGroup = { plans: Plan[]; result: Promise<Map<number, unknown>> };
 type PendingInput = { request: CommandEnvelope; caller: CallerAuthority };
 type InputGroup = {
+  cancelling: boolean;
   inputs: PendingInput[];
   units: number;
   result?: Promise<CommandReceipt[] | undefined>;
 };
+
+// Live stops need their own turn. A queued target can start or gain
+// descendants while it waits, so check again at the head of the writer.
+function queuedStopTarget(
+  state: CoreState,
+  command: RuntimeCommand,
+  caller: CallerAuthority,
+): string | undefined {
+  if (command.kind !== "cancel" || command.scope !== "assignment" || caller.kind !== "coordinator")
+    return;
+  const { worker, assignment, descendants } = command;
+  if (!worker || !assignment || (descendants && nestedWorkerIds(state).length)) return;
+  const key = assignmentKey({ run: state.run, worker, assignment });
+  return state.assignments[key]?.execution.phase === "queued" ? worker : undefined;
+}
+
+// Share the sync with one explicit steer following queued stops. Seal
+// there so later stops can't delay delivery. A send may need a follow-up.
+function acceptsInput(group: InputGroup, input: PendingInput): boolean {
+  const { kind } = input.request.command;
+  if (!group.cancelling) return kind !== "cancel";
+  if (kind === "cancel") return group.inputs.length < 8;
+  return kind === "steer" && input.caller.kind === "coordinator";
+}
 
 function canSplit(error: unknown): boolean {
   return (
@@ -176,35 +270,46 @@ export class Runtime {
   private readonly options: RuntimeOptions;
   private state: ReturnType<typeof initialState>;
   private publicState?: ReturnType<typeof initialState>;
-  private readonly snapshots = new StateSnapshots();
+  // Default waits can share one complete answer at this revision. An
+  // idle host should not have to keep the target and result lists alive.
+  private settledWait?: WeakRef<WaitResult>;
+  private readonly snapshots: StateSnapshots;
+  private readonly messages = new MessageQueries();
   private writer?: ProjectionWriter;
-  private pending: Promise<void> = Promise.resolve();
+  private readonly queue = new SerialQueue();
   private collecting?: WriteGroup;
-  private steering?: InputGroup;
+  private pendingInputs?: InputGroup;
   private closing = false;
   private checkpointAttemptRevision = 0;
-  private checkpointPending = Promise.resolve();
+  private checkpointPending?: Promise<void>;
   private readonly subscribers = new Set<Subscriber>();
   private readonly progress = new Map<string, AssignmentProgress>();
   private readonly failures: RuntimeDiagnostic[] = [];
+  private readonly diagnostic: (diagnostic: RuntimeDiagnostic) => void;
   private readonly execution?: ExecutionCoordinator;
   private readonly applications?: RuntimeApplications;
   private readonly delivery?: CompletionDelivery;
   private readonly children: ChildBindings;
   private readonly conversations: ConversationQueries;
-  private shutdown?: Promise<ShutdownReceipt>;
+  private readonly changes: ChangeQueries;
+  private shutdown?: Promise<ShutdownReceipt> | { receipt: ShutdownReceipt } | { failure: unknown };
   private readonly decisionWaiters = new Set<() => void>();
   private readonly waitCancellations = new Set<() => void>();
 
-  private constructor(store: DurableStore, options: RuntimeOptions) {
+  private constructor(
+    store: DurableStore,
+    options: RuntimeOptions,
+    { state, checkpointRevision }: ReturnType<DurableStore["restore"]>,
+  ) {
     this.store = store;
     this.options = options;
+    this.diagnostic = diagnosticSink(this.failures, options.onDiagnostic);
     this.children = new ChildBindings(this, (select) =>
       this.serialize(async () => select(this.state)),
     );
-    const { state, checkpointRevision } = store.restore();
     this.checkpointAttemptRevision = checkpointRevision;
     this.state = state;
+    this.snapshots = new StateSnapshots(state);
     const transaction = <T>(
       operation: (transaction: ExecutionTransaction) => Promise<T>,
     ): Promise<T> =>
@@ -223,7 +328,11 @@ export class Runtime {
       put: (bytes: Uint8Array) => store.putArtifact(bytes),
       read: (artifact: ArtifactRef) => store.readArtifact(artifact),
     };
-    this.conversations = new ConversationQueries(artifacts);
+    // Pages can use the store's file verifier directly, including for a
+    // byte range. Keep the bounded preview reads on the ordinary port.
+    const files = { read: artifactReader(store.directory) };
+    this.conversations = new ConversationQueries(files, artifacts);
+    this.changes = new ChangeQueries(store.directory);
     if (options.application)
       this.applications = new RuntimeApplications(
         {
@@ -245,7 +354,7 @@ export class Runtime {
         {
           directory: store.directory,
           ownerEpoch: store.owner.epoch,
-          artifacts: { ...artifacts, read: artifactReader(store.directory) },
+          artifacts: { put: artifacts.put, read: files.read },
           record: (plan, identity) =>
             this.record((state) => {
               const transition = plan(state);
@@ -266,7 +375,7 @@ export class Runtime {
   static async open(options: RuntimeOptions): Promise<Runtime> {
     const store = await DurableStore.open(options);
     try {
-      const runtime = new Runtime(store, options);
+      const runtime = new Runtime(store, options, await store.resume());
       runtime.execution?.wake();
       return runtime;
     } catch (error) {
@@ -283,15 +392,8 @@ export class Runtime {
     // Any intervening transaction seals the preceding group. A later writer
     // must never cross a command, query, cancellation or shutdown.
     this.collecting = undefined;
-    this.steering = undefined;
-    const pending = this.pending.then(operation);
-    // A failed command is returned to its caller; subsequent commands still get a
-    // turn so the caller can inspect the run or perform explicit reconciliation.
-    this.pending = pending.then(
-      () => undefined,
-      () => undefined,
-    );
-    return pending;
+    this.pendingInputs = undefined;
+    return this.queue.run(operation);
   }
 
   async execute(input: unknown, caller: CallerAuthority): Promise<CommandReceipt> {
@@ -364,6 +466,9 @@ export class Runtime {
           return this.snapshots.receipt(previous);
         }
         const prepared = await this.prepare(request, caller, parentCheckpoint);
+        // Keep the serialized turn, but let timers and input run between
+        // preparing, validating and projecting a large team.
+        if (isLargeAcceptance(prepared)) await pollInput();
         await this.commit({
           requestId: request.requestId,
           payloadDigest,
@@ -375,7 +480,25 @@ export class Runtime {
       }
     };
     const { command, requestId } = request;
-    if (command.kind !== "send" && command.kind !== "steer") return this.serialize(execute);
+    const target = queuedStopTarget(this.state, command, caller);
+    if (target)
+      return this.enqueueInput(
+        { request, caller },
+        target.length + requestId.length + caller.id.length,
+        execute,
+      );
+    if (command.kind !== "send" && command.kind !== "steer") {
+      const response = this.serialize(execute);
+      if (
+        command.kind === "cancel" &&
+        command.scope === "run" &&
+        caller.kind === "coordinator" &&
+        caller.run === this.state.run &&
+        !Object.hasOwn(this.state.receipts, requestId)
+      )
+        this.execution?.deferDispatch(this.queue.pending);
+      return response;
+    }
     const units =
       command.text.length +
       (command.messageId ?? requestId).length +
@@ -389,47 +512,52 @@ export class Runtime {
     units: number,
     execute: () => Promise<CommandReceipt>,
   ): Promise<CommandReceipt> {
-    // Let the first caller proceed alone. A bounded tail of inputs already
-    // waiting at the start of that turn can share the next journal sync.
-    const group = this.steering;
-    if (!group || group.units + units > 256 * 1024) {
-      const tail: InputGroup = { inputs: [], units: 0 };
-      const first = this.serialize(() => {
-        if (this.steering === tail) this.steering = undefined;
-        return execute();
-      });
-      this.steering = tail;
-      return first;
+    const cancelling = input.request.command.kind === "cancel";
+    let group = this.pendingInputs;
+    if (!group || !acceptsInput(group, input) || group.units + units > 256 * 1024) {
+      const tail: InputGroup = { inputs: [], units: 0, cancelling };
+      // Let the first message reach its worker alone. The tail can share
+      // the next sync. A queued stop has no worker waiting for delivery.
+      if (!cancelling) {
+        const first = this.serialize(() => {
+          if (this.pendingInputs === tail) this.pendingInputs = undefined;
+          return execute();
+        });
+        this.pendingInputs = tail;
+        return first;
+      }
+      group = tail;
     }
     const index = group.inputs.push(input) - 1;
     group.units += units;
     const pending = this.serialize(async () => {
+      if (this.pendingInputs === group) this.pendingInputs = undefined;
       if (group.inputs.length === 1) return execute();
-      const receipts = await (group.result ??= this.trySteering(group.inputs));
+      const receipts = await (group.result ??= this.tryInputs(group.inputs));
       // Keep individual turns for retries, conflicts and follow-ups. An
       // earlier reply must never wait for a later conversation restore.
       return receipts ? receipts[index] : execute();
     });
-    if (group.inputs.length < 16) this.steering = group;
+    if (group.cancelling ? cancelling : group.inputs.length < 16) this.pendingInputs = group;
     return pending;
   }
 
-  private async trySteering(
-    inputs: readonly PendingInput[],
-  ): Promise<CommandReceipt[] | undefined> {
+  private async tryInputs(inputs: readonly PendingInput[]): Promise<CommandReceipt[] | undefined> {
     const before = this.state;
     try {
       const plans: Plan[] = [];
       for (const { request, caller } of inputs) {
         this.authorize(caller, true);
         if (Object.hasOwn(before.receipts, request.requestId)) return;
-        // Steering adds messages without changing the active assignment.
-        // Validate identity, grants and expected revision on each staged state.
         const command = resolveCommand(before, request);
-        if (command.kind !== "steer") return;
+        if (command.kind !== "steer" && !queuedStopTarget(before, command, caller)) return;
         await this.execution?.validateCommand(command, before);
         plans.push((state) => {
-          const transition = prepareCommand(state, request, caller);
+          // Check identity, grants and expected revision on each staged state.
+          const transition =
+            command.kind === "cancel"
+              ? prepareControl(state, request, caller)
+              : prepareCommand(state, request, caller);
           return [requestFor(transition, transition)];
         });
       }
@@ -485,9 +613,7 @@ export class Runtime {
     const workers = await resolveWorkers(
       immutable(command.workers),
       immutable(caller),
-      {
-        putArtifact: (bytes) => this.store.putArtifact(bytes),
-      },
+      artifactWriter((bytes) => this.store.putArtifact(bytes)),
       immutable({
         config: resolvedConfig,
         modelLayers,
@@ -722,7 +848,11 @@ export class Runtime {
     for (const operation of inputs) {
       const requests = typeof operation === "function" ? operation(writer.current) : [operation];
       for (const input of requests) {
-        const transition = validatedTransition(input.transition);
+        const large = isLargeAcceptance(input.transition);
+        const transition = large
+          ? await finishReplay(validateInSteps(input.transition), 1)
+          : validatedTransition(input.transition);
+        if (large) await pollInput();
         const pending = staged.get(input.requestId);
         const previous = pending
           ? {
@@ -771,11 +901,12 @@ export class Runtime {
     for (const [index, entry] of entries.entries()) {
       this.state = entry.publish();
       this.publicState = undefined;
+      this.settledWait = undefined;
       const transition = entry.input.transition;
       if (transition.kind === "settled") this.progress.delete(assignmentKey(transition.result.ref));
+      this.messages.committed(this.state, transition);
       this.delivery?.committed(transition, this.state.outbox);
-      // Store results are already detached from both the journal and state.
-      if (this.subscribers.size) this.publish(freezeOwned(this.event(frames[index])));
+      if (this.subscribers.size) this.publish(this.event(frames[index].record.revision));
       if (
         (transition.kind === "accepted" && transition.decisions) ||
         transition.kind === "control_accepted" ||
@@ -789,16 +920,25 @@ export class Runtime {
     // The journal is durable. Queue the rebuildable checkpoint before
     // returning so no later writer can pass it. Reads and exact retries
     // need only the committed projection.
-    if (this.state.revision - this.checkpointAttemptRevision >= 256)
-      this.checkpointPending = this.checkpoint();
+    if (this.state.revision - this.checkpointAttemptRevision >= 256) {
+      const checkpoint = this.checkpoint().finally(() => {
+        if (this.checkpointPending === checkpoint) this.checkpointPending = undefined;
+      });
+      this.checkpointPending = checkpoint;
+    }
   }
 
   private async checkpoint(force = false): Promise<void> {
-    // Closing a short run needs only one encoding and no reusable snapshot.
     const once = force && !this.checkpointAttemptRevision;
     this.checkpointAttemptRevision = this.state.revision;
     try {
-      await this.store.checkpoint(once ? this.state : this.snapshot());
+      if (force && (await this.store.confirmCheckpoint(this.state.revision))) return;
+      // A small run closing before its first periodic checkpoint has no
+      // later use for cached rows. Larger receipts need a sliced write.
+      if (once && this.state.nextSequence <= 32) await this.store.checkpoint(this.state);
+      else if (this.snapshots.current(this.state))
+        await this.store.checkpoint(this.state, this.snapshots);
+      else await this.store.checkpoint(this.snapshot());
     } catch (error) {
       this.diagnostic({
         kind: "execution_failed",
@@ -835,9 +975,7 @@ export class Runtime {
           throw new DomainError("invalid_input", "Unknown changes assignment", "ref");
         return this.state.results[assignmentKey(request.ref)]?.result.snapshot;
       });
-      return immutable(
-        await readChanges(request.ref, snapshot, { read: (ref) => this.store.readArtifact(ref) }),
-      );
+      return this.changes.query(request.ref, snapshot, "frozen");
     }
     if (request.kind === "conversation" || request.kind === "conversation_preview") {
       const saved = await this.serialize(async () => {
@@ -853,7 +991,7 @@ export class Runtime {
       const checkpoint =
         request.kind === "conversation_preview"
           ? await this.execution?.previewCheckpoint(request.ref)
-          : await this.execution?.checkpoint(request.ref);
+          : await this.execution?.checkpoint(request.ref, this.conversations.verificationOwner);
       const snapshot = checkpoint
         ? request.kind === "conversation_preview" && checkpoint.transcript
           ? { source: "assignment" as const, artifact: checkpoint.transcript }
@@ -866,10 +1004,13 @@ export class Runtime {
     return this.serialize(async () => {
       this.authorize(caller, false);
       switch (request.kind) {
-        case "status":
+        case "status": {
+          const steps = this.snapshots.prepareRecovered(this.state);
+          if (steps) await finishReplay(steps);
           return Object.freeze({ kind: "status", state: this.snapshot() });
+        }
         case "messages":
-          return immutable(queryMessages(this.state, request));
+          return immutable(this.messages.query(this.state, request));
         case "application":
           return immutable({
             kind: "application",
@@ -888,18 +1029,18 @@ export class Runtime {
         }
         case "result": {
           const stored = this.state.results[assignmentKey(request.ref)];
-          return immutable({
-            kind: "result",
-            result: stored?.result ?? null,
-            ...(stored ? { artifact: stored.artifact } : {}),
-          });
+          if (!stored) return Object.freeze({ kind: "result", result: null });
+          const { result, artifact } = this.snapshots.result(stored);
+          return Object.freeze({ kind: "result", result, artifact });
         }
-        case "events":
-          return freezeOwned({
-            kind: "events",
-            events: this.store.framesSince(request.since).map((frame) => this.event(frame)),
-            cursor: this.state.revision,
-          });
+        case "events": {
+          const cursor = this.state.revision;
+          const events: RuntimeEvent[] = [];
+          for (let revision = request.since + 1; revision <= cursor; revision++)
+            events.push(this.event(revision));
+          Object.freeze(events);
+          return Object.freeze({ kind: "events", events, cursor });
+        }
         case "schemas": {
           const schemas = exportSchemas(request.name);
           return immutable(
@@ -938,6 +1079,51 @@ export class Runtime {
     });
   }
 
+  private waitTargets(request: WaitRequest) {
+    const { run, workers, assignments, latest } = this.state;
+    for (const worker of request.workers ?? []) {
+      if (!Object.hasOwn(workers, worker))
+        throw new DomainError("invalid_input", `Unknown worker: ${worker}`, "workers");
+    }
+    let selected = request.targets;
+    if (!selected) {
+      if (request.next) {
+        const outstanding = request.workers
+          ? assignmentsForWorkers(this.state, new Set(request.workers), "outstanding")
+          : outstandingAssignments(this.state);
+        selected = outstanding.map((assignment) => assignment.ref);
+      } else {
+        selected = (request.workers ?? Object.keys(workers)).map((worker) => ({
+          run,
+          worker,
+          assignment: latest[worker],
+        }));
+      }
+    }
+    // Existing results follow the requested order. The subscription
+    // appends later completions in the order the writer publishes them.
+    const targets: AssignmentRef[] = [];
+    const targetKeys = new Set<string>();
+    const results = new Map<string, AssignmentResult>();
+    for (const ref of selected) {
+      const key = assignmentKey(ref);
+      if (ref.run !== run || !Object.hasOwn(assignments, key))
+        throw new DomainError(
+          "dependency_missing",
+          `Unknown wait target: ${ref.run}/${ref.worker}/${ref.assignment}`,
+          "targets",
+        );
+      if (targetKeys.has(key) || (request.next && assignments[key].execution.phase === "ended"))
+        continue;
+      targetKeys.add(key);
+      targets.push(Object.freeze({ ...ref }));
+      const stored = this.state.results[key];
+      if (stored) results.set(key, this.snapshots.result(stored).result);
+    }
+    Object.freeze(targets);
+    return { targets, targetKeys, results };
+  }
+
   async wait(input: unknown, caller: CallerAuthority, signal?: AbortSignal): Promise<WaitResult> {
     const request = waitRequestSchema.parse(input);
     const captured = await this.serialize(async () => {
@@ -948,49 +1134,12 @@ export class Runtime {
           "Coordinator decision requests are outside the child wait scope",
         );
       const cursor = this.state.revision;
-      for (const worker of request.workers ?? [])
-        if (!Object.hasOwn(this.state.workers, worker))
-          throw new DomainError("invalid_input", `Unknown worker: ${worker}`, "workers");
-      const wanted = request.next && request.workers ? new Set(request.workers) : undefined;
-      const selected =
-        request.targets ??
-        (request.next
-          ? outstandingAssignments(this.state)
-              .filter((assignment) => !wanted || wanted.has(assignment.ref.worker))
-              .map((assignment) => assignment.ref)
-          : (request.workers ?? Object.keys(this.state.workers)).map((worker) => ({
-              run: this.state.run,
-              worker,
-              assignment: this.state.latest[worker],
-            })));
-      for (const ref of selected)
-        if (
-          ref.run !== this.state.run ||
-          !Object.hasOwn(this.state.assignments, assignmentKey(ref))
-        )
-          throw new DomainError(
-            "dependency_missing",
-            `Unknown wait target: ${ref.run}/${ref.worker}/${ref.assignment}`,
-            "targets",
-          );
-      const targets = [
-        ...new Map(
-          selected
-            .filter(
-              (ref) =>
-                !request.next ||
-                this.state.assignments[assignmentKey(ref)].execution.phase !== "ended",
-            )
-            .map((ref) => [assignmentKey(ref), ref]),
-        ).values(),
-      ];
-      const targetKeys = new Set(targets.map(assignmentKey));
-      const results = new Map(
-        targets.flatMap((ref) => {
-          const stored = this.state.results[assignmentKey(ref)];
-          return stored ? [[assignmentKey(ref), stored.result] as const] : [];
-        }),
-      );
+      const isDefault =
+        !request.next && !request.workers && !request.targets && !request.includeDecisions;
+      const previous = isDefault ? this.settledWait?.deref() : undefined;
+      if (previous?.cursor === cursor && !signal?.aborted && !this.closing)
+        return { completion: Promise.resolve(previous) };
+      const { targets, targetKeys, results } = this.waitTargets(request);
       const pendingDecisions = () =>
         Object.values(this.state.messages)
           .filter(
@@ -1007,14 +1156,19 @@ export class Runtime {
         status: WaitResult["status"],
         revision = cursor,
         decisions?: WaitResult["decisions"],
-      ): WaitResult =>
-        immutable({
+      ): WaitResult => {
+        // Completed results are immutable rows from the snapshot or a
+        // committed event. Only the order and decision list belong to this wait.
+        const ordered = [...results.values()];
+        Object.freeze(ordered);
+        return Object.freeze({
           status,
           targets,
-          results: [...results.values()],
+          results: ordered,
           cursor: revision,
-          ...(decisions ? { decisions } : {}),
+          ...(decisions ? { decisions: immutable(decisions) } : {}),
         });
+      };
       if (signal?.aborted || this.closing)
         return { completion: Promise.resolve(response("aborted")) };
       if (request.includeDecisions) {
@@ -1023,8 +1177,11 @@ export class Runtime {
           return { completion: Promise.resolve(response("decision_requested", cursor, decisions)) };
       }
       if (!targets.length) return { completion: Promise.resolve(response("nothing_pending")) };
-      if (!request.next && targets.length === results.size)
-        return { completion: Promise.resolve(response("settled")) };
+      if (!request.next && targets.length === results.size) {
+        const reply = response("settled");
+        if (isDefault) this.settledWait = new WeakRef(reply);
+        return { completion: Promise.resolve(reply) };
+      }
       let complete = (_value: WaitResult): void => {};
       const completion = new Promise<WaitResult>((resolve) => {
         complete = resolve;
@@ -1078,7 +1235,7 @@ export class Runtime {
     if (this.closing) throw new DomainError("conflict", "Runtime is closing");
     if (request.since !== undefined && request.since > this.state.revision)
       throw new DomainError("conflict", "Subscription cursor is ahead of this run");
-    const subscriber: Subscriber = { active: true, consume };
+    const subscriber: Subscriber = { listener: { owner: this.subscribers, consume } };
     this.subscribers.add(subscriber);
     // Registration, cursor capture and replay are synchronous: a commit cannot
     // slip between choosing the history and installing its live listener.
@@ -1098,9 +1255,10 @@ export class Runtime {
     } else {
       // A subscriber can join from another subscriber's callback. A durable
       // group may still have later revisions awaiting publication.
-      for (const frame of this.store.framesSince(request.since, this.state.revision)) {
-        if (!subscriber.active) break;
-        this.deliver(subscriber, freezeOwned(this.event(frame)));
+      const through = this.state.revision;
+      for (let revision = request.since + 1; revision <= through; revision++) {
+        if (!subscriber.listener) break;
+        this.deliver(subscriber, this.event(revision));
       }
       for (const progress of this.progress.values())
         this.deliver(
@@ -1113,21 +1271,19 @@ export class Runtime {
           }),
         );
     }
-    return () => {
-      subscriber.active = false;
-      this.subscribers.delete(subscriber);
-    };
+    return unsubscribe.bind(undefined, subscriber);
   }
 
-  private event(frame: JournalFrame): RuntimeEvent {
-    return {
+  private event(revision: number): RuntimeEvent {
+    const { digest, transition } = this.store.committedTransition(revision);
+    return Object.freeze({
       schemaVersion: 1,
       kind: "committed",
-      id: `${this.store.manifest.run}/transaction/${frame.record.revision}/${frame.digest}`,
-      revision: frame.record.revision,
+      id: `${this.store.manifest.run}/transaction/${revision}/${digest}`,
+      revision,
       ownerEpoch: this.store.owner.epoch,
-      transition: frame.record.transition,
-    };
+      transition,
+    });
   }
 
   private publish(event: RuntimeEvent): void {
@@ -1137,36 +1293,14 @@ export class Runtime {
   }
 
   private deliver(subscriber: Subscriber, event: RuntimeEvent): void {
-    if (!subscriber.active) return;
+    const consume = subscriber.listener?.consume;
+    if (!consume) return;
     try {
-      const delivery = subscriber.consume(event);
+      const delivery = consume(event);
       if (delivery instanceof Promise)
-        void delivery.catch((error: unknown) => this.subscriberFailed(subscriber, error));
+        void delivery.catch(subscriberFailed.bind(undefined, subscriber, this.diagnostic));
     } catch (error) {
-      this.subscriberFailed(subscriber, error);
-    }
-  }
-
-  private subscriberFailed(subscriber: Subscriber, error: unknown): void {
-    subscriber.active = false;
-    this.subscribers.delete(subscriber);
-    const diagnostic: RuntimeDiagnostic = {
-      kind: "subscriber_failed",
-      message: error instanceof Error ? error.message : String(error),
-    };
-    this.diagnostic(diagnostic);
-  }
-
-  private diagnostic(diagnostic: RuntimeDiagnostic): void {
-    this.failures.push(diagnostic);
-    if (this.failures.length > 100) this.failures.shift();
-    try {
-      this.options.onDiagnostic?.(immutable(diagnostic));
-    } catch (cause) {
-      this.failures.push({
-        kind: "subscriber_failed",
-        message: `Diagnostic observer failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      });
+      subscriberFailed(subscriber, this.diagnostic, error);
     }
   }
 
@@ -1190,7 +1324,9 @@ export class Runtime {
         return;
       this.progress.set(key, { ...observation, ref });
     }
-    if (this.subscribers.size) this.publish(immutable(event));
+    // Execution parsed the observation into private data and the assignment
+    // is already immutable. Share one frozen event across all subscribers.
+    if (this.subscribers.size) this.publish(freezeOwned(event));
   }
 
   diagnostics(): readonly RuntimeDiagnostic[] {
@@ -1331,7 +1467,10 @@ export class Runtime {
   }
 
   async close(request: ShutdownRequest = { reason: "Runtime closed" }): Promise<ShutdownReceipt> {
-    if (this.shutdown) return this.shutdown;
+    if (this.shutdown) {
+      if ("failure" in this.shutdown) throw this.shutdown.failure;
+      return "receipt" in this.shutdown ? this.shutdown.receipt : this.shutdown;
+    }
     this.closing = true;
     for (const check of this.decisionWaiters) check();
     this.shutdown = (async (): Promise<ShutdownReceipt> => {
@@ -1340,9 +1479,9 @@ export class Runtime {
       await this.delivery?.close();
       return this.serialize(async () => {
         for (const cancel of this.waitCancellations) cancel();
-        for (const subscriber of this.subscribers) subscriber.active = false;
-        this.subscribers.clear();
+        for (const subscriber of this.subscribers) unsubscribe(subscriber);
         await this.checkpointPending;
+        this.writer = undefined;
         if (!confirmed || !applicationConfirmed) {
           await this.store.close({ retainOwner: true });
           return {
@@ -1356,8 +1495,19 @@ export class Runtime {
         await this.store.close();
         return { status: "closed", revision: this.state.revision };
       });
-    })().finally(() => this.conversations.clear());
-    return this.shutdown;
+    })();
+    try {
+      const receipt = await this.shutdown;
+      this.shutdown = { receipt };
+      return receipt;
+    } catch (failure) {
+      this.shutdown = { failure };
+      throw failure;
+    } finally {
+      this.conversations.clear();
+      this.changes.close();
+      this.settledWait = undefined;
+    }
   }
 }
 

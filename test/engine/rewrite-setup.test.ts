@@ -14,9 +14,11 @@ import {
   digestValue,
   frozenWorkerSchema,
   PreparationFailure,
+  type ArtifactPort,
   type CleanupReceipt,
   type WorkspaceRequest,
 } from "../../engine/contracts/index.ts";
+import { WorkspaceOperations } from "../../engine/workspace/operations.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
 import { resolveSetup } from "../../engine/workspace/setup.ts";
 import { setupEnvironment, setupShell } from "../../engine/workspace/setup-environment.ts";
@@ -122,6 +124,71 @@ async function contains(root: string, value: string): Promise<boolean> {
   }
   return false;
 }
+
+test(
+  "checkout plans and setup options must match their frozen artifacts",
+  { timeout: 30000 },
+  async (t) => {
+    const world = await fixture(t, counterScript, false);
+    for (const mode of ["shared", "worktree"] as const)
+      await t.test(mode, async () => {
+        const request = await world.request(mode, mode);
+        const selected = mode === "shared" ? request.worker.workspacePlan : request.worker.config;
+        assert(selected);
+        const original = { ...selected };
+        let changed = false;
+        const artifacts: ArtifactPort = {
+          put: (bytes) => world.artifacts.put(bytes),
+          async read(ref) {
+            const bytes = await world.artifacts.read(ref);
+            if (ref.digest !== original.digest) return bytes;
+            changed = true;
+            const next = Buffer.concat([Buffer.from(" "), bytes]);
+            Object.assign(ref, await world.artifacts.put(next));
+            return next;
+          },
+        };
+        await assert.rejects(
+          world.layer.prepare({ ...request, artifacts }, noSignal()),
+          /artifact content changed/,
+        );
+        assert(changed);
+        assert.deepEqual(selected, original);
+      });
+    assert.equal(await readFile(join(world.root, "file.txt"), "utf8"), "original\n");
+  },
+);
+
+test("an artifact reader cannot replace retained workspace setup evidence", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-evidence-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const retained = new FixtureArtifacts(join(directory, "artifacts"));
+  const plan = await retained.put(Buffer.from("plan"));
+  const intent = await retained.put(Buffer.from("init"));
+  const alternate = await retained.put(Buffer.from("next"));
+  const options = {
+    directory,
+    helperRoot: join(directory, "helpers"),
+    ref: { run: "r", worker: "w", assignment: 1 },
+    ownerEpoch: "epoch",
+    artifacts: retained,
+  };
+  const owner = new WorkspaceOperations(options);
+  await owner.initialize(plan);
+  await owner.intendSetup(intent);
+  const replay = new WorkspaceOperations({
+    ...options,
+    artifacts: {
+      put: (bytes) => retained.put(bytes),
+      async read(ref) {
+        Object.assign(ref, alternate);
+        return retained.read(ref);
+      },
+    },
+  });
+  await assert.rejects(replay.read(), { code: "owner_unconfirmed" });
+  assert.deepEqual((await owner.read())?.setup, intent);
+});
 
 test("setup selection preserves explicit policy and locked-manager detection", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pinata-setup-resolution-")));

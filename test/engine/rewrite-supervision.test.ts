@@ -12,11 +12,14 @@ import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { supervisedSessionProcesses } from "../../engine/agent/processes.ts";
+import { digestBytes } from "../../engine/storage/io.ts";
 import { cleanupReceiptSchema } from "../../engine/contracts/backend.ts";
 import {
   attachSupervisor,
   launchSupervised,
   observeProcess,
+  publicSupervisorId,
   reconcileSupervisor,
   stopSupervisor,
   SupervisorLaunchError,
@@ -26,10 +29,12 @@ import {
   type SupervisorIdentity,
 } from "../../engine/backends/supervision/index.ts";
 import { supervisorIdentitySchema } from "../../engine/backends/supervision/contracts.ts";
+import { writeEnrollment } from "../../engine/backends/supervision/evidence.ts";
 import {
   observeProcesses,
   observeScope,
   remainingActivity,
+  StopObservations,
 } from "../../engine/backends/supervision/processes.ts";
 import { ControlClient } from "../../engine/backends/supervision/client.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
@@ -132,6 +137,246 @@ function output(events: SupervisorEvent[], stream: "stdout" | "stderr" = "stdout
     )
     .join("");
 }
+
+test(
+  "inspections recheck bytes and repair replaced enrollment files",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const path = join(directory, "enrollment.json");
+    const other = join(directory, "other");
+    const value = { supervisor: randomUUID(), enrolled: [] };
+    const expected = JSON.stringify(value);
+    const inspect = () => writeEnrollment(directory, value, true);
+    const metadata = () => fs.promises.lstat(path, { bigint: true });
+    await writeEnrollment(directory, value, false);
+    const original = await metadata();
+    await inspect();
+    assert.equal((await metadata()).ino, original.ino);
+    await writeFile(path, expected.replace("enrolled", "overrode"));
+    await inspect();
+    assert.equal(await readFile(path, "utf8"), expected);
+    assert.notEqual((await metadata()).ino, original.ino);
+    await fs.promises.link(path, other);
+    await inspect();
+    assert.equal((await metadata()).nlink, 1n);
+    await fs.promises.unlink(path);
+    await fs.promises.symlink(other, path);
+    await inspect();
+    assert((await metadata()).isFile());
+    await fs.promises.chmod(path, 0o644);
+    await inspect();
+    assert.equal((await metadata()).mode & 0o777n, 0o600n);
+    await fs.promises.unlink(path);
+    await inspect();
+    assert.equal(await readFile(path, "utf8"), expected);
+    assert.equal(await readFile(other, "utf8"), expected);
+  },
+);
+
+test(
+  "an unchanged enrollment still needs both successful syncs",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const path = join(directory, "enrollment.json");
+    const value = { supervisor: randomUUID(), enrolled: [] };
+    await writeEnrollment(directory, value, false);
+    const open = fs.promises.open;
+    for (const failed of [path, directory]) {
+      const failure = new Error("Lost enrollment sync");
+      const mock = t.mock.method(
+        fs.promises,
+        "open",
+        async (target: string, flags: string | number) => {
+          const file = await open(target, flags);
+          if (target === failed)
+            t.mock.method(file, "sync", async () => {
+              throw failure;
+            });
+          return file;
+        },
+      );
+      try {
+        syncBuiltinESMExports();
+        await assert.rejects(writeEnrollment(directory, value, true), (error) => error === failure);
+      } finally {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      await writeEnrollment(directory, value, true);
+    }
+  },
+);
+
+test(
+  "a replacement during enrollment sync cannot satisfy the inspection",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const directory = await temporaryDirectory(t);
+    const path = join(directory, "enrollment.json");
+    const value = { supervisor: randomUUID(), enrolled: [] };
+    await writeEnrollment(directory, value, false);
+    const original = await readFile(path, "utf8");
+    const replacement = join(directory, "replacement");
+    await writeFile(replacement, original.replace("enrolled", "overrode"), { mode: 0o600 });
+    const open = fs.promises.open;
+    const mock = t.mock.method(
+      fs.promises,
+      "open",
+      async (target: string, flags: string | number, mode?: number) => {
+        const file = await open(target, flags, mode);
+        if (target === path) {
+          const sync = file.sync.bind(file);
+          t.mock.method(file, "sync", async () => {
+            await sync();
+            await fs.promises.rename(replacement, path);
+          });
+        }
+        return file;
+      },
+    );
+    try {
+      syncBuiltinESMExports();
+      await writeEnrollment(directory, value, true);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    await assert.rejects(fs.promises.stat(replacement), { code: "ENOENT" });
+    assert.equal(await readFile(path, "utf8"), original);
+  },
+);
+
+test(
+  "a guardian serializes inspect and fresh enrollment, including after an unsuccessful write",
+  { skip: !posix, timeout: 20_000 },
+  async (t) => {
+    const { handle, events } = await launch(t, "hold");
+    await until(() => output(events).endsWith("\n"), "payload ready");
+    const path = join(handle.identity.directory, "enrollment.json");
+    await fs.promises.unlink(path);
+    await fs.promises.mkdir(path);
+    await assert.rejects(handle.inspect());
+    await fs.promises.rmdir(path);
+    const pid = JSON.parse(output(events)).payload;
+    await Promise.all([handle.inspect(), handle.enroll(pid), handle.inspect()]);
+    const record = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(record.supervisor, handle.identity.id);
+    assert(record.enrolled.some((entry: { pid: number }) => entry.pid === pid));
+    const receipt = await handle.stop({
+      reason: "Checked enrollment",
+      graceMs: 10,
+      confirmationMs: 2000,
+    });
+    assert.equal(receipt.status, "stopped");
+  },
+);
+
+test(
+  "a session stops independent shell guardians together and drains failed evidence imports",
+  { skip: !posix, timeout: 30_000 },
+  async (t) => {
+    const storeDirectory = await temporaryDirectory(t);
+    const owners: SupervisorIdentity[] = [];
+    const imports = new Set<string>();
+    let resume = () => {};
+    const held = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let missing: string | undefined;
+    let waiting = 0;
+    const scope = supervisedSessionProcesses({
+      attemptId: "session",
+      ownerEpoch: randomUUID(),
+      storeDirectory,
+      artifacts: {
+        async put(bytes) {
+          const digest = digestBytes(bytes);
+          const record = JSON.parse(Buffer.from(bytes).toString("utf8"));
+          if (record.identity) owners.push(supervisorIdentitySchema.parse(record.identity));
+          else {
+            imports.add(record.supervisor);
+            if (!missing && record.supervisor === owners.at(-1)?.id) {
+              missing = digest;
+              throw new Error("Failed to save one shell observation");
+            }
+            waiting++;
+            await held;
+            waiting--;
+          }
+          return { digest, size: bytes.length };
+        },
+        async read() {
+          throw new Error("Unexpected artifact read");
+        },
+      },
+    });
+    try {
+      for (let i = 0; i < 2; i++) {
+        const outcome = await scope.bash.exec("true", storeDirectory, { onData() {} });
+        assert.equal(outcome.exitCode, 0);
+      }
+      const stopping = scope.stop();
+      assert.equal(scope.stop(), stopping);
+      await until(() => imports.size === 2 && waiting === 5, "both sets of shell evidence");
+      assert.equal(await Promise.race([stopping, setImmediate("waiting")]), "waiting");
+      resume();
+      const receipt = cleanupReceiptSchema.parse(await stopping);
+      assert.equal(waiting, 0);
+      assert.equal(receipt.status, "unconfirmed");
+      assert.deepEqual(receipt.reasons, ["Failed to save one shell observation"]);
+      assert.deepEqual(receipt.identities, owners.map(publicSupervisorId));
+      const saved = await Promise.all(
+        owners.map(async ({ directory }) => {
+          const file = await readFile(join(directory, "cleanup.json"), "utf8");
+          return cleanupReceiptSchema.parse(JSON.parse(file).receipt);
+        }),
+      );
+      assert.deepEqual(
+        receipt.evidence,
+        saved.flatMap((record) => record.evidence).filter((ref) => ref.digest !== missing),
+      );
+      await assert.rejects(scope.bash.exec("true", storeDirectory, { onData() {} }), /stopping/);
+    } finally {
+      resume();
+      await scope.stop();
+    }
+  },
+);
+
+test(
+  "failure to import a partial shell launch cannot confirm cleanup",
+  { skip: !posix, timeout: 30_000 },
+  async (t) => {
+    const storeDirectory = await temporaryDirectory(t);
+    const scope = supervisedSessionProcesses({
+      attemptId: "partial",
+      ownerEpoch: randomUUID(),
+      storeDirectory,
+      artifacts: {
+        async put() {
+          throw new Error("Artifact store unavailable");
+        },
+        async read() {
+          throw new Error("Unexpected artifact read");
+        },
+      },
+    });
+    try {
+      await assert.rejects(
+        scope.bash.exec("true", storeDirectory, { onData() {} }),
+        /Artifact store unavailable/,
+      );
+    } finally {
+      const receipt = cleanupReceiptSchema.parse(await scope.stop());
+      assert.equal(receipt.status, "unconfirmed");
+      assert.equal(receipt.identities.length, 1);
+      assert.match(receipt.identities[0], /^guardian:/);
+      assert(receipt.reasons.includes("Artifact store unavailable"));
+    }
+  },
+);
 
 test(
   "control file changes wake a reader without relay traffic and missing directories still allow relay",
@@ -361,6 +606,21 @@ test(
         observer.close();
       }
     }
+    const large = "x".repeat(128 * 1024) + "🍬" + "z".repeat(4095);
+    publisher.publishActivity({ kind: "activity", source: "fixture", ordinal: 1001, text: large });
+    await publisher.flush();
+    const reconnected = new ProcessSignals(handle.identity, "coordinator");
+    try {
+      await reconnected.connect();
+      assert.deepEqual(reconnected.activity, {
+        source: "fixture",
+        ordinal: 1001,
+        offset: 5000 + large.length,
+        text: large.slice(-4096),
+      });
+    } finally {
+      reconnected.close();
+    }
     assert.doesNotMatch(await readFile(join(directory, "events.jsonl"), "utf8"), /token/);
     const client = await ControlClient.open(handle.identity, () => {});
     try {
@@ -416,6 +676,82 @@ for (const disconnectedStops of [1, 2])
       }
     },
   );
+
+test(
+  "stop checks share only a pending enumeration and recover from an earlier scan failure",
+  { skip: process.platform !== "linux", timeout: 15_000 },
+  async (t) => {
+    const observations = new StopObservations();
+    let started = () => {};
+    let release = () => {};
+    const reading = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let scans = 0;
+    const mock = t.mock.method(fs.promises, "readdir", async (path: string) => {
+      assert.equal(path, "/proc");
+      if (++scans === 1) {
+        started();
+        await held;
+        throw new Error("process table unavailable");
+      }
+      return fs.readdirSync(path);
+    });
+    syncBuiltinESMExports();
+    try {
+      const early = Promise.allSettled([observations.scan(), observations.scan()]);
+      await reading;
+      const late = Promise.all([observations.scan(), observations.scan()]);
+      await setImmediate();
+      await setImmediate();
+      assert.equal(scans, 1);
+      release();
+      for (const result of await early) {
+        assert(result.status === "rejected");
+        assert.match(result.reason.message, /process table unavailable/);
+      }
+      const [first, second] = await late;
+      assert.equal(scans, 2);
+      assert.equal(first, second);
+      assert(first.some((row) => row.pid === process.pid));
+      assert.notEqual(await observations.scan(), first);
+      assert.equal(scans, 3);
+    } finally {
+      release();
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+test(
+  "an acknowledged stop and closed guardian still require independent process evidence",
+  { skip: process.platform !== "linux", timeout: 15_000 },
+  async (t) => {
+    const { handle, events } = await launch(t, "hold");
+    await until(() => output(events).includes("payload"), "payload readiness");
+    const mock = t.mock.method(fs.promises, "readdir", async (path: string) => {
+      if (path === "/proc") throw new Error("blocked final scan");
+      return fs.readdirSync(path);
+    });
+    syncBuiltinESMExports();
+    try {
+      const receipt = await handle.stop({ graceMs: 10 });
+      await handle.closed;
+      assert(receipt.status === "unconfirmed");
+      assert.match(receipt.reasons.join(" "), /blocked final scan/);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    await until(() => stopped(handle.identity.process.pid), "guardian shutdown");
+    const recovered = await reconcileSupervisor(handle.identity, { reason: "Repeat final scan" });
+    assert.equal(recovered.status, "stopped", JSON.stringify(recovered));
+  },
+);
 
 test(
   "Linux identifies one process without enumerating the host and keeps full scans for membership",

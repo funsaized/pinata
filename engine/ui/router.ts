@@ -10,6 +10,7 @@ import { deliveryFeedback, recoverySummary, type Delivery } from "./feedback.ts"
 import { randomUUID } from "node:crypto";
 import { resumeConversation } from "../contracts/conversation-cursor.ts";
 import {
+  activityTail,
   assignmentKey,
   commandEnvelopeSchema,
   type Assignment,
@@ -29,20 +30,27 @@ import {
   type SurfaceReply,
 } from "../contracts/index.ts";
 import {
+  assignmentCount,
   assignmentOrder,
+  occupiedCount,
+  queuedCount,
+  firstAssignmentKey,
+  firstOutstandingAssignment,
+  nestedWorkerIds,
   dependentAssignments,
-  occupiedAssignments,
-  queuedAssignments,
+  outstandingAssignments,
   readinessFor,
 } from "../core/indexes.ts";
 import { ProjectionCursor } from "../core/state.ts";
 import { type RuntimeSource, surfaceError } from "../sources/runtime.ts";
 import {
-  assignments,
+  decisionGroups,
   fleetFilters,
   matchesFleetFilter,
   isFinished,
   needsAttention,
+  projectDecisions,
+  showsProgress,
   steerTarget,
   type FleetFilter,
 } from "./projection.ts";
@@ -50,6 +58,26 @@ import { type PaletteName } from "./palette.ts";
 import { buildTree, type TreeNode } from "./tree.ts";
 import { CompletionRows } from "./completion.ts";
 import { ConversationViewport } from "./viewport.ts";
+
+function matchesSearch(
+  state: CoreState,
+  assignment: Assignment,
+  search: string,
+  withinField = !search.includes(" "),
+): boolean {
+  const { task, ref } = assignment;
+  if (task.includes(search)) return true;
+  const worker = state.workers[ref.worker];
+  // IDs are lowercase ASCII. Only a query with a space can cross
+  // the separator between an ID and the task.
+  if (withinField)
+    return (
+      worker.id.includes(search) ||
+      worker.agent.includes(search) ||
+      task.toLowerCase().includes(search)
+    );
+  return `${worker.id} ${worker.agent} ${task}`.toLowerCase().includes(search);
+}
 
 export type ScreenName = "main" | "fleet" | "conversation";
 export type MessageAction = "send" | "steer" | "follow_up" | "continue";
@@ -107,6 +135,7 @@ export class ScreenRouter {
   discoveryError?: string;
   private openedFleet = false;
   private noticeText = "";
+  private compactNotice?: string;
   noticeTone: "success" | "warning" = "warning";
   fleetScroll = 0;
   fleetPageSize = 1;
@@ -120,30 +149,41 @@ export class ScreenRouter {
   help = false;
   helpScroll = 0;
   focusedDependency?: string;
+  private lastDependencies?: {
+    selection: string;
+    prerequisites?: boolean;
+    dependents?: boolean;
+    focused?: string;
+    focusMatters: boolean;
+    rows: DependencyRow[];
+  };
   private readonly dependencyDisclosure = new Map<string, boolean>();
   private revealedAssignment?: AssignmentRef;
   private readonly dependencyHistory: FleetLocation[] = [];
   private conversationFleetLocation?: FleetLocation;
   private restoredExpandedGroups?: ReadonlySet<DependencyGroup>;
+  private readonly workerOrder = new WeakMap<TreeNode[], AssignmentRef[]>();
   private readonly positions = new WeakMap<TreeNode[], Map<Assignment, number>>();
   private openRows?: Assignment[];
   private finishedAlerts?: Set<Assignment>;
   private fleetCache?: {
-    messages: CoreState["messages"];
-    cancelled: CoreState["cancelled"];
+    decisions: ReturnType<typeof decisionGroups>;
     latest: CoreState["latest"];
-    matched: Assignment[];
+    matched: Assignment[] | "finished";
     filter: FleetFilter;
     ascii: boolean;
     completing: number;
     revealed?: AssignmentRef;
     nodes: TreeNode[];
   };
+  private beforeSearch?: ScreenRouter["fleetCache"];
   private searchCache?: {
+    prior?: { search: string; matched: Assignment[] };
     workers: CoreState["workers"];
     assignments: CoreState["assignments"];
     search: string;
-    all: Assignment[];
+    all?: Assignment[];
+    additions?: Assignment[];
     matched: Assignment[];
   };
   actions = false;
@@ -173,7 +213,10 @@ export class ScreenRouter {
   private alive = true;
   private connected = false;
   private generation = 0;
-  private readonly activityOrdinals = new Map<string, number>();
+  private readonly activitySources = new Map<
+    string,
+    AssignmentRef & { key: string; ordinal: number }
+  >();
   private epoch: string;
   private localPalette = false;
   private readonly observedTimes = new Map<string, { start: number; end?: number }>();
@@ -220,6 +263,11 @@ export class ScreenRouter {
   get notice(): string {
     return this.noticeText;
   }
+  noticeForWidth(width: number): string {
+    return this.compactNotice && width < this.noticeText.length
+      ? this.compactNotice
+      : this.noticeText;
+  }
   get project(): string | undefined {
     return this.options.project;
   }
@@ -227,6 +275,7 @@ export class ScreenRouter {
     this.delivery = undefined;
     this.stopping = undefined;
     this.noticeText = text;
+    this.compactNotice = undefined;
     this.noticeTone = "warning";
   }
 
@@ -243,9 +292,14 @@ export class ScreenRouter {
         this.progress.clear();
       }
       this.cancelPreview();
-      this.notice = connected
-        ? "Reconnected to the owning runtime; retained drafts are unchanged"
-        : "Connection unavailable. /reconnect refreshes authority; drafts and pending receipt IDs are retained";
+      if (connected) this.notice = "Reconnected. Drafts kept.";
+      else {
+        const retry = this.source.reconnect ? " /reconnect refreshes access." : "";
+        this.notice = "Disconnected." + retry + " Drafts and pending receipt IDs are retained.";
+        this.compactNotice = this.source.reconnect
+          ? "Disconnected. /reconnect"
+          : "Disconnected. Drafts kept.";
+      }
       this.changed();
       if (connected) {
         this.receive(this.source.snapshot());
@@ -257,11 +311,7 @@ export class ScreenRouter {
     if (this.alive) this.unsubscribe = unsubscribe;
     else unsubscribe();
     await this.loadSettings();
-    if (
-      this.alive &&
-      this.source.capabilities.control &&
-      !Object.keys(this.viewState.workers).length
-    ) {
+    if (this.alive && this.source.capabilities.control && !this.hasWorkers) {
       try {
         const reply = await this.source.request({
           method: "query",
@@ -306,7 +356,7 @@ export class ScreenRouter {
       this.generation++;
       this.activity.clear();
       this.progress.clear();
-      this.activityOrdinals.clear();
+      this.activitySources.clear();
       this.cancelPreview();
       this.previews.clear();
       this.clearTiming();
@@ -342,15 +392,29 @@ export class ScreenRouter {
     }
     if (event.kind === "activity") {
       if (this.mode === "lean") return;
-      const key = assignmentKey(event.ref);
-      const source = `${this.epoch}/${event.source}`;
-      if ((this.activityOrdinals.get(source) ?? -1) >= event.ordinal) return;
-      this.activityOrdinals.set(source, event.ordinal);
-      if (this.activityOrdinals.size > 256)
-        this.activityOrdinals.delete(this.activityOrdinals.keys().next().value ?? "");
+      // Owner changes clear the whole table. A source's ordinal spans
+      // assignments, but its encoded key is reusable only for the same ref.
+      const { source, ref, ordinal } = event;
+      const previous = this.activitySources.get(source);
+      if (previous && previous.ordinal >= ordinal) return;
+      let key: string;
+      if (
+        previous &&
+        previous.run === ref.run &&
+        previous.worker === ref.worker &&
+        previous.assignment === ref.assignment
+      ) {
+        key = previous.key;
+        previous.ordinal = ordinal;
+      } else {
+        key = assignmentKey(ref);
+        this.activitySources.set(source, { ...ref, key, ordinal });
+        if (this.activitySources.size > 256)
+          this.activitySources.delete(this.activitySources.keys().next().value ?? "");
+      }
       this.activity.set(
         key,
-        `${event.snapshot ? "" : (this.activity.get(key) ?? "")}${event.text}`.slice(-4096),
+        activityTail(event.snapshot ? "" : (this.activity.get(key) ?? ""), event.text),
       );
       const evicted = this.activity.size > 64 ? this.activity.keys().next().value : undefined;
       if (evicted !== undefined) this.activity.delete(evicted);
@@ -371,19 +435,16 @@ export class ScreenRouter {
       this.restoreProgress(event.progress);
     } else if (!changedOwner && event.revision <= this.viewState.revision) return;
     else if (!changedOwner && event.revision === this.viewState.revision + 1) {
-      // The cursor may reuse its private tables. Save the row and the
-      // readiness facts we need from this revision before advancing.
+      // The cursor may reuse its private tables. Read readiness before advancing.
       const { transition } = event;
-      if (transition.kind === "assignment_state")
-        edited = previous.assignments[assignmentKey(transition.ref)];
       if (transition.kind === "settled") {
         const key = assignmentKey(transition.result.ref);
-        edited = previous.assignments[key];
         blocked = dependentAssignments(previous, key)
           .filter((row) => readinessFor(previous, assignmentKey(row.ref)) === "dependency")
           .map((row) => row.ref);
       }
-      this.cursor.advance(transition, event.revision);
+      edited = this.cursor.advance(transition, event.revision);
+      projectDecisions(previous, this.viewState, transition);
     } else {
       // A gap or a new owner requires an authoritative reset. Ordinary commits
       // use the shared reducer without copying the full retained run state.
@@ -391,13 +452,22 @@ export class ScreenRouter {
       this.receive(this.source.snapshot());
       return;
     }
+    // Questions and control events can reorder links even when
+    // the cursor reuses its assignment table.
+    this.lastDependencies = undefined;
     // Single additions can reuse the cursor's private assignment table.
     // The sequence counter still advances on every admission.
     const added = previous.nextSequence !== this.viewState.nextSequence;
     const assignmentsChanged =
       added || edited !== undefined || previous.assignments !== this.viewState.assignments;
-    if (assignmentsChanged || event.kind === "snapshot") this.refreshFleetRows(edited);
-    if (event.kind === "committed" && !this.affectsView(event.transition, previous)) return;
+    if (assignmentsChanged || event.kind === "snapshot") {
+      const admitted =
+        event.kind === "committed" && event.transition.kind === "accepted" && added
+          ? event.transition.assignments
+          : undefined;
+      this.refreshFleetRows(edited, admitted);
+    }
+    if (event.kind === "committed" && !this.affectsView(event.transition, edited)) return;
     if (event.kind === "committed" && this.source.capabilities.live && this.connectionAvailable)
       this.completions.observe(event.transition, this.viewState);
     if (event.kind === "committed" && event.transition.kind === "assignment_state") {
@@ -442,7 +512,7 @@ export class ScreenRouter {
     if (!this.selected && !this.definition) this.selected = this.firstAssignment();
     const previousSelection = this.selected && assignmentKey(this.selected);
     if (this.screen === "fleet") {
-      this.selectVisible();
+      this.reconcileSelection(previousSelection);
       if (previousSelection !== (this.selected && assignmentKey(this.selected))) {
         this.cancelWorkspaceFocus();
         this.cancelPatch();
@@ -468,16 +538,13 @@ export class ScreenRouter {
     // Keep the text current for the first frame after that action ends.
     return (
       this.completions.mayShow(key) &&
-      !(
-        this.viewState.assignments[key]?.execution.phase === "running" &&
-        this.progress.get(key)?.current
-      )
+      !(this.progress.get(key)?.current && showsProgress(this.viewState.assignments[key]))
     );
   }
 
   // Always reduce the committed event. Skip selection, preview and paint work
   // only when its fields cannot change this screen, its actions or feedback.
-  private affectsView(transition: Transition, previous: CoreState): boolean {
+  private affectsView(transition: Transition, edited: Assignment | undefined): boolean {
     const details =
       this.screen === "fleet"
         ? this.details
@@ -500,7 +567,7 @@ export class ScreenRouter {
       case "backend_enrolled":
         return false;
       case "cleanup_observed":
-        return previous.assignments !== this.viewState.assignments;
+        return edited !== undefined;
       case "inbox_not_delivered":
       case "inbox_state":
         return this.delivery?.id === transition.messageId;
@@ -547,17 +614,33 @@ export class ScreenRouter {
         dependentAssignments(this.viewState, assignmentKey(selected.ref)).length),
     );
   }
-  dependencyRows(): DependencyRow[] {
+  dependencyRows(): readonly DependencyRow[] {
     const ref = this.selected;
     if (!ref || this.selectedBranchCollapsed) return [];
-    return dependencyRows(
-      this.viewState,
-      dependencyLinks(this.viewState, ref),
-      (group) =>
-        this.dependencyDisclosure.get(this.disclosureKey(ref, group)) ??
-        (this.restoredExpandedGroups?.has(group) || undefined),
-      this.focusedDependency,
+    const state = this.viewState;
+    const selection = assignmentKey(ref);
+    const disclosure = (group: DependencyGroup) =>
+      this.dependencyDisclosure.get(this.disclosureKey(ref, group)) ??
+      (this.restoredExpandedGroups?.has(group) || undefined);
+    const prerequisites = disclosure("prerequisites");
+    const dependents = disclosure("dependents");
+    const focused = this.focusedDependency;
+    const previous = this.lastDependencies;
+    if (
+      previous?.selection === selection &&
+      previous.prerequisites === prerequisites &&
+      previous.dependents === dependents &&
+      (!previous.focusMatters || previous.focused === focused)
+    )
+      return previous.rows;
+    const rows = dependencyRows(state, dependencyLinks(state, ref), disclosure, focused);
+    // Focus only changes default disclosure for a fully completed group.
+    const focusMatters = rows.some(
+      (row) =>
+        row.kind === "group" && row.total === row.completed && disclosure(row.group) === undefined,
     );
+    this.lastDependencies = { selection, prerequisites, dependents, focused, focusMatters, rows };
+    return rows;
   }
   private disclosureKey(ref: AssignmentRef, group: DependencyGroup): string {
     return group + assignmentKey(ref);
@@ -653,7 +736,7 @@ export class ScreenRouter {
         this.revealedAssignment = undefined;
         const key = assignmentKey(parent);
         this.collapsed.add(key);
-        this.fleetCache = undefined;
+        this.clearFleetTree();
         if (this.fleetIndex(parent) < 0) this.revealedAssignment = parent;
         this.navigate("fleet", parent);
       } else if (
@@ -831,34 +914,45 @@ export class ScreenRouter {
     return true;
   }
   cycleWorker(direction: number): void {
-    const visible = this.screen === "fleet" ? this.fleetAssignments() : undefined;
-    const workers = visible
-      ? [...new Set(visible.map((assignment) => assignment.ref.worker))]
-      : Object.keys(this.viewState.workers);
+    if (this.screen === "fleet") {
+      const nodes = this.fleetNodes(this.fleetCache?.ascii);
+      let visible = this.workerOrder.get(nodes);
+      if (!visible) {
+        // Preserve the first appearance of each worker in the tree but
+        // visit its last visible assignment. New filters produce new nodes.
+        const last = new Map<string, AssignmentRef>();
+        for (const { assignment } of nodes) last.set(assignment.ref.worker, assignment.ref);
+        visible = [...last.values()];
+        this.workerOrder.set(nodes, visible);
+      }
+      if (!visible.length) return;
+      const index = this.selected
+        ? visible.findIndex((ref) => ref.worker === this.selected?.worker)
+        : 0;
+      this.navigate(this.screen, visible[(index + direction + visible.length) % visible.length]);
+      return;
+    }
+    const workers = Object.keys(this.viewState.workers);
     if (!workers.length) return;
     const selected = this.selected ? workers.indexOf(this.selected.worker) : 0;
     const worker = workers[(selected + direction + workers.length) % workers.length];
     this.navigate(this.screen, {
       run: this.viewState.run,
       worker,
-      assignment:
-        visible?.filter((assignment) => assignment.ref.worker === worker).at(-1)?.ref.assignment ??
-        this.viewState.latest[worker],
+      assignment: this.viewState.latest[worker],
     });
   }
   cycleAssignment(direction: number): void {
     if (!this.selected) return;
-    const history = assignments(this.viewState).filter(
-      (assignment) => assignment.ref.worker === this.selected?.worker,
-    );
-    const current = history.findIndex(
-      (assignment) =>
-        assignmentKey(assignment.ref) === assignmentKey(this.selected as AssignmentRef),
-    );
-    this.navigate(
-      "conversation",
-      history[(current + direction + history.length) % history.length]?.ref,
-    );
+    const { worker, assignment } = this.selected;
+    // The reducer accepts exactly latest + 1 and never renumbers history.
+    const latest = this.viewState.latest[worker];
+    if (!latest) return;
+    const next = (assignment - 1 + direction) % latest;
+    this.navigate("conversation", {
+      ...this.selected,
+      assignment: (next < 0 ? next + latest : next) + 1,
+    });
   }
   // A reveal, collapse or filter creates new nodes. Within that projection
   // the same lookup drives navigation, selection and the visible row window.
@@ -871,14 +965,68 @@ export class ScreenRouter {
     if (!assignment) return -1;
     let positions = this.positions.get(nodes);
     if (!positions) {
+      // A new team usually keeps focus in the first few rows. Finished
+      // also uses the complete index to track edits outside the filter.
+      if (this.filter !== "finished") {
+        const end = Math.min(24, nodes.length);
+        for (let i = 0; i < end; i++) if (nodes[i].assignment === assignment) return i;
+      }
       positions = new Map();
       for (let i = 0; i < nodes.length; i++) positions.set(nodes[i].assignment, i);
       this.positions.set(nodes, positions);
     }
     return positions.get(assignment) ?? -1;
   }
+  // Commits often arrive between frames. A direct match stays visible
+  // unless a collapsed ancestor can hide it.
+  private reconcileSelection(key: string | undefined): void {
+    const state = this.viewState;
+    const row = key && state.assignments[key];
+    if (
+      row &&
+      !(this.collapsed.size && state.workers[row.ref.worker].parentAssignment) &&
+      matchesFleetFilter(state, row, this.filter) &&
+      (!this.search || matchesSearch(state, row, this.search.toLowerCase()))
+    )
+      return;
+    // When focus leaves a flat queue we only need its first remaining
+    // row. Branches, reveals and searches need the actual tree.
+    if (
+      (this.filter === "unfinished" || this.filter === "queued") &&
+      !this.search &&
+      !this.searching &&
+      !this.revealedAssignment &&
+      !nestedWorkerIds(state).length
+    ) {
+      this.selected = firstOutstandingAssignment(state, this.filter)?.ref;
+      return;
+    }
+    this.selectVisible();
+  }
+  // The next admission can still change the counters even while no
+  // row can appear in this filter. A revealed dependency can bypass it.
+  private mayHaveFleetRows(): boolean {
+    if (this.revealedAssignment) return true;
+    const state = this.viewState;
+    switch (this.filter) {
+      case "working":
+        return occupiedCount(state) > 0;
+      case "finished":
+        return queuedCount(state) + occupiedCount(state) < this.assignmentCount;
+      case "attention":
+        return queuedCount(state) < this.assignmentCount || decisionGroups(state).bySender.size > 0;
+      case "queued":
+        return queuedCount(state) > 0;
+      case "unfinished":
+        return queuedCount(state) + occupiedCount(state) > 0;
+    }
+  }
   private selectVisible(): void {
     const nodes = this.fleetNodes(this.fleetCache?.ascii);
+    if (!nodes.length) {
+      this.selected = undefined;
+      return;
+    }
     if (this.fleetIndex(this.selected, nodes) >= 0) return;
     // Ancestors are included for context, prefer an actual match.
     const matches = this.search ? new Set(this.matchingAssignments()) : undefined;
@@ -890,23 +1038,28 @@ export class ScreenRouter {
     this.selected = (first ?? nodes[0])?.assignment.ref;
   }
   fleetAssignments(): Assignment[] {
-    return this.fleetNodes(this.fleetCache?.ascii).map((node) => node.assignment);
+    return this.visibleFleet().map((node) => node.assignment);
+  }
+  visibleFleet(): readonly TreeNode[] {
+    return this.fleetNodes(this.fleetCache?.ascii);
   }
   private firstAssignment(): AssignmentRef | undefined {
-    const first = assignmentOrder(this.viewState)[0];
+    const first = firstAssignmentKey(this.viewState);
     return first ? this.viewState.assignments[first].ref : undefined;
   }
+  get hasWorkers(): boolean {
+    return this.assignmentCount > 0 || Object.keys(this.viewState.workers).length > 0;
+  }
   get assignmentCount(): number {
-    return assignmentOrder(this.viewState).length;
+    return assignmentCount(this.viewState);
   }
   unfinishedAssignments(): Assignment[] {
-    // Occupancy includes ended rows still waiting on confirmed cleanup.
-    return (this.openRows ??= [
-      ...queuedAssignments(this.viewState),
-      ...occupiedAssignments(this.viewState),
-    ].sort((a, b) => a.sequence - b.sequence));
+    return (this.openRows ??= outstandingAssignments(this.viewState));
   }
   get finishedAttentionCount(): number {
+    return this.finishedAttention().size;
+  }
+  private finishedAttention(): ReadonlySet<Assignment> {
     if (!this.finishedAlerts) {
       this.finishedAlerts = new Set();
       const state = this.viewState;
@@ -915,11 +1068,57 @@ export class ScreenRouter {
         if (isFinished(row) && needsAttention(state, row)) this.finishedAlerts.add(row);
       }
     }
-    return this.finishedAlerts.size;
+    return this.finishedAlerts;
   }
-  private refreshFleetRows(edited?: Assignment): void {
-    this.searchCache = undefined;
+  private clearFleetTree(): void {
     this.fleetCache = undefined;
+    this.beforeSearch = undefined;
+  }
+  // A change to execution leaves all searchable fields intact. Refresh
+  // a match so the caller sees the new row. A snapshot replaces all rows.
+  private refreshSearch(added?: readonly Assignment[], edited?: Assignment): void {
+    const cached = this.searchCache;
+    const state = this.viewState;
+    if (
+      !cached?.search ||
+      !this.search ||
+      (!added && !edited) ||
+      (edited && matchesSearch(state, edited, cached.search))
+    ) {
+      this.searchCache = undefined;
+      return;
+    }
+    if (!edited || (cached.prior && matchesSearch(state, edited, cached.prior.search)))
+      cached.prior = undefined;
+    cached.all = undefined;
+    cached.assignments = state.assignments;
+    cached.workers = state.workers;
+    // Admission appends in sequence order. Collect hits until a frame
+    // needs them, without mutating results already returned to a caller.
+    if (!added) return;
+    for (const assignment of added) {
+      const row = state.assignments[assignmentKey(assignment.ref)];
+      if (matchesSearch(state, row, cached.search)) {
+        cached.additions ??= [];
+        cached.additions.push(row);
+      }
+    }
+  }
+
+  private refreshFleetRows(edited?: Assignment, added?: readonly Assignment[]): void {
+    this.refreshSearch(added, edited);
+    // An active worker can appear on Finished as a parent or a revealed
+    // dependency. Keep the tree only if we know the edited row was absent
+    // and it still doesn't belong. New assignments and snapshots reset it.
+    const cached = this.fleetCache;
+    if (
+      edited &&
+      cached?.matched === "finished" &&
+      !isFinished(this.viewState.assignments[assignmentKey(edited.ref)]) &&
+      this.positions.get(cached.nodes)?.has(edited) === false
+    )
+      this.beforeSearch = undefined;
+    else this.clearFleetTree();
     this.openRows = undefined;
     if (!edited) {
       this.finishedAlerts = undefined;
@@ -941,29 +1140,73 @@ export class ScreenRouter {
     if (edited.execution.phase === "queued") for (const ref of edited.after) update(ref);
   }
   fleetNodes(ascii = false, showCompletions = false): TreeNode[] {
-    const completing = showCompletions ? this.completions.size : 0;
-    const needsHistory =
-      this.search || completing || this.filter === "finished" || this.filter === "attention";
-    const matched = needsHistory ? this.matchingAssignments() : this.unfinishedAssignments();
+    const completing = showCompletions && this.filter !== "finished" ? this.completions.size : 0;
+    if (!completing && !this.mayHaveFleetRows()) return [];
+    const matched = this.search
+      ? this.matchingAssignments()
+      : this.filter === "finished"
+        ? "finished"
+        : this.unfinishedAssignments();
+    // Keep the tree Esc can restore only while editing. Both trees expire
+    // on a new snapshot, assignment change or branch toggle.
+    if (this.searching) this.beforeSearch ??= this.fleetCache;
+    else if (this.beforeSearch) {
+      if (this.beforeSearch.matched === matched) this.fleetCache = this.beforeSearch;
+      this.beforeSearch = undefined;
+    }
     const cached = this.fleetCache;
-    const { messages, cancelled, latest } = this.viewState;
+    const decisions = decisionGroups(this.viewState);
+    const { latest } = this.viewState;
     if (
       cached?.matched === matched &&
       (this.filter !== "attention" ||
-        (cached.messages === messages &&
-          cached.cancelled === cancelled &&
-          cached.latest === latest)) &&
+        (cached.decisions === decisions && cached.latest === latest)) &&
       cached.completing === completing &&
       cached.filter === this.filter &&
       cached.revealed === this.revealedAssignment &&
       cached.ascii === ascii
     )
       return cached.nodes;
-    const include = matched.filter(
-      (assignment) =>
-        matchesFleetFilter(this.viewState, assignment, this.filter) ||
-        (completing > 0 && this.completions.has(assignmentKey(assignment.ref))),
-    );
+    const source = matched === "finished" ? this.matchingAssignments() : matched;
+    const include =
+      this.filter === "unfinished" &&
+      !completing &&
+      !this.revealedAssignment &&
+      (!this.search ||
+        queuedCount(this.viewState) + occupiedCount(this.viewState) === this.assignmentCount)
+        ? source
+        : source.filter(
+            (assignment) =>
+              matchesFleetFilter(this.viewState, assignment, this.filter) ||
+              (this.search &&
+                completing > 0 &&
+                this.completions.has(assignmentKey(assignment.ref))),
+          );
+    // Without a search only two kinds of finished rows belong alongside
+    // active work. A clean success can animate but never needs attention.
+    if (!this.search && (completing || this.filter === "attention")) {
+      const size = include.length;
+      if (this.filter === "attention")
+        for (const row of this.finishedAttention()) include.push(row);
+      if (completing)
+        for (const key of this.completions.finishing())
+          include.push(this.viewState.assignments[key]);
+      if (include.length !== size) include.sort((a, b) => a.sequence - b.sequence);
+    }
+    // The query may have removed rows only from other filters. Reuse
+    // the layout and navigation indexes when every visible row is identical.
+    if (
+      cached?.ascii === ascii &&
+      cached.filter === this.filter &&
+      !this.revealedAssignment &&
+      !cached.revealed &&
+      !this.collapsed.size &&
+      cached.nodes.length === include.length &&
+      include.every((row, index) => row === cached.nodes[index].assignment)
+    ) {
+      this.fleetCache = { ...cached, decisions, latest, matched, completing };
+      return cached.nodes;
+    }
     const revealedPath = new Set<string>();
     let revealed = this.revealedAssignment;
     if (revealed) {
@@ -997,8 +1240,7 @@ export class ScreenRouter {
       : nodes;
     this.fleetCache = {
       completing,
-      messages,
-      cancelled,
+      decisions,
       latest,
       matched,
       filter: this.filter,
@@ -1011,7 +1253,9 @@ export class ScreenRouter {
   moveFleetSelection(amount: number): void {
     if (this.focusedDependency || amount > 0) {
       const dependencies = this.dependencyRows();
-      const index = dependencies.findIndex((row) => row.key === this.focusedDependency);
+      const index = !this.focusedDependency
+        ? -1
+        : dependencies.findIndex((row) => row.key === this.focusedDependency);
       const next = dependencies[index + amount];
       if (next) return this.focusDependency(next.key);
       if (index >= 0 && amount < 0) return this.focusDependency();
@@ -1029,25 +1273,41 @@ export class ScreenRouter {
         ? previous
         : undefined;
     const search = this.search.toLowerCase();
+    if (cached?.additions) {
+      cached.matched = cached.matched.concat(cached.additions);
+      cached.additions = undefined;
+    }
     if (cached?.search === search) return cached.matched;
-    const all =
-      cached?.all ?? assignmentOrder(this.viewState).map((key) => this.viewState.assignments[key]);
+    // An extension of a miss still misses. Keep the shorter prefix so
+    // backspace can reuse it too. Admissions above may add new matches.
+    if (cached && !cached.matched.length && search.startsWith(cached.search)) return cached.matched;
+    if (cached?.prior?.search === search) {
+      const { matched } = cached.prior;
+      this.searchCache = { ...cached, search, matched, prior: undefined };
+      return matched;
+    }
     // Only a prefix extension after case folding can narrow the last result.
     // Reuse its identity when all rows match so typing keeps the same tree.
-    const source = cached && search.startsWith(cached.search) ? cached.matched : all;
+    const narrower = cached && search.startsWith(cached.search);
+    const source = narrower
+      ? cached.matched
+      : (cached?.all ??
+        assignmentOrder(this.viewState).map((key) => this.viewState.assignments[key]));
+    const withinField = !search.includes(" ");
     const filtered = search
-      ? source.filter((assignment) => {
-          const worker = this.viewState.workers[assignment.ref.worker];
-          return `${worker.id} ${worker.agent} ${assignment.task}`.toLowerCase().includes(search);
-        })
-      : all;
+      ? source.filter((assignment) =>
+          matchesSearch(this.viewState, assignment, search, withinField),
+        )
+      : source;
     const matched = filtered.length === source.length ? source : filtered;
     this.searchCache = {
+      prior:
+        this.searching && narrower ? { search: cached.search, matched: cached.matched } : undefined,
       assignments: this.viewState.assignments,
       workers: this.viewState.workers,
       search,
       matched,
-      all,
+      all: narrower ? cached.all : source,
     };
     return matched;
   }
@@ -1096,7 +1356,7 @@ export class ScreenRouter {
   collapse(value: boolean): void {
     if (!this.selected) return;
     const key = assignmentKey(this.selected);
-    this.fleetCache = undefined;
+    this.clearFleetTree();
     if (value) this.collapsed.add(key);
     else this.collapsed.delete(key);
     this.refreshView();
@@ -1417,6 +1677,7 @@ export class ScreenRouter {
       let cursor = more ? view.page?.cursor : undefined;
       let entries = more ? [...(view.page?.entries ?? [])] : [];
       let page: ConversationQueryResult;
+      let resume: ReturnType<typeof resumeConversation>;
       do {
         const reply = await this.source.request({
           method: "query",
@@ -1462,15 +1723,30 @@ export class ScreenRouter {
           return;
         }
         if (!cursor && view.follow && view.page) {
-          const resume = resumeConversation(view.page, page);
-          if (resume) {
-            entries = view.page.entries.slice(0, resume.offset);
-            cursor = resume.cursor;
+          resume = resumeConversation(view.page, page);
+          if (resume?.start) {
+            entries = view.page.entries.slice(0, resume.start.offset);
+            cursor = resume.start.cursor;
             continue;
           }
         }
         for (const entry of page.entries) entries.push(entry);
         cursor = page.cursor;
+        // Read through the changed chunks first. The final request checks
+        // the signed range before replacing anything on screen.
+        if (
+          view.follow &&
+          view.page &&
+          cursor &&
+          !page.complete &&
+          resume?.tail &&
+          entries.length >= resume.tail.from &&
+          entries.length < resume.tail.offset
+        ) {
+          entries = entries.concat(view.page.entries.slice(entries.length, resume.tail.offset));
+          cursor = resume.tail.cursor;
+          resume = undefined;
+        }
       } while (view.follow && !page.complete && cursor);
       view.page = { ...page, entries };
       if (view.follow) view.newOutput = false;
@@ -1852,6 +2128,7 @@ Run git diff ${worktree.base} and git status --short to inspect current files.`,
     this.unsubscribe?.();
     this.disconnect?.();
     this.clearTiming();
+    this.lastDependencies = undefined;
     this.listeners.clear();
   }
 }

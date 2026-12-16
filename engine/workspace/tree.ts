@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   digestValue,
+  artifactRefSchema,
   DomainError,
   type ArtifactPort,
   type RepositoryObservation,
@@ -8,7 +9,7 @@ import {
   type WorkspaceManifest,
 } from "../contracts/index.ts";
 import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
-import { validateManifest } from "./capture.ts";
+import { observedManifest } from "./manifest.ts";
 import { GitCommands, nulPaths } from "./git.ts";
 import { repository } from "./location.ts";
 
@@ -92,7 +93,7 @@ export async function manifestAtTree(
     for (let start = 0; start < batch.length; start += 32) {
       const references = await mapFileBatch(contents.slice(start, start + 32), async (bytes) => {
         signal?.throwIfAborted();
-        return artifacts.put(bytes);
+        return artifactRefSchema.parse(await artifacts.put(bytes));
       });
       for (const [index, blob] of references.entries()) {
         const { objectId, files } = batch[start + index];
@@ -103,16 +104,13 @@ export async function manifestAtTree(
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const after = await repository(root, git, signal);
   if (!after) throw new DomainError("conflict", "Repository disappeared during tree capture");
-  return validateManifest({
-    schemaVersion: 1,
-    entries,
-    repository: after,
-    observation: {
+  return observedManifest(
+    { entries, repository: after },
+    {
       startedAt,
       endedAt: new Date().toISOString(),
-      fingerprint: digestValue({ entries, repository: after }),
       status: digestValue(before) === digestValue(after) ? "stable" : "unstable",
       scope: [`Git tree ${tree ?? "empty"}`],
     },
-  });
+  );
 }

@@ -6,7 +6,7 @@ import { createPaint } from "../../engine/ui/palette.ts";
 import { fleetWidget, renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { PinataScreen } from "../../engine/ui/screen.ts";
-import { MemoryTerminal, UiSource, uiState } from "./rewrite-ui-fixture.ts";
+import { MemoryTerminal, tick, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 const ref = (worker = 1, assignment = 1): AssignmentRef => ({
   run: "ui-run",
@@ -358,4 +358,246 @@ test("search preserves the exact ancestor chain, branch order and a collapsed se
   router.moveFleetBranch("left");
   assert.deepEqual(router.selected, ref(3));
   assert(router.selectedBranchCollapsed);
+});
+
+test("widget frames and assignment switches ignore unrelated history but retain finished ancestors", async (t) => {
+  const state = uiState(130);
+  const first = state.assignments[assignmentKey(ref(2))];
+  for (const row of Object.values(state.assignments))
+    row.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  const current = ref(2, 2);
+  state.assignments[assignmentKey(current)] = {
+    ...first,
+    ref: current,
+    after: [first.ref],
+    sequence: state.nextSequence++,
+    execution: { phase: "running" },
+  };
+  state.latest[current.worker] = 2;
+  state.workers[current.worker].parentAssignment = ref();
+  const router = new ScreenRouter(new UiSource(state));
+  t.after(() => router.dispose());
+  let reads = 0;
+  for (const row of Object.values(router.state.assignments).slice(2, 130)) {
+    for (const field of ["ref", "execution"] as const) {
+      const value = row[field];
+      Object.defineProperty(row, field, {
+        get() {
+          reads++;
+          return value;
+        },
+      });
+    }
+  }
+  const frame = fleetWidget(router.viewState, { width: 120, paint }).join("\n");
+  assert.match(frame, /worker-1\/1.*completed.*\n.*worker-2\/2.*running/);
+  assert.equal(reads, 0, "compact widget");
+  router.navigate("conversation", current);
+  for (const direction of [1, -1]) {
+    router.cycleAssignment(direction);
+    assert.deepEqual(router.selected, ref(2));
+    router.cycleAssignment(direction);
+    assert.deepEqual(router.selected, current);
+    await tick();
+  }
+  assert.equal(reads, 0, "adjacent assignment and wraparound");
+});
+
+test("Fleet switches to the last visible assignment in worker order and refreshes it on a snapshot", async (t) => {
+  const source = new UiSource(uiState(3));
+  const state = source.state;
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", ref(3));
+  router.cycleWorker(1);
+  assert.deepEqual(router.selected, ref());
+  const next = ref(1, 2);
+  state.latest[next.worker] = 2;
+  state.assignments[assignmentKey(next)] = {
+    ...state.assignments[assignmentKey(ref())],
+    ref: next,
+    after: [ref()],
+    sequence: state.nextSequence++,
+    task: "later",
+  };
+  await source.emit(source.snapshot());
+  router.cycleWorker(-1);
+  assert.deepEqual(router.selected, ref(3));
+  router.cycleWorker(1);
+  assert.deepEqual(router.selected, next);
+  router.search = "Inspect";
+  router.cycleWorker(-1);
+  router.cycleWorker(1);
+  assert.deepEqual(router.selected, ref());
+  router.cycleAssignment(-1);
+  assert.equal(router.screen, "conversation");
+  assert.deepEqual(router.selected, next);
+});
+
+test("editing Fleet search reuses the same visible tree, one previous query and the unfiltered view", async (t) => {
+  const state = uiState(5);
+  for (const [index, row] of Object.values(state.assignments).entries()) {
+    if (index === 4) continue;
+    row.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+    row.task = "module " + (index < 2 ? "parser" : "server");
+  }
+  const source = new UiSource(state);
+  const router = new ScreenRouter(source);
+  await router.start();
+  const tui = new TuiAltScreen(new MemoryTerminal());
+  tui.requestRender = () => {};
+  const screen = new PinataScreen({ router, tui, main() {} });
+  t.after(() => {
+    screen.dispose();
+    router.dispose();
+  });
+  router.navigate("fleet");
+  router.setFilter("finished");
+  const all = router.fleetNodes();
+  screen.handleInput("/");
+  screen.handleInput("module");
+  assert.equal(router.fleetNodes(), all, "only an unfinished row was excluded");
+  assert.equal(router.matchingAssignments().length, 4);
+  screen.handleInput(" p");
+  const pair = router.matchingAssignments();
+  assert.equal(pair.length, 2);
+  screen.handleInput("x");
+  assert.equal(router.matchingAssignments().length, 0);
+  screen.handleInput("\x7f");
+  assert.equal(router.matchingAssignments(), pair);
+  screen.handleInput("\x1b");
+  assert.equal(router.fleetNodes(), all);
+
+  screen.handleInput("/");
+  screen.handleInput("server");
+  state.assignments[assignmentKey(ref(5))].execution = {
+    phase: "ended",
+    reason: "completed",
+    cleanup: "confirmed",
+  };
+  state.revision++;
+  await source.emit(source.snapshot());
+  screen.handleInput("\x1b");
+  assert.deepEqual(
+    router.fleetAssignments().map((row) => row.ref),
+    [ref(), ref(2), ref(3), ref(4), ref(5)],
+  );
+});
+
+test("Fleet search matches folded text across worker, agent and Unicode task boundaries", (t) => {
+  const state = uiState(4);
+  const tasks = ["ΣΟΣ review", "İstanbul", "test É 🧁", "ΟΣΑ"];
+  for (const [index, row] of Object.values(state.assignments).entries()) row.task = tasks[index];
+  const router = new ScreenRouter(new UiSource(state));
+  t.after(() => router.dispose());
+  router.searching = true;
+  const rows = Object.values(state.assignments);
+  for (const query of [
+    "worker",
+    "WORKER-1 F",
+    "1 fixture ΣΟΣ",
+    "fixture ",
+    "ΣΟ",
+    "ΣΟΣ",
+    "οσ",
+    "ος",
+    "ΟΣΑ",
+    "ΟΣ",
+    "i",
+    "i\u0307",
+    "İSTANBUL",
+    "é",
+    " É ",
+    "🧁",
+    "fix",
+    "ture t",
+    " ",
+    "",
+  ]) {
+    router.search = query;
+    const expected = rows.filter(({ ref, task }) =>
+      [ref.worker, state.workers[ref.worker].agent, task]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.toLowerCase()),
+    );
+    assert.deepEqual(router.matchingAssignments(), expected, query);
+  }
+});
+
+test("the compact widget counts the queue without reading unrelated waiting rows", (t) => {
+  const state = uiState(260);
+  const parent = ref(259);
+  const working = ref(260);
+  state.assignments[assignmentKey(parent)].execution = {
+    phase: "ended",
+    reason: "failed",
+    cleanup: "unconfirmed",
+  };
+  state.assignments[assignmentKey(working)].execution = { phase: "running" };
+  state.workers[working.worker].parentAssignment = parent;
+  state.workers[working.worker].depth = 1;
+  state.messages.question = {
+    id: "question",
+    requestDigest: "a".repeat(64),
+    from: working,
+    text: "Which?",
+    decision: "wait",
+    to: "coordinator",
+    revision: 1,
+  };
+  const router = new ScreenRouter(new UiSource(state));
+  t.after(() => router.dispose());
+  const options = { width: 120, paint, motion: "off" as const };
+  const expected = fleetWidget(state, options);
+  const text = expected.join("\n");
+  assert.match(text, /worker-259\/1/);
+  assert.match(text, /worker-260\/1/);
+  assert.match(text, /2 need attention/);
+  assert.match(text, /258 queued/);
+  let reads = 0;
+  for (const row of Object.values(router.state.assignments).slice(0, 258)) {
+    const { execution } = row;
+    Object.defineProperty(row, "execution", {
+      get() {
+        reads++;
+        return execution;
+      },
+    });
+  }
+  assert.deepEqual(fleetWidget(router.viewState, options), expected);
+  assert.equal(reads, 0);
+});
+
+test("a filled widget counts attention beyond the four visible rows in sequence order", () => {
+  const state = uiState(7);
+  const rows = Object.values(state.assignments);
+  for (const row of rows) row.execution = { phase: "preparing" };
+  rows[5].execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  state.assignments = Object.fromEntries(Object.entries(state.assignments).reverse());
+  const text = fleetWidget(state, { width: 120, paint }).join("\n");
+  assert.match(text, /worker-1\/1.*\n.*worker-2\/1/);
+  assert.match(text, /worker-4\/1/);
+  assert.doesNotMatch(text, /worker-[567]\//);
+  assert.match(text, /1 needs attention/);
+  assert.match(text, /3 more assignments/);
+});
+
+test("the compact Fleet hint keeps its count and full command when the terminal narrows", () => {
+  for (const count of [5, 24, 104]) {
+    const state = uiState(count);
+    for (const row of Object.values(state.assignments)) row.execution = { phase: "preparing" };
+    for (const ascii of [true, false]) {
+      const render = (width: number) =>
+        fleetWidget(state, { width, paint, ascii }).map(stripTerminalSequences).join("\n");
+      const hidden = count - 4;
+      const noun = count === 5 ? "assignment" : "assignments";
+      for (const width of [120, 60]) assert(render(width).includes(`${hidden} more ${noun} `));
+      assert(render(30).includes(`${hidden} more`));
+      for (const width of [36, 32, 31, 30, 24, 16, 12, 7])
+        assert.match(render(width), /\/pinata\s*$/);
+      assert.doesNotMatch(render(6), /\/pi/);
+    }
+  }
 });

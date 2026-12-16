@@ -1,12 +1,11 @@
+import { SerialQueue } from "./serial-queue.ts";
 import { constants, type BigIntStats } from "node:fs";
 import { mkdir, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import {
-  checkpointSchema,
   type CoreState,
   type Checkpoint,
-  journalFrameSchema,
   journalRecordSchema,
   manifestSchema,
   type ArtifactRef,
@@ -14,8 +13,14 @@ import {
   type Manifest,
   type Transition,
 } from "../contracts/index.ts";
-import { replayTransitions } from "../core/state.ts";
-import { isFrozenSnapshot, isValidatedTransition } from "../core/snapshot.ts";
+import { replayForOwner, replayTransitions } from "../core/state.ts";
+import {
+  freezeOwned,
+  isFrozenSnapshot,
+  isLargeAcceptance,
+  isValidatedTransition,
+  type StateSnapshots,
+} from "../core/snapshot.ts";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
 import {
   digestBytes,
@@ -24,11 +29,15 @@ import {
   replaceProjection,
   StorageError,
   syncDirectory,
+  syncExistingProjection,
   type FaultHook,
 } from "./io.ts";
+import { finishReplay, verifyCheckpoint, type VerifiedCheckpoint } from "./replay.ts";
 import { CheckpointEncoder } from "./checkpoint.ts";
+import { digestLargeRecord } from "./large-record.ts";
 import { fileBatches } from "./file-batches.ts";
-import { inspectStore, verifyArtifact, verifyArtifactBytes } from "./journal.ts";
+import { inspectForOwner, verifyArtifact, verifyChunkReferences } from "./journal.ts";
+import { verifyArtifactBytes } from "./artifact-reader.ts";
 import { isConversationManifest, parseConversationManifest } from "./conversation.ts";
 import { assertOwner, claimOwner, releaseOwner, type OwnerClaim } from "./owner.ts";
 
@@ -57,6 +66,8 @@ function detachEnvelope<T extends AppendRequest>(request: T): T {
   return { ...request, transition, artifacts: structuredClone(request.artifacts) };
 }
 
+type Restored = { state: CoreState; checkpointRevision: number };
+
 type ArtifactVersion = Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;
 
 function sameArtifactVersion(left: ArtifactVersion, right: ArtifactVersion): boolean {
@@ -78,30 +89,31 @@ export class DurableStore {
   readonly manifest: Manifest;
   readonly owner: OwnerClaim;
   readonly replayWarnings: readonly string[];
-  private readonly projection?: CoreState;
+  private projection?: CoreState;
+  private readonly restoredFile?: VerifiedCheckpoint["file"];
   private committed: JournalFrame[];
-  private readonly journal: FileHandle;
+  private journal?: FileHandle;
   private journalVersion: ArtifactVersion;
   private readonly requests: Map<string, JournalFrame>;
-  private readonly checkpoints = new CheckpointEncoder();
+  private checkpoints = new CheckpointEncoder();
   private readonly artifactChildren = new Map<string, ArtifactRef[]>();
   private readonly publishedArtifacts = new Map<string, ArtifactVersion>();
   private readonly fault?: FaultHook;
-  private pending: Promise<void> = Promise.resolve();
+  private readonly queue = new SerialQueue();
   private publications?: { inputs: Map<string, Buffer>; bytes: number; result: Promise<void> };
   private uncertain = false;
-  private closed = false;
 
   private constructor(options: {
     directory: string;
     manifest: Manifest;
     owner: OwnerClaim;
     frames: JournalFrame[];
+    requests: Map<string, JournalFrame>;
     journal: FileHandle;
     journalVersion: ArtifactVersion;
     fault?: FaultHook;
     replayWarnings: string[];
-    projection?: CoreState;
+    projection?: VerifiedCheckpoint;
   }) {
     this.directory = options.directory;
     this.manifest = Object.freeze(options.manifest);
@@ -109,11 +121,11 @@ export class DurableStore {
     this.committed = options.frames;
     this.journal = options.journal;
     this.journalVersion = options.journalVersion;
-    this.requests = new Map();
-    for (const frame of options.frames) this.requests.set(frame.record.requestId, frame);
+    this.requests = options.requests;
     this.fault = options.fault;
     this.replayWarnings = Object.freeze(options.replayWarnings);
-    this.projection = options.projection;
+    this.projection = options.projection?.state;
+    this.restoredFile = options.projection?.file;
   }
 
   static async open(options: OpenStoreOptions): Promise<DurableStore> {
@@ -145,40 +157,23 @@ export class DurableStore {
         "manifest",
         options.fault,
       );
-    const inspection = await inspectStore(directory);
+    const inspection = await inspectForOwner(directory);
     if (inspection.tail.length)
       throw new StorageError(
         "commit_unknown",
         "Incomplete journal tail requires explicit isolation before reopening",
       );
     const replayWarnings: string[] = [];
-    let projection: CoreState | undefined;
+    let projection: VerifiedCheckpoint | undefined;
     const checkpointBytes = await readOptional(join(directory, "checkpoints", "latest.json"));
     if (checkpointBytes) {
       try {
-        const checkpoint = checkpointSchema.parse(JSON.parse(checkpointBytes.toString("utf8")));
-        const expectedDigest = checkpoint.revision
-          ? inspection.frames[checkpoint.revision - 1]?.digest
-          : "";
-        if (checkpoint.digest !== expectedDigest)
-          throw new Error("Checkpoint does not match the journal chain");
-        if (checkpoint.projection === "core") {
-          const saved = checkpoint.snapshot;
-          if (!saved) throw new Error("Checkpoint projection is missing its snapshot");
-          // A checksum binds bytes to a revision, not their meaning. Preserve
-          // semantic corruption detection before using a rebuildable projection.
-          const expected = replayTransitions(manifest.run, inspection.frames, {
-            through: checkpoint.revision,
-          });
-          if (digestValue(saved) !== digestValue(expected))
-            throw new Error("Checkpoint state does not match journal");
-          projection = expected;
-        } else if (checkpoint.state) {
-          const snapshot = await verifyArtifact(directory, checkpoint.state);
-          const frames = journalFrameSchema.array().parse(JSON.parse(snapshot.toString("utf8")));
-          if (digestValue(frames) !== digestValue(inspection.frames.slice(0, checkpoint.revision)))
-            throw new Error("Checkpoint state does not match journal");
-        }
+        projection = await verifyCheckpoint(
+          directory,
+          manifest.run,
+          inspection.frames,
+          checkpointBytes,
+        );
       } catch (cause) {
         replayWarnings.push(
           `Ignored invalid checkpoint; replayed the authoritative journal: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -201,6 +196,7 @@ export class DurableStore {
         manifest,
         owner,
         frames: inspection.frames,
+        requests: inspection.requests,
         journal,
         journalVersion,
         fault: options.fault,
@@ -219,11 +215,24 @@ export class DurableStore {
 
   // Resume from the verified projection in this store. No journal frame
   // or mutable checkpoint table is exposed to the runtime.
-  restore(): { state: CoreState; checkpointRevision: number } {
+  restore(): Restored {
     return {
       state: replayTransitions(this.manifest.run, this.committed, { from: this.projection }),
       checkpointRevision: this.projection?.revision ?? 0,
     };
+  }
+
+  // Only the new runtime takes ownership of a freshly opened store.
+  // Hand it the private replay tables once. Later reads still rebuild
+  // detached projections from the authoritative frames.
+  async resume(): Promise<Restored> {
+    const from = this.projection;
+    this.projection = undefined;
+    const checkpointRevision = from?.revision ?? 0;
+    if (from?.revision === this.committed.length) return { state: from, checkpointRevision };
+    const state = await finishReplay(replayForOwner(this.manifest.run, this.committed, { from }));
+    if (state.revision > checkpointRevision) await this.assertOwner();
+    return { state, checkpointRevision };
   }
 
   // The durable writer already indexes every committed request. Compare
@@ -248,8 +257,23 @@ export class DurableStore {
     return structuredClone(this.committed.slice(revision, through));
   }
 
+  // The store owns each parsed transition. Only a deeply frozen live
+  // transition or a previous read can have frozen its root. Keep the rest
+  // of the journal record private, even when a reader leaves mid-replay.
+  committedTransition(revision: number): { digest: string; transition: Transition } {
+    const { digest, record } = this.committed[revision - 1];
+    const { transition } = record;
+    if (!Object.isFrozen(transition)) freezeOwned(transition);
+    return { digest, transition };
+  }
+
+  private requireJournal(): FileHandle {
+    if (!this.journal) throw new StorageError("owner_unconfirmed", "Store is closed");
+    return this.journal;
+  }
+
   async assertOwner(): Promise<void> {
-    if (this.closed) throw new StorageError("owner_unconfirmed", "Store is closed");
+    this.requireJournal();
     if (this.uncertain)
       throw new StorageError(
         "commit_unknown",
@@ -260,12 +284,7 @@ export class DurableStore {
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
     this.publications = undefined;
-    const result = this.pending.then(operation);
-    this.pending = result.then(
-      () => {},
-      () => {},
-    );
-    return result;
+    return this.queue.run(operation);
   }
 
   private async writeArtifact(bytes: Buffer, digest = digestBytes(bytes)): Promise<ArtifactRef> {
@@ -310,14 +329,17 @@ export class DurableStore {
       const after = await file.stat({ bigint: true });
       if (!sameArtifactVersion(before, after) || !bytes.equals(expected))
         throw new StorageError("conflict", `Published artifact changed: ${artifact.digest}`);
-      return after;
+      // Keep only the fields used in comparisons. A run can publish
+      // thousands of artifacts before its writer closes.
+      const { dev, ino, size, mtimeNs, ctimeNs } = after;
+      return { dev, ino, size, mtimeNs, ctimeNs };
     } finally {
       await file.close();
     }
   }
 
   async putArtifact(bytes: Uint8Array): Promise<ArtifactRef> {
-    const snapshot = Buffer.from(bytes);
+    const snapshot = Buffer.copyBytesFrom(bytes);
     const digest = digestBytes(snapshot);
     // A manifest can depend on an earlier chunk. Keep it, repeated paths,
     // journal appends and close ordered with respect to all preceding puts.
@@ -368,7 +390,7 @@ export class DurableStore {
     return verifyArtifactBytes(this.directory, artifact);
   }
 
-  private async verifyReference(artifact: ArtifactRef): Promise<void> {
+  private async verifyReference(artifact: ArtifactRef, verified?: Set<string>): Promise<void> {
     const published = this.publishedArtifacts.get(artifact.digest);
     if (published && published.size === BigInt(artifact.size)) {
       // Reuse only this owner's completed publication while its file identity,
@@ -377,12 +399,15 @@ export class DurableStore {
         bigint: true,
       }).catch(() => undefined);
       if (current && sameArtifactVersion(published, current)) {
-        for (const child of this.artifactChildren.get(artifact.digest) ?? [])
-          await this.verifyChunkReference(child);
+        const children = this.artifactChildren.get(artifact.digest);
+        if (children)
+          await verifyChunkReferences(children, verified, (child) =>
+            this.verifyChunkReference(child),
+          );
         return;
       }
     }
-    await verifyArtifact(this.directory, artifact);
+    await verifyArtifact(this.directory, artifact, verified);
   }
 
   private async verifyChunkReference(artifact: ArtifactRef): Promise<void> {
@@ -410,6 +435,7 @@ export class DurableStore {
     return this.serialize(async () => {
       await this.assertOwner();
       const staged = new Map<string, JournalFrame>();
+      const references = new Map<string, ArtifactRef>();
       const results: JournalFrame[] = [];
       let last = this.committed.at(-1);
       for (const input of inputs) {
@@ -439,10 +465,17 @@ export class DurableStore {
           transition: input.transition,
           artifacts: input.artifacts ?? [],
         });
-        for (const artifact of record.artifacts) await this.verifyReference(artifact);
+        for (const artifact of record.artifacts) {
+          const previous = references.get(artifact.digest);
+          if (previous && previous.size !== artifact.size)
+            throw new StorageError("conflict", `Conflicting sizes for artifact ${artifact.digest}`);
+          references.set(artifact.digest, artifact);
+        }
         const frame: JournalFrame = {
           record,
-          digest: digestValue(record),
+          digest: isLargeAcceptance(record.transition)
+            ? await digestLargeRecord(record)
+            : digestValue(record),
           commit: "pinata.commit.v1",
         };
         staged.set(input.requestId, frame);
@@ -450,12 +483,17 @@ export class DurableStore {
         results.push(frame);
       }
       if (!staged.size) return structuredClone(results);
+      // Different checkpoints can share most of their chunks. Share evidence
+      // only inside this group and always verify each manifest as a root.
+      const verified = references.size > 1 ? new Set<string>() : undefined;
+      for (const artifact of references.values()) await this.verifyReference(artifact, verified);
       try {
         await this.assertOwner();
+        const journal = this.requireJournal();
         const before = await stat(join(this.directory, "journal.jsonl"), { bigint: true });
         if (
           !sameArtifactVersion(before, this.journalVersion) ||
-          !sameArtifactVersion(before, await this.journal.stat({ bigint: true }))
+          !sameArtifactVersion(before, await journal.stat({ bigint: true }))
         )
           throw new StorageError("conflict", "Journal was edited or replaced while owned");
         let expectedSize = before.size;
@@ -468,18 +506,18 @@ export class DurableStore {
         for (const batch of batches) {
           const bytes = batch.length === 1 ? batch[0] : Buffer.concat(batch);
           await this.fault?.("journal.write.before");
-          await this.journal.writeFile(bytes);
+          await journal.writeFile(bytes);
           expectedSize += BigInt(bytes.length);
           await this.fault?.("journal.write.after");
         }
         await this.fault?.("journal.sync.before");
-        await this.journal.sync();
+        await journal.sync();
         await this.fault?.("journal.sync.after");
         await this.fault?.("journal.directory-sync.before");
         await syncDirectory(this.directory);
         await this.fault?.("journal.directory-sync.after");
         await this.assertOwner();
-        const after = await this.journal.stat({ bigint: true });
+        const after = await journal.stat({ bigint: true });
         if (
           after.size !== expectedSize ||
           !sameArtifactVersion(
@@ -507,13 +545,34 @@ export class DurableStore {
     });
   }
 
-  checkpoint(state?: CoreState): Promise<void> {
-    // Raw input must be validated and detached before returning to its caller.
-    // A proven frozen snapshot can wait its turn and yield during encoding.
-    const frozen = state && isFrozenSnapshot(state) ? state : undefined;
-    const captured = state && !frozen ? this.checkpoints.capture(state) : undefined;
+  // Only an unchanged owner can reuse its last verified checkpoint.
+  // Never apply this shortcut to caller-provided projections.
+  async confirmCheckpoint(revision: number): Promise<boolean> {
+    const expected = this.restoredFile;
+    if (expected?.revision !== revision) return false;
     return this.serialize(async () => {
-      const snapshot = frozen ? await this.checkpoints.captureForWrite(frozen) : captured;
+      if (revision !== this.committed.length) return false;
+      await this.assertOwner();
+      return syncExistingProjection(
+        join(this.directory, "checkpoints", "latest.json"),
+        expected,
+        "checkpoint",
+        this.fault,
+      );
+    });
+  }
+
+  checkpoint(state?: CoreState, snapshots?: StateSnapshots): Promise<void> {
+    // The runtime cannot publish another revision until its next append
+    // passes this store turn. Encode the current projection in batches.
+    // Raw caller input still needs a synchronous copy and validation.
+    const deferred = state && (snapshots || isFrozenSnapshot(state));
+    const captured = state && !deferred ? this.checkpoints.capture(state) : undefined;
+    return this.serialize(async () => {
+      this.requireJournal();
+      const snapshot = deferred
+        ? await this.checkpoints.captureForWrite(state, snapshots)
+        : captured;
       await this.assertOwner();
       if (
         snapshot &&
@@ -534,20 +593,29 @@ export class DurableStore {
       };
       // Checkpoints are rebuildable. A failed projection does not invalidate an
       // already-synced lifecycle transition or authorize new work on its own.
-      await replaceProjection(
-        join(this.directory, "checkpoints", "latest.json"),
-        snapshot ? snapshot.encode(checkpoint) : Buffer.from(JSON.stringify(checkpoint)),
-        "checkpoint",
-        this.fault,
-      );
+      const path = join(this.directory, "checkpoints", "latest.json");
+      if (snapshot) await snapshot.publish(checkpoint, path, this.fault);
+      else
+        await replaceProjection(
+          path,
+          Buffer.from(JSON.stringify(checkpoint)),
+          "checkpoint",
+          this.fault,
+        );
     });
   }
 
   close(options: { retainOwner?: boolean } = {}): Promise<void> {
     return this.serialize(async () => {
-      if (this.closed) return;
+      if (!this.journal) return;
       await this.journal.close();
-      this.closed = true;
+      // The closed handle can retain the async context of the close call.
+      this.journal = undefined;
+      // Closed readers still need the journal and projection. Only this
+      // writer can reuse its checkpoint bytes and publication proofs.
+      this.checkpoints = new CheckpointEncoder();
+      this.artifactChildren.clear();
+      this.publishedArtifacts.clear();
       if (this.uncertain) {
         throw new StorageError(
           "commit_unknown",

@@ -4,6 +4,7 @@ import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import {
   canonicalJson,
   digestValue,
+  type ArtifactRef,
   type BackendLaunch,
   type CleanupReceipt,
 } from "../contracts/index.ts";
@@ -14,6 +15,12 @@ import {
 } from "../backends/supervision/index.ts";
 import { readEvidence } from "../backends/supervision/evidence.ts";
 import type { SessionProcesses } from "../backends/in-process.ts";
+import { fileBatches, mapFileBatch } from "../storage/file-batches.ts";
+
+function failureReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replaceAll("\0", "�") || "Shell process cleanup failed";
+}
 
 export function supervisedSessionProcesses(
   launch: Pick<BackendLaunch, "attemptId" | "ownerEpoch" | "artifacts" | "storeDirectory">,
@@ -34,10 +41,35 @@ export function supervisedSessionProcesses(
     directory: string,
     cleanup: CleanupReceipt,
   ): Promise<CleanupReceipt> => {
-    const evidence = await Promise.all(
+    const imports = await Promise.allSettled(
       cleanup.evidence.map(async (ref) => launch.artifacts.put(await readEvidence(directory, ref))),
     );
-    return { ...cleanup, evidence };
+    const evidence: ArtifactRef[] = [];
+    const reasons = cleanup.status === "unconfirmed" ? [...cleanup.reasons] : [];
+    for (const result of imports) {
+      if (result.status === "fulfilled") evidence.push(result.value);
+      else reasons.push(failureReason(result.reason));
+    }
+    // A failed import must still contribute its identity to the session
+    // receipt, including when the guardian never authorized a payload.
+    return reasons.length
+      ? { ...cleanup, status: "unconfirmed", reasons, evidence }
+      : { ...cleanup, evidence };
+  };
+
+  const stopProcess = async (handle: SupervisedProcess): Promise<CleanupReceipt> => {
+    try {
+      const cleanup = await handle.stop({ reason: "Worker cleanup" });
+      return await importEvidence(handle.identity.directory, cleanup);
+    } catch (error) {
+      return {
+        status: "unconfirmed",
+        ownerEpoch: launch.ownerEpoch,
+        identities: [handle.identity.id],
+        evidence: [],
+        reasons: [failureReason(error)],
+      };
+    }
   };
 
   const operation = (executable: string, args: (command: string) => string[]): BashOperations => ({
@@ -101,7 +133,7 @@ export function supervisedSessionProcesses(
               ownerEpoch: launch.ownerEpoch,
               identities: [],
               evidence: [],
-              reasons: [error instanceof Error ? error.message : String(error)],
+              reasons: [failureReason(error)],
             });
           throw error;
         },
@@ -150,24 +182,11 @@ export function supervisedSessionProcesses(
         // registered spawn has reached a handle or a typed cleanup result.
         await Promise.allSettled(starting);
         const receipts = [...launchFailures];
-        for (const handle of handles) {
-          try {
-            receipts.push(
-              await importEvidence(
-                handle.identity.directory,
-                await handle.stop({ reason: "Worker cleanup" }),
-              ),
-            );
-          } catch (error) {
-            receipts.push({
-              status: "unconfirmed",
-              ownerEpoch: launch.ownerEpoch,
-              identities: [handle.identity.id],
-              evidence: [],
-              reasons: [error instanceof Error ? error.message : String(error)],
-            });
-          }
-        }
+        // Overlap independent grace periods. Bound concurrent evidence
+        // reads and keep receipts in enrollment order even on failure.
+        for (const batch of fileBatches(handles, { maxFiles: 16 }))
+          receipts.push(...(await mapFileBatch(batch, stopProcess)));
+        handles.clear();
         const evidence = receipts.flatMap((receipt) => receipt.evidence);
         const identities = receipts.flatMap((receipt) => receipt.identities);
         const reasons = receipts.flatMap((receipt) =>

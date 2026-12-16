@@ -11,7 +11,7 @@ import { captureManifest, writeTree } from "../workspace/capture.ts";
 import { gitLine, type GitCommands } from "../workspace/git.ts";
 import { readIncluded } from "../workspace/include.ts";
 import { repository } from "../workspace/location.ts";
-import { verifiedArtifact } from "./files.ts";
+import { verifiedArtifact } from "./artifacts.ts";
 
 // Selection happens only for an explicit apply. The worktree may have changed
 // since its worker finished; no assignment claims to preserve those file bytes.
@@ -30,7 +30,7 @@ export async function selectWorktree(request: {
 }> {
   const { ref, worktree, destination, artifacts, git, signal } = request;
   const plan = workspacePlanSchema.parse(
-    JSON.parse(Buffer.from(await verifiedArtifact(artifacts, worktree.plan)).toString("utf8")),
+    JSON.parse((await verifiedArtifact(artifacts, worktree.plan)).toString("utf8")),
   );
   if (
     plan.mode !== "worktree" ||

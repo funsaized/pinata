@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -19,13 +22,19 @@ import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import {
   canonicalJson,
+  digestValue,
+  type WorkspaceEntry,
+  type WorkspaceManifest,
   workspacePlanSchema,
   type ArtifactPort,
+  type ArtifactRef,
 } from "../../engine/contracts/index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
+import { SupervisedProcess } from "../../engine/backends/supervision/index.ts";
 import { verifyArtifact } from "../../engine/storage/journal.ts";
 import { WorkspaceLayer } from "../../engine/workspace/index.ts";
-import { GitCommands, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
+import { gitNoticeSchema, gitRequestSchema } from "../../engine/workspace/git-protocol.ts";
+import { GitCommands, GitFailure, gitLine, recoverGitCleanup } from "../../engine/workspace/git.ts";
 import { captureManifest, readManifest, writeTree } from "../../engine/workspace/capture.ts";
 import { manifestAtTree } from "../../engine/workspace/tree.ts";
 import {
@@ -82,6 +91,100 @@ async function fixture(t: TestContext, gitRepository = true) {
   return { directory, root, artifacts, git, setup };
 }
 
+test("aborting at Git dispatch stops the live service before it can accept input", async (t) => {
+  const { root, git } = await fixture(t);
+  const controller = new AbortController();
+  const write = SupervisedProcess.prototype.writeInput;
+  let accepted = false;
+  t.mock.method(
+    SupervisedProcess.prototype,
+    "writeInput",
+    async function (this: SupervisedProcess, text: string) {
+      controller.abort(new Error("Cancelled at dispatch"));
+      await write.call(this, text);
+      accepted = true;
+    },
+  );
+  await assert.rejects(
+    git.run(root, ["hash-object", "-w", "--stdin"], {
+      input: "never accepted",
+      signal: controller.signal,
+    }),
+    /Supervisor is stopping/,
+  );
+  assert.equal(accepted, false);
+  assert.equal((await git.close()).status, "stopped");
+  assert.equal((await readdir(join(git.directory, "requests"))).length, 1);
+  assert.deepEqual(await readdir(join(git.directory, "results")), []);
+});
+
+test(
+  "a Git service exit fails the pending command and stops queued work",
+  { timeout: 30_000 },
+  async (t) => {
+    const { root, git, artifacts, setup } = await fixture(t);
+    const head = await git.run(root, ["rev-parse", "HEAD"]);
+    const write = t.mock.method(
+      SupervisedProcess.prototype,
+      "writeInput",
+      async function (this: SupervisedProcess) {
+        await this.closeInput();
+      },
+    );
+    const [current, queued] = await Promise.allSettled([
+      git.run(root, ["rev-parse", "HEAD"]),
+      git.run(root, ["rev-parse", "HEAD"]),
+    ]);
+    assert(current.status === "rejected" && current.reason instanceof GitFailure);
+    assert.match(current.reason.message, /before command completion/);
+    assert.equal(current.reason.cleanup.status, "stopped");
+    assert(queued.status === "rejected");
+    assert.match(String(queued.reason), /Git command scope is closed/);
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal((await readdir(join(git.directory, "requests"))).length, 2);
+    assert.equal((await readdir(join(git.directory, "results"))).length, 1);
+    const receipt = await git.close();
+    assert.equal(receipt.status, "stopped");
+    assert(receipt.evidence.length > 0);
+    for (const ref of receipt.evidence) await artifacts.read(ref);
+    assert.equal(gitLine(head.stdout), await setup("rev-parse", "HEAD"));
+  },
+);
+
+test(
+  "a Git reply delivered before service exit still gets verified",
+  { timeout: 30_000 },
+  async (t) => {
+    const { root, git, setup } = await fixture(t);
+    const head = await setup("rev-parse", "HEAD");
+    const send = SupervisedProcess.prototype.writeInput;
+    t.mock.method(
+      SupervisedProcess.prototype,
+      "writeInput",
+      async function (this: SupervisedProcess, text: string) {
+        let output = "";
+        const notice = new Promise<void>((resolve) => {
+          const remove = this.events((event) => {
+            if (event.kind !== "output" || event.stream !== "stdout") return;
+            output += Buffer.from(event.data, "base64").toString("utf8");
+            if (!output.endsWith("\n")) return;
+            remove();
+            resolve();
+          });
+        });
+        await send.call(this, text);
+        await notice;
+        assert.equal(output, text);
+        await this.closeInput();
+        await this.exit;
+      },
+    );
+    const result = await git.run(root, ["rev-parse", "HEAD"]);
+    assert.equal(gitLine(result.stdout), head);
+    assert.equal((await git.close()).status, "stopped");
+  },
+);
+
 test("checkout observation combines repository facts and falls back for ambiguous records", async (t) => {
   const { root, directory, git, setup } = await fixture(t);
   const commands: string[] = [];
@@ -113,6 +216,56 @@ test("checkout observation combines repository facts and falls back for ambiguou
   assert.equal(unborn.head, null);
   assert.equal(unborn.indexDigest, null);
   assert(unborn.branch);
+});
+
+test("checkout rechecks require a matching direct HEAD before trusting the joined reply", async (t) => {
+  const { root, git, setup } = await fixture(t);
+  const current = await repository(root, git);
+  assert(current?.branch && current.head);
+  const joined =
+    [
+      current.objectFormat,
+      root,
+      current.commonDirectory,
+      current.gitDirectory,
+      "files",
+      current.head,
+      current.branch,
+    ].join("\n") + "\n";
+  const run = git.run.bind(git);
+  let reply = joined;
+  const commands: string[] = [];
+  git.run = async (cwd, args, options) => {
+    commands.push(args[0]);
+    if (args.includes("--symbolic-full-name"))
+      return { code: 0, stdout: Buffer.from(reply), stderr: "" };
+    return run(cwd, args, options);
+  };
+  const check = () => repository(root, git, undefined, current);
+  const head = join(current.gitDirectory, "HEAD");
+  const file = await readFile(head, "utf8");
+  assert.deepEqual(await check(), current);
+  if (file === "ref: " + current.branch + "\n") assert.deepEqual(commands, ["rev-parse"]);
+  for (const variant of [
+    joined + "extra\n",
+    joined.replace("\nfiles\n", "\nreftable\n"),
+    joined.replace("\nfiles\n", "\n--show-ref-format\n"),
+  ]) {
+    commands.length = 0;
+    reply = variant;
+    assert.deepEqual(await check(), current);
+    assert(commands.includes("symbolic-ref"));
+  }
+  reply = joined;
+  await setup("branch", "other", current.head);
+  await setup("symbolic-ref", "HEAD", "refs/heads/other");
+  assert.equal((await check())?.branch, "refs/heads/other");
+  await setup("symbolic-ref", "refs/heads/redirect", "refs/heads/other");
+  await setup("symbolic-ref", "HEAD", "refs/heads/redirect");
+  assert.equal((await check())?.branch, "refs/heads/other");
+  await setup("symbolic-ref", "HEAD", "refs/heads/unborn");
+  await setup("symbolic-ref", "refs/heads/HEAD", current.branch);
+  assert.equal((await check())?.branch, "refs/heads/unborn");
 });
 
 test("the host captures one worktree base per team and sees an edit in the next command", async (t) => {
@@ -367,6 +520,75 @@ test(
   },
 );
 
+test("non-Git discovery preserves explicit paths and exclusions on both scans", async (t) => {
+  const { root, git, artifacts } = await fixture(t, false);
+  for (const dir of ["src/deep", "src/.git", "src/.pinata", "src/node_modules", "skip"]) {
+    await mkdir(join(root, dir), { recursive: true });
+    await writeFile(join(root, dir, "a"), dir);
+  }
+  await writeFile(join(root, "src", "\uFFFD"), "valid replacement character");
+  await writeFile(join(root, "first"), "before");
+  const manifest = await captureManifest(root, git, artifacts, {
+    paths: [".", "src", "src/deep/a"],
+    excludePaths: ["skip"],
+    betweenScans: () => writeFile(join(root, "first"), "second"),
+  });
+  assert.equal(manifest.observation.status, "unstable");
+  assert.deepEqual(
+    manifest.entries.map((entry) => entry.path),
+    ["first", "src/deep/a", "src/\uFFFD"],
+  );
+  const explicit = await captureManifest(root, git, artifacts, { paths: ["src/node_modules"] });
+  assert.deepEqual(
+    explicit.entries.map((entry) => entry.path),
+    ["src/node_modules/a"],
+  );
+});
+
+test(
+  "non-Git discovery refuses ambiguous filenames before publication",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root, git, artifacts } = await fixture(t, false);
+    const path = Buffer.concat([Buffer.from(join(root, "bad-")), Buffer.from([0xff])]);
+    await writeFile(path, "unrepresentable");
+    try {
+      await assert.rejects(captureManifest(root, git, artifacts), { code: "ENOENT" });
+    } finally {
+      await rm(path);
+    }
+  },
+);
+
+test(
+  "non-Git discovery observes a directory replaced with a link between scans",
+  { skip: !posix },
+  async (t) => {
+    const { root, directory, git, artifacts } = await fixture(t, false);
+    const dir = join(root, "src");
+    const other = join(directory, "other");
+    await mkdir(dir);
+    await mkdir(other);
+    await writeFile(join(dir, "inside"), "inside");
+    await writeFile(join(other, "outside"), "outside");
+    const manifest = await captureManifest(root, git, artifacts, {
+      async betweenScans() {
+        await rm(dir, { recursive: true });
+        await symlink(other, dir);
+      },
+    });
+    assert.equal(manifest.observation.status, "unstable");
+    assert.deepEqual(
+      manifest.entries.map(({ path, mode }) => [path, mode]),
+      [["src", "120000"]],
+    );
+    await assert.rejects(
+      captureManifest(root, git, artifacts, { paths: ["src/outside"] }),
+      /traverses a link/,
+    );
+  },
+);
+
 test(
   "replacement capture retains modes and link objects without traversing links or accepting unsafe paths",
   { skip: !posix, timeout: 40_000 },
@@ -391,6 +613,128 @@ test(
   },
 );
 
+test("large capture keeps Git and artifact hashes distinct across a mutable port", async (t) => {
+  const { root, git, artifacts, setup } = await fixture(t);
+  const payload = Buffer.alloc(2 * 1024 * 1024 + 17, 31);
+  payload[payload.length - 1] = 0;
+  for (const path of ["first.bin", "second.bin"]) await writeFile(join(root, path), payload);
+  const expected = await setup("hash-object", "--no-filters", "first.bin");
+  let puts = 0;
+  const manifest = await captureManifest(root, git, {
+    ...artifacts,
+    async put(bytes) {
+      const result = await artifacts.put(bytes);
+      if (payload.equals(bytes)) {
+        puts++;
+        bytes.fill(0);
+      }
+      return result;
+    },
+  });
+  assert.equal(manifest.observation.status, "stable");
+  assert.equal(puts, 1);
+  const tree = await writeTree(root, manifest, git, artifacts);
+  for (const path of ["first.bin", "second.bin"]) {
+    const entry = manifest.entries.find((file) => file.path === path);
+    assert(entry && entry.mode !== "160000");
+    assert.equal(entry.blob.digest, digestBytes(payload));
+    assert.equal(entry.objectId, expected);
+    assert.equal(await setup("rev-parse", tree + ":" + path), expected);
+  }
+});
+
+test(
+  "capture publishes identical contents once per batch with independent modes and refs",
+  { timeout: 30000 },
+  async (t) => {
+    const { root, git, artifacts } = await fixture(t);
+    const value = Buffer.from("shared bytes\n");
+    const paths = Array.from({ length: 65 }, (_, i) => "copy-" + String(i).padStart(2, "0"));
+    for (const path of paths) await writeFile(join(root, path), value);
+    if (posix) {
+      await chmod(join(root, paths[0]), 0o755);
+      await symlink(value.toString(), join(root, "copy-link"));
+    }
+    let calls = 0,
+      observations = 0;
+    const port: ArtifactPort = {
+      ...artifacts,
+      async put(bytes) {
+        if (!value.equals(bytes)) return artifacts.put(bytes);
+        calls++;
+        const result = await artifacts.put(bytes);
+        bytes.fill(0);
+        return result;
+      },
+    };
+    const capture = () =>
+      captureManifest(root, git, port, {
+        beforeRead: async (path) => {
+          if (path.startsWith("copy-")) observations++;
+        },
+      });
+    for (let round = 1; round <= 2; round++) {
+      const manifest = await capture();
+      assert.equal(manifest.observation.status, "stable");
+      const copies = manifest.entries.filter((e) => e.path.startsWith("copy-"));
+      assert.equal(copies.length, paths.length + Number(posix));
+      assert.equal(observations, round * 2 * copies.length);
+      assert.equal(calls, round * 3);
+      const refs = new Set<ArtifactRef>();
+      for (const entry of copies) {
+        assert(entry.mode !== "160000");
+        assert.equal(entry.blob.digest, digestBytes(value));
+        refs.add(entry.blob);
+      }
+      assert.equal(refs.size, copies.length);
+      if (posix) {
+        assert.equal(copies[0].mode, "100755");
+        assert.equal(copies[1].mode, "100644");
+        assert.equal(copies.at(-1)?.mode, "120000");
+      }
+      const tree = await writeTree(root, manifest, git, artifacts);
+      assert.equal(
+        (await git.run(root, ["show", tree + ":" + paths[0]])).stdout.toString(),
+        value.toString(),
+      );
+    }
+  },
+);
+
+test(
+  "a duplicate publication failure drains distinct content and prevents later batches",
+  { timeout: 30000 },
+  async (t) => {
+    const { root, git, artifacts } = await fixture(t, false);
+    for (let i = 0; i < 33; i++) {
+      const path = "file-" + String(i).padStart(2, "0");
+      const content = i % 2 ? "other" : "same";
+      await writeFile(join(root, path), i === 32 ? "later" : content);
+    }
+    const calls: string[] = [];
+    let complete = false;
+    await assert.rejects(
+      captureManifest(root, git, {
+        ...artifacts,
+        async put(bytes) {
+          const key = Buffer.from(bytes).toString();
+          calls.push(key);
+          if (key === "same") throw new Error("batch failure");
+          const result = await artifacts.put(bytes);
+          complete = true;
+          return result;
+        },
+      }),
+      /batch failure/,
+    );
+    assert.deepEqual(calls, ["same", "other"]);
+    assert(complete);
+    const next = await captureManifest(root, git, artifacts);
+    assert.equal(next.observation.status, "stable");
+    assert.equal(next.entries.length, 33);
+  },
+);
+
 test(
   "replacement capture does not turn artifact-store failure into an empty stable snapshot",
   { skip: !posix, timeout: 30_000 },
@@ -408,6 +752,36 @@ test(
     );
   },
 );
+
+test("two identical short reads cannot make a workspace capture stable", async (t) => {
+  const { root, git, artifacts } = await fixture(t, false);
+  await writeFile(join(root, "plain.txt"), "complete");
+  const original = fs.readFile;
+  let reads = 0;
+  const short = t.mock.method(fs, "readFile", (...args: unknown[]) => {
+    const [fd, done] = args;
+    if (typeof fd !== "number" || typeof done !== "function")
+      return Reflect.apply(original, fs, args);
+    reads++;
+    queueMicrotask(() => done(null, Buffer.from("comp")));
+  });
+  try {
+    // Capture binds the descriptor reader once when the module loads.
+    syncBuiltinESMExports();
+    const source = new URL("../../engine/workspace/capture.ts?short", import.meta.url);
+    const isolated: typeof import("../../engine/workspace/capture.ts") = await import(source.href);
+    const observed = await isolated.captureManifest(root, git, artifacts);
+    assert.equal(reads, 2);
+    assert.equal(observed.observation.status, "unstable");
+    assert.deepEqual(observed.entries, []);
+  } finally {
+    short.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const complete = await captureManifest(root, git, artifacts);
+  assert.equal(complete.observation.status, "stable");
+  assert.equal(complete.entries.length, 1);
+});
 
 test(
   "replacement capture marks disappearance after file inspection as unstable",
@@ -826,3 +1200,133 @@ test(
     assert.equal(Buffer.from(await world.artifacts.read(entry.blob)).toString(), "same size B");
   },
 );
+
+async function untrackedBlobs(t: TestContext) {
+  const world = await fixture(t);
+  const { root, git, artifacts } = world;
+  const repo = await repository(root, git);
+  assert(repo?.head);
+  const entries: WorkspaceEntry[] = [];
+  const marker = "reset refs/heads/forbidden";
+  for (let i = 0; i < 288; i++) {
+    const payload = Buffer.from(
+      "file " + i + " π\0\n" + marker + "\nfrom " + repo.head + "\n\ndone\n",
+    );
+    const bytes =
+      i === 0 ? Buffer.alloc(0) : Buffer.concat([payload, Buffer.alloc(i === 1 ? 20000 : 1, 255)]);
+    const blob = await artifacts.put(bytes);
+    const objectId = createHash(repo.objectFormat)
+      .update("blob " + bytes.length + "\0")
+      .update(bytes)
+      .digest("hex");
+    entries.push({ path: "file-" + String(i).padStart(3, "0"), mode: "100644", objectId, blob });
+  }
+  const stamp = new Date().toISOString();
+  const manifest: WorkspaceManifest = {
+    schemaVersion: 1,
+    repository: repo,
+    entries,
+    observation: {
+      startedAt: stamp,
+      endedAt: stamp,
+      status: "stable",
+      scope: ["."],
+      fingerprint: digestValue({ entries, repository: repo }),
+    },
+  };
+  return { ...world, manifest, marker };
+}
+
+test(
+  "Git imports binary files as data and keeps their contents out of command requests",
+  { timeout: 30000 },
+  async (t) => {
+    const { root, git, artifacts, setup, manifest, marker } = await untrackedBlobs(t);
+    const before = await setup("show-ref");
+    const index = await readFile(join(root, ".git", "index"));
+    const tree = await writeTree(root, manifest, git, artifacts);
+    assert.equal(
+      await setup("ls-tree", "-r", tree),
+      manifest.entries.map((e) => e.mode + " blob " + e.objectId + "\t" + e.path).join("\n"),
+    );
+    assert.equal(await setup("show-ref"), before);
+    assert.deepEqual(await readFile(join(root, ".git", "index")), index);
+    assert.equal(await writeTree(root, manifest, git, artifacts), tree);
+    const requests = join(git.directory, "requests");
+    let imports = 0,
+      individual = 0;
+    for (const name of await readdir(requests)) {
+      const text = await readFile(join(requests, name), "utf8");
+      assert(!text.includes(marker));
+      const request = gitRequestSchema.parse(JSON.parse(text));
+      if (request.blobs) imports++;
+      if (request.args.includes("hash-object")) individual++;
+    }
+    const help = await git.run(root, ["fast-import", "-h"], { allowFailure: true });
+    const supports =
+      (help.code === 0 || help.code === 129) &&
+      (help.stdout.includes("--done") || help.stderr.includes("--done"));
+    assert.equal(imports, supports ? 1 : 0);
+    assert.equal(individual, 1);
+    assert(!(await readdir(git.directory)).some((name) => name.startsWith("tree-")));
+  },
+);
+
+for (const damage of ["stream", "request"]) {
+  test(
+    "Git rejects a changed blob " + damage + " before dispatch and retains the failed stage",
+    async (t) => {
+      const { root, git, artifacts, setup, manifest } = await untrackedBlobs(t);
+      const before = await setup("show-ref");
+      // Force the staged path even on a minimal Git installation. The
+      // damaged request must fail before the helper invokes fast-import.
+      const run = GitCommands.prototype.run;
+      t.mock.method(
+        GitCommands.prototype,
+        "run",
+        function (this: GitCommands, ...args: Parameters<typeof run>) {
+          if (args[1][0] === "fast-import" && args[1].includes("-h"))
+            return Promise.resolve({ code: 0, stderr: "", stdout: Buffer.from("--done") });
+          return run.apply(this, args);
+        },
+      );
+      const write = SupervisedProcess.prototype.writeInput;
+      let damaged = false;
+      t.mock.method(
+        SupervisedProcess.prototype,
+        "writeInput",
+        async function (this: SupervisedProcess, line: string) {
+          const notice = gitNoticeSchema.parse(JSON.parse(line));
+          if (typeof notice !== "string") {
+            const path = join(git.directory, "requests", notice.id + ".json");
+            const request = gitRequestSchema.parse(JSON.parse(await readFile(path, "utf8")));
+            assert(request.blobs);
+            const { stage, digest } = request.blobs;
+            const body = join(git.directory, "tree-" + stage, "blobs-" + digest);
+            const bytes = await readFile(body);
+            bytes[0] ^= 1;
+            if (damage === "stream") await writeFile(body, bytes);
+            else
+              await writeFile(
+                path,
+                canonicalJson({ ...request, args: [...request.args, "--force"] }),
+              );
+            damaged = true;
+          }
+          await write.call(this, line);
+        },
+      );
+      await assert.rejects(writeTree(root, manifest, git, artifacts), /before command completion/);
+      assert(damaged);
+      assert.equal((await git.close()).status, "stopped");
+      assert.equal(
+        (await readdir(git.directory)).filter((name) => name.startsWith("tree-")).length,
+        1,
+      );
+      assert.equal(await setup("show-ref"), before);
+      const object = manifest.entries[3].objectId;
+      assert(object);
+      await assert.rejects(setup("cat-file", "-t", object));
+    },
+  );
+}

@@ -2,6 +2,7 @@ import {
   assignmentKey,
   digestValue,
   DomainError,
+  receiptMatches,
   type AcceptedTransition,
   type CoreState,
   type InboxMessage,
@@ -148,10 +149,7 @@ export function validateAcceptance(
     (transition.assignments.length
       ? transition.assignments.map((assignment) => assignment.ref)
       : transition.messages.map((message) => message.target));
-  if (
-    digestValue(receipt.assignments) !== digestValue(targets) ||
-    receipt.resolved.length !== targets.length
-  )
+  if (!receiptMatches(receipt.assignments, targets) || receipt.resolved.length !== targets.length)
     throw new DomainError("conflict", "Receipt targets disagree with accepted work");
   for (const [index, target] of targets.entries()) {
     const worker =
@@ -165,7 +163,7 @@ export function validateAcceptance(
       lifetime: worker.lifetime,
       grants: worker.grants,
     };
-    if (digestValue(receipt.resolved[index]) !== digestValue(resolved))
+    if (!receiptMatches(receipt.resolved[index], resolved))
       throw new DomainError(
         "conflict",
         "Receipt resolved settings disagree with the frozen worker",

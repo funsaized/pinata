@@ -1,4 +1,5 @@
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { isUtf8 } from "node:buffer";
+import type { WorkerExtension } from "./resources.ts";
 import type { BackendLaunch } from "../contracts/backend.ts";
 import { assignmentKey, DomainError } from "../contracts/common.ts";
 import { canonicalJson } from "../contracts/digest.ts";
@@ -16,11 +17,53 @@ const entriesPerPage = 8;
 const summaryLength = 512;
 const resultPageLength = 12_000;
 const contentBytes = 32_768;
-const verified = new VerifiedPages((bytes) => {
+
+type IndexedResult = {
+  bytes: Buffer;
+  origin: number;
+  length: number;
+  units: Uint32Array;
+  offsets: Uint32Array;
+};
+
+// Capture only the index. A page must never keep a whole oversized
+// dependency alive after its reader has dropped the original bytes.
+function indexedReader(key: string, length: number, units: Uint32Array, offsets: Uint32Array) {
+  return {
+    window(offset: number, size: number) {
+      if (offset > length) return;
+      const block = Math.floor(offset / resultPageLength);
+      return { start: offsets[block], end: offsets[block + 2] ?? size };
+    },
+    reopen(bytes: Buffer, origin = 0) {
+      return { key, source: { bytes, origin, length, units, offsets } };
+    },
+  };
+}
+
+const verified = new VerifiedPages<{
+  key: string;
+  source: string | IndexedResult;
+  detach?: boolean;
+}>((bytes, available) => {
   const text = bytes.toString("utf8");
   const result = resultSchema.parse(JSON.parse(text));
   const key = assignmentKey(result.ref);
-  return { value: { text, key }, decodedBytes: 2 * (text.length + key.length) };
+  const decodedBytes = 2 * (text.length + key.length);
+  // Larger results can fit as verified UTF-8 plus two offsets per page.
+  // Preserve Buffer's replacement semantics for malformed historical UTF-8.
+  const blocks = 1 + Math.floor(text.length / resultPageLength);
+  const cost = 2 * key.length + 2 * blocks * Uint32Array.BYTES_PER_ELEMENT;
+  if (decodedBytes <= available || !isUtf8(bytes))
+    return { value: { key, source: text, detach: decodedBytes > available }, decodedBytes };
+  const units = new Uint32Array(blocks);
+  const offsets = new Uint32Array(blocks);
+  for (let i = 1; i < blocks; i++) {
+    units[i] = endOfPage(text, 0, i * resultPageLength);
+    offsets[i] = offsets[i - 1] + Buffer.byteLength(text.slice(units[i - 1], units[i]));
+  }
+  const index = indexedReader(key, text.length, units, offsets);
+  return { value: index.reopen(bytes), decodedBytes: cost, index };
 });
 
 function endOfPage(text: string, offset: number, length: number): number {
@@ -47,75 +90,124 @@ export function dependencyPreview({ ref, result, artifact }: FullDependency): De
   };
 }
 
-export function dependencyList(
-  dependencies: SessionLaunch["brief"]["dependencies"],
-  offset = 0,
-): Extract<DependencyPage, { kind: "list" }> {
+type Dependencies = SessionLaunch["brief"]["dependencies"];
+type ListPage = Extract<DependencyPage, { kind: "list" }>;
+type EncodedPage<T = DependencyPage> = { page: T; content: string };
+
+export function dependencyList(dependencies: Dependencies, offset = 0): ListPage {
+  return listPage(dependencies, offset).page;
+}
+
+function listPage(dependencies: Dependencies, offset: number): EncodedPage<ListPage> {
   if (offset > dependencies.length)
     throw new DomainError("invalid_input", "Dependency page offset exceeds the list length");
-  const entries: Extract<DependencyPage, { kind: "list" }>["entries"] = [];
-  const page = (): Extract<DependencyPage, { kind: "list" }> => {
+  // Try one encoding of the whole page. Bound even the first attempt for
+  // very long run IDs. Each code unit costs at least one byte on the wire.
+  const entries: DependencyPreview[] = [];
+  let units = 0;
+  for (const dependency of dependencies.slice(offset, offset + entriesPerPage)) {
+    const preview = "result" in dependency ? dependencyPreview(dependency) : dependency;
+    units += preview.ref.run.length + preview.summary.length;
+    if (units > contentBytes) break;
+    entries.push(preview);
+  }
+  while (entries.length || offset === dependencies.length) {
     const next = offset + entries.length;
-    return {
+    const page: ListPage = {
       kind: "list",
       offset,
       total: dependencies.length,
       entries,
       ...(next < dependencies.length ? { next } : {}),
     };
-  };
-  for (const dependency of dependencies.slice(offset, offset + entriesPerPage)) {
-    entries.push("result" in dependency ? dependencyPreview(dependency) : dependency);
-    if (Buffer.byteLength(canonicalJson(page())) > contentBytes) {
-      entries.pop();
-      if (!entries.length)
-        throw new DomainError(
-          "invalid_input",
-          "Dependency reference exceeds the page metadata limit",
-        );
-      break;
-    }
+    const content = canonicalJson(page);
+    if (Buffer.byteLength(content) <= contentBytes) return { page, content };
+    entries.pop();
   }
-  return page();
+  throw new DomainError("invalid_input", "Dependency reference exceeds the page metadata limit");
+}
+
+// Keep the first match in the current brief. A cached position cannot
+// establish authority, and serializing every preceding key dominates large lists.
+function findDependency(dependencies: Dependencies, requested: DependencyPreview["ref"]) {
+  for (let i = 0; i < dependencies.length; i++) {
+    const dependency = dependencies[i];
+    const { ref } = dependency;
+    if (
+      ref.assignment === requested.assignment &&
+      ref.worker === requested.worker &&
+      ref.run === requested.run
+    )
+      return dependency;
+  }
 }
 
 export async function readDependency(
   launch: Pick<SessionLaunch, "brief" | "artifacts">,
   input: unknown,
 ): Promise<DependencyPage> {
+  return (await readPage(launch, input)).page;
+}
+
+async function readPage(
+  launch: Pick<SessionLaunch, "brief" | "artifacts">,
+  input: unknown,
+): Promise<EncodedPage> {
   const query = dependencyQuerySchema.parse(input);
-  if (query.kind === "list") return dependencyList(launch.brief.dependencies, query.offset);
-  const requested = assignmentKey(query.ref);
-  const dependency = launch.brief.dependencies.find(({ ref }) => assignmentKey(ref) === requested);
+  if (query.kind === "list") return listPage(launch.brief.dependencies, query.offset);
+  const dependency = findDependency(launch.brief.dependencies, query.ref);
   if (!dependency)
     throw new DomainError(
       "capability_denied",
       "Only this assignment's frozen dependency results are available",
     );
-  const { text, key } = await verified.read(launch.artifacts, dependency.artifact);
-  if (key !== requested)
+  const { source, key, detach } = await verified.read(
+    launch.artifacts,
+    dependency.artifact,
+    query.offset,
+  );
+  if (key !== assignmentKey(query.ref))
     throw new DomainError(
       "context_unavailable",
       "Retained dependency artifact has a different assignment identity",
     );
-  if (
-    query.offset > text.length ||
-    (query.offset > 0 && /[\uDC00-\uDFFF]/.test(text[query.offset] ?? ""))
-  )
+  if (query.offset > source.length)
+    throw new DomainError("invalid_input", "Use a returned dependency page offset");
+  // The offset is in UTF-16 code units. An arbitrary page spans at most
+  // two blocks, including boundaries moved back to keep a pair together.
+  const block = Math.floor(query.offset / resultPageLength);
+  const start = typeof source === "string" ? 0 : source.units[block];
+  let text: string;
+  if (typeof source === "string") text = source;
+  else {
+    const end = source.offsets[block + 2];
+    text = source.bytes.toString(
+      "utf8",
+      source.offsets[block] - source.origin,
+      end === undefined ? undefined : end - source.origin,
+    );
+  }
+  const offset = query.offset - start;
+  if (/[\uDC00-\uDFFF]/.test(text[offset] ?? ""))
     throw new DomainError("invalid_input", "Use a returned dependency page offset");
   let length = resultPageLength;
   for (;;) {
-    const end = endOfPage(text, query.offset, length);
+    const end = endOfPage(text, offset, length);
     const page: DependencyPage = {
       kind: "result",
       ref: dependency.ref,
       artifact: dependency.artifact,
       offset: query.offset,
-      total: text.length,
-      text: text.slice(query.offset, end),
-      ...(end < text.length ? { next: end } : {}),
+      total: source.length,
+      text: text.slice(offset, end),
+      ...(start + end < source.length ? { next: start + end } : {}),
     };
-    if (Buffer.byteLength(canonicalJson(page)) <= contentBytes) return page;
+    const content = canonicalJson(page);
+    if (Buffer.byteLength(content) <= contentBytes) {
+      // An uncached malformed input would otherwise stay alive via this slice.
+      if (detach) page.text = Buffer.from(page.text).toString("utf8");
+      return { page, content };
+    }
     length = Math.floor(length / 2);
     if (length < 4)
       throw new DomainError(
@@ -127,7 +219,7 @@ export async function readDependency(
 
 // The closure exposes only references frozen into this launch. Model input cannot
 // select another run's artifact or widen filesystem/tool authority.
-export function dependencyExtension(launch: SessionLaunch): ExtensionFactory {
+export function dependencyExtension(launch: SessionLaunch): WorkerExtension {
   return (pi) => {
     pi.registerTool({
       name: dependencyTool,
@@ -136,8 +228,8 @@ export function dependencyExtension(launch: SessionLaunch): ExtensionFactory {
         "List frozen dependency summaries or read one exact assignment's complete retained result in pages. Follow next as offset with the same kind/ref. Execution and reported checks are separate observations.",
       parameters: piParameters(dependencyQuerySchema),
       async execute(_id, input) {
-        const page = await readDependency(launch, input);
-        return { content: [{ type: "text", text: canonicalJson(page) }], details: page };
+        const { page, content } = await readPage(launch, input);
+        return { content: [{ type: "text", text: content }], details: page };
       },
     });
   };

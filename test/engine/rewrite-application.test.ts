@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { chmod, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -284,6 +284,60 @@ test(
   },
 );
 
+for (const direction of ["apply", "rollback"]) {
+  test(
+    `changed staging leaves the checkout intact and ${direction} retryable`,
+    { timeout: 30_000 },
+    async (t) => {
+      const content = "x".repeat(512 * 1024) + "\n";
+      let active = direction === "apply";
+      let evidence: string | undefined;
+      const fixture = await applicationFixture(async (point) => {
+        if (!active || point !== "application.file.file.txt.rename.before") return;
+        const directory = join(fixture.root, ".pinata", "application-staging");
+        const names = await readdir(directory);
+        assert.equal(names.length, 1);
+        const staged = join(directory, names[0]);
+        if (direction === "apply") {
+          evidence = staged;
+          await writeFile(staged, content.slice(0, -1) + "!");
+        } else {
+          evidence = join(fixture.directory, "original");
+          await rename(staged, evidence);
+          await writeFile(staged, "base\n");
+        }
+      });
+      let recovered: ApplicationStore | undefined;
+      t.after(async () => {
+        await recovered?.close();
+        await fixture.store.close();
+        await rm(fixture.directory, { recursive: true, force: true });
+      });
+      const snapshot = await fixture.snapshot(1, after(content));
+      const file = join(fixture.root, "file.txt");
+      if (direction === "apply") {
+        await assert.rejects(fixture.store.apply({ snapshot }), { code: "conflict" });
+      } else {
+        const receipt = await fixture.store.apply({ snapshot });
+        active = true;
+        await assert.rejects(fixture.store.rollback(receipt.operationId), { code: "conflict" });
+      }
+      assert(evidence);
+      assert.equal(await readFile(file, "utf8"), direction === "apply" ? "base\n" : content);
+      assert.equal((await fixture.store.inspect()).operations.at(-1)?.phase, "pending");
+      await fixture.store.close();
+      recovered = await fixture.reopen();
+      const receipt = await recovered.reconcile();
+      assert.equal(receipt?.status, direction === "apply" ? "applied" : "rolled_back");
+      assert.equal(await readFile(file, "utf8"), direction === "apply" ? content : "base\n");
+      assert.equal(
+        await readFile(evidence, "utf8"),
+        direction === "apply" ? content.slice(0, -1) + "!" : "base\n",
+      );
+    },
+  );
+}
+
 test(
   "application refuses another handoff until its operation lock is released",
   { timeout: 30_000 },
@@ -304,6 +358,59 @@ test(
     assert.equal(await readFile(join(fixture.root, "file.txt"), "utf8"), "base\n");
     await gate.release(lease);
     assert.equal((await fixture.store.apply({ snapshot })).status, "applied");
+  },
+);
+
+test(
+  "application rechecks same-commit branch switches and staged edits after syncing each file",
+  { timeout: 30_000 },
+  async (t) => {
+    let change: (() => Promise<void>) | undefined;
+    const afterSync = async (point: string) => {
+      if (point === "application.file.file.txt.sync.after") await change?.();
+    };
+    const fixture = await applicationFixture(afterSync);
+    let recovered: ApplicationStore | undefined;
+    t.after(async () => {
+      await recovered?.close();
+      await fixture.store.close();
+      await rm(fixture.directory, { recursive: true, force: true });
+    });
+    const { root, repo, git } = fixture;
+    assert(repo.head && repo.branch);
+    const snapshot = await fixture.snapshot(1, after("verified\n"));
+    const target = join(root, "file.txt");
+    const index = join(repo.gitDirectory, "index");
+    const before = await readFile(index);
+    await git.run(root, ["branch", "other", repo.head]);
+    change = async () => {
+      await git.run(root, ["symbolic-ref", "HEAD", "refs/heads/other"]);
+    };
+    await assert.rejects(fixture.store.apply({ snapshot }), /HEAD, branch or index/);
+    assert.equal(await readFile(target, "utf8"), "base\n");
+    assert.deepEqual(await readFile(index), before);
+    change = undefined;
+    await fixture.store.close();
+    recovered = await fixture.reopen(afterSync);
+    await assert.rejects(recovered.reconcile(), /HEAD, branch or index/);
+    await git.run(root, ["symbolic-ref", "HEAD", repo.branch]);
+    const receipt = await recovered.reconcile();
+    assert(receipt);
+    assert.equal(receipt.status, "applied");
+    change = async () => {
+      await writeFile(join(root, "user.txt"), "user edit\n");
+      await git.run(root, ["add", "user.txt"]);
+    };
+    await assert.rejects(recovered.rollback(receipt.operationId), /HEAD, branch or index/);
+    assert.equal(await readFile(target, "utf8"), "verified\n");
+    assert.notDeepEqual(await readFile(index), before);
+    change = undefined;
+    await recovered.close();
+    await writeFile(index, before);
+    recovered = await fixture.reopen();
+    assert.equal((await recovered.reconcile())?.status, "rolled_back");
+    assert.equal(await readFile(target, "utf8"), "base\n");
+    assert.equal(await readFile(join(root, "user.txt"), "utf8"), "user edit\n");
   },
 );
 

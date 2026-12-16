@@ -16,6 +16,7 @@ import {
   type AssignmentRef,
   type CleanupReceipt,
 } from "../contracts/index.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
 import { digestBytes, isMissing, publishImmutable, type FaultHook } from "../storage/io.ts";
 import { GitCommands, recoverGitCleanup } from "./git.ts";
 
@@ -138,16 +139,20 @@ export class WorkspaceOperations {
         "Workspace operation belongs to another assignment or owner",
       );
     if (record.setup) {
-      const bytes = await this.options.artifacts.read(record.setup);
-      if (bytes.length !== record.setup.size || digestBytes(bytes) !== record.setup.digest)
-        throw new DomainError("owner_unconfirmed", "Setup intent artifact changed");
+      await readVerifiedBytes(
+        record.setup,
+        this.options.artifacts,
+        () => new DomainError("owner_unconfirmed", "Setup intent artifact changed"),
+      );
     }
     for (const reference of record.included
       ? [record.included.intent, ...record.included.observations]
       : []) {
-      const bytes = await this.options.artifacts.read(reference);
-      if (bytes.length !== reference.size || digestBytes(bytes) !== reference.digest)
-        throw new DomainError("owner_unconfirmed", "Included-file evidence changed");
+      await readVerifiedBytes(
+        reference,
+        this.options.artifacts,
+        () => new DomainError("owner_unconfirmed", "Included-file evidence changed"),
+      );
     }
     for (const scope of record.scopes) {
       if (dirname(scope.directory) !== this.options.helperRoot)
@@ -162,9 +167,11 @@ export class WorkspaceOperations {
         );
       if (scope.cleanup)
         for (const ref of scope.cleanup.evidence) {
-          const artifact = await this.options.artifacts.read(ref);
-          if (artifact.length !== ref.size || digestBytes(artifact) !== ref.digest)
-            throw new DomainError("owner_unconfirmed", "Workspace helper cleanup evidence changed");
+          await readVerifiedBytes(
+            ref,
+            this.options.artifacts,
+            () => new DomainError("owner_unconfirmed", "Workspace helper cleanup evidence changed"),
+          );
         }
     }
     return record;

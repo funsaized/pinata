@@ -1,3 +1,4 @@
+import { activeWork } from "../core/indexes.ts";
 import { currentAction, renderFleet, type FleetRegions } from "./fleet.ts";
 import { actionsPanel, helpPanel } from "./panels.ts";
 import { conversationLayout, type ConversationPresentation } from "./conversation.ts";
@@ -6,6 +7,7 @@ import { resolveConversationKeys, type ConversationKeys } from "./keys.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import {
   assignmentKey,
+  type Assignment,
   type AssignmentRef,
   type AssignmentProgress,
   type CoreState,
@@ -13,17 +15,17 @@ import {
 import {
   assignmentDecisions,
   assignmentDetails,
-  assignments,
   executionLabel,
   contextLabel,
   needsAttention,
   isFinished,
   queueLabel,
   resultStatus,
+  showsProgress,
   composerHint,
   requestedAccess,
 } from "./projection.ts";
-import { agentAccent, modelAccent, type Paint } from "./palette.ts";
+import { agentAccent, modelAccent, nativeRows, type Paint } from "./palette.ts";
 import { inputAction } from "./actions.ts";
 import { inspectRows, recoveryDetails } from "./inspection.ts";
 import {
@@ -160,10 +162,9 @@ function treeLines(state: CoreState, nodes: TreeNode[], options: TreeOptions): s
       options.completions?.track(state, assignment, track) ??
       workerTrack(state, assignment, track, options.motion ?? "off", now);
     const elapsed = options.elapsed?.(assignment.ref);
-    const action =
-      assignment.execution.phase === "running"
-        ? currentAction(options.progress?.get(key), ascii)
-        : undefined;
+    const action = showsProgress(assignment)
+      ? currentAction(options.progress?.get(key), ascii)
+      : undefined;
     const duration =
       elapsed === undefined || width < 60
         ? ""
@@ -214,7 +215,9 @@ function treeLines(state: CoreState, nodes: TreeNode[], options: TreeOptions): s
         output.push(paint("muted", node.continuation + line));
     }
     if (assignment.execution.phase === "queued")
-      output.push(paint("muted", node.continuation + queueLabel(state, assignment, true)));
+      output.push(
+        paint("muted", node.continuation + queueLabel(state, assignment, { compact: true })),
+      );
     if (options.mode === "observe") {
       const activity = safePreview(displayText(options.activity?.get(key) ?? ""));
       let detail = action || activity || contextLabel(state, assignment.ref, ascii);
@@ -232,23 +235,32 @@ function treeLines(state: CoreState, nodes: TreeNode[], options: TreeOptions): s
   return output;
 }
 export function fleetWidget(state: CoreState, settings: TreeOptions): string[] {
+  return widgetRows(state, settings).map((line) =>
+    settings.paint("background", padded(line, settings.width)),
+  );
+}
+
+function widgetRows(state: CoreState, settings: TreeOptions): string[] {
   const options = { ...settings, ascii: settings.ascii ?? asciiMode() };
   const completing = options.completions;
   completing?.begin("main/" + options.width, options.motion ?? "off");
-  const all = assignments(state);
-  const active = all.filter(
-    (assignment) => !["queued", "ended"].includes(assignment.execution.phase),
-  ).length;
-  const queued = all.filter((assignment) => assignment.execution.phase === "queued").length;
-  const attention = all.filter(
-    (assignment) => !isFinished(assignment) && needsAttention(state, assignment),
-  );
-  const cleanup = attention.filter((assignment) => assignment.execution.phase === "ended").length;
-  const visibleCount = active + cleanup + (completing?.size ?? 0);
+  const { queued, occupied: rows } = activeWork(state);
+  // Only running or preparing workers can have an open question.
+  // Ended rows still occupying a slot need cleanup.
+  const attention = rows.filter((assignment) => needsAttention(state, assignment));
+  const cleanup = attention.some((assignment) => assignment.execution.phase === "ended");
+  const visibleCount = rows.length + (completing?.size ?? 0);
   if (!visibleCount && !queued && !completing?.batchCount) {
     completing?.end();
     return [];
   }
+  // A successful settlement leaves the scheduling index before its
+  // animation ends. Include only those finishing rows for this frame.
+  if (completing?.size)
+    for (const key of completing.finishing()) {
+      const done = state.assignments[key];
+      if (done && isFinished(done)) rows.push(done);
+    }
   const nodes = assignmentTree(state, {
     ascii: options.ascii,
     activeOnly: true,
@@ -257,6 +269,7 @@ export function fleetWidget(state: CoreState, settings: TreeOptions): string[] {
     attention: true,
     limit: 4,
     trailing: queued > 0 || visibleCount > 4,
+    rows: completing?.size || rows.length <= 4 ? rows : rows.slice(0, 4),
   }).slice(0, 8);
   const heading = completing?.batchCount
     ? completing.heading(Boolean(options.ascii), options.paint) +
@@ -271,17 +284,24 @@ export function fleetWidget(state: CoreState, settings: TreeOptions): string[] {
         `${attention.length} ${attention.length === 1 ? "needs" : "need"} attention`,
       ),
     );
-  if (visibleCount > 4)
-    output.push(
-      options.paint(
-        "muted",
-        `${options.ascii ? "|-" : "├─"} ${visibleCount - 4} more assignments ${options.ascii ? "|" : "·"} /pinata`,
-      ),
-    );
+  if (visibleCount > 4) {
+    const count = visibleCount - 4;
+    const more = `${options.ascii ? "|-" : "├─"} ${count} more`;
+    const command = `${options.ascii ? "|" : "·"} /pinata`;
+    // Keep the command intact when the description no longer fits.
+    const hints = [
+      `${more} ${count === 1 ? "assignment" : "assignments"} ${command}`,
+      `${more} ${command}`,
+      `+${count} /pinata`,
+      "/pinata",
+    ];
+    const hint = hints.find((text) => visibleWidth(text) <= options.width);
+    output.push(options.paint("muted", hint ?? `+${count}`));
+  }
   if (queued)
     output.push(options.paint("muted", `${options.ascii ? "`- o" : "└─ ○"} ${queued} queued`));
   output.push("");
-  return output.map((line) => options.paint("background", padded(line, options.width)));
+  return output;
 }
 
 type Shortcut = [key: string, label: string];
@@ -322,7 +342,125 @@ function fleetEnterLabel(router: ScreenRouter, width: number): string {
   return width < 45 ? "open" : "conversation";
 }
 
+function conversationHeader(
+  router: ScreenRouter,
+  assignment: Assignment,
+  options: { width: number; paint: Paint; ascii: boolean; color: string },
+): string[] {
+  const { width, paint, ascii, color } = options;
+  const { ref, execution } = assignment;
+  const worker = router.viewState.workers[ref.worker];
+  const latest = router.viewState.latest[ref.worker];
+  const status = executionLabel(assignment);
+  const position = latest > 1 ? " of " + latest : "";
+  const badge = router.source.capabilities.control ? "" : "read-only";
+  const sep = uiText(" · ", ascii);
+  const brand = width >= 60 ? paint("accent.pink", productName(ascii) + sep) : "";
+  const name = `${ref.worker}/${ref.assignment}`;
+  const fixed = visibleWidth(brand) + position.length + badge.length;
+  const dividers = badge ? 2 : 1;
+  const compact = fixed + name.length + status.length + dividers * sep.length > width;
+  const gap = compact ? " " : sep;
+  const budget = width - fixed - gap.length * dividers;
+  const label = status === "completed" && name.length + status.length > budget ? "done" : status;
+  // Move the status down before hiding the worker's name or clipping the
+  // control badge. Leave room for both ends of long, similar worker IDs.
+  const split =
+    budget - label.length < Math.min(name.length, 8 + String(ref.assignment).length + 1);
+  const nameWidth = split ? width - visibleWidth(brand) - position.length : budget - label.length;
+  const identity =
+    brand +
+    paint("strong", paint(color, workerLabel(ref, nameWidth, ascii))) +
+    paint("muted", position);
+  const phase = paint(statusToken(status), split ? status : label);
+  const access = badge ? paint("warning", (split ? sep : gap) + badge) : "";
+  const rows = split
+    ? [identity, phase + access]
+    : [identity + paint("muted", gap) + phase + access];
+  const last = rows.length - 1;
+  if (execution.phase === "queued") {
+    const reason = displayText(
+      queueLabel(router.viewState, assignment, {
+        header: { width, label: (parent, space) => workerLabel(parent, space, ascii) },
+      }),
+    );
+    if (visibleWidth(rows[last] + sep + reason) <= width)
+      rows[last] += paint("muted", sep + reason);
+    else rows.push(paint("muted", reason));
+  }
+  if (execution.phase === "ended" && execution.cleanup === "unconfirmed") {
+    const warning = paint("error", "cleanup unconfirmed");
+    if (visibleWidth(rows[last] + sep + warning) <= width) rows[last] += sep + warning;
+    else rows.push(warning);
+  }
+
+  const context = router.viewState.contextUsage[assignmentKey(ref)];
+  const workspace = paint("accent.purple", worker.workspace);
+  const rights = paint("accent.yellow", worker.access);
+  let line =
+    width < 50
+      ? workspace + paint("muted", sep) + rights
+      : paint("muted", "Workspace ") + workspace + paint("muted", sep + "Access ") + rights;
+  if (context?.percent != null) {
+    const percent = paint("accent.cyan", `${context.percent.toFixed(1)}%`);
+    // Shorten the label before truncating a number at a resize boundary.
+    const remaining = width - visibleWidth(line + percent);
+    const prefix = [sep + "Context ", sep + "Ctx ", "  Ctx ", sep, " "].find(
+      (value) => value.length <= remaining,
+    );
+    if (prefix) line += paint("muted", prefix) + percent;
+    else line = workspace + " " + rights + " " + percent;
+  }
+  rows.push(line);
+  return rows.map((row) => fit(row, width, router));
+}
+
+function conversationFocus(
+  router: ScreenRouter,
+  ref: AssignmentRef,
+  view: ConversationView,
+  options: { width: number; paint: Paint; ascii: boolean; color: string },
+): string {
+  const { width, paint, ascii, color } = options;
+  const sep = uiText(" · ", ascii);
+  const focus = paint("focus", router.transcriptFocus ? " TRANSCRIPT " : " MESSAGE ");
+  const name = width >= 55 ? paint(color, " " + ref.worker + sep.trimEnd()) : "";
+  const action = inputAction(router, ref);
+  const hint = uiText(router.transcriptFocus ? "↑↓ scroll" : composerHint(action), ascii);
+  const tone = view.follow ? "success" : view.newOutput ? "warning" : "accent.cyan";
+  const progress = view.follow
+    ? "following latest"
+    : view.newOutput
+      ? uiText("new output · scroll to bottom", ascii)
+      : "reading history";
+  const full =
+    focus + name + paint("strong", " " + hint) + paint("muted", sep) + paint(tone, progress);
+  if (visibleWidth(full) <= width) return full;
+
+  const state = view.follow ? "latest" : view.newOutput ? "new output" : "history";
+  const short = router.transcriptFocus
+    ? uiText("↑↓", ascii)
+    : action === "Inspect"
+      ? "Commands"
+      : hint;
+  for (const label of [hint, short]) {
+    const left = focus + paint("strong", label);
+    const gap = width - visibleWidth(left + state);
+    if (gap > 0) return left + " ".repeat(gap) + paint(tone, state);
+  }
+  if (router.transcriptFocus) return fit(focus + paint(tone, state), width, router);
+  return fit(focus + paint("strong", hint), width, router);
+}
+
 export function renderScreen(router: ScreenRouter, options: RenderOptions): string[] {
+  const width = Math.max(1, options.width);
+  return screenRows(router, options).map((line) =>
+    options.paint("background", padded(line, width, router)),
+  );
+}
+
+// The overlay adds its own margins and editor before painting the background.
+export function screenRows(router: ScreenRouter, options: RenderOptions): string[] {
   const width = Math.max(1, options.width);
   const height = Math.max(1, options.height);
   const { paint } = options;
@@ -335,16 +473,12 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     options.fleetRegions.filters = [];
   }
   if (router.inspection)
-    return inspectRows(router.viewState, router.inspection, width, height, paint).map((line) =>
-      paint("background", padded(line, width)),
-    );
+    return inspectRows(router.viewState, router.inspection, width, height, paint);
   if (router.actions || router.help) {
     router.completions.clear();
-    return (
-      router.actions
-        ? actionsPanel(router, width, height, paint)
-        : helpPanel(router, width, height, paint, conversationKeys)
-    ).map((line) => paint("background", padded(line, width)));
+    return router.actions
+      ? actionsPanel(router, width, height, paint)
+      : helpPanel(router, width, height, paint, conversationKeys);
   }
 
   const ascii = options.ascii ?? asciiMode();
@@ -354,7 +488,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     output.push(paint("accent.pink", productName(ascii) + sep + "Agents"));
   const footer: string[] = [];
   if (router.screen === "main")
-    return fleetWidget(router.viewState, {
+    return widgetRows(router.viewState, {
       ...options,
       width,
       mode: router.mode,
@@ -399,60 +533,10 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
       output.push(fit("Select a worker in the fleet to browse its assignments.", width));
     else {
       const view = router.conversation();
-      const status = executionLabel(assignment);
-      const latest = router.viewState.latest[assignment.ref.worker];
-      const action = inputAction(router, assignment.ref);
-      const position = latest > 1 ? " of " + latest : "";
-      const badge = router.source.capabilities.control ? "" : sep + "read-only";
-      const brand = width >= 60 ? paint("accent.pink", productName(ascii) + sep) : "";
       const worker = router.viewState.workers[assignment.ref.worker];
       const color = worker.color ?? agentAccent(worker.agent);
-      const context = router.viewState.contextUsage[assignmentKey(assignment.ref)];
-      output.push(
-        fit(
-          brand +
-            paint(
-              "strong",
-              paint(
-                color,
-                workerLabel(
-                  assignment.ref,
-                  width - visibleWidth(brand + status + badge + sep + position),
-                  ascii,
-                ),
-              ),
-            ) +
-            paint("muted", position + sep) +
-            paint(statusToken(status), status) +
-            paint("warning", badge) +
-            (assignment.execution.phase === "queued"
-              ? paint(
-                  "muted",
-                  sep + fit(displayText(queueLabel(router.viewState, assignment)), width, router),
-                )
-              : "") +
-            (assignment.execution.phase === "ended" &&
-            assignment.execution.cleanup === "unconfirmed"
-              ? paint("error", sep + "cleanup unconfirmed")
-              : ""),
-          width,
-          router,
-        ),
-      );
-      output.push(
-        fit(
-          paint("muted", width < 50 ? "" : "Workspace ") +
-            paint("accent.purple", worker.workspace) +
-            paint("muted", sep + (width < 50 ? "" : "Access ")) +
-            paint("accent.yellow", worker.access) +
-            (context?.percent != null
-              ? paint("muted", sep + "Context ") +
-                paint("accent.cyan", `${context.percent.toFixed(1)}%`)
-              : ""),
-          width,
-          router,
-        ),
-      );
+      const layout = { width, paint, ascii, color };
+      output.push(...conversationHeader(router, assignment, layout));
       const result = router.viewState.results[assignmentKey(assignment.ref)]?.result;
       const recovery = router.recovery;
       const body = [
@@ -527,32 +611,17 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
       // Reserve the focus, feedback and shortcut rows even when feedback is empty.
       const available = Math.max(0, height - output.length - 3);
       const visible = view.visible(body, available, !!view.follow);
-      output.push(...Array.from({ length: available - visible.length }, () => ""), ...visible);
-      footer.push(
-        fit(
-          paint("focus", router.transcriptFocus ? " TRANSCRIPT " : " MESSAGE ") +
-            (width >= 55 ? paint(color, " " + assignment.ref.worker + sep.trimEnd()) : "") +
-            paint(
-              "strong",
-              uiText(" " + (router.transcriptFocus ? "↑↓ scroll" : composerHint(action)), ascii),
-            ) +
-            paint("muted", sep) +
-            paint(
-              view.follow ? "success" : view.newOutput ? "warning" : "accent.cyan",
-              view.follow
-                ? "following latest"
-                : view.newOutput
-                  ? uiText("new output · scroll to bottom", ascii)
-                  : "reading history",
-            ),
-          width,
-          router,
-        ),
+      output.push(
+        ...Array.from({ length: available - visible.length }, () => ""),
+        ...(options.presentation ? nativeRows(visible, paint) : visible),
       );
+      footer.push(conversationFocus(router, assignment.ref, view, layout));
     }
   }
   if (router.notice || router.screen === "conversation")
-    footer.push(fit(paint(router.noticeTone, safePreview(router.notice)), width, router));
+    footer.push(
+      fit(paint(router.noticeTone, safePreview(router.noticeForWidth(width))), width, router),
+    );
   const inspectorFocus = router.screen === "fleet" && router.inspectorFocus;
   const dependencyFocus = router.focusedDependency;
   const focusedGroup = dependencyFocus === "prerequisites" || dependencyFocus === "dependents";
@@ -579,9 +648,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     : router.screen === "fleet"
       ? [
           ...(router.selected ? [["Enter", fleetEnterLabel(router, width)] as Shortcut] : []),
-          ...(!router.selected && Object.keys(router.viewState.workers).length
-            ? [["a", "actions"] as Shortcut]
-            : []),
+          ...(!router.selected && router.hasWorkers ? [["a", "actions"] as Shortcut] : []),
           ...(router.selected && width >= 24
             ? [["↑↓", inspectorFocus ? "scroll" : "select"] as Shortcut]
             : []),
@@ -631,7 +698,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
           ...(router.selected && !router.focusedDependency
             ? [["d", router.details ? "less" : "details"] as Shortcut]
             : []),
-          ...(Object.keys(router.viewState.workers).length ? [["/", "search"] as Shortcut] : []),
+          ...(router.hasWorkers ? [["/", "search"] as Shortcut] : []),
           ...(options.projectRuns ? [["r", "runs"] as Shortcut] : []),
         ]
       : preview
@@ -657,9 +724,7 @@ export function renderScreen(router: ScreenRouter, options: RenderOptions): stri
     ...output.slice(0, bodyHeight),
     ...Array.from({ length: Math.max(0, bodyHeight - output.length) }, () => ""),
     ...footer,
-  ]
-    .slice(0, height)
-    .map((line) => paint("background", padded(line, width, router)));
+  ].slice(0, height);
 }
 
 // Cache wrapping per view, not globally across sessions. Eviction bounds retained text.

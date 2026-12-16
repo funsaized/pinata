@@ -1,4 +1,4 @@
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { WorkerExtension } from "./resources.ts";
 import type { ModelRef } from "../contracts/common.ts";
 import { childToolInputSchema, type ChildPort } from "../contracts/delegation.ts";
 import { canonicalJson } from "../contracts/digest.ts";
@@ -19,7 +19,7 @@ export function childExtension(
   port: ChildPort,
   pages: ToolPages,
   models?: readonly ModelRef[],
-): ExtensionFactory {
+): WorkerExtension {
   const inputSchema = models?.length
     ? childToolInputSchema(models)
     : workerToolSchemas.pinata_children.input;

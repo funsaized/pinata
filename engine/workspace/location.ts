@@ -1,9 +1,10 @@
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DomainError, type RepositoryObservation } from "../contracts/index.ts";
 import { digestBytes, isMissing } from "../storage/io.ts";
 import { GitCommands, gitLine } from "./git.ts";
-import { canonicalWorkspace } from "./paths.ts";
+import { canonicalWorkspace, sameFileState } from "./paths.ts";
 
 export type WorkspaceStoreLocation = {
   root: string;
@@ -91,14 +92,56 @@ export async function discoverWorkspaceStore(path: string): Promise<WorkspaceSto
   }
 }
 
+// An unborn HEAD can resolve to a different ref named HEAD, even with
+// --verify. Accept a joined branch reply only for a direct, matching
+// HEAD file. Leave aliases, symbolic chains and other layouts to Git.
+async function matchesHead(directory: string, head: string, name: string): Promise<boolean> {
+  if (name !== "HEAD" && !name.startsWith("refs/heads/")) return false;
+  const expected = Buffer.from(name === "HEAD" ? `${head}\n` : `ref: ${name}\n`);
+  if (expected.length > 4096) return false;
+  const path = join(directory, "HEAD");
+  try {
+    const before = await lstat(path, { bigint: true });
+    if (!before.isFile() || before.size !== BigInt(expected.length)) return false;
+    const file = await open(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      if (!sameFileState(before, await file.stat({ bigint: true }))) return false;
+      const actual = Buffer.alloc(expected.length);
+      const { bytesRead } = await file.read(actual, 0, actual.length, 0);
+      return (
+        bytesRead === expected.length &&
+        actual.equals(expected) &&
+        sameFileState(before, await lstat(path, { bigint: true }))
+      );
+    } finally {
+      await file.close();
+    }
+  } catch {
+    // A failed probe still requires a supervised symbolic-ref.
+    return false;
+  }
+}
+
 async function checkoutFields(
   cwd: string,
   git: GitCommands,
   signal?: AbortSignal,
+  expected?: RepositoryObservation,
 ): Promise<
-  | { root: string; common: string; directory: string; format: string; head: string | null }
+  | {
+      root: string;
+      common: string;
+      directory: string;
+      format: string;
+      head: string | null;
+      name?: string;
+    }
   | undefined
 > {
+  const recheck = !!expected?.head;
   const combined = await git.run(
     cwd,
     [
@@ -107,23 +150,38 @@ async function checkoutFields(
       "--show-toplevel",
       "--git-common-dir",
       "--git-dir",
+      ...(recheck ? ["--show-ref-format", "HEAD", "--symbolic-full-name"] : []),
       "--verify",
       "HEAD",
+      ...(recheck ? ["--"] : []),
     ],
     { signal, allowFailure: true },
   );
   if (combined.code === 0) {
-    const fields = gitLine(combined.stdout).split(/\r?\n/);
-    const [format, root, common, directory, head] = fields;
+    const [format, root, common, directory, ...rest] = gitLine(combined.stdout).split(/\r?\n/);
+    const refs = recheck ? rest.shift() : undefined;
+    const [head, name] = rest;
     if (
-      fields.length === 5 &&
+      rest.length === (recheck ? 2 : 1) &&
       root &&
       common &&
       directory &&
       /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)
-    )
-      return { format, root, common, directory, head };
+    ) {
+      const fields = { format, root, common, directory, head };
+      if (!recheck) return fields;
+      if (
+        refs === "files" &&
+        !combined.stderr &&
+        expected?.head === head &&
+        name === (expected.branch ?? "HEAD")
+      )
+        return { ...fields, name };
+      // Other ref stores and older Git still need a symbolic-ref lookup.
+      if (refs === "files" || refs === "reftable" || refs === "--show-ref-format") return fields;
+    }
   } else if (/not a git repository/i.test(combined.stderr)) return undefined;
+  if (recheck) return checkoutFields(cwd, git, signal);
 
   // Unborn HEADs, Git versions that don't combine these switches and paths
   // containing line breaks need independent replies.
@@ -160,8 +218,9 @@ export async function repository(
   cwd: string,
   git: GitCommands,
   signal?: AbortSignal,
+  expected?: RepositoryObservation,
 ): Promise<RepositoryObservation | undefined> {
-  const fields = await checkoutFields(cwd, git, signal);
+  const fields = await checkoutFields(cwd, git, signal, expected);
   if (!fields) return undefined;
   const root = await canonicalWorkspace(fields.root);
   const commonDirectory = await realpath(resolve(cwd, fields.common));
@@ -169,10 +228,17 @@ export async function repository(
   const objectFormat = fields.format;
   if (objectFormat !== "sha1" && objectFormat !== "sha256")
     throw new DomainError("unsupported", `Unsupported Git object format ${objectFormat}`);
-  const branchReply = await git.run(cwd, ["symbolic-ref", "--quiet", "HEAD"], {
-    signal,
-    allowFailure: true,
-  });
+  let branch: string | null;
+  if (fields.name && fields.head && (await matchesHead(gitDirectory, fields.head, fields.name))) {
+    signal?.throwIfAborted();
+    branch = fields.name === "HEAD" ? null : fields.name;
+  } else {
+    const reply = await git.run(cwd, ["symbolic-ref", "--quiet", "HEAD"], {
+      signal,
+      allowFailure: true,
+    });
+    branch = reply.code === 0 ? gitLine(reply.stdout) : null;
+  }
   let indexDigest: string | null;
   try {
     indexDigest = digestBytes(await readFile(join(gitDirectory, "index")));
@@ -186,7 +252,7 @@ export async function repository(
     gitDirectory,
     objectFormat,
     head: fields.head,
-    branch: branchReply.code === 0 ? gitLine(branchReply.stdout) : null,
+    branch,
     indexDigest,
   };
 }

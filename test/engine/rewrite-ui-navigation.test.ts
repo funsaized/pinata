@@ -7,6 +7,7 @@ import {
   definitionSchema,
   type AssignmentRef,
 } from "../../engine/contracts/index.ts";
+import { dependencyLinks, dependencyRows } from "../../engine/ui/dependencies.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
 import { renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
@@ -284,6 +285,84 @@ test("horizontal arrows enter a child branch and fold it on return", async (t) =
   assert.equal(router.focusedDependency, undefined);
   screen.handleInput("\x1b[C");
   assert.deepEqual(router.selected, ref(2));
+});
+
+test("the dependency list can exceed the argument limit of a single push", () => {
+  const state = uiState();
+  state.assignments[assignmentKey(ref(2))].after = [ref()];
+  const [link] = dependencyLinks(state, ref(2));
+  const links = Array.from({ length: 131072 }, () => link);
+  const rows = dependencyRows(state, links, () => undefined);
+  assert.equal(rows.length, links.length + 1);
+  assert.equal(rows[0].kind, "group");
+  assert.equal(rows[1], link);
+  assert.equal(rows.at(-1), link);
+});
+
+test("Fleet refreshes links after a commit or replacement snapshot and follows focus", async (t) => {
+  const state = uiState(3);
+  const target = ref(3);
+  state.assignments[assignmentKey(target)].after = [ref(), ref(2)];
+  const { source, router } = await setup(t, new UiSource(state));
+  router.navigate("fleet", target);
+  const links = () =>
+    router
+      .dependencyRows()
+      .map((row) => (row.kind === "link" ? row.assignment.execution.phase : row.key));
+  assert.deepEqual(links(), ["prerequisites", "queued", "queued"]);
+  for (const parent of [ref(), ref(2)]) {
+    source.state.assignments[assignmentKey(parent)].execution = { phase: "preparing" };
+    await source.emit({
+      kind: "committed",
+      schemaVersion: 1,
+      id: parent.worker,
+      ownerEpoch: source.epoch,
+      revision: ++source.state.revision,
+      transition: { kind: "assignment_state", ref: parent, execution: { phase: "preparing" } },
+    });
+    const changed = router.dependencyRows().find((row) => row.key === assignmentKey(parent));
+    assert(changed?.kind === "link");
+    assert.equal(changed.assignment.execution.phase, "preparing");
+  }
+  for (const parent of [ref(), ref(2)])
+    source.state.assignments[assignmentKey(parent)].execution = {
+      phase: "ended",
+      reason: "completed",
+      cleanup: "confirmed",
+    };
+  await source.emit(source.snapshot());
+  assert.deepEqual(links(), ["prerequisites"]);
+  router.focusedDependency = assignmentKey(ref(2));
+  assert.deepEqual(links(), ["prerequisites", "ended", "ended"]);
+  router.focusedDependency = undefined;
+  assert.deepEqual(links(), ["prerequisites"]);
+  router.setFilter("finished");
+  router.navigate("fleet", ref());
+  assert.deepEqual(router.selected, ref());
+  assert.deepEqual(links(), ["dependents", "queued"]);
+});
+
+test("a short prerequisite excerpt expands to include the final waiting worker", async (t) => {
+  const state = uiState(100);
+  const target = ref(100);
+  state.assignments[assignmentKey(target)].after = Array.from({ length: 99 }, (_, i) => ref(i + 1));
+  const { router } = await setup(t, new UiSource(state));
+  router.navigate("fleet", target);
+  const draw = () =>
+    renderScreen(router, { width: 120, height: 25, paint: createPaint("terminal-default") })
+      .map(stripTerminalSequences)
+      .join("\n");
+  assert.match(draw(), /d to expand/);
+  router.details = true;
+  router.inspectorFocus = true;
+  draw();
+  assert(router.inspectorMaxScroll > 20);
+  const pages: string[] = [];
+  for (let r = 0; r <= router.inspectorMaxScroll; r += 8) {
+    router.inspectorScroll = r;
+    pages.push(draw());
+  }
+  assert.match(pages.join("\n"), /worker-99\/1 \(queued\)/);
 });
 
 test("dependency drill-in opens conversations and can reveal filtered and collapsed assignments", async (t) => {
@@ -641,4 +720,179 @@ test("offline demo consumes a correction, releases review and preserves the coor
       router.dispose();
     }
   });
+});
+
+test("a 30-column conversation keeps worker, access, read-only state and the full context percentage", async (t) => {
+  const source = new UiSource(uiState(1));
+  source.capabilities.control = false;
+  source.capabilities.live = false;
+  source.state.workers["worker-1"].workspace = "worktree";
+  const key = assignmentKey(ref());
+  source.state.assignments[key].execution = {
+    phase: "ended",
+    reason: "completed",
+    cleanup: "confirmed",
+  };
+  source.state.contextUsage[key] = {
+    tokens: 100,
+    window: 100,
+    percent: 100,
+    source: "fixture",
+    timestamp: 0,
+  };
+  const { router, screen, terminal } = await setup(t, source);
+  router.navigate("conversation", ref());
+  await tick();
+  router.transcriptFocus = true;
+  router.conversation().follow = false;
+  terminal.rows = 18;
+  for (const outer of [120, 60, 30, 60, 30, 120]) {
+    terminal.columns = outer;
+    const rows = screen.render(outer).map(stripTerminalSequences);
+    assert.match(rows[0], /worker-1\/1.*read-only/);
+    assert.match(rows[0], /completed|done/);
+    assert.match(rows[1], /worktree.*write.*100\.0%/);
+    assert.match(rows.join("\n"), /TRANSCRIPT.*history/);
+    assert(rows.every((row) => visibleWidth(row) <= outer));
+  }
+  router.conversation().newOutput = true;
+  for (const ascii of [true, false]) {
+    for (const width of [28, 29, 30, 31, 32, 36, 40, 49, 50, 58, 118]) {
+      const rows = renderScreen(router, {
+        width,
+        height: 18,
+        paint: createPaint("one-light"),
+        ascii,
+      }).map(stripTerminalSequences);
+      assert.match(rows[0], /worker-1\/1.*read-only/);
+      assert.match(rows[1], /worktree.*write.*100\.0%/);
+      assert.match(rows.join("\n"), /TRANSCRIPT.*new/);
+      assert(rows.every((row) => visibleWidth(row) <= width));
+    }
+  }
+});
+
+test("a narrow transcript shows unconfirmed cleanup along with the read-only badge", async (t) => {
+  const source = new UiSource(uiState(1));
+  source.capabilities.control = false;
+  source.state.assignments[assignmentKey(ref())].execution = {
+    phase: "ended",
+    reason: "interrupted",
+    cleanup: "unconfirmed",
+  };
+  const { router } = await setup(t, source);
+  router.navigate("conversation", ref());
+  await tick();
+  const rows = renderScreen(router, {
+    width: 28,
+    height: 14,
+    paint: createPaint("terminal-default"),
+  });
+  assert.match(rows[1], /interrupted.*read-only/);
+  assert.match(rows.slice(0, 3).join("\n"), /cleanup unconfirmed/);
+  assert.match(rows[0], /worker.+1\/1/);
+});
+
+test("a long read-only history keeps both ends of the worker ID on a narrow terminal", async (t) => {
+  const source = new UiSource(uiState(1));
+  source.capabilities.control = false;
+  const { workers, assignments, latest } = source.state;
+  const selected = { ...ref(), worker: "indexer-for-parser-files-77", assignment: 999 };
+  workers[selected.worker] = { ...workers["worker-1"], id: selected.worker };
+  assignments[assignmentKey(selected)] = {
+    ...assignments[assignmentKey(ref())],
+    ref: selected,
+    sequence: 999,
+    execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
+  };
+  latest[selected.worker] = 1000;
+  const { router } = await setup(t, source);
+  router.navigate("conversation", selected);
+  await tick();
+  for (const ascii of [true, false]) {
+    const rows = renderScreen(router, {
+      width: 28,
+      height: 14,
+      paint: createPaint("terminal-default"),
+      ascii,
+    });
+    assert.match(rows[0], /^index.*77\/999 of 1000/);
+    assert.match(rows[1], /completed.*read-only/);
+    assert(rows.every((row) => visibleWidth(row) <= 28));
+  }
+});
+
+test("overlay frames paint once and supply Pi styles to Fleet previews and conversations", async (t) => {
+  const router = new ScreenRouter(new UiSource());
+  const terminal = new MemoryTerminal();
+  const tui = new TuiAltScreen(terminal);
+  tui.requestRender = () => {};
+  let backgrounds = 0;
+  let presentations = 0;
+  const paint = createPaint("one-light");
+  const screen = new PinataScreen({
+    tui,
+    router,
+    main() {},
+    paint: () => (token, text) => {
+      if (token === "background") backgrounds++;
+      return paint(token, text);
+    },
+    presentation() {
+      presentations++;
+      return undefined;
+    },
+  });
+  t.after(() => {
+    screen.dispose();
+    router.dispose();
+  });
+  for (const width of [120, 60, 30, 2, 1]) {
+    terminal.columns = width;
+    for (const page of ["main", "fleet", "conversation"] as const) {
+      router.navigate(page, ref());
+      await tick();
+      backgrounds = presentations = 0;
+      const rows = screen.render(width);
+      assert.equal(backgrounds, rows.length);
+      assert.equal(presentations, page === "main" ? 0 : 1);
+      assert(rows.every((row) => visibleWidth(row) === width));
+    }
+  }
+  router.help = true;
+  presentations = 0;
+  screen.render(60);
+  assert.equal(presentations, 0);
+});
+
+test("a 30-column disconnect keeps drafts and shows the complete reconnect command when available", async (t) => {
+  for (const reconnect of [true, false]) {
+    const source = new UiSource(uiState(1));
+    if (reconnect)
+      Object.assign(source, {
+        async reconnect() {
+          source.epoch = "new-owner";
+          for (const notify of source.connections) notify(true);
+        },
+      });
+    const { router, screen } = await setup(t, source);
+    router.navigate("conversation", ref());
+    await tick();
+    router.setDraft("Retained draft");
+    for (const notify of source.connections) notify(false);
+    const frame = (width: number) => stripTerminalSequences(screen.render(width).join("\n"));
+    assert.match(
+      frame(30),
+      reconnect ? /Disconnected\. \/reconnect/ : /Disconnected\. Drafts kept/,
+    );
+    assert.match(frame(120), /pending receipt IDs are retained/);
+    assert.equal(frame(120).includes("/reconnect"), reconnect);
+    if (reconnect) await router.reconnect();
+    else for (const notify of source.connections) notify(true);
+    assert.match(frame(30), /Reconnected\. Drafts kept\./);
+    assert.deepEqual(router.selected, ref());
+    assert.equal(router.draft, "Retained draft");
+    router.notice = "A new status";
+    assert.match(frame(30), /A new status/);
+  }
 });

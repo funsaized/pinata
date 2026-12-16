@@ -6,6 +6,7 @@ import {
   getTerminalColorMode,
   mixColors,
   parseColor,
+  rgbColor,
   type Color,
   type TerminalColorMode,
 } from "@earendil-works/pi-tui";
@@ -20,7 +21,7 @@ export function readPalette(value: string, browse: string): PaletteName {
   return result.data;
 }
 export type SemanticToken = "background" | "selection" | keyof typeof names;
-export type Paint = (token: string, text: string) => string;
+export type Paint = ((token: string, text: string) => string) & { canvas?: string };
 type ColorMode = TerminalColorMode | "plain";
 type PaintOptions = {
   enabled?: boolean;
@@ -79,6 +80,66 @@ function contrastLuminance(color: Color): number {
   return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) + 0.05;
 }
 
+// Pi emits separate SGR sequences for the foreground and background.
+// Its syntax theme may be light on a light Piñata canvas. Native cards
+// bring their own surfaces, so compare the colors actually used together.
+const escapeCharacter = "\u001b";
+const nativeColor = new RegExp(
+  String.raw`${escapeCharacter}\[(?:[34]8;(?:2;\d{1,3};\d{1,3};\d{1,3}|5;\d{1,3})|49|0)m`,
+  "g",
+);
+const nativePairs = new Map<string, string>();
+
+function decodeColor(ansi: string): Color | undefined {
+  const channels = ansi.slice(7, -1).split(";").map(Number);
+  if (channels.some((n) => n > 255)) return;
+  if (channels.length === 3) return rgbColor(channels[0], channels[1], channels[2]);
+  // The terminal owner can redefine the first sixteen colors.
+  if (channels[0] >= 16) return parseColor(channels[0]);
+}
+
+function readableForeground(ink: string, surface: string): string {
+  const key = surface + ink;
+  const cached = nativePairs.get(key);
+  if (cached) return cached;
+  const original = decodeColor(ink);
+  const background = decodeColor(surface);
+  if (!original || !background) return ink;
+  const base = contrastLuminance(background);
+  const readable = (color: Color) => {
+    const value = contrastLuminance(color);
+    return Math.max(base, value) / Math.min(base, value) >= 4.5;
+  };
+  let result = ink;
+  if (!readable(original)) {
+    const mode = ink.startsWith("\u001b[38;2;") ? "truecolor" : "256color";
+    const tint = parseColor(base / 0.05 > 1.05 / base ? "#000000" : "#ffffff");
+    for (let step = 1; step <= 10; step++) {
+      result = foregroundAnsi(mixColors(original, tint, step / 10, "srgb"), mode);
+      // Test the actual terminal color after rounding or quantization.
+      const candidate = decodeColor(result);
+      if (candidate && readable(candidate)) break;
+    }
+  }
+  if (nativePairs.size >= 256) nativePairs.clear();
+  nativePairs.set(key, result);
+  return result;
+}
+
+export function nativeRows(rows: string[], paint: Paint): string[] {
+  const { canvas } = paint;
+  if (!canvas) return rows;
+  return rows.map((row) => {
+    if (!row.includes("\u001b[38;")) return row;
+    let surface = canvas;
+    return row.replace(nativeColor, (code) => {
+      if (code.startsWith("\u001b[38;")) return readableForeground(code, surface);
+      surface = code.startsWith("\u001b[48;") ? code : canvas;
+      return code;
+    });
+  });
+}
+
 function namedPaint(swatches: Swatches, mode: TerminalColorMode): Paint {
   const color = (role: keyof Swatches) => parseColor(swatches[role][mode === "truecolor" ? 0 : 1]);
   const background = backgroundAnsi(color("background"), mode);
@@ -112,7 +173,7 @@ function namedPaint(swatches: Swatches, mode: TerminalColorMode): Paint {
     if (readableOn(baseInk) && !readableOn(selectionInk)) selectedOverrides.add(ansi);
     styles.set("marker." + token, readableOn(baseInk) ? ansi : foreground);
   }
-  return (token, text) => {
+  const paint: Paint = (token, text) => {
     if (token === "background") {
       return `${background}${foreground}${text.replaceAll("\u001b[39m", foreground).replaceAll("\u001b[49m", background)}\u001b[39m\u001b[49m`;
     }
@@ -127,6 +188,8 @@ function namedPaint(swatches: Swatches, mode: TerminalColorMode): Paint {
       : (styles.get(token) ?? foreground);
     return `${start}${text}\u001b[39m`;
   };
+  paint.canvas = background;
+  return paint;
 }
 
 const named = new Map<string, Paint>();
@@ -159,11 +222,13 @@ export function createPaint(name: PaletteName, options: PaintOptions = {}): Pain
     }
     paint = cached;
   }
-  return (token, text) => {
+  const styled: Paint = (token, text) => {
     if (token === "focus") return `\u001b[1;7m${text}\u001b[27;22m`;
     if (token === "strong") return `\u001b[1m${text}\u001b[22m`;
     return paint(token, text);
   };
+  styled.canvas = paint.canvas;
+  return styled;
 }
 
 const accents: SemanticToken[] = [

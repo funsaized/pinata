@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { DomainError, type ArtifactRef } from "../contracts/common.ts";
+import { DomainError } from "../contracts/common.ts";
 import type { ArtifactPort } from "../contracts/backend.ts";
+import { digestOpenFile, FileComparison } from "../storage/artifact-reader.ts";
+import { verifiedArtifact } from "./artifacts.ts";
 import { digestBytes, isMissing, syncDirectory, type FaultHook } from "../storage/io.ts";
 import type { ApplicationChange, ApplicationFile } from "../contracts/application.ts";
-import { isSecretPath } from "../workspace/paths.ts";
+import { isSecretPath, sameFileState } from "../workspace/paths.ts";
 
 export function validateApplicationPath(path: string): void {
   const components = path.split("/");
@@ -89,7 +91,9 @@ export async function readApplicationFile(
     const before = await file.stat();
     if (!before.isFile())
       throw new DomainError("conflict", `Application target is not a regular file: ${path}`);
-    const bytes = await file.readFile();
+    const changed = () =>
+      new DomainError("conflict", `Application target changed while observed: ${path}`);
+    const digest = await digestOpenFile(file, before.size, changed);
     const after = await file.stat();
     const current = await lstat(join(root, path));
     await assertNoLinks(root, path);
@@ -101,10 +105,10 @@ export async function readApplicationFile(
       before.ctimeMs !== after.ctimeMs ||
       current.isSymbolicLink()
     )
-      throw new DomainError("conflict", `Application target changed while observed: ${path}`);
+      throw changed();
     return {
       mode: process.platform !== "win32" && (after.mode & 0o111) !== 0 ? "100755" : "100644",
-      blob: { digest: digestBytes(bytes), size: bytes.length },
+      blob: { digest, size: before.size },
     };
   } finally {
     await file.close();
@@ -117,19 +121,6 @@ export function sameFile(left: ApplicationFile | null, right: ApplicationFile | 
     : left.mode === right.mode &&
         left.blob.digest === right.blob.digest &&
         left.blob.size === right.blob.size;
-}
-
-export async function verifiedArtifact(
-  artifacts: ArtifactPort,
-  ref: ArtifactRef,
-): Promise<Uint8Array> {
-  const bytes = await artifacts.read(ref);
-  if (bytes.length !== ref.size || digestBytes(bytes) !== ref.digest)
-    throw new DomainError(
-      "conflict",
-      `Application artifact does not match its immutable reference: ${ref.digest}`,
-    );
-  return bytes;
 }
 
 async function syncParent(path: string, phase: string, fault?: FaultHook): Promise<void> {
@@ -166,6 +157,7 @@ export async function writeApplicationFile(options: {
     await fault?.(`${phase}.unlink.before`);
     if (!sameFile(await readApplicationFile(root, path), before))
       throw new DomainError("conflict", `Application target changed before removal: ${path}`);
+    signal?.throwIfAborted();
     await unlink(target);
     await fault?.(`${phase}.unlink.after`);
     await syncParent(target, phase, fault);
@@ -194,7 +186,8 @@ export async function writeApplicationFile(options: {
     parent = directory;
   }
   await assertNoLinks(root, path);
-  const stagingDirectory = join(root, ".pinata", "application-staging");
+  const stagingPath = ".pinata/application-staging";
+  const stagingDirectory = join(root, stagingPath);
   await fault?.(`${phase}.staging-mkdir.before`);
   const metadataState = await lstat(join(root, ".pinata"));
   if (!metadataState.isDirectory() || metadataState.isSymbolicLink())
@@ -204,6 +197,7 @@ export async function writeApplicationFile(options: {
   await fault?.(`${phase}.staging-parent-sync.before`);
   await syncDirectory(dirname(stagingDirectory));
   await fault?.(`${phase}.staging-parent-sync.after`);
+  await assertNoLinks(root, stagingPath);
   const directoryState = await lstat(stagingDirectory);
   if (!directoryState.isDirectory() || directoryState.isSymbolicLink())
     throw new DomainError("conflict", "Application staging must be a real directory");
@@ -212,26 +206,48 @@ export async function writeApplicationFile(options: {
     `${digestBytes(Buffer.from(operationId)).slice(0, 16)}-${randomUUID()}`,
   );
   await assertNoLinks(root, path);
-  const staged = await open(staging, "wx", 0o600);
+  const changed = () =>
+    new DomainError("conflict", `Application staging changed before replacement: ${path}`);
+  const mode = after.mode === "100755" ? 0o755 : 0o644;
+  const staged = await open(staging, "wx+", 0o600);
   try {
     await fault?.(`${phase}.write.before`);
     await staged.writeFile(bytes);
     await fault?.(`${phase}.write.after`);
     await fault?.(`${phase}.chmod.before`);
-    await staged.chmod(after.mode === "100755" ? 0o755 : 0o644);
+    await staged.chmod(mode);
     await fault?.(`${phase}.chmod.after`);
     await fault?.(`${phase}.sync.before`);
     await staged.sync();
     await fault?.(`${phase}.sync.after`);
+    signal?.throwIfAborted();
+    await fault?.(`${phase}.rename.before`);
+
+    // The final journal check would detect a damaged copy only after
+    // replacing the checkout. Verify the bytes on the original descriptor.
+    const written = await staged.stat({ bigint: true });
+    if (
+      written.nlink !== 1n ||
+      written.size !== BigInt(bytes.length) ||
+      (process.platform !== "win32" && (written.mode & 0o7777n) !== BigInt(mode)) ||
+      !(await new FileComparison(bytes).matchesOpenFile(staged, signal))
+    )
+      throw changed();
+
+    await assertRepository();
+    if (!sameFile(await readApplicationFile(root, path), before))
+      throw new DomainError("conflict", `Application target changed before replacement: ${path}`);
+    await assertNoLinks(root, stagingPath);
+    const named = await lstat(staging, { bigint: true }).catch((error: unknown) => {
+      if (isMissing(error)) throw changed();
+      throw error;
+    });
+    if (named.nlink !== 1n || !sameFileState(written, named)) throw changed();
+    await assertNoLinks(root, path);
   } finally {
     await staged.close();
   }
   signal?.throwIfAborted();
-  await assertRepository();
-  await fault?.(`${phase}.rename.before`);
-  if (!sameFile(await readApplicationFile(root, path), before))
-    throw new DomainError("conflict", `Application target changed before replacement: ${path}`);
-  await assertNoLinks(root, path);
   await rename(staging, target);
   await fault?.(`${phase}.rename.after`);
   await syncParent(target, phase, fault);

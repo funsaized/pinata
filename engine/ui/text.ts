@@ -68,6 +68,34 @@ export function workerLabel(ref: AssignmentRef, width: number, ascii = asciiMode
   );
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+export function withoutLastGrapheme(text: string): string {
+  const last = graphemes.segment(text).containing(text.length - 1);
+  return last ? text.slice(0, last.index) : "";
+}
+
+// Walk back from the caret. A pasted search can be much longer than
+// the viewport. Only measure clusters that could appear on screen.
+export function searchTail(text: string, width: number, ascii = asciiMode()): string {
+  if (width < 1) return "";
+  if (text.length <= width && visibleWidth(text) <= width) return text;
+  const segments = graphemes.segment(text);
+  let start = text.length;
+  let suffix = start;
+  let remaining = width;
+  while (start > 0) {
+    const part = segments.containing(start - 1);
+    if (!part) break;
+    remaining -= visibleWidth(part.segment);
+    if (remaining < 0) return (ascii ? "~" : "…") + text.slice(suffix);
+    start = part.index;
+    // If the whole query fits we won't need a cell for the marker.
+    if (remaining > 0) suffix = start;
+  }
+  return text;
+}
+
 export function runArgument(run: string): string {
   if (/^[A-Za-z0-9._-]+$/.test(run)) return run;
   // Keep even control characters and direction marks copyable on one terminal line.
@@ -80,20 +108,13 @@ export function runArgument(run: string): string {
 // Runtime and worker strings are data. Remove control sequences before adding
 // palette-owned styling; preserve graphemes and newlines in the readable text.
 export function displayText(value: string): string {
-  let text = "";
-  for (const character of stripTerminalSequences(value)) {
-    const code = character.codePointAt(0) ?? 0;
-    if (character === "\n") text += "\n";
-    else if (character === "\t") text += "    ";
-    else if (
-      code >= 32 &&
-      !(code >= 127 && code <= 159) &&
-      !(code >= 0x202a && code <= 0x202e) &&
-      !(code >= 0x2066 && code <= 0x2069)
-    )
-      text += character;
-  }
-  return text;
+  return stripTerminalSequences(value).replace(
+    /[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu,
+    (character) => {
+      if (character === "\t") return "    ";
+      return character === "\n" ? character : "";
+    },
+  );
 }
 
 // Clipping a styled row can segment every grapheme. Keep Pi's exact result,
@@ -114,8 +135,28 @@ export function fit(text: string, width: number, view?: object): string {
   rows.set(text, { width: columns, clipped });
   return clipped;
 }
+// The input has no newlines, tabs or styles. Each UTF-16 code
+// unit costs at most two cells. Ask Pi for uncertain cases.
+export function fitsLine(value: string, width: number): boolean {
+  let bound = value.length;
+  if (bound * 2 <= width) return true;
+  for (let index = 0; index < value.length && bound <= width; index++)
+    if (value.charCodeAt(index) > 127) bound++;
+  return bound <= width || visibleWidth(value) <= width;
+}
+
 export function lines(text: string, width: number): string[] {
-  return wrapTextWithAnsi(displayText(text), Math.max(1, width)).map((line) => fit(line, width));
+  if (width < 1) return wrapTextWithAnsi(displayText(text), 1).map((line) => fit(line, width));
+  const rows: string[] = [];
+  for (const line of displayText(text).split("\n")) {
+    if (fitsLine(line, width)) rows.push(line);
+    else {
+      for (const wrapped of wrapTextWithAnsi(line, width)) {
+        rows.push(visibleWidth(wrapped) <= width ? wrapped : fit(wrapped, width));
+      }
+    }
+  }
+  return rows;
 }
 export function padded(text: string, width: number, view?: object): string {
   // Pi clips runs between terminal sequences separately. Measuring the
@@ -130,7 +171,8 @@ export function padded(text: string, width: number, view?: object): string {
 
 export function detailRows(groups: DetailGroup[], width: number, paint: Paint): string[] {
   return groups.flatMap(({ title, fields }) => {
-    const labelWidth = Math.max(...fields.map(([label]) => label.length)) + 2;
+    let labelWidth = 2;
+    for (const [label] of fields) labelWidth = Math.max(labelWidth, label.length + 2);
     const align = width >= labelWidth + 16;
     return [
       paint("strong", fit(title, width)),

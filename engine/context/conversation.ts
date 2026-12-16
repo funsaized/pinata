@@ -1,11 +1,14 @@
+import { type BigIntStats, lstatSync, statSync } from "node:fs";
+import { dirname } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { Api, JsonObject, JsonValue, Model, Message } from "@earendil-works/pi-ai";
+import { type SessionProjection, SessionManager } from "@earendil-works/pi-coding-agent";
+import { validateSessionBytes } from "../agent/conversation.ts";
 import {
-  buildSessionProjection,
-  parseSessionEntries,
-  SessionManager,
-} from "@earendil-works/pi-coding-agent";
-import { validateConversation } from "../agent/conversation.ts";
-import { type ArtifactPort, type SessionCheckpoint } from "../contracts/backend.ts";
+  sessionCheckpointSchema,
+  type ArtifactPort,
+  type SessionCheckpoint,
+} from "../contracts/backend.ts";
 import { DomainError, type ArtifactRef } from "../contracts/common.ts";
 import {
   conversationSeedSchema,
@@ -13,9 +16,12 @@ import {
   type ConversationSeed,
   type SeedMessage,
 } from "../contracts/context.ts";
-import { canonicalJson } from "../contracts/digest.ts";
 import { materializeConversation } from "../storage/conversation.ts";
-import { digestBytes, syncDirectory, writeSynced } from "../storage/io.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
+import { syncDirectory, writeSynced } from "../storage/io.ts";
+import { finishReplay } from "../storage/replay.ts";
+import { sameFileState } from "../workspace/paths.ts";
+import { decodeSeed, encodeSeed, parentProjection } from "./seed-codec.ts";
 
 const privateKey =
   /^(?:api[-_]?key|access[-_]?token|refresh[-_]?token|authorization|cookie|password|secret|credentials?|delegation[-_]?token|host[-_]?token)$/i;
@@ -62,6 +68,10 @@ function filterPairs(seed: ConversationSeed): ConversationSeed {
     }
     // A repeated ID invalidates every call with that ID in this turn.
     // A repeated matching result also stays ambiguous, even on a third hit.
+    if (!message.content.some((part) => part.type === "toolCall")) {
+      if (message.content.length) messages.push(message);
+      continue;
+    }
     const calls = new Map<string, ToolPair | null>();
     for (const part of message.content) {
       if (part.type === "toolCall")
@@ -93,8 +103,7 @@ function filterPairs(seed: ConversationSeed): ConversationSeed {
   return { ...seed, messages, omissions };
 }
 
-function validateSeed(input: unknown): ConversationSeed {
-  const seed = conversationSeedSchema.parse(input);
+function validatePairs(seed: ConversationSeed): ConversationSeed {
   const filtered = filterPairs(seed);
   // Filtering only drops messages or parts. Dropping a part records an
   // omission. An already empty assistant message disappears without one.
@@ -117,101 +126,118 @@ export async function freezeConversationSeed(options: {
   redactValues?: readonly string[];
 }): Promise<{ artifact: ArtifactRef; seed: ConversationSeed }> {
   try {
-    const checkpoint = options.checkpoint;
+    const checkpoint = sessionCheckpointSchema.parse(options.checkpoint);
+    const secrets = [...(options.redactValues ?? [])];
+    const { artifacts } = options;
     if (checkpoint.format !== "pi")
       throw new DomainError("context_unavailable", "Parent checkpoint format is unsupported");
-    const bytes = await materializeConversation(checkpoint.artifact, options.artifacts);
-    if (validateConversation(bytes).id !== checkpoint.id)
+    const bytes = await materializeConversation(checkpoint.artifact, artifacts);
+    const saved = await validateSessionBytes(bytes);
+    if (saved.id !== checkpoint.id)
       throw new DomainError("context_unavailable", "Parent checkpoint identity changed");
-    const entries = parseSessionEntries(bytes.toString("utf8")).filter(
-      (entry) => entry.type !== "session",
+    const projection = await finishReplay(
+      parentProjection(bytes, checkpoint.branch, saved.entries),
     );
-    if (!entries.some((entry) => entry.id === checkpoint.branch))
-      throw new DomainError("context_unavailable", "Parent checkpoint branch is missing");
-    const projection = buildSessionProjection(entries, checkpoint.branch);
-    const seed: ConversationSeed = {
-      schemaVersion: 1,
-      source: checkpoint,
-      messages: [],
-      summaries: [],
-      omissions: [],
-    };
-    const secrets = options.redactValues ?? [];
-    for (const { sourceEntry, messages } of projection.entries) {
-      const source = sourceEntry.id;
-      if (sourceEntry.type === "compaction" || sourceEntry.type === "branch_summary") {
-        if (messages.length && sourceEntry.summary) {
-          seed.summaries.push({ source, kind: sourceEntry.type });
-          seed.messages.push({
-            role: "user",
-            source,
-            content: [{ type: "text", text: redactText(sourceEntry.summary, secrets) }],
-          });
-        }
-        continue;
-      }
-      if (sourceEntry.type !== "message") {
-        seed.omissions.push({ source, reason: `Host entry ${sourceEntry.type} is not inherited` });
-        continue;
-      }
-      for (const message of messages) {
-        if (
-          message.role !== "user" &&
-          message.role !== "assistant" &&
-          message.role !== "toolResult"
-        ) {
-          seed.omissions.push({ source, reason: "Host message is not inherited" });
-          continue;
-        }
-        if (
-          message.role === "assistant" &&
-          !["stop", "length", "toolUse"].includes(message.stopReason)
-        ) {
-          seed.omissions.push({ source, reason: "Incomplete assistant response" });
-          continue;
-        }
-        const content =
-          typeof message.content === "string"
-            ? [{ type: "text" as const, text: message.content }]
-            : message.content;
-        const filtered = content.flatMap<unknown>((part) => {
-          if (part.type === "text") return [{ type: "text", text: redactText(part.text, secrets) }];
-          if (part.type === "image" && message.role !== "assistant")
-            return [{ type: "image", data: part.data, mimeType: part.mimeType }];
-          if (part.type === "toolCall" && message.role === "assistant")
-            return [
-              {
-                type: "toolCall",
-                id: part.id,
-                name: part.name,
-                arguments: redact(part.arguments, secrets),
-              },
-            ];
-          return [];
-        });
-        seed.messages.push(
-          seedMessageSchema.parse({
-            role: message.role,
-            source,
-            content: filtered,
-            ...(message.role === "toolResult"
-              ? {
-                  toolCallId: message.toolCallId,
-                  toolName: message.toolName,
-                  isError: message.isError,
-                }
-              : {}),
-          }),
-        );
-      }
-    }
-    const filtered = conversationSeedSchema.parse(filterPairs(seed));
-    const artifact = await options.artifacts.put(Buffer.from(canonicalJson(filtered)));
-    return { artifact, seed: filtered };
+    const seed = await finishReplay(projectSeed(projection, checkpoint, secrets));
+    const artifact = await artifacts.put(await finishReplay(encodeSeed(seed)));
+    return { artifact, seed };
   } catch (cause) {
     if (cause instanceof DomainError) throw cause;
     throw new DomainError("context_unavailable", "Parent checkpoint cannot be imported");
   }
+}
+
+function* projectSeed(
+  projection: SessionProjection,
+  checkpoint: SessionCheckpoint,
+  secrets: readonly string[],
+): Generator<void, ConversationSeed> {
+  const seed: ConversationSeed = {
+    schemaVersion: 1,
+    source: checkpoint,
+    messages: [],
+    summaries: [],
+    omissions: [],
+  };
+  let index = 0;
+  for (const { sourceEntry, messages } of projection.entries) {
+    if (++index % 128 === 0) yield;
+    const source = sourceEntry.id;
+    if (sourceEntry.type === "compaction" || sourceEntry.type === "branch_summary") {
+      if (messages.length && sourceEntry.summary) {
+        seed.summaries.push({ source, kind: sourceEntry.type });
+        seed.messages.push(
+          seedMessageSchema.parse({
+            role: "user",
+            source,
+            content: [{ type: "text", text: redactText(sourceEntry.summary, secrets) }],
+          }),
+        );
+      }
+      continue;
+    }
+    if (sourceEntry.type !== "message") {
+      seed.omissions.push({ source, reason: `Host entry ${sourceEntry.type} is not inherited` });
+      continue;
+    }
+    for (const message of messages) {
+      if (
+        message.role !== "user" &&
+        message.role !== "assistant" &&
+        message.role !== "toolResult"
+      ) {
+        seed.omissions.push({ source, reason: "Host message is not inherited" });
+        continue;
+      }
+      if (
+        message.role === "assistant" &&
+        !["stop", "length", "toolUse"].includes(message.stopReason)
+      ) {
+        seed.omissions.push({ source, reason: "Incomplete assistant response" });
+        continue;
+      }
+      const content =
+        typeof message.content === "string"
+          ? [{ type: "text" as const, text: message.content }]
+          : message.content;
+      const filtered = content.flatMap<unknown>((part) => {
+        if (part.type === "text") return [{ type: "text", text: redactText(part.text, secrets) }];
+        if (part.type === "image" && message.role !== "assistant")
+          return [{ type: "image", data: part.data, mimeType: part.mimeType }];
+        if (part.type === "toolCall" && message.role === "assistant")
+          return [
+            {
+              type: "toolCall",
+              id: part.id,
+              name: part.name,
+              arguments: redact(part.arguments, secrets),
+            },
+          ];
+        return [];
+      });
+      seed.messages.push(
+        seedMessageSchema.parse({
+          role: message.role,
+          source,
+          content: filtered,
+          ...(message.role === "toolResult"
+            ? {
+                toolCallId: message.toolCallId,
+                toolName: message.toolName,
+                isError: message.isError,
+              }
+            : {}),
+        }),
+      );
+    }
+  }
+  const filtered = filterPairs(seed);
+  // Every message was parsed with seedMessageSchema above. Pair filtering
+  // can only remove messages and parts. Validate the remaining fields once.
+  return {
+    ...conversationSeedSchema.parse({ ...filtered, messages: [] }),
+    messages: filtered.messages,
+  };
 }
 
 // One delegated command has a single frozen parent checkpoint. Keep only
@@ -237,10 +263,12 @@ export async function readConversationSeed(
   artifacts: ArtifactPort,
 ): Promise<ConversationSeed> {
   try {
-    const bytes = Buffer.from(await artifacts.read(ref));
-    if (bytes.length !== ref.size || digestBytes(bytes) !== ref.digest)
-      throw new DomainError("context_unavailable", "Parent conversation seed content changed");
-    return validateSeed(JSON.parse(bytes.toString("utf8")));
+    const bytes = await readVerifiedBytes(
+      ref,
+      artifacts,
+      () => new DomainError("context_unavailable", "Parent conversation seed content changed"),
+    );
+    return validatePairs(await finishReplay(decodeSeed(bytes)));
   } catch (cause) {
     if (cause instanceof DomainError) throw cause;
     throw new DomainError("context_unavailable", "Parent conversation seed is unavailable");
@@ -248,41 +276,72 @@ export async function readConversationSeed(
 }
 
 type SeedModel = Pick<Model<Api>, "api" | "provider" | "id">;
+type ChildFile = {
+  manager: SessionManager;
+  path: string;
+  parent: BigIntStats;
+  header: string;
+  signal?: AbortSignal;
+};
+
+function unchangedChild(file: ChildFile, count = 0, leaf: string | null = null): void {
+  const { path, parent, manager, header, signal } = file;
+  signal?.throwIfAborted();
+  const current = statSync(dirname(path), { bigint: true });
+  if (
+    current.dev !== parent.dev ||
+    current.ino !== parent.ino ||
+    manager.getSessionFile() !== path ||
+    manager.getEntryCount() !== count ||
+    manager.getLeafId() !== leaf ||
+    JSON.stringify(manager.getHeader()) !== header
+  )
+    throw new DomainError("context_unavailable", "Child session changed during parent import");
+}
+
+function childFileState(path: string, expected?: BigIntStats): BigIntStats {
+  const state = lstatSync(path, { bigint: true });
+  if (!state.isFile() || state.nlink !== 1n || (expected && !sameFileState(state, expected)))
+    throw new DomainError("context_unavailable", "Imported parent session changed on disk");
+  return state;
+}
 
 export async function initializeConversationSeed(
   manager: SessionManager,
-  options: { ref: ArtifactRef; artifacts: ArtifactPort; model: SeedModel },
+  options: { ref: ArtifactRef; artifacts: ArtifactPort; model: SeedModel; signal?: AbortSignal },
 ): Promise<SessionManager> {
-  const seed = await readConversationSeed(options.ref, options.artifacts);
+  const { signal, ref } = options;
+  signal?.throwIfAborted();
+  const { api, provider, id } = options.model;
+  const model = { api, provider, id };
+  const size = ref.size;
   const path = manager.getSessionFile();
   const header = manager.getHeader();
-  // Pi persists each appended message synchronously. Stage long imports in
-  // a fresh Pi manager, limiting the extra serialized copy for large inputs.
-  if (
-    !path ||
-    !header ||
-    manager.getEntryCount() ||
-    seed.messages.length < 256 ||
-    options.ref.size > 8 * 1024 * 1024
-  ) {
-    appendSeed(manager, seed, options.model);
+  const fresh =
+    path && header && manager.getEntryCount() === 0
+      ? {
+          manager,
+          path,
+          header: JSON.stringify(header),
+          parent: statSync(dirname(path), { bigint: true }),
+          signal,
+        }
+      : undefined;
+  const seed = await readConversationSeed(ref, options.artifacts);
+  signal?.throwIfAborted();
+  if (fresh) unchangedChild(fresh);
+  if (!fresh || seed.messages.length < 256) {
+    appendSeed(manager, seed, model);
     return manager;
   }
-  const staged = SessionManager.inMemory(manager.getCwd());
-  appendSeed(staged, seed, options.model);
-  const records = [header, ...staged.getEntries()].map((entry) => JSON.stringify(entry));
-  const directory = manager.getSessionDir();
-  await writeSynced(path, Buffer.from(records.join("\n") + "\n"), "session-seed");
-  await syncDirectory(directory);
-  const restored = SessionManager.open(path, directory, manager.getCwd());
-  const entries = [restored.getHeader(), ...restored.getEntries()];
-  if (
-    restored.getLeafId() !== staged.getLeafId() ||
-    entries.length !== records.length ||
-    entries.some((entry, index) => JSON.stringify(entry) !== records[index])
-  )
-    throw new DomainError("context_unavailable", "Imported parent session changed on disk");
-  return restored;
+  // Pi appends synchronously. For ordinary imports, stage privately and
+  // let Pi reopen the file. A very large reopen stalls the host and keeps
+  // two managers alive. Use the original manager in slices in that case.
+  if (size > 8 * 1024 * 1024) {
+    await appendLargeSeed(fresh, seed, model);
+    return manager;
+  }
+  return publishSeed(fresh, seed, model);
 }
 
 export function importConversationSeed(
@@ -290,10 +349,22 @@ export function importConversationSeed(
   seed: ConversationSeed,
   model: SeedModel,
 ): void {
-  appendSeed(manager, validateSeed(seed), model);
+  appendSeed(manager, validatePairs(conversationSeedSchema.parse(seed)), model);
 }
 
 function appendSeed(manager: SessionManager, seed: ConversationSeed, model: SeedModel): void {
+  const steps = appendMessages(manager, seed, model);
+  while (!steps.next().done) {
+    // Importing into an existing manager is synchronous.
+  }
+}
+
+function* appendMessages(
+  manager: SessionManager,
+  seed: ConversationSeed,
+  model: SeedModel,
+): Generator<void> {
+  let index = 0;
   for (const item of seed.messages) {
     let message: Message;
     const timestamp = Date.now();
@@ -334,5 +405,76 @@ function appendSeed(manager: SessionManager, seed: ConversationSeed, model: Seed
         break;
     }
     manager.appendMessage(message);
+    if (++index % 128 === 0) yield;
   }
+}
+
+// Pi creates the file exclusively and opens the path again for every
+// append. Check the parent, file and manager before resuming a write.
+// The private session isn't handed to extensions until import succeeds.
+async function appendLargeSeed(
+  file: ChildFile,
+  seed: ConversationSeed,
+  model: SeedModel,
+): Promise<void> {
+  const { manager, path } = file;
+  const steps = appendMessages(manager, seed, model);
+  for (;;) {
+    const until = performance.now() + 2;
+    do {
+      if (steps.next().done) return;
+    } while (performance.now() < until);
+    const state = childFileState(path);
+    const leaf = manager.getLeafId();
+    const count = manager.getEntryCount();
+    await setImmediate();
+    unchangedChild(file, count, leaf);
+    childFileState(path, state);
+  }
+}
+
+function* sessionBlocks(header: string, manager: SessionManager): Generator<void, Buffer[]> {
+  let block = header + "\n";
+  const blocks: Buffer[] = [];
+  for (const [i, entry] of manager.getEntries().entries()) {
+    block += JSON.stringify(entry) + "\n";
+    if (i % 128 === 127 || block.length >= 256 * 1024) {
+      blocks.push(Buffer.from(block));
+      block = "";
+      yield;
+    }
+  }
+  if (block) blocks.push(Buffer.from(block));
+  return blocks;
+}
+
+async function publishSeed(
+  file: ChildFile,
+  seed: ConversationSeed,
+  model: SeedModel,
+): Promise<SessionManager> {
+  const { manager, path, header } = file;
+  const cwd = manager.getCwd();
+  const directory = manager.getSessionDir();
+  const staged = SessionManager.inMemory(cwd);
+  await finishReplay(appendMessages(staged, seed, model));
+  const blocks = await finishReplay(sessionBlocks(header, staged));
+  unchangedChild(file);
+  await writeSynced(path, blocks, "session-seed");
+  await syncDirectory(directory);
+  unchangedChild(file);
+  const written = childFileState(path);
+  if (written.size !== BigInt(blocks.reduce((n, b) => n + b.length, 0)))
+    throw new DomainError("context_unavailable", "Imported parent session changed on disk");
+  const restored = SessionManager.open(path, directory, cwd);
+  const actual = await finishReplay(sessionBlocks(JSON.stringify(restored.getHeader()), restored));
+  unchangedChild(file);
+  childFileState(path, written);
+  if (
+    restored.getLeafId() !== staged.getLeafId() ||
+    actual.length !== blocks.length ||
+    actual.some((block, i) => !block.equals(blocks[i]))
+  )
+    throw new DomainError("context_unavailable", "Imported parent session changed on disk");
+  return restored;
 }

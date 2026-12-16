@@ -27,8 +27,9 @@ Restart Pi to load the extension. It includes the `subagents` skill and five pro
 `/scout`, `/builder`, `/reviewer`, `/pinata-review` and `/pinata-fix`. Choose an
 available provider/model in Pi.
 
-For the **standalone CLI**, install all three Pi packages alongside Piñata so
-the viewer and tool commands can find them. Keep their versions in sync.
+For the **standalone CLI**, install all three Pi packages alongside Piñata for
+the viewer and agent discovery. Keep their versions in sync. You can inspect
+schemas and tool definitions with `pinata schema` and `pinata tools` without Pi.
 
 ```sh
 npm install --global pi-pinata @earendil-works/pi-coding-agent@1.5.0 @earendil-works/pi-ai@1.5.0 @earendil-works/pi-tui@1.5.0
@@ -203,10 +204,14 @@ favorite across sessions.
 Pi defaults to `inherit`, which follows the host theme. In the standalone
 viewer, `inherit` uses the terminal's own colors. Try `pinata demo` for the
 Piñata palette, or `pinata demo --palette rose-pine-dawn` for a light palette.
-Named palettes support 24-bit RGB and 256-color terminals. Basic terminals,
-`TERM=dumb`, `NO_COLOR`, and `terminal-default` use plain labels and selection
-markers. `PINATA_ASCII=1` and `TERM=dumb` select ASCII decorations while
-preserving your text.
+Named palettes support 24-bit RGB and 256-color terminals. If Pi's syntax
+highlighting or tool text blends into the background, Piñata adjusts the text
+color against the palette or the tool card's own background. Choose `inherit`
+to keep Pi's colors unchanged.
+
+Basic terminals, `TERM=dumb`, `NO_COLOR`, and `terminal-default` use plain
+labels and selection markers. `PINATA_ASCII=1` and `TERM=dumb` select ASCII
+decorations while preserving your text.
 
 With `ui.motion: "full"`, the candy character moves on a fixed track.
 A diamond traces dependency release. A check marks completion and a short
@@ -1275,8 +1280,8 @@ Public types: `AgentDefinitionInput`, `DefinedAgent`, `Host`, `HostOptions`,
 
 | Entry                 | Boundary/exports                                                                                                                             |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pi-pinata`           | Full root host API; loads Pi SDK.                                                                                                            |
-| `pi-pinata/host`      | `openHost`, `defineAgent`, `builtinTools` and host types.                                                                                    |
+| `pi-pinata`           | Full public API. Opening a host loads the Pi SDK.                                                                                            |
+| `pi-pinata/host`      | `openHost`, `defineAgent`, `builtinTools` and host types. Defining an agent leaves the runtime and backends unloaded.                        |
 | `pi-pinata/runtime`   | Pi-independent `Runtime` and port/options types.                                                                                             |
 | `pi-pinata/contracts` | Schemas/types, `versions`, `assignmentKey`, `canonicalJson`, `digestValue`, `DomainError`, `exportSchemas`, `parseSchema`, `schemaRegistry`. |
 | `pi-pinata/sources`   | `RuntimeSource`, `bindRuntime`, `callRuntime`, `surfaceError`, `SurfaceFailure`, `ToolPages`, `toolContentBytes`.                            |
@@ -1864,7 +1869,14 @@ measurement profile with each result.
 The npm package is `pi-pinata`, published by `funsaized` under MIT. Zod
 is a pinned runtime dependency. Pi SDK packages are optional host peers. Releases
 require authorization for the target commit and version, pushes, tags and publication.
-Inspect registry state before choosing a version and keep credentials out of logs.
+Before choosing a version, check both the current list and npm's publication
+history. A version that was published and later removed can still appear in
+`time` even when it's missing from `versions`. Choose a version absent from both.
+Keep credentials out of logs.
+
+```sh
+npm view pi-pinata versions time --json --registry=https://registry.npmjs.org
+```
 
 On an authorized release branch:
 
@@ -1880,8 +1892,11 @@ npm pack --dry-run --json --ignore-scripts
 
 Inspect packed metadata, README/LICENSE, engine/public APIs, the subagents skill,
 five prompts, three presets, examples and the JSON catalog. Exclude run state, logs,
-tests, credentials and development dependencies. Record checks in the PR. After
-review and green CI, merge and tag that exact commit:
+tests, credentials and development dependencies. The dry run lists source files.
+The package smoke and release workflow stage those files in a temporary directory
+and add `engine/typescript-map.json` and `engine/headless/discovery.br` before
+packing the installable tarball. Record checks in the PR. After review and green
+CI, merge and tag that exact commit:
 
 ```sh
 git fetch origin
@@ -1891,12 +1906,23 @@ git push origin "origin/master:refs/tags/v${RELEASE_VERSION}"
 <details>
 <summary>Registry verification, retries and GitHub mirror</summary>
 
-The [release workflow](https://github.com/funsaized/pinata/blob/master/.github/workflows/release.yml) checks tests and style, tag,
-lockfile, package identity and packed paths, then publishes the exact tarball with
-provenance through `NPM_TOKEN`. Stable tags use npm `latest`; `vX.Y.Z-next.N` uses
-`next` and a GitHub prerelease. The token must belong to `funsaized` and permit
-`pi-pinata`. CI checks integrity before mirroring, then creates the GitHub release
-after both registries succeed.
+In the npm settings for `pi-pinata`, configure a [trusted publisher](https://docs.npmjs.com/trusted-publishers/)
+for GitHub Actions. Use owner `funsaized`, repository `pinata` and workflow filename
+`release.yml`. Leave the environment blank and allow `npm publish`. A new publisher
+[expires after 48 hours](https://github.blog/changelog/2026-10-02-unvalidated-npm-trusted-publishing-configurations-now-expire/)
+unless it completes a successful publish.
+
+The [release workflow](https://github.com/funsaized/pinata/blob/master/.github/workflows/release.yml)
+runs tests and style checks first. Only the npm job has `id-token: write`. It checks
+out the tested commit, validates the tag, lockfile, package identity and packed
+paths, then publishes the inspected tarball with provenance using GitHub OIDC.
+Stable tags use npm `latest`. Tags like `vX.Y.Z-next.N` use `next` and a GitHub
+prerelease.
+
+While npm scans a new version, the job retries missing-version lookups for up to
+20 minutes. Authentication errors and integrity mismatches stop the release.
+CI compares the SHA-512 digest on npm with the inspected tarball before mirroring.
+It creates the GitHub release after both registries succeed.
 
 Check `npm view pi-pinata name version maintainers --json`; for manual publication,
 `npm whoami` must identify `funsaized`. Do not read credential files. Stop if another

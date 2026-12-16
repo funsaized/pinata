@@ -1,14 +1,19 @@
 import { spawn } from "node:child_process";
-import { mkdir, open, readFile, type FileHandle } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readFile, type FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
-import { z } from "zod";
 import { canonicalJson, digestValue } from "../contracts/digest.ts";
-import { publishImmutable } from "../storage/io.ts";
+import { digestBytes, publishImmutable } from "../storage/io.ts";
 import { setupEnvironment } from "./setup-environment.ts";
-import { gitRequestSchema } from "./git-protocol.ts";
+import {
+  gitRequestSchema,
+  gitNoticeSchema,
+  type BlobInput,
+  blobImportArguments,
+} from "./git-protocol.ts";
 
 const directory = process.argv[2];
 if (!directory) throw new Error("Git command worker requires its private request directory");
@@ -29,12 +34,61 @@ async function capture(source: Readable, file: FileHandle): Promise<string> {
   return hash.digest("hex");
 }
 
+async function readBlobs(root: string, input: BlobInput): Promise<Buffer> {
+  const stage = join(root, `tree-${input.stage}`);
+  const path = join(stage, `blobs-${input.digest}`);
+  if (!(await lstat(stage)).isDirectory()) throw new Error("Git blob stage is not a directory");
+  const entry = await lstat(path, { bigint: true });
+  if (!entry.isFile() || entry.size !== BigInt(input.size))
+    throw new Error("Git blob input has the wrong type or size");
+  const file = await open(
+    path,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile() || info.dev !== entry.dev || info.ino !== entry.ino)
+      throw new Error("Git blob input changed before opening");
+    const bytes = Buffer.allocUnsafe(input.size + 1);
+    let total = 0;
+    while (total < bytes.length) {
+      const { bytesRead } = await file.read(bytes, total, bytes.length - total, null);
+      if (!bytesRead) break;
+      total += bytesRead;
+    }
+    const body = bytes.subarray(0, total);
+    if (total !== input.size || digestBytes(body) !== input.digest)
+      throw new Error("Git blob input changed before import");
+    return body;
+  } finally {
+    await file.close();
+  }
+}
+
 for await (const line of lines) {
-  const id = z.uuid().parse(JSON.parse(line));
+  const notice = gitNoticeSchema.parse(JSON.parse(line));
+  const id = typeof notice === "string" ? notice : notice.id;
   const request = gitRequestSchema.parse(
     JSON.parse(await readFile(join(directory, "requests", `${id}.json`), "utf8")),
   );
   if (request.id !== id) throw new Error("Git request identity changed");
+  const requestDigest = digestValue(request);
+  // The private staged stream contains Git directives. Authenticate the
+  // request with the live notice before trusting its expected input digest.
+  if (typeof notice !== "string" && (!request.blobs || notice.requestDigest !== requestDigest))
+    throw new Error("Git import request changed before dispatch");
+  if (
+    request.blobs &&
+    (typeof notice === "string" ||
+      request.program ||
+      request.input !== undefined ||
+      request.args.length < blobImportArguments.length ||
+      request.args
+        .slice(-blobImportArguments.length)
+        .some((arg, i) => arg !== blobImportArguments[i]))
+  )
+    throw new Error("Invalid Git blob import request");
+  const input = request.blobs ? await readBlobs(directory, request.blobs) : request.input;
   const resultDirectory = join(directory, "results", id);
   await mkdir(resultDirectory, { mode: 0o700 });
   // Setup selects environment names at execution time. Secret values are never
@@ -92,7 +146,7 @@ for await (const line of lines) {
   child.stdin.on("error", (cause: NodeJS.ErrnoException) => {
     if (cause.code !== "EPIPE") error = cause.message;
   });
-  child.stdin.end(request.input);
+  child.stdin.end(input);
   const [code, stdout, stderr] = await Promise.all([
     exited,
     capture(child.stdout, stdoutFile),
@@ -100,7 +154,7 @@ for await (const line of lines) {
   ]);
   const result = {
     id,
-    requestDigest: digestValue(request),
+    requestDigest,
     code,
     signal,
     stdout,

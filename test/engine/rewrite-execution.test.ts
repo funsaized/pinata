@@ -34,6 +34,7 @@ import { initialState, reduce, type CoreState } from "../../engine/core/state.ts
 import { indexSnapshot } from "../../engine/core/indexes.ts";
 import { ChildBindings } from "../../engine/runtime/delegation.ts";
 import { digestValue } from "../../engine/contracts/digest.ts";
+import type { RuntimeEvent } from "../../engine/contracts/runtime.ts";
 import { Runtime, type NotificationPort, type WorkerResolver } from "../../engine/runtime/index.ts";
 import type { FaultHook } from "../../engine/storage/io.ts";
 import { DurableStore, inspectStore } from "../../engine/storage/index.ts";
@@ -429,6 +430,145 @@ const sendInput = (requestId: string) => ({
 });
 const createBase = { requestId: "create", command: { kind: "create", workers: [worker("base")] } };
 
+test(
+  "settled waits keep target order and scope across live completions and reopen",
+  { timeout: 10000 },
+  async (t) => {
+    const fixture = await world(t);
+    const { runtime, backend } = fixture;
+    const first = ref("base");
+    const second = ref("other");
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "create",
+          command: {
+            kind: "create",
+            workers: [worker("base"), worker("other")],
+            config: { execution: { maxConcurrent: 2 } },
+          },
+        },
+        caller,
+      ),
+    );
+    const complete = runtime.wait({}, caller);
+    const partial = runtime.wait({ next: true }, caller);
+    const stopped = new AbortController();
+    const interrupted = runtime.wait({ targets: [second, first, second] }, caller, stopped.signal);
+    await runtime.query({ kind: "receipt", requestId: "create" }, caller);
+    await backend.complete(second);
+    const next = await partial;
+    assert.equal(next.status, "settled");
+    assert.deepEqual(next.targets, [first, second]);
+    assert.deepEqual(
+      next.results.map((row) => row.ref),
+      [second],
+    );
+    stopped.abort();
+    const cancelled = await interrupted;
+    assert.equal(cancelled.status, "aborted");
+    assert.deepEqual(cancelled.targets, [second, first]);
+    assert.deepEqual(cancelled.results, next.results);
+    await backend.complete(first);
+    const arrival = await complete;
+    assert.deepEqual(
+      arrival.results.map((row) => row.ref),
+      [second, first],
+    );
+    const current = await runtime.wait({}, caller);
+    assert.deepEqual(
+      current.results.map((row) => row.ref),
+      [first, second],
+    );
+    for (const reply of [next, cancelled, arrival, current]) {
+      assert(
+        Object.isFrozen(reply) && Object.isFrozen(reply.targets) && Object.isFrozen(reply.results),
+      );
+      assert(Object.isFrozen(reply.targets[0]) && Object.isFrozen(reply.results[0].execution));
+      assert.throws(
+        () => reply.results[0].artifacts.push({ size: 0, digest: "0".repeat(64) }),
+        TypeError,
+      );
+    }
+    assert.deepEqual(await runtime.wait({}, caller), current);
+    const reordered = await runtime.wait({ workers: ["other", "base", "other"] }, caller);
+    assert.deepEqual(reordered.targets, [second, first]);
+    assert.deepEqual(reordered.results, arrival.results);
+    assert.equal((await runtime.wait({}, caller, AbortSignal.abort())).status, "aborted");
+    await assert.rejects(runtime.wait({}, { ...caller, run: "unrelated" }), {
+      code: "capability_denied",
+    });
+    await assert.rejects(runtime.wait({ targets: [first, ref("other", 3)] }, caller), {
+      code: "dependency_missing",
+    });
+    const empty = await runtime.wait({ targets: [] }, caller);
+    assert.equal(empty.status, "nothing_pending");
+    assert.deepEqual(empty.targets, []);
+    assert.deepEqual((await runtime.wait({ workers: [] }, caller)).results, []);
+    assert.equal((await runtime.wait({ next: true }, caller)).status, "nothing_pending");
+    await fixture.reopen();
+    assert.equal((await runtime.wait({}, caller)).status, "aborted");
+    assert.deepEqual(await fixture.runtime.wait({}, caller), current);
+    const prior = await fixture.runtime.query({ kind: "result", ref: first }, caller);
+    if (prior.kind !== "result" || !prior.result) throw new Error("Missing result");
+    assert(Object.isFrozen(prior.result.ref) && Object.isFrozen(prior.artifact));
+    assert(prior.artifact);
+    assert.deepEqual(prior.result, current.results[0]);
+    accepted(
+      await fixture.runtime.execute(
+        {
+          requestId: "follow",
+          command: { kind: "follow_up", worker: "base", messageId: "again", text: "Check again" },
+        },
+        caller,
+      ),
+    );
+    const pending = await fixture.runtime.wait({}, caller, AbortSignal.abort());
+    assert.deepEqual(pending.targets, [ref("base", 2), second]);
+    assert.deepEqual(pending.results, next.results);
+    await backend.complete(ref("base", 2));
+    const final = await fixture.runtime.wait({}, caller);
+    assert.equal(final.status, "settled");
+    assert.deepEqual(final.targets, pending.targets);
+    assert(final.cursor > current.cursor);
+    assert.deepEqual(current.targets, [first, second]);
+  },
+);
+
+test("stream subscribers share frozen events without freezing the backend's data", async (t) => {
+  const fixture = await world(t);
+  const { runtime, backend } = fixture;
+  accepted(await runtime.execute(createBase, caller));
+  const run = await backend.waitStarted(ref("base"));
+  const batches: RuntimeEvent[][] = [[], []];
+  const leave = batches.map((events) =>
+    runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "activity" || event.kind === "progress") events.push(event);
+    }),
+  );
+  const delta = { kind: "activity" as const, source: "stream", ordinal: 1, text: "one" };
+  const action = { kind: "tool" as const, name: "read" };
+  await run.observe(delta);
+  await run.observe({ kind: "progress", ordinal: 1, current: { action, startedAt: 1, count: 1 } });
+  delta.text = "two";
+  action.name = "edit";
+  for (const unsubscribe of leave) unsubscribe();
+  const [first, second] = batches;
+  assert.equal(first.length, 2);
+  assert.deepEqual(first, second);
+  const [activity, progress] = first;
+  assert(activity.kind === "activity" && progress.kind === "progress");
+  assert.equal(activity.text, "one");
+  assert.equal(activity, second[0]);
+  assert.equal(progress, second[1]);
+  assert(Object.isFrozen(activity) && Object.isFrozen(activity.ref));
+  assert(Object.isFrozen(progress) && Object.isFrozen(progress.ref));
+  assert.deepEqual(progress.current?.action, { kind: "tool", name: "read" });
+  assert(Object.isFrozen(progress.current) && Object.isFrozen(progress.current?.action));
+  await backend.complete(ref("base"));
+  await runtime.wait({}, caller);
+});
+
 for (const duringStart of [false, true]) {
   test(
     duringStart
@@ -587,6 +727,288 @@ test(
   },
 );
 
+function stopQueued(id: string, requestId = "stop-" + id) {
+  return {
+    requestId,
+    command: { kind: "cancel", scope: "assignment", worker: id, assignment: 1, descendants: false },
+  };
+}
+
+test(
+  "adjacent queued stops publish one revision at a time and respect a query boundary",
+  { timeout: 10000 },
+  async (t) => {
+    const entered = deferred<void>();
+    const proceed = deferred<void>();
+    const groups: number[] = [];
+    let armed = false,
+      writes = 0;
+    const f = await world(t, {
+      execution: false,
+      async fault(point) {
+        if (!armed) return;
+        if (point === "journal.write.after") writes++;
+        if (point !== "journal.sync.before") return;
+        groups.push(writes);
+        writes = 0;
+        if (groups.length === 1) {
+          entered.resolve();
+          await proceed.promise;
+        }
+      },
+    });
+    const ids = Array.from({ length: 13 }, (_, i) => "job-" + i);
+    accepted(
+      await f.runtime.execute(
+        { requestId: "team", command: { kind: "create", workers: ids.map((id) => worker(id)) } },
+        caller,
+      ),
+    );
+    const inputs = ids.map((id, i) => ({
+      ...stopQueued(id, i === 0 ? "__proto__" : undefined),
+      expectedRevision: i + 1,
+    }));
+    const views: CoreState[] = [];
+    const inspect = () =>
+      f.runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "snapshot") views.push(event.snapshot);
+      })();
+    const unsubscribe = f.runtime.subscribe({}, caller, (event) => {
+      if (event.kind === "committed") inspect();
+    });
+    const execute = (input: (typeof inputs)[number]) => f.runtime.execute(input, caller);
+    armed = true;
+    const before = inputs.slice(0, 10).map(execute);
+    const middle = f.status();
+    const after = inputs.slice(10).map(execute);
+    try {
+      await entered.promise;
+      assert.equal(views.length, 0);
+      inspect();
+      assert.equal(views[0].revision, 1);
+      assert.deepEqual(views[0].cancelled, {});
+    } finally {
+      proceed.resolve();
+    }
+    const answers = await Promise.all([...before, ...after]);
+    armed = false;
+    unsubscribe();
+    assert.deepEqual(groups, [8, 2, 3]);
+    assert.equal((await middle).revision, 11);
+    assert.equal(views.length, ids.length + 1);
+    for (const [i, view] of views.entries()) {
+      assert.equal(view.revision, i + 1);
+      assert.equal(Object.keys(view.cancelled).length, i);
+      assert.equal(Object.hasOwn(view.receipts, "__proto__"), i > 0);
+      if (i < ids.length) assert(!Object.hasOwn(view.cancelled, assignmentKey(ref(ids[i]))));
+    }
+    for (const [i, receipt] of answers.entries()) {
+      accepted(receipt);
+      assert.deepEqual(receipt.assignments, [ref(ids[i])]);
+      assert.equal(receipt.revision, i + 2);
+    }
+    await f.reopen();
+    assert.equal((await f.runtime.wait({}, caller, AbortSignal.timeout(5000))).status, "settled");
+    const restored = await f.status();
+    assert.equal(Object.keys(restored.attempts).length, 0);
+    for (const [i, input] of inputs.entries()) {
+      assert.deepEqual(await execute(input), answers[i]);
+      assert.deepEqual(restored.results[assignmentKey(ref(ids[i]))].result.execution, {
+        phase: "ended",
+        reason: "cancelled",
+        cleanup: "confirmed",
+      });
+    }
+  },
+);
+
+test(
+  "a queued stop keeps its own turn if its target starts before the writer is free",
+  { timeout: 10000 },
+  async (t) => {
+    const reserving = deferred<void>();
+    const resume = deferred<void>();
+    let writes = 0;
+    const groups: number[] = [];
+    const f = await world(t, {
+      async fault(point) {
+        if (point === "journal.write.after") writes++;
+        if (point !== "journal.sync.before") return;
+        groups.push(writes);
+        writes = 0;
+        if (groups.length === 2) {
+          reserving.resolve();
+          await resume.promise;
+        }
+      },
+    });
+    const workers = [worker("base"), worker("child", ["base"])];
+    accepted(
+      await f.runtime.execute({ requestId: "team", command: { kind: "create", workers } }, caller),
+    );
+    await reserving.promise;
+    // During the reservation sync the public projection still shows two queued jobs.
+    const stops = ["base", "child"].map((id) => f.runtime.execute(stopQueued(id), caller));
+    resume.resolve();
+    const [first, second] = await Promise.all(stops);
+    accepted(first);
+    accepted(second);
+    assert.equal(second.revision, first.revision + 1);
+    assert.deepEqual(groups.slice(2, 4), [1, 1]);
+    const { results } = await f.runtime.wait({}, caller);
+    assert.equal(results.length, 2);
+    for (const result of results)
+      assert.deepEqual(result.execution, {
+        phase: "ended",
+        reason: "cancelled",
+        cleanup: "confirmed",
+      });
+    assert.equal(
+      f.backend.launches.some((launch) => launch.ref.worker === "child"),
+      false,
+    );
+  },
+);
+
+test("a coordinator steer can finish a group of queued stops without holding the next input", async (t) => {
+  let writes = 0;
+  const groups: number[] = [];
+  const f = await world(t, {
+    execution: false,
+    fault(point) {
+      if (point === "journal.write.after") writes++;
+      if (point === "journal.directory-sync.after") {
+        groups.push(writes);
+        writes = 0;
+      }
+    },
+  });
+  const ids = Array.from({ length: 10 }, (_, i) => "job-" + i);
+  accepted(
+    await f.runtime.execute(
+      {
+        requestId: "create",
+        command: { kind: "create", workers: ["base", ...ids].map((id) => worker(id)) },
+      },
+      caller,
+    ),
+  );
+  const steer = (id: string) => ({
+    requestId: id,
+    command: { ...sendInput(id).command, kind: "steer" },
+  });
+  const stops = ids.map((id) => stopQueued(id));
+  const requests = [
+    ...stops.slice(0, 8),
+    steer("one"),
+    steer("two"),
+    ...stops.slice(8),
+    sendInput("three"),
+    steer("four"),
+  ].map((input, i) => ({ ...input, expectedRevision: i + 1 }));
+  const responses = await Promise.all(requests.map((input) => f.runtime.execute(input, caller)));
+  for (const [i, receipt] of responses.entries()) {
+    accepted(receipt);
+    assert.equal(receipt.revision, i + 2);
+  }
+  assert.deepEqual(groups, [1, 9, 1, 2, 1, 1]);
+  const state = await f.status();
+  assert.deepEqual(
+    Object.values(state.inbox)
+      .filter((m) => m.kind === "steer")
+      .map((m) => m.id),
+    ["one", "two", "three", "four"],
+  );
+  assert.deepEqual(await f.runtime.execute(requests[8], caller), responses[8]);
+  const next = steer("five");
+  const mixed = await Promise.all([
+    f.runtime.execute(stopQueued(ids[0], "again"), caller),
+    f.runtime.execute(next, { ...caller, run: "other" }),
+    f.runtime.execute(stopQueued(ids[1], "last"), caller),
+    f.runtime.execute({ ...next, expectedRevision: state.revision + 1 }, caller),
+    f.runtime.execute(next, caller),
+  ]);
+  assert.deepEqual(
+    mixed.map((r) => [r.revision, r.status === "accepted" ? r.status : r.error.code]),
+    [
+      [16, "accepted"],
+      [16, "capability_denied"],
+      [17, "accepted"],
+      [17, "conflict"],
+      [18, "accepted"],
+    ],
+  );
+  assert.deepEqual((await f.status()).inbox.five.target, ref("base"));
+});
+
+test("a rejected queued stop cannot consume another caller's revision or reuse its request ID", async (t) => {
+  const f = await world(t, { execution: false });
+  accepted(await f.runtime.execute(createBase, caller));
+  const first = stopQueued("base", "first");
+  const second = stopQueued("base", "second");
+  const replies = await Promise.all([
+    f.runtime.execute(first, caller),
+    f.runtime.execute({ ...second, expectedRevision: 1 }, caller),
+    f.runtime.execute(second, { ...caller, run: "elsewhere" }),
+    f.runtime.execute(first, caller),
+    f.runtime.execute({ ...first, expectedRevision: 2 }, caller),
+    f.runtime.execute({ ...second, expectedRevision: 2 }, caller),
+  ]);
+  assert.deepEqual(
+    replies.map((r) => [r.revision, r.status === "accepted" ? r.status : r.error.code]),
+    [
+      [2, "accepted"],
+      [2, "conflict"],
+      [2, "capability_denied"],
+      [2, "accepted"],
+      [2, "conflict"],
+      [3, "accepted"],
+    ],
+  );
+  assert.deepEqual(replies[0], replies[3]);
+  const status = await f.status();
+  assert.equal(status.cancelled[assignmentKey(ref("base"))].requestId, "second");
+  assert.deepEqual(Object.keys(status.receipts), ["create", "first", "second"]);
+});
+
+for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
+  test("uncertain queued cancellation at " + point + " publishes no prefix", async (t) => {
+    let armed = false,
+      written = 0;
+    const f = await world(t, {
+      execution: false,
+      expectFence: true,
+      fault(at) {
+        if (!armed) return;
+        if (at === "journal.write.after") written++;
+        if (at === point && written >= 2) throw new Error("Injected cancellation failure");
+      },
+    });
+    accepted(await f.runtime.execute(createBase, caller));
+    let committed = 0;
+    f.runtime.subscribe({}, caller, (e) => {
+      if (e.kind === "committed") committed++;
+    });
+    armed = true;
+    const requests = ["one", "two", "three"].map((id) => stopQueued("base", id));
+    const replies = await Promise.all(requests.map((input) => f.runtime.execute(input, caller)));
+    for (const reply of replies) {
+      assert.equal(reply.status, "rejected");
+      assert.equal(reply.error.code, "commit_unknown");
+      assert.equal(reply.revision, 1);
+    }
+    assert.equal(committed, 0);
+    await assert.rejects(f.runtime.close(), { code: "commit_unknown" });
+    const inspection = await inspectStore(f.directory);
+    assert(inspection.owner);
+    assert.equal(written, point === "journal.write.after" ? 2 : 3);
+    assert.deepEqual(
+      inspection.frames.slice(1).map((frame) => frame.record.requestId),
+      requests.slice(0, written).map((input) => input.requestId),
+    );
+  });
+}
+
 test("large input text keeps its own turn without truncation", async (t) => {
   const batches: number[] = [];
   let writes = 0;
@@ -736,6 +1158,201 @@ for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
       inputs.slice(0, written).map((input) => input.requestId),
     );
   });
+}
+
+async function burstDuringStart(
+  t: TestContext,
+  fixture: Awaited<ReturnType<typeof world>>,
+  ids: string[],
+  input: BackendHandle["input"],
+  queuesInputsSynchronously?: true,
+) {
+  const entering = deferred<void>();
+  const resume = deferred<void>();
+  const { backend, runtime } = fixture;
+  const start = backend.start.bind(backend);
+  const startQueue: typeof backend.start = async (...args) => ({
+    ...(await start(...args)),
+    queuesInputsSynchronously,
+    input,
+  });
+  t.mock.method(backend, "start", startQueue);
+  backend.startHook = async () => {
+    entering.resolve();
+    await resume.promise;
+  };
+  accepted(await runtime.execute(createBase, caller));
+  try {
+    await entering.promise;
+    for (const id of ids) accepted(await runtime.execute(sendInput(id), caller));
+  } finally {
+    resume.resolve();
+  }
+}
+
+for (const local of [false, true]) {
+  test(
+    local
+      ? "a local queue flushes ordered receipts around uncertain and undelivered inputs"
+      : "a transport without a local queue commits each receipt before the next call",
+    { timeout: 10_000 },
+    async (t) => {
+      const f = await world(t);
+      const ids = ["one", "two", "lost", "three", "four", "refused", "five"];
+      const sent: string[] = [];
+      const committed: string[] = [];
+      const priorReceipts: number[] = [];
+      const complete = deferred<void>();
+      t.after(
+        f.runtime.subscribe({}, caller, (event) => {
+          if (event.kind !== "committed") return;
+          const change = event.transition;
+          if (
+            change.kind === "inbox_not_delivered" ||
+            (change.kind === "inbox_state" &&
+              change.state !== "dispatch_intent" &&
+              ids.includes(change.messageId))
+          ) {
+            committed.push(change.messageId);
+            if (change.messageId === "five") complete.resolve();
+          }
+        }),
+      );
+      await burstDuringStart(
+        t,
+        f,
+        ids,
+        async ({ id }) => {
+          sent.push(id);
+          priorReceipts.push(committed.length);
+          if (id === "lost") throw new Error("Injected transport failure");
+          return { status: id === "refused" ? "undelivered" : "transport_queued" };
+        },
+        local ? true : undefined,
+      );
+      await complete.promise;
+      assert.deepEqual(sent, ids);
+      assert.deepEqual(committed, ids);
+      assert.deepEqual(priorReceipts, local ? [0, 0, 0, 3, 3, 3, 6] : [0, 1, 2, 3, 4, 5, 6]);
+      await f.backend.complete(ref("base"));
+      await f.runtime.wait({}, caller);
+      await f.reopen();
+      const { inbox } = await f.status();
+      assert.deepEqual(
+        ids.map((id) => inbox[id].state),
+        [
+          "transport_queued",
+          "transport_queued",
+          "uncertain",
+          "transport_queued",
+          "transport_queued",
+          "recorded",
+          "transport_queued",
+        ],
+      );
+      for (const id of ids)
+        assert.equal(
+          inbox[id].attempts.filter((attempt) => attempt.state === "dispatch_intent").length,
+          1,
+        );
+    },
+  );
+}
+
+test(
+  "cancelling a local queue keeps the sent receipt and returns remaining intents",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = await world(t);
+    const sent: string[] = [];
+    await burstDuringStart(
+      t,
+      f,
+      ["first", "second", "third"],
+      async ({ id }) => {
+        sent.push(id);
+        if (id === "first")
+          accepted(
+            await f.runtime.execute(
+              { requestId: "stop", command: { kind: "cancel", scope: "run" } },
+              caller,
+            ),
+          );
+        return { status: "transport_queued" };
+      },
+      true,
+    );
+    await f.runtime.wait({}, caller);
+    await f.reopen();
+    assert.deepEqual(sent, ["first"]);
+    const { inbox } = await f.status();
+    assert.equal(inbox.first.state, "transport_queued");
+    for (const id of ["second", "third"]) {
+      assert.equal(inbox[id].state, "recorded");
+      assert.deepEqual(
+        inbox[id].attempts.map((a) => a.state),
+        ["dispatch_intent"],
+      );
+    }
+  },
+);
+
+for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
+  test(
+    "a failed local queue receipt at " + point + " fences later handoffs",
+    { timeout: 10_000 },
+    async (t) => {
+      const sent: string[] = [];
+      const published: string[] = [];
+      const injected = deferred<void>();
+      let written = 0;
+      const f = await world(t, {
+        expectFence: true,
+        fault(at) {
+          if (!sent.length) return;
+          if (at === "journal.write.after") written++;
+          if (at === point && written >= 2) {
+            injected.resolve();
+            throw new Error("Injected transport receipt failure");
+          }
+        },
+      });
+      const ids = Array.from({ length: 35 }, (_, i) => "queue-" + i);
+      t.after(
+        f.runtime.subscribe({}, caller, (event) => {
+          if (
+            event.kind === "committed" &&
+            event.transition.kind === "inbox_state" &&
+            event.transition.state === "transport_queued"
+          )
+            published.push(event.transition.messageId);
+        }),
+      );
+      await burstDuringStart(
+        t,
+        f,
+        ids,
+        async ({ id }) => {
+          sent.push(id);
+          return { status: "transport_queued" };
+        },
+        true,
+      );
+      await injected.promise;
+      await assert.rejects(f.runtime.close(), { code: "commit_unknown" });
+      assert.deepEqual(published, []);
+      assert.deepEqual(sent, ids.slice(0, 32));
+      const inspection = await inspectStore(f.directory);
+      assert(inspection.owner);
+      assert.equal(written, point === "journal.write.after" ? 2 : 32);
+      const receipts = inspection.frames.flatMap(({ record: { transition } }) =>
+        transition.kind === "inbox_state" && transition.state === "transport_queued"
+          ? [transition.messageId]
+          : [],
+      );
+      assert.deepEqual(receipts, sent.slice(0, written));
+    },
+  );
 }
 
 test(
@@ -1480,57 +2097,96 @@ test(
 );
 
 test(
-  "closing during a notification claim drains the intent before releasing the owner",
+  "closing preserves the notification abort reason and refuses further sends",
   { timeout: 10_000 },
   async (t) => {
-    const fixture = await world(t);
-    accepted(
-      await fixture.runtime.execute(
-        { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
-        caller,
-      ),
-    );
-    await fixture.backend.complete(ref("base"));
-    await fixture.runtime.wait({}, caller);
-    await fixture.runtime.close();
-    const syncing = deferred<void>();
-    const release = deferred<void>();
-    const sent: string[] = [];
-    const notifications: NotificationPort = {
-      deduplicates: true,
-      async deliver(notice) {
-        sent.push(notice.id);
-        return { status: "delivered" };
-      },
-    };
-    // A host can open an existing run just to drain its outbox, without a backend.
-    const runtime = await Runtime.open({
-      directory: fixture.directory,
-      notifications,
-      fault: async (point) => {
-        if (point !== "journal.sync.before") return;
-        syncing.resolve();
-        await release.promise;
+    const started = deferred<AbortSignal>();
+    let calls = 0;
+    const fixture = await world(t, {
+      notifications: {
+        deduplicates: true,
+        async deliver(_notice, { signal }) {
+          calls++;
+          started.resolve(signal);
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          return { status: "undelivered" };
+        },
       },
     });
-    const delivery = runtime.deliverNotifications(caller);
-    await syncing.promise;
-    const closing = runtime.close();
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    release.resolve();
-    const [attempt, shutdown] = await Promise.allSettled([delivery, closing]);
-    const id = `${caller.run}/base/1/completed`;
-    assert.equal(shutdown.status, "fulfilled");
-    assert.deepEqual(sent, []);
-    assert.deepEqual(attempt, { status: "fulfilled", value: [{ id, state: "uncertain" }] });
-    await fixture.reopen({ notifications });
-    assert.equal((await fixture.status()).outbox[id].state, "uncertain");
-    assert.deepEqual(await fixture.runtime.deliverNotifications(caller), [
-      { id, state: "delivered" },
-    ]);
-    assert.deepEqual(sent, [id]);
+    accepted(await fixture.runtime.execute(createBase, caller));
+    await fixture.backend.complete(ref("base"));
+    await fixture.runtime.wait({}, caller);
+    const sending = fixture.runtime.deliverNotifications(caller);
+    const signal = await started.promise;
+    const id = Object.keys((await fixture.status()).outbox)[0];
+    const close = fixture.runtime.close();
+    assert.deepEqual(await sending, [{ id, state: "uncertain" }]);
+    assert.equal((await close).status, "closed");
+    assert(signal.aborted);
+    assert.throws(() => signal.throwIfAborted(), /Runtime is closing/);
+    await assert.rejects(fixture.runtime.deliverNotifications(caller), { code: "conflict" });
+    assert.equal(calls, 1);
   },
 );
+
+for (const mode of ["full", "targeted"])
+  test(
+    "closing during a " + mode + " notification claim drains the intent before releasing the owner",
+    { timeout: 10_000 },
+    async (t) => {
+      const fixture = await world(t);
+      accepted(
+        await fixture.runtime.execute(
+          { requestId: "create", command: { kind: "create", workers: [worker("base")] } },
+          caller,
+        ),
+      );
+      await fixture.backend.complete(ref("base"));
+      await fixture.runtime.wait({}, caller);
+      await fixture.runtime.close();
+      const syncing = deferred<void>();
+      const release = deferred<void>();
+      const sent: string[] = [];
+      const notifications: NotificationPort = {
+        deduplicates: true,
+        async deliver(notice) {
+          sent.push(notice.id);
+          return { status: "delivered" };
+        },
+      };
+      // A host can open an existing run just to drain its outbox, without a backend.
+      const runtime = await Runtime.open({
+        directory: fixture.directory,
+        notifications,
+        fault: async (point) => {
+          if (point !== "journal.sync.before") return;
+          syncing.resolve();
+          await release.promise;
+        },
+      });
+      const id = `${caller.run}/base/1/completed`;
+      const delivery = runtime.deliverNotifications(
+        caller,
+        mode === "full" ? {} : { notificationId: id },
+      );
+      await syncing.promise;
+      const closing = runtime.close();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      const [attempt, shutdown] = await Promise.allSettled([delivery, closing]);
+      assert.equal(shutdown.status, "fulfilled");
+      assert.deepEqual(sent, []);
+      assert.deepEqual(attempt, { status: "fulfilled", value: [{ id, state: "uncertain" }] });
+      await fixture.reopen({ notifications });
+      assert.equal((await fixture.status()).outbox[id].state, "uncertain");
+      assert.deepEqual(await fixture.runtime.deliverNotifications(caller), [
+        { id, state: "delivered" },
+      ]);
+      assert.deepEqual(sent, [id]);
+    },
+  );
 
 test(
   "a lost parent transport receipt retries the same completion ID without claiming consumption",
@@ -2524,7 +3180,182 @@ test(
   },
 );
 
+for (const point of ["journal.write.after", "journal.directory-sync.after"]) {
+  test(
+    `a cancelled launch retains its unpublished evidence after failure at ${point}`,
+    { timeout: 10_000 },
+    async (t) => {
+      let cancelled = false;
+      const failed = deferred<void>();
+      const published: string[] = [];
+      const { runtime, backend, directory } = await world(t, {
+        expectFence: true,
+        fault(at) {
+          if (cancelled && at === point) {
+            failed.resolve();
+            throw new Error("Injected failure after cancellation");
+          }
+        },
+      });
+      const response = new Promise<CommandReceipt>((resolve) => {
+        t.after(
+          runtime.subscribe({}, caller, (event) => {
+            if (event.kind !== "committed") return;
+            const change = event.transition;
+            if (cancelled) published.push(change.kind);
+            if (change.kind === "control_accepted") cancelled = true;
+            if (change.kind === "effect_intent" && change.effect.kind === "launch")
+              resolve(
+                runtime.execute(
+                  { requestId: "cancel", command: { kind: "cancel", scope: "run" } },
+                  caller,
+                ),
+              );
+          }),
+        );
+      });
+      accepted(await runtime.execute(createBase, caller));
+      const receipt = await response;
+      accepted(receipt);
+      await failed.promise;
+      await assert.rejects(runtime.close(), { code: "commit_unknown" });
+      assert.equal(backend.launches.length, 0);
+      assert.deepEqual(published, []);
+      const inspection = await inspectStore(directory);
+      assert(inspection.owner);
+      const retained = inspection.frames
+        .slice(receipt.revision)
+        .map(({ record }) => record.transition);
+      assert.deepEqual(
+        retained.map((transition) => transition.kind),
+        point === "journal.write.after" ? ["effect_observed"] : ["effect_observed", "inbox_state"],
+      );
+      assert.equal(retained[0].kind, "effect_observed");
+      assert.equal(retained[0].status, "failed");
+      if (retained.length > 1) {
+        assert.equal(retained[1].kind, "inbox_state");
+        assert.equal(retained[1].state, "uncertain");
+      }
+    },
+  );
+}
+
 for (const kind of ["prepare", "launch"] as const) {
+  for (const stale of [false, true]) {
+    test(
+      `a ${stale ? "stale" : "repeated"} run cancellation at ${kind} intent releases dispatch`,
+      { timeout: 10_000 },
+      async (t) => {
+        const { runtime, backend, workspace } = await world(t);
+        const cancel = {
+          requestId: "cancel",
+          command: { kind: "cancel", scope: "run" },
+          ...(stale ? { expectedRevision: 0 } : {}),
+        };
+        const replies = new Promise<CommandReceipt[]>((resolve) => {
+          const unsubscribe = runtime.subscribe({}, caller, (event) => {
+            if (
+              event.kind !== "committed" ||
+              event.transition.kind !== "effect_intent" ||
+              event.transition.effect.kind !== kind
+            )
+              return;
+            unsubscribe();
+            resolve(
+              Promise.all([runtime.execute(cancel, caller), runtime.execute(cancel, caller)]),
+            );
+          });
+          t.after(unsubscribe);
+        });
+        accepted(
+          await runtime.execute(
+            {
+              requestId: "create",
+              command: { kind: "create", workers: [worker("a"), worker("b")] },
+            },
+            caller,
+          ),
+        );
+        const [first, second] = await replies;
+        assert.deepEqual(first, second);
+        if (stale) {
+          assert.equal(first.status, "rejected");
+          assert.equal(first.error.code, "conflict");
+          await backend.complete(ref("a"));
+          await backend.complete(ref("b"));
+        } else {
+          accepted(first);
+          assert.equal(first.assignments.length, 2);
+        }
+        const { results } = await runtime.wait({}, caller);
+        assert.equal(results.length, 2);
+        for (const result of results) {
+          assert.equal(result.execution.phase, "ended");
+          assert.equal(result.execution.reason, stale ? "completed" : "cancelled");
+          assert.equal(result.execution.cleanup, "confirmed");
+        }
+        assert.equal(backend.launches.length, stale ? 2 : 0);
+        if (!stale && kind === "prepare") assert.equal(workspace.prepared.length, 0);
+        assert.equal((await runtime.close()).status, "closed");
+        assert.deepEqual(workspace.released.toSorted(), workspace.prepared.toSorted());
+      },
+    );
+  }
+
+  test(
+    `cancellation during the ${kind} ownership check leaves no unconfirmed activity`,
+    { timeout: 10_000 },
+    async (t) => {
+      const { runtime, backend, workspace } = await world(t);
+      const entered = deferred<void>();
+      const resume = deferred<void>();
+      const host = runtime["execution"]?.["host"];
+      assert(host);
+      const assertOwner = host.assertOwner.bind(host);
+      let ready = false;
+      const unsubscribe = runtime.subscribe({}, caller, (event) => {
+        if (event.kind === "committed" && event.transition.kind === "effect_intent")
+          ready = event.transition.effect.kind === kind;
+      });
+      t.mock.method(host, "assertOwner", async () => {
+        if (ready) {
+          entered.resolve();
+          await resume.promise;
+        }
+        await assertOwner();
+      });
+      const prepare = t.mock.method(workspace, "prepare");
+      workspace.prepareHook = async (_request, signal) => signal.throwIfAborted();
+      try {
+        accepted(
+          await runtime.execute(
+            { requestId: "create", command: { kind: "create", workers: [worker("a")] } },
+            caller,
+          ),
+        );
+        await entered.promise;
+        accepted(
+          await runtime.execute(
+            { requestId: "cancel", command: { kind: "cancel", scope: "run" } },
+            caller,
+          ),
+        );
+      } finally {
+        unsubscribe();
+        resume.resolve();
+      }
+      const [result] = (await runtime.wait({}, caller)).results;
+      assert.equal(result.execution.phase, "ended");
+      assert.equal(result.execution.reason, "cancelled");
+      assert.equal(result.execution.cleanup, "confirmed");
+      assert.equal(result.usage.total?.input, 0);
+      assert.equal(prepare.mock.callCount(), kind === "prepare" ? 0 : 1);
+      assert.equal(backend.launches.length, 0);
+      assert.equal((await runtime.close()).status, "closed");
+      assert.deepEqual(workspace.released, workspace.prepared);
+    },
+  );
+
   test(
     `a slow ${kind} ownership check cannot reorder ready workers`,
     { timeout: 10_000 },
@@ -2719,6 +3550,24 @@ test(
         .execute({ requestId: "spawn", command: { kind: "add", workers: [worker("grandchild")] } }),
     );
     await fixture.backend.waitStarted(ref("grandchild"));
+    const snapshot = structuredClone(await fixture.status());
+    const sibling = snapshot.workers.sibling;
+    let siblingReads = 0;
+    Object.defineProperty(snapshot.workers, "sibling", {
+      enumerable: true,
+      get() {
+        siblingReads++;
+        return sibling;
+      },
+    });
+    const bound = new ChildBindings(fixture.runtime, async (select) => select(snapshot)).bind(
+      ref("parent"),
+    );
+    const lookup = { kind: "result", ref: { worker: "grandchild", assignment: 1 } };
+    assert.deepEqual(await bound.query(lookup), { kind: "result", result: null });
+    assert.equal(siblingReads, 0);
+    snapshot.workers.child.parentAssignment = ref("sibling");
+    await assert.rejects(bound.query(lookup), { code: "capability_denied" });
     await assert.rejects(
       fixture.runtime
         .bindChild(ref("grandchild"))
@@ -2741,6 +3590,7 @@ test(
       ),
     );
     await fixture.runtime.wait({ workers: ["parent", "child", "grandchild"] }, caller);
+    await assert.rejects(children.query(lookup), { code: "capability_denied" });
     const state = await fixture.status();
     for (const id of ["parent", "child", "grandchild"]) {
       const execution = state.results[assignmentKey(ref(id))].result.execution;
@@ -2751,6 +3601,90 @@ test(
     assert.equal(state.assignments[assignmentKey(ref("sibling"))].execution.phase, "running");
     await fixture.backend.complete(ref("sibling"));
     await fixture.runtime.wait({}, caller);
+  },
+);
+
+test(
+  "child status keeps completion order across parent follow-ups and rebuilt snapshots",
+  { timeout: 10_000 },
+  async (t) => {
+    const { runtime, backend, status } = await world(t, { grants: nestedGrants });
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "create",
+          command: {
+            kind: "create",
+            workers: [worker("lead")],
+            config: { execution: { maxConcurrent: 3 } },
+          },
+        },
+        nestedCaller,
+      ),
+    );
+    await backend.waitStarted(ref("lead"));
+    const first = runtime.bindChild(ref("lead"));
+    accepted(
+      await first.execute({
+        requestId: "add",
+        command: { kind: "add", workers: [worker("slow"), worker("fast")] },
+      }),
+    );
+    await backend.waitStarted(ref("slow"));
+    await backend.waitStarted(ref("fast"));
+    const complete = async (id: string) => {
+      await backend.complete(ref(id));
+      await runtime.wait({ workers: [id] }, caller);
+    };
+    await complete("fast");
+    const prior = await first.query({ kind: "status" });
+    assert(prior.kind === "status");
+    assert.deepEqual(
+      prior.notices.map((notice) => notice.target),
+      [ref("lead")],
+    );
+    await complete("lead");
+    accepted(
+      await runtime.execute(
+        {
+          requestId: "more",
+          command: { kind: "follow_up", worker: "lead", messageId: "more", text: "continue" },
+        },
+        nestedCaller,
+      ),
+    );
+    const next = ref("lead", 2);
+    await backend.waitStarted(next);
+    const second = runtime.bindChild(next);
+    accepted(
+      await second.execute({
+        requestId: "add",
+        command: { kind: "add", workers: [worker("late")] },
+      }),
+    );
+    await backend.waitStarted(ref("late"));
+    await complete("late");
+    await complete("slow");
+    const current = await second.query({ kind: "status" });
+    assert(current.kind === "status");
+    assert.deepEqual(
+      current.workers.map((item) => item.id),
+      ["slow", "fast", "late"],
+    );
+    assert.deepEqual(
+      current.notices.map((notice) => notice.target),
+      [ref("lead"), next, ref("lead")],
+    );
+    assert.equal(prior.workers.length, 2);
+    assert.equal(prior.notices.length, 1);
+    await assert.rejects(first.query({ kind: "status" }), { code: "capability_denied" });
+    const saved = await status();
+    for (const state of [saved, structuredClone(saved), indexSnapshot(structuredClone(saved))]) {
+      const bound = new ChildBindings(runtime, async (select) => select(state)).bind(next);
+      assert.deepEqual(await bound.query({ kind: "status" }), current);
+    }
+    await backend.complete(next);
+    await runtime.wait({}, caller);
   },
 );
 
@@ -3368,6 +4302,324 @@ test(
     assert.equal(fixture.workspace.resources.size, 0);
   },
 );
+
+for (const lost of ["first", "adjacent"])
+  test(
+    "losing the " + lost + " intent barrier fences just-written targeted sends",
+    { timeout: 10000 },
+    async (t) => {
+      let syncs = 0;
+      let checking = false;
+      const sent: string[] = [];
+      const fixture = await world(t, {
+        expectFence: true,
+        notifications: {
+          deduplicates: true,
+          async deliver(notice) {
+            sent.push(notice.id);
+            return { status: "delivered" };
+          },
+        },
+        fault(point) {
+          if (checking && point === "journal.sync.after" && ++syncs === (lost === "first" ? 1 : 2))
+            throw new Error("lost intent sync");
+        },
+      });
+      const workers = ["a", "b", "c"];
+      accepted(
+        await fixture.runtime.execute(
+          {
+            requestId: "create",
+            command: { kind: "create", workers: workers.map((id) => worker(id)) },
+          },
+          caller,
+        ),
+      );
+      for (const id of workers) await fixture.backend.complete(ref(id));
+      await fixture.runtime.wait({}, caller);
+      const before = await fixture.status();
+      const ids = Object.keys(before.outbox);
+      checking = true;
+      await Promise.all(
+        ids.map((notificationId) =>
+          assert.rejects(fixture.runtime.deliverNotifications(caller, { notificationId }), {
+            code: "commit_unknown",
+          }),
+        ),
+      );
+      const after = await fixture.status();
+      assert.equal(after.revision, before.revision + (lost === "first" ? 0 : 1));
+      if (lost === "first") assert.deepEqual(sent, []);
+      else {
+        assert.deepEqual(sent, ids.slice(0, sent.length));
+        assert(sent.length <= 1);
+        assert.equal(after.outbox[ids[0]].state, "dispatch_intent");
+      }
+      for (const id of ids.slice(lost === "first" ? 0 : 1))
+        assert.deepEqual(after.outbox[id], before.outbox[id]);
+      await assert.rejects(fixture.runtime.close(), { code: "commit_unknown" });
+      const inspection = await inspectStore(fixture.directory);
+      assert(inspection.owner);
+      assert.equal(inspection.tail.length, 0);
+      const attempts = inspection.frames
+        .slice(before.revision)
+        .map((frame) => frame.record.transition);
+      assert.equal(attempts.length, lost === "first" ? 1 : ids.length);
+      for (const [i, attempt] of attempts.entries()) {
+        assert(attempt.kind === "outbox_state");
+        assert.equal(attempt.state, "dispatch_intent");
+        assert.equal(attempt.notificationId, ids[i]);
+      }
+    },
+  );
+
+test("reattaching a large outbox never sends a durable prefix on its own", async (t) => {
+  let syncing = false;
+  let syncs = 0;
+  const sent: string[] = [];
+  const fixture = await world(t, {
+    expectFence: true,
+    notifications: {
+      deduplicates: true,
+      async deliver(notice) {
+        sent.push(notice.id);
+        return { status: "delivered" };
+      },
+    },
+    fault(point) {
+      if (syncing && point === "journal.sync.after" && ++syncs === 2)
+        throw new Error("lost final intent sync");
+    },
+  });
+  accepted(await fixture.runtime.execute(createBase, caller));
+  await fixture.backend.waitStarted(ref("base"));
+  const messages = fixture.runtime.bindMessages(ref("base"));
+  for (let index = 0; index < 128; index++)
+    await messages.send({ messageId: "update-" + index, text: "Progress" });
+  await fixture.backend.complete(ref("base"));
+  await fixture.runtime.wait({}, caller);
+  const before = await fixture.status();
+  const ids = Object.keys(before.outbox);
+  assert.equal(ids.length, 129);
+  syncing = true;
+  await assert.rejects(fixture.runtime.deliverNotifications(caller), { code: "commit_unknown" });
+  assert.deepEqual(sent, []);
+  const after = await fixture.status();
+  assert.equal(after.revision, before.revision + 128);
+  assert.deepEqual(after.outbox[ids[128]], before.outbox[ids[128]]);
+  await assert.rejects(fixture.runtime.close(), { code: "commit_unknown" });
+  const inspection = await inspectStore(fixture.directory);
+  assert(inspection.owner);
+  const attempts = inspection.frames.slice(before.revision);
+  assert.deepEqual(
+    attempts.map(({ record: { transition } }) => {
+      assert(transition.kind === "outbox_state");
+      assert.equal(transition.state, "dispatch_intent");
+      return transition.notificationId;
+    }),
+    ids,
+  );
+});
+
+test("an uncertain sync publishes none of the parent receipts and retains every proof", async (t) => {
+  const saved = deferred<ArtifactRef>();
+  let consuming = false;
+  const fixture = await world(t, {
+    expectFence: true,
+    notifications: {
+      deduplicates: true,
+      async deliver(_notice, { artifacts }) {
+        saved.resolve(await artifacts.put(Buffer.from("parent branch")));
+        return { status: "delivered" };
+      },
+    },
+    fault(point) {
+      if (consuming && point === "journal.sync.after") throw new Error("lost receipt sync");
+    },
+  });
+  const workers = ["a", "b", "c"];
+  accepted(
+    await fixture.runtime.execute(
+      {
+        requestId: "create",
+        command: { kind: "create", workers: workers.map((id) => worker(id)) },
+      },
+      caller,
+    ),
+  );
+  for (const id of workers) await fixture.backend.complete(ref(id));
+  await fixture.runtime.wait({}, caller);
+  await fixture.runtime.deliverNotifications(caller);
+  const before = await fixture.status();
+  const checkpoint = await saved.promise;
+  const ids = Object.keys(before.outbox);
+  assert.equal(ids.length, workers.length);
+  consuming = true;
+  await Promise.all(
+    ids.map((id) =>
+      assert.rejects(fixture.runtime.recordNotificationConsumption(id, checkpoint, caller), {
+        code: "commit_unknown",
+      }),
+    ),
+  );
+  assert.deepEqual(await fixture.status(), before);
+  await assert.rejects(fixture.runtime.close(), { code: "commit_unknown" });
+  const inspection = await inspectStore(fixture.directory);
+  assert(inspection.owner);
+  assert.equal(inspection.tail.length, 0);
+  const receipts = inspection.frames.slice(before.revision);
+  assert.equal(receipts.length, ids.length);
+  for (const [i, frame] of receipts.entries()) {
+    const receipt = frame.record.transition;
+    assert(receipt.kind === "outbox_state");
+    assert.equal(receipt.state, "consumed");
+    assert.equal(receipt.notificationId, ids[i]);
+    assert.deepEqual(receipt.checkpoint, checkpoint);
+  }
+});
+
+test("evidence of parent consumption outranks a late targeted transport reply", async (t) => {
+  const sending = deferred<ArtifactRef>();
+  const reply = deferred<void>();
+  const fixture = await world(t, {
+    notifications: {
+      deduplicates: true,
+      async deliver(notice, { artifacts }) {
+        sending.resolve(await artifacts.put(Buffer.from(notice.id)));
+        await reply.promise;
+        return { status: "delivered" };
+      },
+    },
+  });
+  accepted(await fixture.runtime.execute(createBase, caller));
+  await fixture.backend.complete(ref("base"));
+  await fixture.runtime.wait({}, caller);
+  const notificationId = Object.keys((await fixture.status()).outbox)[0];
+  const delivery = fixture.runtime.deliverNotifications(caller, { notificationId });
+  const checkpoint = await sending.promise;
+  try {
+    await fixture.runtime.recordNotificationConsumption(notificationId, checkpoint, caller);
+    assert.deepEqual(await fixture.runtime.deliverNotifications(caller, { notificationId }), []);
+  } finally {
+    reply.resolve();
+  }
+  assert.deepEqual(await delivery, [{ id: notificationId, state: "consumed" }]);
+  assert.deepEqual(
+    (await fixture.status()).outbox[notificationId].attempts.map((a) => a.state),
+    ["dispatch_intent", "consumed"],
+  );
+});
+
+test(
+  "targeted deliveries start with one intent, group the rest and reserve each attempt once",
+  { timeout: 10_000 },
+  async (t) => {
+    const atSync = deferred<void>();
+    const release = deferred<void>();
+    const sent: string[] = [];
+    let checking = false;
+    let writes = 0;
+    const barriers: number[] = [];
+    const fixture = await world(t, {
+      fault: async (point) => {
+        if (!checking) return;
+        if (point === "journal.write.after") writes++;
+        if (point !== "journal.sync.before") return;
+        barriers.push(writes);
+        if (barriers.length === 1) {
+          atSync.resolve();
+          await release.promise;
+        }
+      },
+    });
+    const workers = ["a", "b", "c"];
+    accepted(
+      await fixture.runtime.execute(
+        {
+          requestId: "start",
+          command: { kind: "create", workers: workers.map((id) => worker(id)) },
+        },
+        caller,
+      ),
+    );
+    for (const id of workers) await fixture.backend.complete(ref(id));
+    await fixture.runtime.wait({}, caller);
+    await fixture.reopen({
+      notifications: {
+        deduplicates: true,
+        async deliver(notice) {
+          sent.push(notice.id);
+          return { status: "delivered" };
+        },
+      },
+    });
+    const ids = Object.keys((await fixture.status()).outbox);
+    checking = true;
+    const send = (notificationId: string) =>
+      fixture.runtime.deliverNotifications(caller, { notificationId });
+    const first = ids.map(send);
+    const duplicate = send(ids[0]);
+    const all = fixture.runtime.deliverNotifications(caller);
+    await atSync.promise;
+    try {
+      assert.equal(writes, 1);
+      assert.deepEqual(sent, []);
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(
+      await Promise.all(first),
+      ids.map((id) => [{ id, state: "delivered" }]),
+    );
+    assert.deepEqual(await duplicate, []);
+    assert.deepEqual(await all, []);
+    assert.deepEqual(barriers.slice(0, 2), [1, ids.length]);
+    assert.deepEqual(sent.sort(), ids.toSorted());
+    const state = await fixture.status();
+    for (const id of ids) {
+      const { attempts } = state.outbox[id];
+      assert.deepEqual(
+        attempts.map((a) => a.state),
+        ["dispatch_intent", "delivered"],
+      );
+      assert.equal(attempts[0].id, attempts[1].id);
+    }
+  },
+);
+
+test("an invalid targeted notice cannot skip a valid neighbor or block a retry after a lost reply", async (t) => {
+  let attempts = 0;
+  const fixture = await world(t, {
+    notifications: {
+      deduplicates: true,
+      async deliver() {
+        if (++attempts === 1) throw new Error("lost acknowledgment");
+        return { status: "delivered" };
+      },
+    },
+  });
+  accepted(await fixture.runtime.execute(createBase, caller));
+  await fixture.backend.complete(ref("base"));
+  await fixture.runtime.wait({}, caller);
+  const id = Object.keys((await fixture.status()).outbox)[0];
+  const send = (notificationId: string) =>
+    fixture.runtime.deliverNotifications(caller, { notificationId });
+  const [first, , duplicate] = await Promise.all([
+    send(id),
+    assert.rejects(send("__proto__"), { code: "invalid_input" }),
+    send(id),
+  ]);
+  assert.deepEqual(first, [{ id, state: "uncertain" }]);
+  assert.deepEqual(duplicate, []);
+  assert.deepEqual(await send(id), [{ id, state: "delivered" }]);
+  assert.equal(attempts, 2);
+  const history = (await fixture.status()).outbox[id].attempts;
+  assert.deepEqual(
+    history.map((a) => a.state),
+    ["dispatch_intent", "uncertain", "dispatch_intent", "delivered"],
+  );
+  assert.notEqual(history[0].id, history[2].id);
+});
 
 test(
   "pending notices rebuild in journal order and share sync without early or duplicate delivery",

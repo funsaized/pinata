@@ -13,9 +13,9 @@ import {
   type ExecutionState,
   type StoredWorkerMessage,
 } from "../../engine/contracts/index.ts";
-import { composerAction, needsAttention } from "../../engine/ui/projection.ts";
+import { composerAction, needsAttention, queueLabel } from "../../engine/ui/projection.ts";
 import { deliveryFeedback, recoverySummary } from "../../engine/ui/feedback.ts";
-import { workerLabel } from "../../engine/ui/text.ts";
+import { searchTail, withoutLastGrapheme, workerLabel } from "../../engine/ui/text.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { MemoryTerminal, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
@@ -188,6 +188,150 @@ test("Fleet measures the outer terminal once and keeps mouse targets on visible 
   }
 });
 
+test("compact Fleet rows use the free cells beside short statuses for the worker ID", async (t) => {
+  const source = new UiSource(uiState(12));
+  const [first, second, third] = Object.values(source.state.assignments);
+  first.execution = { phase: "running" };
+  second.execution = { phase: "preparing" };
+  third.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  const router = new ScreenRouter(source, { ui: { motion: "reduced" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", first.ref);
+  for (const ascii of [true, false]) {
+    const hitRows = new Map<number, AssignmentRef>();
+    const rows = renderScreen(router, {
+      width: 28,
+      outerWidth: 30,
+      height: 36,
+      paint: createPaint("terminal-default", { enabled: false }),
+      ascii,
+      hitRows,
+    });
+    const line = (worker: string) => {
+      const hit = [...hitRows].find(([, ref]) => ref.worker === worker);
+      assert(hit, rows.join("\n"));
+      return rows[hit[0]];
+    };
+    assert.match(line(first.ref.worker), /worker-1\/1 +Running$/);
+    assert.match(line(second.ref.worker), /worker-2\/1 Preparing$/);
+    assert.match(line(third.ref.worker), /3\/1 +Interrupted !$/);
+    assert.match(line("worker-10"), /worker-10\/1 +Queued$/);
+    assert(rows.every((row) => visibleWidth(row) === 28));
+  }
+});
+
+test("a queued conversation shows its reason and preserves the full dependency list after a resize", async (t) => {
+  const source = new UiSource(uiState(20));
+  source.capabilities.control = false;
+  const [child, ...parents] = Object.values(source.state.assignments);
+  child.after = parents.map((parent) => parent.ref);
+  const key = assignmentKey(child.ref);
+  source.state.contextUsage[key] = {
+    percent: 100,
+    tokens: 100,
+    window: 100,
+    source: "fixture",
+    timestamp: 0,
+  };
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("conversation", child.ref);
+  const draw = (outerWidth: number) => {
+    const rows = renderScreen(router, {
+      width: outerWidth - 2,
+      outerWidth,
+      height: 22,
+      paint: createPaint("terminal-default", { enabled: false }),
+    });
+    const header = rows.slice(0, 5).join("\n");
+    assert.match(header, /worker-1\/1/);
+    assert.match(header, /read-only/);
+    assert.match(header, /100\.0%/);
+    assert(rows.every((row) => visibleWidth(row) <= outerWidth - 2));
+    return header;
+  };
+  for (const width of [30, 60, 120, 30]) {
+    assert.match(draw(width), /Waiting on 19 assignments/);
+    const full = queueLabel(router.viewState, router.viewState.assignments[key]);
+    for (const parent of parents) assert(full.includes(parent.ref.worker + "/1 (queued)"), full);
+  }
+  for (const parent of parents.slice(2))
+    parent.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  const refresh = async () => {
+    source.state.revision++;
+    await source.emit(source.snapshot());
+  };
+  await refresh();
+  assert.match(draw(120), /Waiting on worker-2\/1 \(queued\), worker-3\/1 \(queued\)/);
+  assert.match(draw(30), /Waiting on 2 assignments/);
+  parents[0].execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  parents[1].execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  await refresh();
+  assert(
+    draw(30).includes(
+      workerLabel(parents[1].ref, 28 - " cleanup unconfirmed".length) + " cleanup unconfirmed",
+    ),
+  );
+  assert.match(draw(120), /Waiting on worker-3\/1 \(interrupted; cleanup unconfirmed\)/);
+  parents[1].execution = { phase: "ended", reason: "interrupted", cleanup: "confirmed" };
+  await refresh();
+  assert.match(draw(30), /Ready to start/);
+});
+
+test("a narrow Fleet dependency keeps its ordinal, cleanup warning and attention count", async (t) => {
+  const source = new UiSource(uiState(3));
+  const { workers, assignments, latest } = source.state;
+  const [parent, child, sibling] = Object.values(assignments);
+  const old = child.ref.worker;
+  const id = "verification-integration-104";
+  workers[id] = { ...workers[old], id };
+  delete workers[old];
+  delete latest[old];
+  delete assignments[assignmentKey(child.ref)];
+  child.ref = { ...child.ref, worker: id, assignment: 12 };
+  latest[id] = child.ref.assignment;
+  assignments[assignmentKey(child.ref)] = child;
+  child.after = [parent.ref];
+  child.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  sibling.after = [parent.ref];
+  const router = new ScreenRouter(source, { ui: { motion: "off" } });
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", parent.ref);
+  router.moveFleetSelection(1);
+  router.moveFleetSelection(1);
+  assert.deepEqual(router.fleetEnterRef, child.ref);
+  for (const ascii of [true, false]) {
+    for (const outerWidth of [30, 60, 120, 30]) {
+      const fleetRegions: FleetRegions = {};
+      const rows = renderScreen(router, {
+        width: outerWidth - 2,
+        outerWidth,
+        height: 32,
+        paint: createPaint("terminal-default", { enabled: false }),
+        fleetRegions,
+        ascii,
+      });
+      const output = rows.join("\n");
+      const links = [...(fleetRegions.dependencyRows ?? [])];
+      const group = links.find(([, row]) => row.kind === "group");
+      const target = links.find(([, row]) => row.key === assignmentKey(child.ref));
+      assert(group && target, output);
+      assert(rows.every((row) => visibleWidth(row) === outerWidth - 2));
+      const line = rows[target[0]];
+      if (outerWidth === 30) {
+        assert.match(rows[group[0]], /Needed by 0\/2 ! 1/);
+        assert(line.includes(ascii ? "ver~104/12 Cleanup !" : "ver…104/12 Cleanup !"), line);
+      } else {
+        assert.match(line, /104\/12 +Cleanup unconfirmed/);
+      }
+      assert.equal(router.focusedDependency, assignmentKey(child.ref));
+    }
+  }
+});
+
 test("short Fleet windows can focus details and page recovery evidence without leaving Fleet", async (t) => {
   const source = new UiSource();
   const router = new ScreenRouter(source);
@@ -230,6 +374,68 @@ test("short Fleet windows can focus details and page recovery evidence without l
   screen.handleInput("\x1b");
   assert(!router.inspection);
   assert.equal(router.screen, "fleet");
+});
+
+test("stop scope counts pending workers once across follow-ups, filters and cleanup", async (t) => {
+  const source = new UiSource(uiState(3));
+  const state = source.state;
+  const [parent, child, other] = Object.values(state.assignments);
+  parent.execution = { phase: "running" };
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", parent.ref);
+  router.setFilter("working");
+  assert.match(
+    fleetStopScope(router),
+    /3 workers \(0 child, 2 hidden\), 3 assignments \(2 queued\)/,
+  );
+  router.setFilter("unfinished");
+  assert.match(fleetStopScope(router), /0 child, 0 hidden/);
+  state.workers[child.ref.worker].parentAssignment = parent.ref;
+  const follow = {
+    ...child,
+    sequence: state.nextSequence++,
+    ref: { ...child.ref, assignment: 2 },
+  };
+  state.assignments[assignmentKey(follow.ref)] = follow;
+  state.latest[child.ref.worker] = 2;
+  child.execution = { phase: "running" };
+  other.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  state.revision++;
+  await source.emit(source.snapshot());
+  assert.match(
+    fleetStopScope(router),
+    /2 workers \(1 child, 0 hidden\), 3 assignments \(1 queued\)/,
+  );
+  router.collapse(true);
+  assert.match(fleetStopScope(router), /1 child, 1 hidden/);
+  router.collapse(false);
+  assert.match(fleetStopScope(router), /1 child, 0 hidden/);
+  assert(!availableCommand(router, other.ref, "stop"));
+  assert(availableCommand(router, other.ref, "stop-run"));
+  router.search = parent.ref.worker;
+  router.refreshView();
+  assert.match(fleetStopScope(router), /1 child, 1 hidden/);
+  child.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  parent.execution = { ...child.execution };
+  state.revision++;
+  await source.emit(source.snapshot());
+  assert(availableCommand(router, child.ref, "stop"));
+  assert(!availableCommand(router, child.ref, "stop-assignment"));
+  assert.match(
+    fleetStopScope(router),
+    /1 workers? \(1 child, 1 hidden\), 1 assignments? \(1 queued\)/,
+  );
+  follow.execution = { phase: "ended", reason: "cancelled", cleanup: "confirmed" };
+  state.revision++;
+  await source.emit(source.snapshot());
+  assert(!availableCommand(router, child.ref, "stop"));
+  assert(!availableCommand(router, other.ref, "stop-run"));
+  assert.match(
+    fleetStopScope(router),
+    /0 workers \(0 child, 0 hidden\), 0 assignments \(0 queued\)/,
+  );
 });
 
 test("a run stop counts hidden and queued workers and cannot change scope during selection", async (t) => {
@@ -328,6 +534,15 @@ test("details, dependency links and compact search keep a single visible input t
   screen.handleInput("/");
   screen.handleInput("w");
   assert.match(screen.render(80).join("\n"), /Search: w_/);
+  screen.handleInput("/👩🏽‍💻e\u0301");
+  assert.equal(router.search, "w/👩🏽‍💻e\u0301");
+  for (const query of ["w/👩🏽‍💻", "w/", "w", "", ""]) {
+    screen.handleInput("\x7f");
+    assert.equal(router.search, query);
+  }
+  screen.handleInput("unknown");
+  screen.handleInput("\x15");
+  assert.equal(router.search, "");
 });
 
 test("an inspection reply cannot open over a newly opened conversation with the same worker", async (t) => {
@@ -375,6 +590,22 @@ test("a narrow fleet keeps attention counts and wide query text within the viewp
   const narrow = render(30);
   assert(narrow.every((row) => visibleWidth(row) <= 28 && !row.includes("\ufffd")));
   assert.match(narrow.join("\n"), /No matching/);
+  assert.match(narrow[2], /Search: [~…]界?(?:👩🏽‍💻界)*👩🏽‍💻界_/);
+  assert.doesNotMatch(narrow.join("\n"), /change search/);
+  assert.match(narrow.join("\n"), /Ctrl\+U clear/);
+  router.searching = false;
+  assert.match(render(30).join("\n"), /\/ change search/);
+});
+
+test("search clips at grapheme boundaries and leaves exact fits alone", () => {
+  const text = "alphabet界👩🏽‍💻e\u0301";
+  assert.equal(searchTail(text, visibleWidth(text), false), text);
+  assert.equal(searchTail(text, 6, true), "~界👩🏽‍💻e\u0301");
+  assert.equal(searchTail(text, 5, false), "…👩🏽‍💻e\u0301");
+  assert.equal(searchTail(text, 1, false), "…");
+  assert.equal(searchTail(text, 0, true), "");
+  assert.equal(searchTail("\u0301界", 2, true), "\u0301界");
+  assert.equal(withoutLastGrapheme("flags 🇬🇷🇮🇳"), "flags 🇬🇷");
 });
 
 test("compact worker labels retain the identifying tail and exact ordinal", () => {

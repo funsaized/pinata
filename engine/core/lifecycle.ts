@@ -2,6 +2,7 @@ import {
   assignmentKey,
   digestValue,
   DomainError,
+  receiptMatches,
   type AttemptState,
   type CoreState,
   type Transition,
@@ -44,10 +45,10 @@ export type UpdateEntry = <T>(
 export function reduceLifecycle(
   state: CoreState,
   transition: LifecycleTransition,
-  revision: number,
+  next: CoreState,
   update: UpdateEntry,
 ): CoreState {
-  const next = { ...state, revision };
+  const { revision } = next;
   switch (transition.kind) {
     case "control_accepted": {
       if (
@@ -59,7 +60,7 @@ export function reduceLifecycle(
       const targets = transition.action.kind === "cancel" ? transition.action.targets : [];
       if (
         new Set(targets.map(assignmentKey)).size !== targets.length ||
-        digestValue(transition.receipt.assignments) !== digestValue(targets)
+        !receiptMatches(transition.receipt.assignments, targets)
       )
         throw new DomainError("conflict", "Control receipt targets disagree");
       const resolved = targets.map((ref) => {
@@ -74,25 +75,21 @@ export function reduceLifecycle(
           grants: worker.grants,
         };
       });
-      if (digestValue(resolved) !== digestValue(transition.receipt.resolved))
+      if (!receiptMatches(resolved, transition.receipt.resolved))
         throw new DomainError("conflict", "Control receipt settings disagree");
-      next.receipts = {
-        ...state.receipts,
-        [transition.requestId]: {
-          payloadDigest: transition.payloadDigest,
-          receipt: transition.receipt,
-        },
-      };
+      next.receipts = update(state.receipts, transition.requestId, {
+        payloadDigest: transition.payloadDigest,
+        receipt: transition.receipt,
+      });
       if (transition.action.kind === "background") next.attachment = "background";
       else if (transition.action.kind === "capacity")
         next.maxConcurrent = transition.action.maxConcurrent;
-      else
-        next.cancelled = {
-          ...state.cancelled,
-          ...Object.fromEntries(
-            targets.map((ref) => [assignmentKey(ref), { requestId: transition.requestId }]),
-          ),
-        };
+      else {
+        for (const ref of targets)
+          next.cancelled = update(next.cancelled, assignmentKey(ref), {
+            requestId: transition.requestId,
+          });
+      }
       return next;
     }
     case "attempt_started": {
@@ -237,10 +234,10 @@ export function reduceLifecycle(
         assignment.execution.phase === "ended" &&
         assignment.execution.cleanup === "unconfirmed"
       )
-        next.assignments = {
-          ...state.assignments,
-          [key]: { ...assignment, execution: { ...assignment.execution, cleanup: "confirmed" } },
-        };
+        next.assignments = update(state.assignments, key, {
+          ...assignment,
+          execution: { ...assignment.execution, cleanup: "confirmed" },
+        });
       return next;
     }
     case "session_checkpoint": {

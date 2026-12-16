@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -11,6 +12,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -53,6 +55,81 @@ function capacity(maxConcurrent: number) {
     transition,
   };
 }
+
+test("switching between live saved readers rechecks both histories and keeps separate snapshots", async (t) => {
+  const root = await temporary(t);
+  const a = await save(root, "first");
+  const b = await save(root, "second");
+  const first = await openSavedSource(a);
+  const second = await openSavedSource(b);
+  const store = await DurableStore.open({ directory: a });
+  await store.append(capacity(7));
+  await store.close();
+  const updated = await openSavedSource(a);
+  assert.equal(updated.snapshot().snapshot.maxConcurrent, 7);
+  assert.equal(updated.snapshot().snapshot.workers, first.snapshot().snapshot.workers);
+  assert.equal(first.snapshot().revision, 0);
+  assert.equal(second.snapshot().revision, 0);
+  assert.notEqual(first.snapshot().snapshot, second.snapshot().snapshot);
+  assert.equal((await openSavedSource(b)).snapshot().snapshot, second.snapshot().snapshot);
+  await appendFile(join(a, "journal.jsonl"), "{");
+  await assert.rejects(openSavedSource(a), /unresolved journal tail/);
+  assert.equal(updated.snapshot().revision, 1);
+  assert.equal((await openSavedSource(b)).snapshot().revision, 0);
+});
+
+test("switching among nine live runs drops the least recent index and preserves every reader", async (t) => {
+  const root = await temporary(t);
+  const paths = await Promise.all(
+    Array.from({ length: 9 }, (_, i) => save(root, `run-${i}`, join(root, `run-${i}`))),
+  );
+  const readers = [];
+  for (const path of paths.slice(0, 8)) readers.push(await openSavedSource(path));
+  const first = readers[0].snapshot().snapshot;
+  const second = readers[1].snapshot().snapshot;
+  assert.equal((await openSavedSource(paths[0])).snapshot().snapshot, first);
+  readers.push(await openSavedSource(paths[8]));
+  assert.equal((await openSavedSource(paths[0])).snapshot().snapshot, first);
+  const reopened = (await openSavedSource(paths[1])).snapshot().snapshot;
+  assert.notEqual(reopened, second);
+  assert.deepEqual(reopened, second);
+  for (const [i, reader] of readers.entries()) {
+    assert.equal(reader.snapshot().snapshot.run, `run-${i}`);
+  }
+});
+
+test("saved readers can share a pending open but must see edits after verification starts", async (t) => {
+  const root = await temporary(t);
+  const directory = await save(root, "simultaneous");
+  const manifest = join(directory, "run.json");
+  const original = await readFile(manifest);
+  const read = readFile;
+  let opens = 0;
+  let late: Promise<void> | undefined;
+  const hook = t.mock.method(fs.promises, "readFile", async (path: string) => {
+    const bytes = await read(path);
+    if (path === manifest && ++opens === 1) {
+      await writeFile(manifest, "{}");
+      late = assert.rejects(openSavedSource(directory), /manifest/);
+    }
+    return bytes;
+  });
+  try {
+    syncBuiltinESMExports();
+    const [a, b] = await Promise.all([openSavedSource(directory), openSavedSource(directory)]);
+    assert(late);
+    await late;
+    assert.notEqual(a, b);
+    assert.notEqual(a.capabilities, b.capabilities);
+    assert.equal(a.snapshot().snapshot, b.snapshot().snapshot);
+    assert.equal(opens, 2);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await writeFile(manifest, original);
+  assert.equal((await openSavedSource(directory)).snapshot().revision, 0);
+});
 
 test("a new saved reader verifies the journal, manifest and current owner before reusing state", async (t) => {
   const root = await temporary(t);
@@ -295,6 +372,147 @@ test("non-Git discovery validates manifests and skips unreadable evidence withou
   await assert.rejects(catalog.open(listed.runs[0]), /no longer belongs/);
   assert.equal((await projectRuns(other, () => []).list()).runs.length, 0);
   assert(foreign.startsWith(first));
+});
+
+test("a project reader stays with the selected run across reuse of the same directory", async (t) => {
+  const workspace = await temporary(t);
+  const directory = await save(workspace, "first");
+  const manifest = join(directory, "run.json");
+  const original = JSON.parse(await readFile(manifest, "utf8"));
+  const catalog = projectRuns(workspace, () => []);
+  const [first] = (await catalog.list()).runs;
+  const active = await catalog.open(first);
+  assert.equal(active.run, first.run);
+  await writeFile(manifest, JSON.stringify({ ...original, run: "second" }));
+  await assert.rejects(catalog.open(first), { code: "conflict" });
+  const [second] = (await catalog.list()).runs;
+  const next = await catalog.open(second);
+  assert.equal(next.run, "second");
+  assert.equal(next.snapshot().snapshot.run, "second");
+  assert.equal(active.snapshot().snapshot.run, "first");
+
+  await writeFile(
+    manifest,
+    JSON.stringify({
+      ...original,
+      run: "second",
+      createdAt: "2026-11-16T00:00:00.000Z",
+    }),
+  );
+  await assert.rejects(catalog.open(second), { code: "conflict" });
+  const [replacement] = (await catalog.list()).runs;
+  const current = await catalog.open(replacement);
+  assert.notEqual(current, next);
+  assert.equal(current.run, "second");
+  assert.equal(current.capabilities.control, false);
+  assert.equal(await catalog.open(replacement), current);
+});
+
+test("a manifest change between selection and saved replay cannot populate the project catalog", async (t) => {
+  const workspace = await temporary(t);
+  const directory = await save(workspace, "selected");
+  const manifest = join(directory, "run.json");
+  const original = await readFile(manifest);
+  const saved = JSON.parse(original.toString("utf8"));
+  const catalog = projectRuns(workspace, () => []);
+  const [selection] = (await catalog.list()).runs;
+  const read = readFile;
+  let changed = false;
+  const hook = t.mock.method(fs.promises, "readFile", async (path: string) => {
+    const bytes = await read(path);
+    if (path === manifest && !changed) {
+      changed = true;
+      await writeFile(manifest, JSON.stringify({ ...saved, workspace: join(workspace, "other") }));
+    }
+    return bytes;
+  });
+  try {
+    syncBuiltinESMExports();
+    await assert.rejects(catalog.open(selection), { code: "conflict" });
+    assert(changed);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+    await writeFile(manifest, original);
+  }
+  const source = await catalog.open(selection);
+  assert.equal(source.location?.workspace, workspace);
+  assert.equal(source.snapshot().snapshot.run, selection.run);
+});
+
+test("the catalog preserves active readers across concurrent opens and other histories", async (t) => {
+  const workspace = await temporary(t);
+  for (let i = 0; i < 12; i++) await save(workspace, "saved-" + i);
+  const catalog = projectRuns(workspace, () => []);
+  const { runs } = await catalog.list();
+  assert.equal(runs.length, 12);
+  const [first, ...others] = runs;
+  const concurrent = await Promise.all(Array.from({ length: 5 }, () => catalog.open(first)));
+  for (const reader of concurrent) assert.equal(reader, concurrent[0]);
+  const active = await Promise.all(others.map((run) => catalog.open(run)));
+  assert.equal(await catalog.open(first), concurrent[0]);
+  for (const [i, run] of others.entries()) {
+    assert.equal(await catalog.open(run), active[i]);
+    assert.equal(active[i].snapshot().snapshot.run, run.run);
+  }
+  const second = await projectRuns(workspace, () => []).open(first);
+  assert.notEqual(concurrent[0], second);
+  assert.notEqual(concurrent[0].capabilities, second.capabilities);
+});
+
+test("a project listing checks every store and resolves each workspace again after reading the manifests", async (t) => {
+  const root = await temporary(t);
+  const first = join(root, "repo-a");
+  const other = join(root, "repo-b");
+  const linked = join(root, "linked");
+  for (const path of [first, other]) await promisify(execFile)("git", ["init", "--quiet", path]);
+  await mkdir(linked);
+  const marker = join(linked, ".git");
+  const pointer = (project: string) => "gitdir: " + join(project, ".git") + "\n";
+  await writeFile(marker, pointer(first));
+  const names = Array.from({ length: 10 }, (_, i) => "retained-" + i);
+  for (const name of names) await save(linked, name);
+  const catalog = projectRuns(first, () => []);
+  const listed = await catalog.list();
+  assert.deepEqual(
+    listed.runs.map((run) => run.run),
+    names,
+  );
+  assert.equal(listed.skipped, 0);
+  const selected = listed.runs[0];
+  await catalog.open(selected);
+
+  // Change the Git pointer between batches, after some folders have been
+  // read. No early batch should retain or publish its old membership.
+  const read = readFile;
+  let manifests = 0;
+  let pointers = 0;
+  const hook = t.mock.method(fs.promises, "readFile", async (path: string, encoding: "utf8") => {
+    const result = await read(path, encoding);
+    if (path === marker) pointers++;
+    if (path.endsWith("run.json") && ++manifests === names.length)
+      await writeFile(marker, pointer(other));
+    return result;
+  });
+  try {
+    syncBuiltinESMExports();
+    assert.deepEqual(await catalog.list(), { runs: [], skipped: 0 });
+    assert.equal(manifests, names.length);
+    assert.equal(pointers, 1);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await assert.rejects(catalog.open(selected), /no longer belongs/);
+  await writeFile(marker, "invalid");
+  assert.deepEqual(await catalog.list(), { runs: [], skipped: names.length });
+  await writeFile(marker, pointer(first));
+  const path = join(selected.directory, "run.json");
+  const original = JSON.parse(await readFile(path, "utf8"));
+  await writeFile(path, JSON.stringify({ ...original, store: listed.runs[1].directory }));
+  const lists = await Promise.all([catalog.list(), catalog.list()]);
+  for (const list of lists) assert.deepEqual(list, { runs: listed.runs.slice(1), skipped: 0 });
+  await assert.rejects(catalog.open(selected), /no longer belongs/);
 });
 
 test("run ordering compares instants, then exact IDs and paths, with undated stores last", () => {
