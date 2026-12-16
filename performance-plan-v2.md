@@ -9986,6 +9986,171 @@ notification and original journal prefix. Check
 no second launch, no remaining ownership and
 exact state on reopen.
 
+#### Late confirmation on owned and retained projections
+
+Use the projection writer's entry update on
+`cleanup_observed`. The cursor returns the row it
+replaced. The viewer can now tell whether a receipt
+changed the list even when the same table holds
+both revisions. Historical results keep the original
+interruption and unconfirmed status.
+
+`lab/p2-lqw.sh`, eight rotations of release, `lqu-ok`
+and `lqw-ok` on Node 26.14. In each cell, medians
+in ms for release → chosen followed by paired
+speedup and range (SD). No disk or supervisor
+inside these timed sections. All eight pairs
+improved in every row of both columns.
+
+| Stage | 2,048 assignments, 1,024 receipts | 8,192 assignments, 256 receipts |
+| --- | --- | --- |
+| Stage and publish | 380 → 16.10, 23.47× 22.03–27.28 (1.76) | 466 → 6.10, 76.87× 68.29–81.66 (4.61) |
+| Cursor | 368 → 13.43, 27.66× 26.07–30.48 (1.26) | 477 → 4.80, 99.73× 90.35–101.95 (3.67) |
+| Retain every 16 | 397 → 53.61, 7.38× 6.82–7.85 (0.32) | 476 → 35.35, 13.47× 12.71–14.95 (0.85) |
+| Replay tail | 361 → 13.89, 27.48× 22.95–31.64 (3.04) | 473 → 19.27, 24.59× 22.37–25.24 (0.91) |
+| Replay from creation | 446 → 88.91, 5.00× 4.71–5.29 (0.22) | 605 → 96.22, 6.25× 5.72–6.63 (0.34) |
+| Viewer | 694 → 169, 4.18× 3.56–4.67 (0.35) | 736 → 269, 2.76× 2.57–2.87 (0.09) |
+| Through exit | 4,451 → 1,780, 2.51× 2.15–2.64 (0.15) | 6,780 → 3,422, 1.98× 1.95–2.03 (0.03) |
+
+Against `lqu-ok` the paired publication gains were
+23.50× and 76.19×. For the viewer, 3.46× and
+2.39×. Through exit includes creating reference
+states, exercising six consumers, checking the
+digests and forced collections. CPU was 5,673 →
+2,913 and 9,477 → 5,888 ms. Sampled process family
+peak fell from 330 → 313 and 593 → 526 MiB. The
+last collection still holds the fixture. Heap then
+was 67 / 67 and 154 / 154 MiB.
+
+The synchronous loops block timers before the
+first sample. A 1 ms timer histogram during
+publication missed both pauses. Input on a pipe
+from another process had p99 377 → 14.86 and
+460 → 5.08 ms. On the viewer loop that was
+687 → 168 and 728 → 267 ms. Measure the
+[selection path](#when-fleet-keeps-losing-the-selected-row)
+before drawing a conclusion about visible input.
+
+With 128 assignments and 64 confirmations the writer
+took 1.62 → 1.58 ms and the viewer 3.61 → 3.73.
+Replay from creation took 6.22 → 6.67, also a loss
+against 6.12 on the previous edit in seven of
+eight pairs. Through exit 378 → 380 ms, CPU 605 →
+608 ms and peak 157 → 164 MiB. Peak was also 164
+on the previous edit.
+
+For a single receipt in the 8,192-row table
+the first write still has to separate the new table
+from its snapshot. Publication took 2.30 → 2.33,
+tail replay 15.48 → 16.45 and the viewer 6.18 →
+5.02. Full replay took 139 → 89 (92 on the
+previous edit). Through exit 3,026 → 2,979 ms.
+All 96 processes agreed on checks within each
+shape, with a family high of 44 descriptors and
+no surviving processes. See `lqw-*` and
+`logs/lqw-receipts-*`. The latter includes
+`npm run check`, 335 focused tests, API, reference,
+package and the targeted cases on Node 22.19,
+24.19 and 26.14. Commit `5596bca`.
+
+#### How long until a stopped backend actually frees the workspace?
+
+`lab/p2-lqv.sh` uses the runtime, a Btrfs journal
+and the scripted backend from the execution tests.
+End all the workers with unconfirmed cleanup.
+Recover with the original identity, write a fresh
+artifact for each proof and wait for every release.
+Check the entire previous journal prefix, contiguous
+commit delivery, unchanged results and outbox, no
+second launch, no owner after close and identical
+state after reopen. IDs are unique to a run, so
+compare the outbox before and after within that run.
+
+Two rotations per size. Pilot medians in ms.
+`lqo-ok` predates the projection change and
+`lqt-cursor` is its prototype. The first release
+column measures time to free one workspace from
+just before setting up the recovery sample. It
+includes about 4 ms to start the timer probe.
+Recovery itself excludes that setup and ends
+after the last release. Include close and reopen
+as separate steps.
+
+| Workers | Version | Interrupt | First release | Recovery | Recovery CPU | Pipe p99 | Close / reopen | Peak MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | v0.2.2 | 423 | 20 | 321 | 213 | 4.47 | 4.74 / 81 | 143 |
+| 64 | Previous | 454 | 21 | 354 | 226 | 1.28 | 4.76 / 65 | 133 |
+| 64 | Cursor | 462 | 24 | 387 | 224 | 2.31 | 6.54 / 65 | 137 |
+| 256 | v0.2.2 | 1,577 | 31 | 1,401 | 833 | 4.90 | 7.21 / 271 | 218 |
+| 256 | Previous | 1,662 | 30 | 1,504 | 845 | 0.79 | 8.22 / 203 | 190 |
+| 256 | Cursor | 1,534 | 27 | 1,247 | 823 | 0.88 | 6.76 / 203 | 197 |
+
+The fast projection alone does little for a series
+of separate durable writes. Profile the time in
+each transaction, backend call, sync and ownership
+check. Try overlapping confirmations only for
+independent, already ended executions. Aim to
+halve recovery with a slow backend. Keep receipt
+order, every proof, exclusion until confirmation,
+workspace preparation recovery and live reattachment.
+Check input delay and the first release as well as
+the total. Compare against removing a writer
+barrier as a diagnostic only. See `lab/p2-lqy.sh`
+and `lab/p2-lre.sh`.
+
+#### Reject parallel reattachment for late cleanup
+
+`lqy-probe-256/lqw-ok-1/critical.json`. In the
+1,363 ms trace, 1,536 record calls made 774
+writer groups. The 515 appends covered 1,280 ms
+for 768 transitions. The 2,576 owner checks
+covered 169 ms and the 256 backend evidence
+writes covered 595. Intervals overlap. Method
+wrappers and the profiler perturb the ordering
+and duration of callbacks.
+
+For 96 workers, groups of eight handshakes in
+`lre-profile` reduced appends from 195 to 30
+for the same 288 transitions. The prototype
+still takes the writer turn after a successful
+attachment and validates the original identity.
+The slots variant starts the next reattachment
+as soon as any callback has recorded attachment.
+
+`lab/p2-lre.sh`. Two rotations, Btrfs, Node 26.14.
+Start the recovery clock inside the measured
+region here. First workspace release / all releases
+in ms. In the 64 delayed case, hold callback 2,
+26 and 50 for 53 ms each. At 32, stagger every
+callback and stop.
+
+| Shape | v0.2.2 | Before | Groups of 8 | 8 slots | Groups of 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 | 16 / 359 | 18 / 354 | 59 / 197 | 37 / 124 | 59 / 78 |
+| 64 delayed | 11 / 467 | 11 / 499 | 21 / 191 | 30 / 133 | 34 / 121 |
+| 32 staggered | 16 / 170 | 13 / 171 | 26 / 81 | 35 / 89 | 38 / 55 |
+| 256 | 29 / 1,467 | 27 / 1,383 | 36 / 332 | 43 / 401 | 99 / 334 |
+
+At 256 in groups of eight, CPU 872 → 423 ms
+and peak 215 → 200 MiB. Pipe p99 went from 4.67
+to 6.23 ms (1.11 before). Bypassing the writer
+on an already completed launch with one callback
+at a time took 286 ms. The first release took 129 ms.
+Reject that variant too. It no longer waits behind
+a pending write. All 80 processes passed the checks
+on previous evidence, original outcomes, ordered
+receipts, release and reopen. No survivors. The new
+comparison uses the outbox keys instead of a digest
+containing run-specific payloads.
+
+These results only apply to adapters that can supply
+new evidence when called with an aborted signal. The
+built-in process and Herdr adapters check that signal
+on entry and decline. In-process sessions have no
+reattachment. Keep this behavior, the release order
+and the simpler sequential calls. Test a surviving
+process with actual commands separately.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -11728,6 +11893,62 @@ the other variants and individual arrivals. Try more
 file counts across the queue boundaries with pinned
 descriptors, failed callbacks and overlapping long
 installs (`lab/p3-lqf.sh`).
+
+#### Where does alternating stop helping?
+
+`lab/p3-lqf.sh`, two rotations as above. P95 from
+scheduled arrival to first installation for the
+short workers, in ms. The headings give simultaneous
+long jobs × support files, followed by the number
+of files for each remaining job. Total installers
+32, 32, 16 and 8. Use 128, 144, 160 and 144
+descriptors with 0, 16, 36 and 48 held open.
+Alternate between finishing and long jobs. Among
+long jobs try arrival order or rotate after four
+batches. All 80 processes including the uniform
+case passed file and process checks.
+
+| Policy | 28 × 128 + 1 | 16 × 96 + 15 | 8 × 256 + 25 | 7 × 1,024 + 48 |
+| --- | ---: | ---: | ---: | ---: |
+| v0.2.2 | 47 | 485 | 425 | 237 |
+| 8f297f3 | 683 | 753 | 367 | 444 |
+| Last 16, FIFO | 66 | 390 | 294 | 287 |
+| Last 32, FIFO | 66 | 544 | 284 | 208 |
+| Last 16, oldest | 75 | 700 | 1,452 | 3,560 |
+| Last 16, renew after four batches | 72 | 379 | 662 | 326 |
+
+The last 32 with arrival order among other jobs
+took 420 / 2,809 ms to finish the first / last
+of 64 × 48. On the branch it was 2,539 / 2,688.
+The same policy on 28 × 128 put long completion
+p95 at 3,505 ms vs 2,919 on the branch and 2,266
+on release. In the last column the short job
+doesn't qualify at the start. Sorting by age
+makes it wait for almost the whole team. Reject
+that approach. Try adjusting how many operations
+each installer can queue or giving each ready
+installer a turn. Keep the hard limit on open
+files and continue to drain failures before
+returning. See `lab/p3-lrf.sh`.
+
+### Reattaching after a long process command stream
+
+The first command after handoff reads and validates
+every retained command. The worker must acknowledge
+the change of runtime owner. After a confirmed stop,
+a replacement still checks the retained commands,
+response, outcome, supervision and observation stream.
+Measure both with the process backend and the faux
+Pi provider in the process tests. Try halving the
+read time on 512 commands. Charge the original
+commands and stop too.
+
+`lrg-smoke` failed a comparison of callback counts.
+The initial handle emits enrollment before process
+startup and again when reading ordinal one. Verify
+that both values are identical. Compare the resulting
+unique stream to each replay in `lab/p3-lri.sh`.
+The failed pilot left no process alive.
 
 ## Long-running sessions and verified histories
 
@@ -22739,6 +22960,27 @@ checks or assuming a prior Git object is still available.
 Check command and aggregate process CPU, input delay,
 open descriptors, peak memory and cleanup together.
 
+#### Do workers actually read the same blob at the same time?
+
+`lqe` uses the durable owner's bound reader like the
+unchanged workspace wrapper. A real worker gets
+`artifactReader` from the runtime. Compare both with
+`lab/p5-lra.sh`, keeping the original input, independent
+worktrees, Git scopes, copied files, setup and final
+checks. Count overlapping requests for each digest
+and size on one private reader during preparation.
+A caller that joins a shared read must get its own
+bytes.
+
+Try waiting a turn before starting a read. Keep the
+interval for joining strictly before that read. Compare
+to joining until the reply, and the optimistic floor
+of reusing all completed reads through the last
+workspace. The latter two can miss a later change to
+the file. They're timing probes only. Retain the
+existing behavior on custom ports and reject a change
+if the window before the read offers little benefit.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -25130,6 +25372,33 @@ rows are still unfinished (`lpk-skip`) gave 14.64 and
 512 and 24,576 assignments before choosing. Measure
 the initial query and unrelated searches separately.
 
+Eight rotations in `lab/p6-lpv.sh`, Node 26.14.
+Compare `kwy-ok` with retaining both searches
+when the edited assignment matches neither, and
+skipping the unfinished check only if every row
+is unfinished (`lpk-erase`). In a team with 512
+assignments, change 128. Use the same bursts and
+resizes as at 24,576. Neither size missed a resize
+or merged a key on any of the four arms.
+
+| Workers, operation | Request p95 | PTY p95 | Paired PTY range (SD) | CPU during activity | Loop p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 24,576 prepare | 11.92 → 10.16 | 17.95 → 16.13 | 1.10×, 0.89–1.29 (0.15) | 516 → 269 | 13.52 → 8.27 |
+| 24,576 settle | 10.50 → 10.56 | 17.16 → 15.24 | 1.13×, 0.81–1.51 (0.22) | 479 → 270 | 11.94 → 8.45 |
+| 24,576 settle, no hits | 4.99 → 0.43 | 46.11 → 3.18 | 13.18×, 9.93–21.98 (4.42) | 1,326 → 66 | 53.54 → 1.61 |
+| 512 prepare | 0.78 → 0.80 | 4.67 → 4.77 | 0.98×, 0.89–1.25 (0.12) | 47 → 44 | 1.91 → 1.93 |
+| 512 settle | 0.75 → 0.78 | 4.48 → 4.78 | 0.92×, 0.68–1.25 (0.17) | 56 → 53 | 1.97 → 1.95 |
+
+The earlier edit took 331 and 329 ms of CPU on
+the large mixed cases, dropping the extra filter
+took 284 and 292. Against `kwy-ok`, all eight
+no-hit runs with the pair improved through visible
+output. CPU through exit fell from 5.40 to 4.44 s
+but elapsed barely moved (4.47 → 4.44 s). Noisy
+mixed results, with just two of eight PTY wins
+during settlement at 512. Repeat against v0.2.2,
+including the latest cleanup and menu changes.
+
 #### Replacing rows in search results between frames
 
 `lab/p6-lph.sh`. An execution update leaves the
@@ -25428,3 +25697,114 @@ inside the result changed. Include a changed file
 name, an error, a new result with the same ID,
 edits before the visible suffix and reordering.
 Check a fresh layout after each refresh.
+
+#### Repaint after a new checkpoint
+
+`lab/p6-lqx.sh` loads fresh pages from a scripted
+source into ScreenRouter, changes the last message,
+follows the transcript and draws a 34-row screen
+with Pi's native presentation. Check that the
+latest revision is visible each time. Use an
+in-memory terminal. The source copies the entries
+but does no file IO or verification. Two rotations
+on Node 26.14. Times exclude the first layout.
+Compare release / `lqu-ok` / `lqp-fast`.
+
+| Contents, number of updates | All refreshes, ms | Paint p95, ms |
+| --- | ---: | ---: |
+| 4,096 mixed lines at 60, 18 | 1,166 / 1,043 / 108 | 71 / 56 / 9 |
+| Four expanded results of 1,024 mixed lines at 60, 16 | 1,965 / 1,723 / 961 | 138 / 108 / 71 |
+| Also reorder or edit at 30, 16 | 2,703 / 2,169 / 2,041 | 181 / 138 / 125 |
+| Eight 128-line previews at 120, 28 | 222 / 63 / 36 | 10.98 / 3.12 / 1.33 |
+| Change one 512-line result at 60 each time, 24 | 184 / 182 / 27 | 13.51 / 12.32 / 1.45 |
+| Four 384-line file reads expanded at 60, 16 | 219 / 241 / 228 | 22 / 23 / 21 |
+
+Fresh page replies took under 0.5 ms p95 in each.
+The release has different colors and footer text.
+`lqx-smoke` shows the truncated 30-column status.
+Compare exact styled frame hashes between the two
+later arms. In `lqx-profile` the four expanded
+mixed results took 913 ms of sampled CPU in
+visible width and 290 in truncation. Even the
+faster layout spent 592 ms on width.
+
+`lab/p6-lqz.sh` compares a body cache with using
+complete rows. Vary the input (original or cleaned),
+ownership (weak or strong) and wrapping separately.
+Check memory after closing. A custom result,
+dependency page or changed presentation must never
+reuse an unrelated card. Cap any such reuse to
+the newest block and compare to redecoration on
+every visible slice.
+
+#### When Fleet keeps losing the selected row
+
+`lqq-profile` attributed 31 ms of sampled CPU to
+collecting outstanding assignments and 27 to
+building a map of positions for 512 confirmations.
+The old row wasn't in the unfinished list at all.
+Each change to the first row made the next row
+the new selection, so the next event paid again.
+
+`lab/p6-lrc.sh` compares taking the first tree node,
+the first unfinished assignment and the first of
+two ordered queues. Compare removing from the
+front and from the back, with and without reading
+the entire visible list every 16 changes. Also
+measure the next lookup. `lab/p6-lrd.sh` sends
+keys and resizes while workers leave the **front**
+of the list. Check the selection against both the
+committed revision and the keys. Distinguish a
+visible key movement from one already superseded
+by settlement.
+
+Two rotations in `lrc-*`, Node 26.14. Time for
+512 settlements on 8,192 assignments, including
+32 reads of the entire visible list, in ms.
+Compare earlier branch `lqw-ok`, taking just the
+first tree node, scanning outstanding work and
+looking only at the two queue heads. In the
+last column, prepare 256 queued rows instead
+and show only the queue. The new lookup has to
+skip occupied work in that view.
+
+| Choice | Settle | Portion in list reads | Next read | Prepare |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 558 | 2.65 | 2.78 | 264 |
+| First node | 292 | 2.48 | 1.72 | 265 |
+| First outstanding | 151 | 6.67 | 2.11 | 262 |
+| First of both queues | 33 | 15.67 | 2.28 | 263 |
+| Also handle Queued | 32 | 14.79 | 2.16 | 20 |
+
+A later read now pays to build the tree.
+The total still fell. On 128 settlements from
+the back of a 2,048-worker list it took 7.58
+before and 7.75 after. On 1,024 late confirmations
+in `lrc-cleanup`, the viewer loop fell from 160
+to 24.59 ms. The projection writer took 16.61
+and 16.28.
+
+For the two PTY rotations in `lrd-*`, each cell
+gives visible key p95 / visible commit p95 in ms.
+Use 128 transitions at 512, 256 at the larger
+sizes, eight at a time every 40 ms. Send Down
+four or eight times. Each visible frame must
+have the right selection and focus for its
+revision and keys. Every key had its own frame
+and all four resizes arrived in the large runs.
+
+| Workers and change | v0.2.2 | Previous | Both filters |
+| --- | ---: | ---: | ---: |
+| 512 settle | 3.70 / 9.54 | 4.09 / 9.88 | 4.19 / 10.28 |
+| 512 prepare | 4.40 / 10.17 | 3.78 / 9.71 | 3.88 / 10.71 |
+| 8,192 settle | 12.56 / 17.93 | 6.71 / 13.90 | 3.71 / 15.53 |
+| 8,192 prepare | 11.93 / 17.93 | 8.84 / 15.21 | 3.76 / 15.50 |
+| 24,576 settle | 83 / 131 | 30 / 50 | 7.25 / 19.84 |
+
+The last case wrote 64 → 109 kB against release
+and used 2,499 → 348 ms active CPU. The gains in
+keyboard latency don't guarantee faster presentation
+of the next revision. Check both again in
+`lab/p6-lrh.sh` on the search edit, with the
+original release alongside. Keep the full tree
+for searches, nested workers and dependency reveals.
