@@ -23,7 +23,7 @@ const requestSchema = applicationLeaseSchema.pick({
   purpose: true,
 });
 
-async function ensureDirectory(path: string): Promise<void> {
+export async function ensureMetadataDirectory(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
   const entry = await lstat(path);
   if (!entry.isDirectory() || entry.isSymbolicLink())
@@ -43,11 +43,11 @@ export class ApplicationLock {
     const canonical = await realpath(root);
     const info = await stat(canonical, { bigint: true });
     const metadata = join(canonical, ".pinata");
-    await ensureDirectory(metadata);
+    await ensureMetadataDirectory(metadata);
     const applications = join(metadata, "applications");
-    await ensureDirectory(applications);
+    await ensureMetadataDirectory(applications);
     const directory = join(applications, "lock");
-    await ensureDirectory(directory);
+    await ensureMetadataDirectory(directory);
     return new ApplicationLock(
       { root: canonical, device: String(info.dev), inode: String(info.ino) },
       directory,
