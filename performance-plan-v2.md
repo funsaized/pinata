@@ -9883,6 +9883,109 @@ appends with the filter cut loop p99 from 4.76 to
 3.39 ms on 64 separate calls, but took 1,771 ms
 through retry on the long session. Isolate the slice.
 
+#### How often should the parent yield between sends?
+
+`lab/p2-lps.sh` changes only the interval between
+appends. Seven rotations against `kql-ok` on Node
+26.14. With 64 separate deliveries to the same Pi
+parent with 1,024 prior entries, 3 ms → 1 ms slices
+changed total time 35.41 → 35.69 ms and loop p99
+4.61 → 3.17 ms. The combined call took 30.06 →
+28.34 ms, loop 5.60 → 4.00 ms. A second immediate
+cost 38.77 ms on separate deliveries and 30.34 ms
+together. Yielding after every send took 36.32 and
+29.91 ms. Measure recovery too. `lps-queue` failed
+in the harness because the original release fixtures
+had no 128-worker run. Keep the failed process.
+`lab/p2-lqn.sh` generates that fixture separately
+and checks lost acknowledgments on the original
+64-worker run.
+
+Keep three milliseconds. On the regenerated
+`lqn-queue`, four rotations, the shorter interval
+cut p99 loop delay from 6.83 to 4.79 ms for the
+128 notifications but elapsed rose 49.54 → 50.59
+ms. For 64 individual appends to a 6,400-entry
+parent, 84 → 91 ms. With the parent holding its
+turn open and the sender retrying, 167 ms either
+way. On `lqn-lost`, six rotations with 100,000
+entries and 64 lost replies, elapsed rose from
+1,783 to 1,815 ms and loop p99 from 30.2 to
+32.6 ms. Retry alone went from 179 to 175 ms.
+Through exit that was 4.53 → 4.56 s, CPU
+5.80 → 5.87 s and peak 698 → 705 MiB. A second
+immediate took 1,823 ms and 29.76 ms p99. A yield
+between every pair of sends took 1,780 ms and
+32.72 ms p99. None addressed the large pauses.
+
+### Confirm cleanup after interrupted work
+
+Late receipts can confirm an interrupted assignment
+that already has a result. Keep that result as
+historical evidence. The current assignment releases
+capacity and can unblock dependents. The runtime
+can take this path on recovery. The reducer currently
+copies the entire assignment table on every such
+confirmation, even when replay owns it.
+
+`lab/p2-lqq.sh` builds real accepted, preparing,
+enrolled, running, cleanup, interrupted settlement
+and subsequent confirmed transitions. Each affected
+worker has one dependent. Additional workers in
+the larger runs are independent. Replay the
+confirmations through a writer, a cursor, a cursor
+retaining every 16th revision, a saved tail reader
+and a subscribed Fleet projection. Read the visible
+list every 16 confirmations. Check outstanding work,
+full state digest, the retained prefix and dependency
+readiness. The full replay also includes initial setup.
+No backend, file sync or process stop in these stage
+timings.
+
+Two rotations, Node 26.14. For 1,024 confirmations
+with 2,048 assignments, release / `lqo-ok` took
+375 / 360 ms to stage and publish, 363 / 357 for the
+cursor, 357 / 361 for the tail and 678 / 563 for the
+viewer. At 8,192 with 256 confirmations the writer
+took 464 / 459 ms. A single confirmation took
+2.52 / 2.61 ms. `lqq-profile` attributed 176 ms
+of sampled CPU to the lifecycle reducer for 512
+publications, 178 on the unretained cursor.
+
+Use the same update contract as settlement. Try
+retaining the cursor for every cleanup event, saving
+the old assignment at the call site or having the
+cursor return the row it replaced. Table identity
+alone can't tell the viewer whether an in-place
+update changed its filter, alert count or selection.
+Require the same ready queue, immutable saved prefix,
+ordered publications and correct redraws after the
+second confirmation as well as the first.
+
+Two rotations on `lab/p2-lqt.sh`. At 2,048 / 1,024,
+all three candidates brought publication from 384
+to 15–16 ms by using the owned projection's update
+operation. Retaining before each confirmation made
+the viewer slower (593 → 744 ms). Saving the old row
+in the viewer took 155 ms. Returning it from the
+cursor took 162 and avoids a second implementation
+of the attempt lookup. At 8,192 / 256 those two
+designs took 263 and 274 ms against 650, publication
+5.8 against 461. One confirmation still costs about
+2.4 ms to publish. The first edit has to detach a
+table. At 128 / 64 even the original writer took
+only 1.64 ms.
+
+The focused tests passed in both experimental
+trees. The isolated `lqt-check` failed type checking
+on the instrumented copies of `bench/work-*.ts`.
+Rerun on the checkout and repeat with the latest
+viewer. Compare full reattachment with a scripted
+backend and a real store. Retain the initial result,
+notification and original journal prefix. Check
+no second launch, no remaining ownership and
+exact state on reopen.
+
 ## Cold startup and process architecture
 
 Work on launch scheduling remains closed. This section studies
@@ -11092,6 +11195,28 @@ on each of the three runtimes. `logs/knf-verify-*`
 includes 309 focused passes, the three-version
 lifecycle subset, check, API, generated reference
 and installed package checks.
+
+#### Repeat the shorter admissions
+
+`lql-*`, 12 more rotations. Compare input p99 during
+writes and stops at the same worker count. Medians in
+ms, release / `kmy-ok` / `knf-ok`.
+
+| Workers × adds | Write | Input during write | Input during four stops |
+| --- | ---: | ---: | ---: |
+| 16 × 16 | 84 / 83 / 83 | 9.1 / 9.6 / 10.0 | 9.3 / 2.4 / 2.5 |
+| 32 × 8 | 68 / 68 / 67 | 9.9 / 11.2 / 10.8 | 10.1 / 3.4 / 2.2 |
+| 64 × 1 | 30 / 31 / 32 | 15.8 / 15.9 / 7.0 | 4.1 / 2.5 / 3.1 |
+
+At 64, input improved in 12/12, paired 2.24×
+(1.95–2.83, SD 0.34), but writing took longer
+in 11/12. Through exit took 368 → 349 ms. At
+16 and 32 input during writes trailed release
+in eight and nine pairs. The 256-target stops
+used the new path and improved input against
+release in all 24 pairs. Checkpoint and journal
+bytes agreed for every size. Leave the launch
+gates unchanged.
 
 #### Rechecking the import cost in an isolated process
 
@@ -14117,6 +14242,82 @@ All arms agreed on retained data and `lpm-alias`
 survivors in 122 processes. Repeat with sustained
 traffic. Measure allocator retention and input around
 the SDK open before adopting this change.
+
+#### Verify the per-worker proofs and identify the new stall
+
+`lab/p4-lpz.sh` validates the latest publication per
+worker with the full-byte and prefix checks above.
+A test interleaves saves of two managers, takes a
+private set, changes each digest independently and
+appends to one manager. Node 22.19, 24.19 and 26.14
+passed the focused suite and 14 differential cases
+each (`lpz-alias-*`). Six rotations of v0.2.2,
+`kmy-ok` and `lpz-trial` on Node 26.14, Btrfs. The
+following ms cover three rounds for the 10k sessions
+and four for 1,024 entries.
+
+| Workers and workload | Sum of rounds | Worker p95 | Input p99 | Idle RSS, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 8 × 10k parallel | 2,102 / 1,436 / 1,005 | 714 / 501 / 342 | 187 / 72 / 83 | 377 / 352 / 335 |
+| 8 × 10k serial | 2,243 / 1,614 / 1,130 | 100 / 70 / 52 | 28 / 17 / 20 | 277 / 288 / 327 |
+| 64 × 1,024 parallel | 3,021 / 2,288 / 1,879 | 761 / 577 / 465 | 145 / 115 / 107 | 367 / 358 / 367 |
+
+In the first row, paired time in the rounds improved
+2.11× vs release (2.06–2.19, SD 0.04) and 1.43× vs
+the prior branch (1.38–1.47, SD 0.04). Through exit
+4,523 / 3,625 / 3,161 ms, CPU 6,420 / 4,928 / 4,505,
+peak RSS 486 / 482 / 459 MiB. But the serial case
+peaked at 392 / 389 / 402 MiB and input regressed
+against the branch in all six pairs. The parallel
+10k case lost four of six on input. Do not adopt
+on this evidence alone.
+
+`lab/p4-lpw.sh`, two rotations. Keep four 10k managers
+loaded and append to each five times. With forced
+collections between rounds this took 422 / 358 /
+371 ms on release, `kwy-ok` and `lpm-all`. Without
+them 380 / 337 / 350 ms. Keeping the sets strongly
+through 16 MiB as well as recording the proof took
+496 and 352 ms. The weak version kept 59.6 MiB with
+the managers live vs 60.9 MiB with strong sets.
+After dropping the managers both reached 38.2 MiB.
+With 16 managers of 1,250 entries, dropping the small
+proofs along with the sets cost 513 ms vs 339 with
+proofs. Keep testing weak sets and bounded proofs.
+
+#### Separate adjacent synchronous SDK opens
+
+`lab/p4-lpy.sh` records entry to and return from Pi's
+synchronous file opener. Also check each callback's
+worker against its async context. Use two rotations
+of each design for screening. In 8 × 10k, median
+SDK service alone was about 17 ms. After the sync
+callbacks returned, many workers were ready to
+parse at once.
+
+| 8 × 10k | Rounds, ms | Pipe p99, ms |
+| --- | ---: | ---: |
+| Per-worker proofs | 1,002 | 63 |
+| Each waits for an immediate | 1,013 | 71 |
+| Each waits for two | 982 | 85 |
+| Space the writes | 1,010 | 81 |
+| Space each pair of opens | 999 | 48 |
+| Space each open | 1,018 | 21 |
+| Space opens by artifact port | 1,034 | 21 |
+
+On 32 × 1,024, spacing each open took 736 vs 699 ms
+and cut input p99 from 56 to 8 ms. On 4 × 32k it
+took 1,078 vs 1,033 and cut p99 from 144 to 67 ms.
+One SDK call alone took about 60 ms. The file write,
+directory sync, private manager, entry checks and
+branch selection still have to happen per worker.
+
+`lab/p4-lqr.sh` tests queuing just the yield. Keep
+each file open in the worker's own continuation.
+Compare by entry count, file size, elapsed time and
+all restores. Reverse the new validation records.
+Reject a change that delays small sessions without
+measurable interaction gains.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -25055,6 +25256,78 @@ cleanup. Keep filters and descendants exact. Require
 an improvement on the matching write, as well as no
 stale actions after a snapshot or execution update.
 
+Two rotations in `lqj-actions`. Avoiding retention
+alone changed key to matching output p95 from
+67 to 65 ms. Narrowing targets alone took 40 ms,
+reworking scope alone 38, together 22. Computing
+scope in one pass gave 14 ms, using the count of
+visible rows in the flat case gave 7. Reusing the
+description across keys and paints took 3–4 ms.
+Three more rotations in `lqm-actions` measured
+5.78 ms for deferred construction, 6.67 for eager,
+5.81 for reuse without a shortcut for flat teams
+and 3.35 for both. CPU in that last pair of designs
+went from 389 to 240 ms.
+
+Keep `dff6a3a`. A stop can target queued or active
+work. An ended worker awaiting confirmation still
+occupies a slot but can't be stopped. Use the same
+worker lookup as steering and count pending workers
+once, including hidden children. Only subtract the
+visible count directly when every assignment is
+first, pending and top level. A weak map keyed by
+both the outstanding rows and visible tree forgets
+the description when either changes.
+
+`lab/p6-lqu.sh`, Node 26.14, nine rotations on a PTY.
+Each cell reports the median across runs of each
+run's p95. At eight or four keys per run, this is
+the slowest key. Output ends when the master receives
+the end of the matching terminal update. It excludes
+display hardware. Columns give release / `lqo-ok` /
+chosen. The small run has 96 transitions and four keys.
+
+| Workers and filter | Request, ms | Matching output, ms | Paired output gain vs release, range (SD) | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| 24,576 | 28.39 / 25.38 / 0.42 | 105.72 / 65.81 / 3.53 | 31.61×, 26.18–46.80 (7.44) | 9/9 |
+| 24,576 filtered | 30.77 / 26.87 / 0.40 | 104.78 / 68.75 / 3.30 | 29.92×, 15.24–43.55 (8.70) | 9/9 |
+| 128 | 0.51 / 0.45 / 0.41 | 3.69 / 3.29 / 3.23 | 1.10×, 0.98–1.42 (0.14) | 8/9 |
+
+Against the prior edit, paired gains on the two
+large menus were 20.47× and 20.34×. All 81 runs
+agreed on actions and selection within each case.
+No merged key or missed resize. Large unfiltered
+resize p95 went from 97 to 13 ms and committed
+update to output from 138 to 16 ms. Filtered, 181
+to 13 and 125 to 18 ms.
+
+Large unfiltered / filtered, release → chosen.
+During the run CPU fell from 2,818 / 2,749 to
+241 / 264 ms and loop p99 from 111 / 105 to 6.15 /
+6.55 ms. The terminal received 28,671 → 30,718
+and 29,664 → 31,723 bytes. More updates got
+through between keys (28 → 50 recorded frames on
+the unfiltered view). Through exit elapsed fell
+from 4.57 / 4.59 to 3.26 / 3.25 s, CPU 5.32 /
+5.29 to 2.70 / 2.68 s, sampled family peak RSS
+676 / 678 to 484 / 485 MiB. At 128 workers CPU
+during activity fell from 40 to 30 ms, median
+traffic held at 27,252 bytes, peak at 192 / 191
+MiB. Whole elapsed rose from 1,169 to 1,178 ms
+and CPU from 454 to 462 ms. No clear gain over
+the preceding edit at that size.
+
+`lqu-diff-*` checked 3,354 views against a scan,
+including 353 added and 214 settled assignments,
+snapshots, retained arrays, five filters, live
+control changes and search. The previous and new
+viewers matched on Node 22.19, 24.19 and 26.14.
+`logs/lqu-menu-*` covers 243 focused tests, including
+nested and collapsed branches, follow-ups and
+unconfirmed cleanup, check, public API, generated
+reference, package installation and the three
+version subset.
+
 #### Can the viewer expand a long tool result?
 
 `lab/p6-lqk.sh` measures retained tool cards from
@@ -25066,3 +25339,92 @@ The view currently constructs the entire body before
 showing ten rows. It also passes some unbounded arrays
 as function arguments. Check both cost and behavior
 before choosing a replacement.
+
+`lqk-thin-140000` and `lqk-altthin-140000` use a
+279,999-byte result with 140,000 short lines.
+Expansion exhausted the JavaScript argument stack
+on both release and `lqi-ok`, both with Pi's
+presentation and with the default renderer, twice
+each. Folding still worked. `68abbbc` appends
+large blocks one row at a time. The matching
+`lqo-*` probes reached all 140,006 expanded rows
+at 120, 60 and 30 columns, including scrolling.
+The 12,000-line and 2,048-line mixed controls
+matched the prior viewer on all styled rows as
+well as top, middle and tail slices. See
+`logs/lqo-cards-*` for 196 focused tests, check,
+API, reference, installation and version checks.
+This fixes a crash. Don't compute a speedup for
+a failed render.
+
+`lqk-mixed-12000` used 593,129 bytes of mixed
+output including controls and wide graphemes.
+Two rotations, Node 26.14. With layout, three
+widths and three positions per width, collapsed
+took 806 → 678 ms, expanded 1,202 → 1,069 ms
+on release → `lqi-ok`. The latter's CPU profile
+in `lqk-profile` attributed 175 ms to visible
+width, 162 to truncation, 89 to GC and 44 to
+display text when collapsed. Expanded, visible
+width alone took 485 ms. The closing heap sample
+still included the fixture. Drop those entries in
+the next probe.
+
+Try a safe upper bound on line width, single-pass
+cleanup and deferring style until the viewport
+requests it. Compare decorating each slice to
+caching pages. Include line counts and byte-level
+comparisons, rapid scrolling, fallback renderers,
+custom tool output, retained heap and disposal.
+Reject any change to truncation, escape filtering
+or card boundaries.
+
+#### Which tool output needs wrapping?
+
+`lab/p6-lqp.sh`, two rotations against `lqo-ok`.
+Use Pi for wrapping. For text with no terminal
+sequences, tabs or other controls, first bound the
+width by allowing one cell per ASCII code unit
+and two per other unit. Ask Pi for exact width
+when uncertain. Try replacing controls in one
+pass after stripping escape sequences. Times in
+ms for folding / expansion across all three
+widths. Include materializing all styled rows
+for comparison in these runs.
+
+| Change | 12k ASCII | 12k mixed |
+| --- | ---: | ---: |
+| Before | 58 / 100 | 680 / 1,109 |
+| Clean with one replacement | 39 / 81 | 597 / 1,043 |
+| Skip the loop if no controls | 60 / 102 | 681 / 1,087 |
+| Allow two cells for every unit, original cleanup | 61 / 85 | 467 / 896 |
+| Same, new cleanup and skip clipping rows that fit | 22 / 78 | 383 / 811 |
+| Count ASCII separately too | 22 / 77 | 323 / 762 |
+| Also exclude newlines from replacement | 20 / 80 | 317 / 750 |
+
+The extra regex complexity to skip newlines
+saved little here. For 24 results of 200 ASCII
+lines each, counting ASCII separately with the
+simple replacement took 16 / 41 ms against 33 /
+54. On 12k mixed lines without the Pi theme the
+same pair took 318 / 271 against 667 / 626. The
+30-column view still took 253 / 229 on its own.
+All 64 card runs matched per case on raw styled
+rows and visible slices. Each of eight arms also
+matched on 4,096 generated text and width checks
+against Pi and on control removal across all BMP
+code units. See `lqp-verify`.
+
+Three rotations in `lqp-erase-*`. Changing only
+the control replacement took 94 → 65 ms for the
+4k mixed search, 97 → 52 for 32k mixed and 52 →
+33 for 8k plain. The p95 per key for the 32k
+paste fell from 5.44 to 2.26 ms. A separate
+no-controls probe took 53 ms in that case.
+
+Check how often a changing tail makes the viewer
+wrap a retained result again, even when nothing
+inside the result changed. Include a changed file
+name, an error, a new result with the same ID,
+edits before the visible suffix and reordering.
+Check a fresh layout after each refresh.
