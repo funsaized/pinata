@@ -21,7 +21,13 @@ import {
   processArtifacts,
   processEnrollmentSchema,
   readRecord,
+  numberedPath,
   readCommands,
+  readCommandIndex,
+  readStopCommand,
+  verifyCommandRetry,
+  writeCommand,
+  type ProcessCommand,
 } from "../../engine/backends/process-transport.ts";
 import { ProcessSignals } from "../../engine/backends/process-signals.ts";
 import {
@@ -283,6 +289,111 @@ test(
     assert.equal((await second.stop("Second complete")).cleanup.status, "stopped");
   },
 );
+
+test("replaying mixed command sizes keeps input identity and ordinal checks across batches", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-batches-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const message = {
+    id: "large",
+    target: { run: "run", worker: "one", assignment: 1 },
+    kind: "steer" as const,
+    sender: "coordinator",
+    state: "recorded" as const,
+    attempts: [],
+    text: "x".repeat(32_767) + "🍬\n",
+  };
+  const input = { action: "input" as const, message };
+  const commands: ProcessCommand[] = [];
+  for (let ordinal = 1; ordinal <= 11; ordinal++) {
+    const record: ProcessCommand = {
+      schemaVersion: 1,
+      id: ordinal === 5 ? "input/large" : `checkpoint/${ordinal}`,
+      ordinal,
+      runtimeOwnerEpoch: "owner",
+      command: ordinal === 5 ? input : { action: "checkpoint" },
+    };
+    await writeCommand(directory, record);
+    commands.push(record);
+  }
+  assert.deepEqual(await readCommands(directory), commands);
+  const proof = (await readCommandIndex(directory)).get("input/large");
+  assert(proof);
+  await verifyCommandRetry(directory, proof, "input/large", input);
+  const offered = structuredClone(input);
+  const retry = verifyCommandRetry(directory, proof, "input/large", offered);
+  offered.message.text += "changed";
+  await retry;
+  await assert.rejects(
+    verifyCommandRetry(directory, proof, "input/large", offered),
+    /different input/,
+  );
+  await assert.rejects(
+    verifyCommandRetry(directory, proof, "input/large", {
+      ...input,
+      message: { ...message, target: { ...message.target, worker: "two" } },
+    }),
+    /different input/,
+  );
+  await rm(numberedPath(directory, "commands", 8));
+  await assert.rejects(readCommandIndex(directory), /ordinal/);
+  await assert.rejects(readCommands(directory), /ordinal/);
+});
+
+test("process command retries check the originally published frame after a handoff", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "pinata-retry-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  assert.equal((await readCommandIndex(directory)).size, 0);
+  const record: ProcessCommand = {
+    schemaVersion: 1,
+    id: "stop",
+    ordinal: 1,
+    runtimeOwnerEpoch: "owner",
+    command: { action: "stop", reason: "request 1" },
+  };
+  const proof = await writeCommand(directory, record);
+  assert.deepEqual(proof, { ordinal: 1, frameDigest: digestValue(record) });
+  const next: ProcessCommand = {
+    ...record,
+    id: "attach/next",
+    ordinal: 2,
+    command: { action: "attach", runtimeOwnerEpoch: "next" },
+  };
+  await writeCommand(directory, next);
+  const restored = (await readCommandIndex(directory)).get(record.id);
+  assert(restored);
+  assert.deepEqual(restored, proof);
+  const verify = () => verifyCommandRetry(directory, restored, record.id, record.command);
+  await verify();
+  const changed = { action: "stop" as const, reason: "request 2" };
+  const retry = verifyCommandRetry(directory, restored, record.id, changed);
+  changed.reason = "request 1";
+  await assert.rejects(retry, /different input/);
+  await assert.rejects(
+    verifyCommandRetry(directory, restored, record.id, { action: "stop", reason: "request 2" }),
+    /different input/,
+  );
+  const path = numberedPath(directory, "commands", 1);
+  const replace = async (payload: ProcessCommand) =>
+    writeFile(path, canonicalJson({ schemaVersion: 1, payload, digest: digestValue(payload) }));
+  await replace({ ...record, runtimeOwnerEpoch: "next" });
+  await assert.rejects(verify(), /retained frame/);
+  await replace({ ...record, command: { action: "stop", reason: "other work" } });
+  await assert.rejects(verify(), /retained frame/);
+  await rm(path);
+  await assert.rejects(verify(), /retained frame/);
+  await assert.rejects(readCommandIndex(directory), /ordinal/);
+  await replace(record);
+  await verify();
+  assert.deepEqual(await readStopCommand(directory), record);
+  const later = numberedPath(directory, "commands", 2);
+  const original = await readFile(later, "utf8");
+  await writeFile(later, original.replace(digestValue(next), "0".repeat(64)));
+  await assert.rejects(readStopCommand(directory), /digest/);
+  await assert.rejects(readCommandIndex(directory), /digest/);
+  await writeFile(later, original);
+  await writeCommand(directory, { ...next, ordinal: 3 });
+  await assert.rejects(readCommandIndex(directory), /reuses a command identity/);
+});
 
 test(
   "replacement process input acknowledgments survive retry and source replay after handoff",

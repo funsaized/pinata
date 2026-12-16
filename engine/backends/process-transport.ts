@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { mapFileBatch } from "../storage/file-batches.ts";
 import {
   backendIdentitySchema,
   backendLaunchWireSchema,
@@ -129,7 +130,7 @@ const transportFrameSchema = z.strictObject({
   digest: digestSchema,
   payload: z.unknown(),
 });
-export async function writeRecord(path: string, value: unknown): Promise<void> {
+async function publishFrame(path: string, value: unknown): Promise<string> {
   const payload = canonicalJson(value);
   const digest = digestBytes(Buffer.from(payload));
   await publishImmutable(
@@ -137,16 +138,23 @@ export async function writeRecord(path: string, value: unknown): Promise<void> {
     Buffer.from(`{"digest":"${digest}","payload":${payload},"schemaVersion":1}`),
     "process-transport",
   );
+  return digest;
 }
+
+export async function writeRecord(path: string, value: unknown): Promise<void> {
+  await publishFrame(path, value);
+}
+
 async function readFrame<T>(
   path: string,
   schema: z.ZodType<T>,
-): Promise<{ value: T; digest: string } | undefined> {
+): Promise<{ value: T; digest: string; length: number } | undefined> {
   try {
-    const frame = transportFrameSchema.parse(JSON.parse(await readFile(path, "utf8")));
+    const content = await readFile(path, "utf8");
+    const frame = transportFrameSchema.parse(JSON.parse(content));
     if (digestValue(frame.payload) !== frame.digest)
       throw new Error("Worker transport payload digest does not match its retained frame");
-    return { value: schema.parse(frame.payload), digest: frame.digest };
+    return { value: schema.parse(frame.payload), digest: frame.digest, length: content.length };
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw error;
@@ -174,23 +182,118 @@ export class ControlReader {
   }
 }
 
-export async function readCommands(directory: string): Promise<ProcessCommand[]> {
+// A lone replay can overlap small reads. Additional readers already
+// keep the file pool busy, so keep their original serial access pattern.
+let activeReplays = 0;
+
+async function visitCommands(
+  directory: string,
+  visit: (record: ProcessCommand, digest: string) => void,
+): Promise<void> {
   let entries: string[];
   try {
     entries = await readdir(join(directory, "commands"));
   } catch (error) {
-    if (isMissing(error)) return [];
+    if (isMissing(error)) return;
     throw error;
   }
   const files = entries.filter((entry) => /^\d{16}\.json$/.test(entry)).sort();
-  const commands: ProcessCommand[] = [];
-  for (const name of files) {
-    const command = await readRecord(join(directory, "commands", name), processCommandSchema);
-    if (!command || command.ordinal !== commands.length + 1)
+  const read = async (name: string, index: number) => {
+    const frame = await readFrame(join(directory, "commands", name), processCommandSchema);
+    if (!frame || frame.value.ordinal !== index + 1)
       throw new Error("Worker command stream has a missing or mismatched ordinal");
-    commands.push(command);
+    return frame;
+  };
+  // Start with a single command. Verifying several long messages in
+  // the same turn can delay input even when the files are already warm.
+  let batch = false;
+  activeReplays++;
+  try {
+    for (let i = 0; i < files.length;) {
+      const width: number = batch && activeReplays === 1 && i + 1 < files.length ? 4 : 1;
+      const frames =
+        width === 1
+          ? [await read(files[i], i)]
+          : await mapFileBatch(files.slice(i, i + width), (name, j) => read(name, i + j));
+      for (const { value, digest } of frames) visit(value, digest);
+      batch = frames.every((frame) => frame.length < 16 * 1024);
+      i += frames.length;
+    }
+  } finally {
+    activeReplays--;
   }
+}
+
+export async function readCommands(directory: string): Promise<ProcessCommand[]> {
+  const commands: ProcessCommand[] = [];
+  await visitCommands(directory, (record) => commands.push(record));
   return commands;
+}
+
+// Keep command payloads in the immutable stream. A retry must match
+// both the original frame (including its owner epoch) and the input.
+export type CommandProof = { ordinal: number; frameDigest: string };
+
+export async function writeCommand(
+  directory: string,
+  record: ProcessCommand,
+): Promise<CommandProof> {
+  const { ordinal } = record;
+  const frameDigest = await publishFrame(numberedPath(directory, "commands", ordinal), record);
+  return { ordinal, frameDigest };
+}
+
+// Compare the message string directly. Only the other fields need
+// sorting. Capture both parts before waiting for the retained frame.
+function retryKey(command: ProcessAction) {
+  if (command.action === "input" && typeof command.message.text === "string") {
+    const { text, ...fields } = command.message;
+    return { text, rest: canonicalJson({ ...command, message: fields }) };
+  }
+  return { text: undefined, rest: canonicalJson(command) };
+}
+
+export async function verifyCommandRetry(
+  directory: string,
+  proof: CommandProof,
+  id: string,
+  command: ProcessAction,
+): Promise<void> {
+  const input = retryKey(command);
+  const frame = await readFrame(
+    numberedPath(directory, "commands", proof.ordinal),
+    processCommandSchema,
+  );
+  if (
+    !frame ||
+    frame.digest !== proof.frameDigest ||
+    frame.value.id !== id ||
+    frame.value.ordinal !== proof.ordinal
+  )
+    throw new Error("Worker command no longer matches its retained frame");
+  const saved = retryKey(frame.value.command);
+  if (saved.text !== input.text || saved.rest !== input.rest)
+    throw new Error("Worker command identity was reused with different input");
+}
+
+export async function readCommandIndex(directory: string): Promise<Map<string, CommandProof>> {
+  const index = new Map<string, CommandProof>();
+  let total = 0;
+  await visitCommands(directory, ({ id, ordinal }, frameDigest) => {
+    index.set(id, { ordinal, frameDigest });
+    total++;
+  });
+  if (index.size !== total) throw new Error("Worker command stream reuses a command identity");
+  return index;
+}
+
+export async function readStopCommand(directory: string): Promise<ProcessCommand | undefined> {
+  let stop: ProcessCommand | undefined;
+  // Finding a stop does not end verification of the stream.
+  await visitCommands(directory, (record) => {
+    if (record.id === "stop" && record.command.action === "stop") stop ??= record;
+  });
+  return stop;
 }
 
 // Workers publish immutable content and their own transport outbox. Only the

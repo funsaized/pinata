@@ -45,11 +45,14 @@ import {
   processReadySchema,
   processResponseSchema,
   processStopSchema,
-  readCommands,
+  readCommandIndex,
+  readStopCommand,
+  verifyCommandRetry,
+  writeCommand,
   readRecord,
   writeRecord,
   type ProcessAction,
-  type ProcessCommand,
+  type CommandProof,
   type ProcessManifest,
   type ProcessResponse,
   type WorkerProcessOptions,
@@ -138,8 +141,7 @@ export class ProcessHandle implements BackendHandle {
   private readonly signals: ProcessSignals;
   private readonly removeSupervisorEvents: () => void;
   private readonly responses = new ControlReader();
-  private commandIndex?: Map<string, ProcessCommand>;
-  private commandOrdinal = 0;
+  private commandIndex?: Map<string, CommandProof>;
 
   constructor(options: {
     directory: string;
@@ -284,45 +286,36 @@ export class ProcessHandle implements BackendHandle {
   private request(id: string, command: ProcessAction): Promise<ProcessResponse> {
     const operation = this.commands.then(async () => {
       if (!this.active) throw new Error("Worker handle is detached or stopped");
-      if (!this.commandIndex) {
-        const prior = await readCommands(this.directory);
-        const index = new Map(prior.map((entry) => [entry.id, entry]));
-        if (index.size !== prior.length)
-          throw new Error("Worker command stream reuses a command identity");
-        this.commandIndex = index;
-        this.commandOrdinal = prior.length;
-      }
-      let record = this.commandIndex.get(id);
-      if (record && canonicalJson(record.command) !== canonicalJson(command))
-        throw new Error("Worker command identity was reused with different input");
-      const retry = record !== undefined;
-      if (!record) {
-        record = {
+      this.commandIndex ??= await readCommandIndex(this.directory);
+      const prior = this.commandIndex.get(id);
+      const ordinal = prior?.ordinal ?? this.commandIndex.size + 1;
+      if (prior) {
+        await verifyCommandRetry(this.directory, prior, id, command);
+      } else {
+        const proof = await writeCommand(this.directory, {
           schemaVersion: 1,
           id,
-          ordinal: this.commandOrdinal + 1,
+          ordinal,
           runtimeOwnerEpoch: this.runtimeOwnerEpoch,
           command,
-        };
-        await writeRecord(numberedPath(this.directory, "commands", record.ordinal), record);
-        this.commandIndex.set(id, record);
-        this.commandOrdinal = record.ordinal;
+        });
+        this.commandIndex.set(id, proof);
         this.signals.notify();
       }
       const deadline = performance.now() + this.commandTimeoutMs;
       let inspectAt = 0;
-      const path = numberedPath(this.directory, "responses", record.ordinal);
+      const path = numberedPath(this.directory, "responses", ordinal);
       while (true) {
         const version = this.signals.version;
         const response = await this.responses.read(path, processResponseSchema);
         if (response) {
-          if (response.id !== id || response.ordinal !== record.ordinal)
+          if (response.id !== id || response.ordinal !== ordinal)
             throw new Error("Worker response does not acknowledge the requested command");
           if (response.status === "error") throw new Error(response.error);
           return response;
         }
         if (performance.now() >= inspectAt) {
-          if (retry && inspectAt === 0) this.signals.notify();
+          if (prior && inspectAt === 0) this.signals.notify();
           // Check for exit immediately. Monitoring and slow commands still
           // refresh enrollment. Only a matching durable response can succeed.
           const status =
@@ -706,9 +699,7 @@ export class ProcessBackend implements BackendPort {
   ): Promise<WorkerProcessHandle> {
     const directory = processDirectory(request.storeDirectory, request.attemptId);
     const ended = await readRecord(join(directory, "outcome.json"), processOutcomeSchema);
-    const command = (await readCommands(directory)).find(
-      (entry) => entry.id === "stop" && entry.command.action === "stop",
-    );
+    const command = await readStopCommand(directory);
     const response = command
       ? await readRecord(
           numberedPath(directory, "responses", command.ordinal),
