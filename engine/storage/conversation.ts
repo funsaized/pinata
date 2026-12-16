@@ -377,7 +377,7 @@ export async function materializeConversation(
 export async function readPiSession(
   reference: ArtifactRef,
   artifacts: Reader,
-): Promise<{ bytes: Buffer; prefix?: ArtifactRef }> {
+): Promise<{ bytes: Buffer; prefix?: ArtifactRef; content?: ArtifactRef }> {
   const bytes = await readBytes(reference, artifacts);
   const manifest = parseConversationManifest(bytes);
   if (!manifest) return { bytes };
@@ -436,7 +436,7 @@ export async function readPiSession(
       "Conversation chunks do not match the saved content digest",
     );
   // The caller validates Pi's version and complete branch grammar before opening.
-  return { bytes: restored, prefix };
+  return { bytes: restored, prefix, content: manifest.content };
 }
 
 export async function readConversationPage(

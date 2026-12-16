@@ -1,6 +1,7 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { SessionLaunch } from "./dependencies.ts";
 import { CURRENT_SESSION_VERSION, SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
@@ -11,6 +12,7 @@ import {
   type SessionCheckpoint,
 } from "../contracts/index.ts";
 import { readPiSession, publishConversation } from "../storage/conversation.ts";
+import { SerialQueue } from "../storage/serial-queue.ts";
 import { finishReplay } from "../storage/replay.ts";
 import {
   checkpointIndex,
@@ -161,6 +163,11 @@ function* validateRecords(
   }
 }
 
+// SessionManager.open parses the entire file synchronously. Give input
+// a turn between large parses, including when many reads finish together.
+// Only schedule the yield here. Each worker opens its own private file.
+const restoreTurns = new SerialQueue();
+
 export async function openConversation(launch: SessionLaunch): Promise<SessionManager> {
   const directory = join(launch.storeDirectory, "sessions", launch.worker.id);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -178,9 +185,14 @@ export async function openConversation(launch: SessionLaunch): Promise<SessionMa
       "context_unavailable",
       "The saved conversation belongs to a different worker or backend format",
     );
-  const index = restoreIndex(launch.artifacts, checkpoint);
-  const { bytes, prefix } = await readPiSession(checkpoint.artifact, launch.artifacts);
-  const saved = await finishReplay(validateRecords(bytes, { index, verified: prefix }));
+  const verified = await readPiSession(checkpoint.artifact, launch.artifacts);
+  const { bytes, prefix } = verified;
+  const index = restoreIndex(launch.artifacts, checkpoint, verified);
+  // The prefix omits the last entry so later saves can still edit it.
+  // Only an exact whole-file match accounts for that entry too.
+  const saved = index.proof
+    ? { id: index.proof.id, entries: index.proof.count + 1 }
+    : await finishReplay(validateRecords(bytes, { index, verified: prefix }));
   if (saved.id !== checkpoint.id)
     throw new DomainError(
       "context_unavailable",
@@ -189,6 +201,8 @@ export async function openConversation(launch: SessionLaunch): Promise<SessionMa
   const path = join(directory, `${launch.ref.assignment}-${randomUUID()}.jsonl`);
   await writeSynced(path, bytes, "session-restore");
   await syncDirectory(directory);
+  if (saved.entries >= 512 || bytes.length >= 1024 * 1024)
+    await restoreTurns.run(() => setImmediate());
   const manager = SessionManager.open(path, directory, launch.cwd);
   if (manager.getEntryCount() !== saved.entries || !manager.getEntry(checkpoint.branch))
     throw new DomainError(
@@ -232,6 +246,11 @@ export async function checkpointConversation(
     artifacts,
     digest,
   );
-  rememberIndex(manager, index, { artifacts, worker, digest: artifact.digest });
+  rememberIndex(manager, index, {
+    artifacts,
+    worker,
+    digest: artifact.digest,
+    content: digest ? { digest, size: bytes.length } : undefined,
+  });
   return { id: saved.id, worker, artifact, format: "pi", branch, producerVersion: VERSION };
 }

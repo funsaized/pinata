@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -27,6 +28,7 @@ import {
   verifyConversation,
   type ConversationManifest,
 } from "../../engine/storage/conversation.ts";
+import { restoreIndex } from "../../engine/agent/session-index.ts";
 import { digestBytes } from "../../engine/storage/io.ts";
 import { processArtifacts } from "../../engine/backends/process-transport.ts";
 
@@ -294,6 +296,109 @@ test("concurrent restores and the original manager validate independent branches
   assert.deepEqual(await materializeConversation(valid.artifact, artifacts), await readFile(path));
 });
 
+test("validation stays with the latest verified checkpoint for each worker on one port", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-index-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifacts = artifactPort();
+  const prepare = async (id: string) => {
+    const manager = SessionManager.create(directory, join(directory, id));
+    for (let i = 0; i < 150; i++)
+      manager.appendMessage({ role: "user", content: id + " " + i, timestamp: i });
+    manager.appendMessage(fauxAssistantMessage(id));
+    const saved = await checkpointConversation(manager, id, artifacts);
+    const file = await readPiSession(saved.artifact, artifacts);
+    return { manager, saved, file };
+  };
+  const first = await prepare("one");
+  const second = await prepare("two");
+  const { saved, file, manager } = first;
+  assert.equal(restoreIndex({ ...artifacts }, saved, file).proof, undefined);
+  assert.equal(restoreIndex(artifacts, { ...saved, worker: "two" }, file).proof, undefined);
+  assert.equal(
+    restoreIndex(artifacts, saved, { ...file, prefix: second.file.prefix }).proof,
+    undefined,
+  );
+  assert.equal(
+    restoreIndex(artifacts, saved, { ...file, content: second.file.content }).proof,
+    undefined,
+  );
+  // Even after a reader takes the private ID set, another reader can
+  // verify the same bytes without borrowing that set from its peer.
+  for (const item of [first, second, first]) {
+    const { proof } = restoreIndex(artifacts, item.saved, item.file);
+    assert(proof);
+    assert.equal(proof.id, item.saved.id);
+    assert.equal(proof.count + 1, item.manager.getEntryCount());
+  }
+  manager.appendMessage(fauxAssistantMessage("follow-up"));
+  await checkpointConversation(manager, saved.worker, artifacts);
+  assert.equal(restoreIndex(artifacts, saved, file).proof, undefined);
+  assert.equal(restoreIndex(artifacts, second.saved, second.file).proof?.id, second.saved.id);
+});
+
+test("large session restores yield between Pi opens and keep each worker isolated after a failure", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-turns-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifacts = artifactPort();
+  const workers = ["first", "second", "third", "last"];
+  const launches = await Promise.all(
+    workers.map(async (id): Promise<BackendLaunch> => {
+      const manager = SessionManager.create(directory, join(directory, id));
+      for (let i = 0; i < 512; i++)
+        manager.appendMessage({ role: "user", content: id, timestamp: i });
+      manager.appendMessage(fauxAssistantMessage(id));
+      const continuation = await checkpointConversation(manager, id, artifacts);
+      return {
+        ref: { run: "run", worker: id, assignment: 2 },
+        attemptId: id,
+        worker: { ...worker, id },
+        cwd: directory,
+        initialMessages: [],
+        brief: { task: "Continue", context: [], dependencies: [] },
+        continuation,
+        storeDirectory: directory,
+        artifacts,
+        ownerEpoch: "epoch",
+      };
+    }),
+  );
+
+  const owner = new AsyncLocalStorage<string>();
+  const open = SessionManager.open.bind(SessionManager);
+  const failed = new Error("Pi could not open this session");
+  let busy = false;
+  let attempts = 0;
+  t.mock.method(SessionManager, "open", (path: string, dir: string, cwd: string) => {
+    const id = owner.getStore();
+    assert(id);
+    assert.equal(dir, join(directory, "sessions", id));
+    assert.equal(busy, false, "input gets a turn before the next synchronous open");
+    busy = true;
+    void setImmediate().then(() => {
+      busy = false;
+    });
+    attempts++;
+    if (id === "second") throw failed;
+    return open(path, dir, cwd);
+  });
+  const results = await Promise.allSettled(
+    launches.map((launch) => owner.run(launch.worker.id, () => openConversation(launch))),
+  );
+  await setImmediate();
+  assert.equal(owner.getStore(), undefined);
+  assert.equal(attempts, workers.length);
+  for (const [i, result] of results.entries()) {
+    if (workers[i] === "second") {
+      assert.equal(result.status, "rejected");
+      assert.equal(result.reason, failed);
+      continue;
+    }
+    assert.equal(result.status, "fulfilled");
+    assert.equal(result.value.getLeafId(), launches[i].continuation?.branch);
+    assert.equal(result.value.getSessionId(), launches[i].continuation?.id);
+  }
+});
+
 test("a large checkpoint rechecks ordered IDs and file bytes after donating its index", async (t) => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-id-order-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -307,7 +412,7 @@ test("a large checkpoint rechecks ordered IDs and file bytes after donating its 
   assert(bytes.length > 16 * 1024 * 1024);
   const save = () => checkpointConversation(manager, worker.id, artifacts);
   const continuation = await save();
-  await openConversation({
+  const launch: BackendLaunch = {
     ref: { run: "run", worker: worker.id, assignment: 2 },
     attemptId: "next",
     worker,
@@ -318,7 +423,8 @@ test("a large checkpoint rechecks ordered IDs and file bytes after donating its 
     storeDirectory: directory,
     artifacts,
     ownerEpoch: "epoch",
-  });
+  };
+  await openConversation(launch);
 
   const entries = manager.getEntries();
   const getEntries = t.mock.method(manager, "getEntries", () =>
@@ -348,6 +454,30 @@ test("a large checkpoint rechecks ordered IDs and file bytes after donating its 
   await writeFile(path, next);
   const saved = await save();
   assert.deepEqual(await materializeConversation(saved.artifact, artifacts), next);
+
+  // A publisher can return a different, correctly hashed manifest. This
+  // one keeps the entire verified prefix and changes only the last parent.
+  const other = await storeConversation(
+    Buffer.concat([bytes, extra("new", "unavailable")]),
+    { kind: "pi", session: continuation.id },
+    artifacts,
+  );
+  const swapped: ArtifactPort = {
+    read: artifacts.read,
+    async put(input) {
+      return parseConversationManifest(input) ? other : artifacts.put(input);
+    },
+  };
+  const wrong = await checkpointConversation(manager, worker.id, swapped);
+  assert.deepEqual(wrong.artifact, other);
+  await assert.rejects(
+    openConversation({ ...launch, continuation: wrong, artifacts: swapped }),
+    /broken session branch/,
+  );
+  assert.equal(
+    (await openConversation({ ...launch, continuation: saved })).getLeafId(),
+    saved.branch,
+  );
 });
 
 test("chunk publication isolates the input and the bytes of later batches", async () => {
@@ -846,7 +976,11 @@ test("session assembly preserves byte order, split records and serial custom rea
   const manifest = parseConversationManifest(await files.read(ref));
   assert(manifest && manifest.chunks.length > 4);
   const prefix = source.subarray(0, source.length - Buffer.byteLength(last));
-  const expected = { bytes: source, prefix: { size: prefix.length, digest: digestBytes(prefix) } };
+  const expected = {
+    bytes: source,
+    prefix: { size: prefix.length, digest: digestBytes(prefix) },
+    content: { size: source.length, digest: digestBytes(source) },
+  };
   assert.deepEqual(await readPiSession(ref, files), expected);
   let active = 0;
   let accesses = 0;
