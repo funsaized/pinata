@@ -12408,6 +12408,95 @@ quotes, controls and unpaired surrogates. Require
 parity on input delay and a measured saving on the
 real process before taking on another encoding path.
 
+#### Decode and hash the retained process commands
+
+`lab/p3-ltu.sh` runs two rotations with six
+alternatives. Read into a buffer before converting
+to UTF-8, reuse the journal's ordered field
+encoder, recognize an unescaped string, or encode
+32,768 UTF-16 units at a time without splitting
+a surrogate pair. Also combine the buffer with
+each string optimization. The last command is
+a stop. In the interleaved case half the slots
+are checkpoints. Timings below cover rebuilding
+the command index. They exclude fixture creation,
+the separate stop scan and startup.
+
+| Commands | v0.2.2 ms | Recent sizes | Ordered fields | Slices | Buffer and slices |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 96, 1 Mi of padding | 412 | 408 | 365 | 311 | 305 |
+| 192 interleaved, 512 Ki | 202 | 208 | 187 | 197 | 177 |
+| 512, 128 Ki | 251 | 210 | 197 | 217 | 218 |
+| 10k checkpoints | 284 | 138 | 133 | 130 | 140 |
+
+At 96, recognizing unescaped strings cost 603 ms,
+or 543 with the buffer. Reject it. Compared with
+`lth-recent`, slicing cut index CPU from 437 to
+335 ms, input p99 from 5.61 to 3.74 and GC from
+23.70 to 7.46. It cost 10 ms of CPU at 512.
+The 80 timed processes matched, peak 48 descriptors
+and no sampled survivors.
+
+`lab/p3-lty.sh` matched 72 digests on all eight
+implementations and Node 22.19, 24.19 and 26.14.
+Verify reordered keys, integer-like names, lone
+surrogates, non-ASCII pairs straddling each boundary
+and bad digests. Retry the same command, change the
+body, then change the epoch with a valid new checksum.
+The indexed variants must reject both changes.
+Use `lab/p3-luh.sh` to distinguish time saved on the
+actual worker connection from the timing of a scan.
+
+#### Repeat the handoff through process exit
+
+`lab/p3-luh.sh`, eight rotations on Node 26.14.
+Test the real connection, two handoffs, exact
+retry, changed input, response replay, confirmed
+stop and the retained stop proof. Late messages
+arrive after the answer. These use ASCII padding
+and a non-ASCII pair in every message. Compare release,
+the adaptive index alone, slices with a UTF-8 read
+and slices with a buffer. Medians in ms or MiB.
+
+| 64 late, 1 Mi each | Release | Index | Slices | Buffer and slices |
+| --- | ---: | ---: | ---: | ---: |
+| First reattach | 224 | 232 | 196 | 209 |
+| Second reattach | 221 | 223 | 206 | 204 |
+| Second small / large retry | 0.31 / 3.02 | 0.44 / 6.04 | 0.40 / 6.17 | 0.41 / 6.78 |
+| Input p99 on first / second | 4.10 / 4.25 | 7.22 / 7.08 | 8.12 / 9.42 | 5.12 / 5.59 |
+| Stop / retained stop | 183 / 234 | 183 / 218 | 185 / 217 | 183 / 229 |
+| Heap held / after close | 271 / 13.79 | 13.47 / 13.42 | 14.61 / 13.68 | 13.40 / 13.58 |
+| Through exit / family CPU | 3,634 / 3,978 | 3,592 / 3,966 | 3,566 / 3,809 | 3,455 / 4,049 |
+| Family peak | 962 | 715 | 650 | 775 |
+
+Slices won the first reattach in all eight pairs,
+1.10× (1.05–1.28, SD 0.08), and lost input p99
+and large retry in every pair. Through exit they
+won only three times. The index alone reduced held
+heap by a paired 20.09× (18.60–20.12, SD 0.53).
+Stop was similar on all four.
+
+At 256 late messages with 128 Ki each, the index
+alone gave the quickest first reattach, 120 → 98 ms,
+1.23× (1.12–1.32, SD 0.09), with input p99 rising
+0.73 → 1.25 ms. Second large retry took 0.58 → 1.02.
+Held heap 143 → 15 MiB, peak 695 → 564, elapsed
+3,474 → 3,495, CPU 3,698 → 3,500. With eight live
+inputs the index changed first reattach from 4.67
+to 4.82, small retry 0.28 → 0.44. With a single
+checkpoint first reattach was 4.13 → 4.30. All 128
+runs matched, peak 107 descriptors, no surviving
+handle references or sampled processes.
+
+In `lab/p3-luq.sh`, compare message text as a
+string and serialize only the remaining fields.
+Recheck the full file and its original digest.
+Start the time slice before decoding the buffer,
+compare a separate yield and try reserving this
+approach for larger commands. Include ordinary
+and oversized retries, changed fields and mutation
+after the retry starts.
+
 ## Long-running sessions and verified histories
 
 ### Reproduce the shape of a cold read
@@ -15331,6 +15420,126 @@ parent, duplicate IDs, shared prefixes, missing
 history and damaged bytes. Include interleaved
 reads of one worker across a cache clear. Require
 the same decisions as v0.2.2 on all three runtimes.
+
+#### When many histories become readable at once
+
+`lab/p4-lts.sh` and `lab/p4-lud.sh`, two rotations
+each, same in-memory files and changed final record.
+Each cell gives the total time in ms for both passes
+across all rounds and the p99 input delay in ms.
+
+| Workers × entries, rounds | v0.2.2 | d4d02b2 equivalent | 1,024 slots | Own slice | One slice |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 80 × 512, 4 | 346 / 49 | 376 / 58 | 140 / 56 | 146 / 59 | 146 / 3 |
+| 16 × 10k, 4 | 1,491 / 206 | 1,373 / 186 | 405 / 195 | 410 / 37 | 389 / 13 |
+| 128 × 384, 4 | 497 / 77 | 460 / 74 | 184 / 68 | 185 / 71 | 170 / 71 |
+| 1 × 100k, 6 | 1,298 / 119 | 319 / 128 | 321 / 125 | 318 / 4 | 306 / 3 |
+
+At 80 workers, the original 64-slot pool took
+413 ms. All the larger pools charge 256 units
+plus the worker name for each record in addition
+to its links. Sharing a deadline across readers
+helps most when they process multiple batches.
+At 128 workers, many can start before it expires.
+After the reads they all resume in one turn.
+
+In `lud-loop`, recheck the deadline immediately
+before decoding a batch, even if the caller already
+yielded once. Compare against `lts-shared` in this
+same rotation. The cost of scheduling a wake-up for
+every reader rises with concurrency.
+
+| Workers × entries | Time ms | CPU ms | Input p99 ms |
+| --- | ---: | ---: | ---: |
+| 8 × 1,024 | 43 → 43 | 59 → 64 | 9.16 → 2.66 |
+| 16 × 10k | 396 → 385 | 573 → 556 | 13.75 → 3.18 |
+| 32 × 8,192 | 581 → 573 | 778 → 803 | 28.20 → 4.27 |
+| 128 × 384 | 182 → 195 | 255 → 300 | 73.35 → 11.12 |
+| 512 × 384 | 548 → 568 | 727 → 795 | 286 → 41.17 |
+
+Moving the loop into an async helper that resolves
+a shared promise lost the effect. At 128 workers,
+p99 was 80 ms. The helper can release the whole
+batch before any caller gets a turn. Check again
+where the work resumes in `lab/p4-luf.sh`. Try a
+shared wake-up per turn, a check before parsing
+the manifest and a check for each decoded file.
+All 170 timed processes across `lts` and `lud`
+matched the expected bytes and checks. No sampled
+survivors, peak 44 descriptors.
+
+#### Charge the time where decoding resumes
+
+`lab/p4-luf.sh`, two rotations. Let one immediate
+wake the readers but recheck the clock after waking
+and before decoding each file. At 512 × 384,
+`lts-shared` → `luf-file` took 531 → 534 ms, CPU
+700 → 762, input p99 275 → 5.08. Shortening the
+slice from 2 to 0.75 ms and checking by batch
+brought p99 to 3.11 but cost 837 ms of CPU.
+At 32 × 8,192, checking each file gave 583 → 578,
+CPU 796 → 803, input 26.81 → 3.96. Test per file
+on the real path.
+
+`lab/p4-ltz.sh` tests which records to keep within
+4 Mi UTF-16 units, up to 2 Mi per history. The
+allowance includes the worker name and 256 units
+per worker. The count is a second limit, not an
+estimate of heap size. A round-robin scan just
+above the limit misses on every worker if it
+evicts the next one in line. Three alternatives
+at 4,096 slots. Drop the oldest worker, keep its
+digests only, or keep only digests for the newcomer
+when its IDs won't fit. Compare two rotations of
+three rounds in ms.
+
+| Workers × entries | v0.2.2 | 1,024 slots | Drop oldest | Trim oldest | Limit newcomer |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 96 × 4,096 | 2,769 | 2,737 | 2,818 | 1,601 | 930 |
+| 1,056 × 256 | 2,083 | 1,668 | 848 | 824 | 819 |
+| 4 × 100k | 2,662 | 2,716 | 2,661 | 1,518 | 965 |
+
+On the first row, the last three alternatives
+held 14.49 / 14.43 / 14.41 MiB after collection.
+On the second row the last one still had 375 ms
+p99 input delay. Combine that layout with the new
+scheduling and update the total when replacing a
+worker. In `lab/p4-lui.sh`, this reduced p99 at
+1,056 workers from 378 to 5.98 ms, total from
+830 to 789 and raised CPU from 1,050 to 1,105.
+At 2,048 × 128 in order, two rounds took 805 → 695,
+p99 3.01 → 3.73. Without the small digest records
+this took 1,365 ms.
+
+`lab/p4-luj.sh` closes the pool when shutdown starts.
+An accepted follow-up can still be queued at that
+point. Recheck every file and never repopulate a
+closed pool. Test both a read that finishes after
+close and a new read on that same object. Three
+rotations. Numbers here are pilot medians.
+
+| Workers × entries | v0.2.2 ms | Recent workers only | Keep digests too | CPU ms vs release | Input p99 ms vs release |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 512 × 384 | 1,481 | 527 | 532 | 1,990 → 746 | 276 → 5.06 |
+| 96 × 4,096 | 2,716 | 2,749 | 944 | 3,598 → 1,321 | 553 → 3.76 |
+| 4 × 100k | 2,567 | 2,667 | 963 | 2,760 → 1,286 | 498 → 3.19 |
+
+At 96 workers, held heap rose from 9.93 to 14.21
+MiB. After close it was 9.84 → 9.77. The four
+sets of timings above cover 242 processes with
+matching checks, no sampled survivors and up to
+45 descriptors. In `lab/p4-lub.sh` and
+`luj-order-*`, each runtime agreed with release
+on 1,424 accepted and 989 rejected histories.
+The concurrent close tests checked the emptied
+maps after the reads settled.
+
+Repeat six times with `lab/p4-luo.sh`. In
+`lab/p4-lun.sh` return to the scripted provider,
+real checkout and session files. Compare release,
+the branch before this change and `luj-order`.
+Decide on the incremental benefit to live follow-ups
+and input as well as the isolated cost.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -27296,3 +27505,215 @@ last mixed-script result wrapped and the draft
 `z7` stayed in the editor. All 48 keystrokes and
 24 resizes on this variant had a matching frame
 across the three pilot workloads.
+
+#### Type during repeated tool results in a real terminal
+
+`lab/p6-ltv.sh`, eight rotations of v0.2.2, `lti-flat`
+and `ltq-plain` on Node 26. The scripted source supplies
+a new copy at each of twelve revisions. It changes the
+last line, marks errors and moves cards. Use the installed
+coordinator UI with Pi's terminal, theme and alternate screen,
+reduced motion and a real PTY. There is no running provider.
+The first two cases have two expanded 1,024-line results.
+The reconnect case has three 512-line results, a lost connection
+at revision four, reconnect at five and a change of theme.
+The busy case refreshes four unchanged 512-line results every
+60 ms. The other cases use 105 ms.
+
+The first number is v0.2.2. Request starts at the key handler.
+Output includes the wait from sending the key until the PTY
+reader receives the matching write. Resize uses the first
+matching width. Activity starts with the scripted update and
+ends with a frame showing that revision or a later one. These
+are pooled p95 in ms from `visit.json`, before emulator paint.
+
+| PTY case | Handler to request | Send to handler | Send to output | Resize | Activity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ltv-plain` | 1.52 → 1.95 | 2.26 → 2.45 | 23.54 → 4.91 | 49.69 → 18.60 | 34.67 → 3.85 |
+| `ltv-native` | 1.54 → 1.70 | 50.14 → 2.40 | 53.51 → 4.98 | 122.62 → 18.85 | 82.26 → 6.23 |
+| `ltv-palette` | 1.58 → 1.71 | 19.19 → 2.27 | 50.13 → 4.84 | 82.97 → 18.61 | 54.84 → 6.22 |
+| `ltv-busy` | 1.61 → 2.06 | 36.09 → 2.77 | 38.72 → 5.67 | 93.50 → 20.13 | 81.06 → 8.44 |
+
+All 224 keys and 128 resizes had matching frames on
+each version. Of the 96 busy updates, seven on release
+first appeared as part of a later frame. The candidate
+showed all 96 separately and wrote more bytes in every
+pair. Request latency rose in every case. The worst
+individual send to output on the candidate was 7.01 ms.
+On the intermediate branch, pooled send to output was
+22.79 / 44.14 / 31.63 / 36.29 ms in table order.
+
+Medians in ms, except bytes and MiB. Ratios use each
+process's send-to-output p95 and its matched release
+trial. The plain case lost once in eight. All the
+others improved in every pair.
+
+| Case | Key p95 | Paired ratio (range, SD) | Stream CPU | Loop p99 | Bytes |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Plain | 23.41 → 4.89 | 4.73 (0.92–5.09, 1.41) | 462 → 50 | 17.49 → 1.38 | 37,945 → 37,859 |
+| Native | 52.57 → 4.89 | 10.88 (6.49–13.66, 2.58) | 1,100 → 80 | 52.46 → 1.78 | 66,789 → 66,698 |
+| Reconnect | 49.61 → 4.77 | 10.46 (4.78–11.81, 2.49) | 802 → 92 | 31.56 → 1.91 | 130,350 → 102,154 |
+| Busy | 35.31 → 5.06 | 6.77 (5.68–7.91, 0.83) | 785 → 68 | 45.20 → 1.92 | 58,598 → 64,000 |
+
+| Case | Through exit | Family CPU | Peak MiB | Heap after close MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 2,586 → 2,578 | 1,410 → 954 | 325 → 250 | 42.90 → 43.41 |
+| Native | 2,622 → 2,583 | 2,124 → 996 | 359 → 262 | 45.03 → 44.14 |
+| Reconnect | 2,602 → 2,585 | 1,788 → 1,016 | 348 → 267 | 44.99 → 44.19 |
+| Busy | 2,157 → 2,059 | 1,829 → 995 | 352 → 256 | 44.14 → 43.79 |
+
+The timed schedule keeps the total elapsed differences
+small. All 96 processes agreed on their checks, no
+sampled survivors, peak 51 descriptors. In
+`ltv-palette/ltq-plain-1/trace.json` frames 9–11,
+the draft `z7` survived disconnect and the resize
+from 120 to 60 columns. Steering returned with revision
+five. Frame 22 at 30 columns kept the worker number,
+access, mixed-script output, draft and reconnect notice.
+At 120 and 60 the last frames showed revision 12.
+
+#### How much should Fleet remember about a long result?
+
+`lab/p6-ltt.sh` timed 24 draws at 120 columns on two
+rotations. With 12,288 lines in a retained summary,
+expanded draws took 436 ms in `lti-flat`, 304 caching
+the clipped label and 30 caching the Markdown rows too.
+Redacting again on every draw took 66 ms. Keeping the
+raw text as a key could prolong the life of a discarded
+prompt. On a resize with 3,072 lines, expanded p95
+rose from 6.74 to 9.50 ms with summary reuse, even
+though overall time fell from 83 to 39 ms. The first
+draw still parses the whole result.
+
+`lab/p6-lug.sh` tests Pi's own clipped prefix, reuse
+after redaction and retaining only text that needed no
+redaction or other cleanup. Compare native Pi with plain,
+include theme changes, and check exact rendered rows.
+Keep the key and invalidation rules small enough to audit.
+
+#### Separate following updates from scrolling a single result
+
+`lab/p6-ltw.sh`, six rotations each. The controls are
+`lti-flat` and early card reuse in `lsp-plain`. Neither
+is a release comparison. `lqx-follow.mjs` always follows
+the latest revision in the viewer. Here **move** means
+the cards change order, contents, arguments or error
+status. The viewport stays at the end. Each timed update
+clones the source, reloads the conversation, renders and
+checks the visible frame, then yields. First display is
+separate. Layout includes the frame checks.
+
+| Results × lines, updates | Refresh total ms, branch / reuse / paging | Layout p95 ms, branch → paging | Through exit ms |
+| --- | ---: | ---: | ---: |
+| 3 × 164, change and resize, 12 | 190 / 108 / 21 | 27.90 → 3.42 | 1,126 → 818 |
+| 4 × 1,024, unchanged, 16 | 1,707 / 17 / 10 | 105.34 → 1.53 | 2,396 → 545 |
+| 4 × 1,024, change, 16 | 2,106 / 492 / 33 | 133.94 → 3.59 | 2,804 → 582 |
+| 1 × 12k, edit, 8 | 2,437 / 2,268 / 116 | 402.70 → 24.04 | 3,438 → 668 |
+| 4 × 164, read a file, 8 | 70 / 18 / 19 | 9.99 → 3.79 | 712 → 633 |
+| 3 × 512, collapsed, 16 | 530 / 168 / 172 | 39.60 → 13.48 | 1,112 → 761 |
+| 1 × 4,096, unchanged, 12 | 1,596 / 10 / 7 | 132.56 → 1.43 | 2,313 → 548 |
+| 1 × 96, unchanged, 16 | 33 / 6 / 7 | 2.86 → 1.45 | 617 → 544 |
+
+At 12k the first display took 483 → 48 ms.
+The total over eight edits fell by a paired 21.07×
+(range 20.08–22.33, SD 0.80), through exit 5.15×
+(3.97–5.32, SD 0.50). Held heap was 46.77 → 44.44
+MiB, after close 41.26 → 41.20. At four changing
+1,024-line results, layout p95 improved by a paired
+37.25× (33.47–37.81, SD 1.62). The large gain on
+unchanged results comes mostly from reusing the
+previous card. Collapsed previews and highlighted
+files still need all the rows. All 144 runs matched
+their frame checks, peak 21 descriptors, no sampled
+survivors.
+
+The separate `lsh-rows.mjs` scroll test opens the
+tail and makes eight short moves. It then forces
+an exact height and jumps to the top and middle.
+Times in ms at 30 columns for the expanded card.
+The last column is a separate 256 moves at 60 columns.
+
+| Results × lines | Tail | Height and jumps | Combined | 256 moves |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 140k ASCII | 476 → 7.76 | 0.01 → 21.26 | 476 → 29.35 | 1.63 → 6.50 |
+| 1 × 12k mixed | 391 → 7.90 | 0.01 → 219.74 | 391 → 228 | 2.69 → 18.55 |
+
+At 140k, total through exit including folded cards
+and all three widths fell from 4,625 to 980 ms.
+CPU 5,738 → 1,487, peak family 959 → 251 MiB.
+Mixed took 2,601 → 1,262 ms, CPU 3,178 → 1,718,
+peak 368 → 264 MiB. The short moves got slower
+in every pair, p95 still 0.08 and 0.53 ms. The
+first absolute jump at 30 columns can now stall
+input. Ordinary page and wheel movement only needs
+the next few rows, but resizing a paused viewport
+can require exact heights in both layouts.
+All 72 scrolling processes matched on sampled
+rows, positions and total heights. No sampled
+survivors, peak 21 descriptors.
+
+Commit b9119de keeps Pi's wrapper for lines that
+need it. It lays out complete lines in groups of
+48 and reuses a card only if the previous layout
+is still live and the current call, presentation
+and result match. It leaves structured JSON, reports,
+dependency rows and custom surfaces on their existing
+renderers. Repository checks, 213 tests, API, reference
+and package passed. `logs/lue-view-*` includes six
+focused regressions each on Node 22.19, 24.19 and
+26.14. Profile a paused resize before deciding
+how to handle the hidden rows in `lab/p6-luk.sh`.
+Require the same absolute positions and visible rows
+as a complete render.
+
+#### Recheck the cost of changing widths and active themes
+
+`lab/p6-lug.sh` compared the new text wrapper,
+using Pi to clip the prefix directly, keeping
+only cleaned inspector rows, checking unchanged
+input before cleaning it and also reusing the
+short Fleet label. On native Pi at 12,288 lines,
+24 expanded draws took 387 / 394 / 140 / 108 / 41
+ms for a summary and 89 / 91 / 53 / 23 / 24 for
+a prompt. Two rotations. The last variant reduced
+per-draw p95 from 17.82 to 1.27 ms on the summary
+but input p99 rose from 17.45 to 18.17. The first
+draw still does all the work. At 3,072 summary
+lines and three widths, a single rotation cost
+81 → 50 ms in all, p95 7.05 → 8.96 per draw. All
+70 processes matched, peak 44 descriptors.
+Reject the clipping change on its own. Compare weak
+ownership of the last rows and separate prompt and
+result storage in `lab/p6-lul.sh`.
+
+The scroll measurements above motivated a check
+of the resize a user can trigger by narrowing a
+paused conversation. `lab/p6-luk.sh` first shows
+the tail at 30, scrolls up 19 and 39 rows, then
+resizes to 60. It also returns to 30, resumes,
+pauses again, widens to 120 and comes back to
+30. Finally it changes the last result. Compare
+the positions and every displayed row against
+rendering all the entries. These are single
+profiled runs, with extra timing overhead.
+
+| Result | First resize ms, branch → paging | Pipe p99 on resize | Paused change ms |
+| --- | ---: | ---: | ---: |
+| 12k mixed | 343 → 463 | 337 → 456 | 391 → 382 |
+| 8,192 varied | 305 → 451 | 300 → 446 | 369 → 342 |
+| 140k ASCII | 652 → 229 | 639 → 225 | 535 → 201 |
+| 512 mixed | 19 → 22 | 18 → 21 | 23 → 28 |
+
+The first two regressions matter. See
+`luk-mixed-12000/ltq-plain-1/*resize*.cpuprofile`
+for 380 samples in visible width and 69 in
+grapheme segmentation. The paused resize has to
+measure the hidden prefix in the previous layout
+and compute the absolute anchor in the new one.
+In `lab/p6-lum.sh` try deferring styling on both
+sides. Measure the height of repeated lines once.
+Test which simple substitutions, if any, can reuse
+a height without changing grapheme boundaries.
+Keep Pi's actual wrapping and text on every visible
+row. Check combining characters, emoji, control
+sequences, blank rows and changes of theme.
