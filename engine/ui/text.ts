@@ -158,7 +158,8 @@ export function padded(text: string, width: number, view?: object): string {
 
 export function detailRows(groups: DetailGroup[], width: number, paint: Paint): string[] {
   return groups.flatMap(({ title, fields }) => {
-    const labelWidth = Math.max(...fields.map(([label]) => label.length)) + 2;
+    let labelWidth = 2;
+    for (const [label] of fields) labelWidth = Math.max(labelWidth, label.length + 2);
     const align = width >= labelWidth + 16;
     return [
       paint("strong", fit(title, width)),

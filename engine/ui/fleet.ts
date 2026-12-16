@@ -236,13 +236,14 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
     ),
     paint("muted", ellipsis(caption, width, ascii)),
   ];
-  const content: string[] = [];
+  // Large results can exceed the argument limit of push(...rows).
+  const sections: (string | string[])[] = [];
   if (router.recovery && assignmentKey(router.recovery.ref) === assignmentKey(ref))
-    content.push(
-      ...recoveryDetails(router.recovery, width, paint).slice(0, router.details ? Infinity : 3),
+    sections.push(
+      recoveryDetails(router.recovery, width, paint).slice(0, router.details ? Infinity : 3),
     );
   if (height <= 6) {
-    content.push(...header.splice(1));
+    sections.push(header.splice(1));
   }
 
   if (header.length >= 3 && !visibleWidth(header[2])) {
@@ -252,20 +253,20 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
   if (assignment.execution.phase === "queued") {
     const limit = router.details ? Infinity : 2;
     const reason = queueLabel(router.viewState, assignment, { previewCells: width * limit });
-    for (const row of excerpt(lines(reason, width), width, limit, paint)) content.push(row);
+    sections.push(excerpt(lines(reason, width), width, limit, paint));
   }
   if (assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed")
-    content.push(...lines("Cleanup unconfirmed", width).map((line) => paint("error", line)));
+    sections.push(lines("Cleanup unconfirmed", width).map((line) => paint("error", line)));
 
   if (result && assignment.execution.phase === "ended") {
-    content.push(
+    sections.push(
       "",
-      ...(assignment.execution.outputTruncated
+      assignment.execution.outputTruncated
         ? lines("Partial output - model output limit reached", width).map((line) =>
             paint("warning", line),
           )
-        : [paint("strong", result.report ? "Worker report" : "Result")]),
-      ...excerpt(
+        : [paint("strong", result.report ? "Worker report" : "Result")],
+      excerpt(
         markdown(
           safePreviewBlock(result.summary) ||
             "No summary. Open the conversation for retained output.",
@@ -276,52 +277,50 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
       ),
     );
     if (result.reportingError && !router.details)
-      content.push(
-        ...lines(safePreviewBlock(result.reportingError), width).map((line) =>
-          paint("error", line),
-        ),
+      sections.push(
+        lines(safePreviewBlock(result.reportingError), width).map((line) => paint("error", line)),
       );
     if (
       assignment.execution.reason === "interrupted" ||
       assignment.execution.cleanup === "unconfirmed"
     )
-      content.push(
-        ...lines(
+      sections.push(
+        lines(
           `Evidence${sep}${result.artifacts.length} retained artifacts${router.source.capabilities.recover ? sep + "recover from Actions" : ""}`,
           width,
         ),
       );
-    if (worker.workspace === "worktree") content.push(paint("accent.cyan", "p inspect changes"));
+    if (worker.workspace === "worktree") sections.push(paint("accent.cyan", "p inspect changes"));
   }
-  for (const row of decisionRows(router, ref, width, options)) content.push(row);
+  sections.push(decisionRows(router, ref, width, options));
   const current = showsProgress(assignment) && currentAction(progress, ascii, options.now);
-  if (current) content.push(...lines(current, width).map((line) => paint("strong", line)));
+  if (current) sections.push(lines(current, width).map((line) => paint("strong", line)));
   if (progress?.last) {
     const { action, durationMs, failed } = progress.last;
     const name = action.kind === "model" ? `Model turn ${action.turn}` : safePreview(action.name);
-    content.push(
-      ...lines(
+    sections.push(
+      lines(
         `Last action${sep}${name} ${failed ? "failed" : "finished"} in ${actionDuration(durationMs)}`,
         width,
       ),
     );
   }
-  if (message && !duplicate) content.push("", paint("strong", paint(color, "Last message")));
+  if (message && !duplicate) sections.push("", paint("strong", paint(color, "Last message")));
   if (!router.connectionAvailable || (view.error && message))
-    content.push(paint("warning", "Retained preview" + sep + "connection unavailable"));
+    sections.push(paint("warning", "Retained preview" + sep + "connection unavailable"));
   if (preview) {
     const previewRows = message
       ? markdown(preview)
       : lines(preview, width).map((line) => paint("muted", line));
-    content.push(
-      ...excerpt(previewRows, width, router.details ? Infinity : Math.min(4, sectionLimit), paint),
+    sections.push(
+      excerpt(previewRows, width, router.details ? Infinity : Math.min(4, sectionLimit), paint),
     );
   }
   if (router.details || assignment.execution.phase !== "ended")
-    content.push(
+    sections.push(
       "",
       paint("strong", paint(color, "Prompt")),
-      ...excerpt(
+      excerpt(
         lines(safePreviewBlock(assignment.task), width).map((line) => paint("text", line)),
         width,
         router.details ? Infinity : Math.min(8, sectionLimit),
@@ -329,13 +328,14 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
       ),
     );
   if (router.details)
-    content.push(
+    sections.push(
       "",
-      ...detailRows(assignmentDetails(router.viewState, assignment, ascii), width, paint),
-      ...lines("Observed time starts when this viewer sees execution begin.", width).map((line) =>
+      detailRows(assignmentDetails(router.viewState, assignment, ascii), width, paint),
+      lines("Observed time starts when this viewer sees execution begin.", width).map((line) =>
         paint("muted", line),
       ),
     );
+  const content = sections.flat();
   router.inspectorPageSize = Math.max(1, height - header.length - 1);
   router.inspectorMaxScroll = Math.max(0, content.length - router.inspectorPageSize);
   router.inspectorScroll = Math.min(router.inspectorScroll, router.inspectorMaxScroll);

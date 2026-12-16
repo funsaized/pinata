@@ -126,6 +126,23 @@ test("headings, truncation and navigation survive narrow patch views and scrolli
   assert(!saved.join("\n").includes("Current worktree"));
 });
 
+test("a long retained result stays readable through its last row", () => {
+  const { state, ref } = fixture();
+  const { result } = state.results[assignmentKey(ref)];
+  const errors = Array<string>(131072).fill("Earlier error");
+  errors.push("Last cleanup error");
+  const inspection: Inspection = {
+    ref,
+    scroll: Infinity,
+    content: { kind: "result", result: { ...result, finalizationErrors: errors } },
+  };
+  const rows = inspectRows(state, inspection, 60, 10, plain);
+  assert(inspection.scroll > 130000);
+  assert.equal(rows.length, 10);
+  assert.match(rows.join("\n"), /Last cleanup error/);
+  assert.match(rows.at(-1) ?? "", /Esc back/);
+});
+
 test("sensitive multiline patch content cannot leak into the summary or diff", () => {
   const { state, ref } = fixture();
   const injected =

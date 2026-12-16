@@ -799,6 +799,42 @@ test("a prerequisite that settles while focused stays visible until the user lea
   assert.doesNotMatch(render(), /✓ +└─ worker-1\/1/);
 });
 
+test("Fleet can scroll to the last of many retained errors", async (t) => {
+  const state = uiState(1);
+  const key = assignmentKey(ref());
+  const assignment = state.assignments[key];
+  assignment.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  const errors = Array<string>(131072).fill("Earlier error");
+  errors.push("Last cleanup error");
+  state.results[key] = {
+    result: {
+      ref: assignment.ref,
+      execution: assignment.execution,
+      summary: "Done",
+      artifacts: [],
+      finalizationErrors: errors,
+      usage: { expectedAttempts: [], observations: [], complete: true },
+    },
+    artifact: { digest: "a".repeat(64), size: 0 },
+  };
+  const router = new ScreenRouter(new UiSource(state));
+  t.after(() => router.dispose());
+  await router.start();
+  router.setFilter("finished");
+  router.navigate("fleet", ref());
+  router.details = true;
+  router.inspectorFocus = true;
+  router.inspectorScroll = Infinity;
+  const frame = renderScreen(router, {
+    width: 120,
+    height: 32,
+    paint: createPaint("terminal-default"),
+  });
+  assert(router.inspectorMaxScroll > 130000);
+  assert.equal(router.inspectorScroll, router.inspectorMaxScroll);
+  assert.match(frame.map(stripTerminalSequences).join("\n"), /Last cleanup error/);
+});
+
 test("details use vertical arrows to scroll and Left returns to the list", async (t) => {
   const state = uiState(3);
   state.assignments[assignmentKey(ref())].execution = { phase: "running" };
