@@ -1759,6 +1759,9 @@ local terminology/vocabulary live under `.vale/styles/`. Use inline code for ide
 Scripted and HTTP loopback benchmarks measure coordination, storage, sessions and cleanup.
 Coding quality is evaluated separately.
 
+The [performance archive](https://github.com/funsaized/pinata/tree/master/archive/performance)
+records the workloads, results and remaining limits from the two studies through v0.2.3.
+
 ```sh
 npm run bench
 npm run bench:loopback
@@ -1812,8 +1815,7 @@ to hold peer streams until all workers reach the provider. The nested probe
 uses `codemode` and inherited context. The team probe holds the only slot
 while it admits and cancels queued workers. Use `finish` in place of
 `cancel` to run them. The patch probe includes setup, inspection, apply and
-rollback. In a source checkout, see `performance-plan.md` for the comparison
-method, results and remaining limits.
+rollback.
 
 </details>
 

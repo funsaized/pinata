@@ -65,6 +65,12 @@ function manifest(directory: string) {
   };
 }
 
+async function openFreshStore(t: TestContext) {
+  const directory = await temporaryStore(t);
+  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  return { directory, store };
+}
+
 function entry(requestId = "prepare-request") {
   const transition = {
     kind: "effect_intent" as const,
@@ -262,8 +268,7 @@ test(
 );
 
 test("rewrite store: exact request retries are stable and conflicting payloads are rejected", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   try {
     const requests = Array.from({ length: 12 }, (_, index) => entry(`request-${index}`));
     const receipts = await Promise.all(
@@ -286,8 +291,7 @@ test("rewrite store: exact request retries are stable and conflicting payloads a
 });
 
 test("journal verification matches canonical hashes for flat records and reordered history", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const proof = await store.putArtifact(Buffer.from("extra evidence"));
   const ids = ['quote"\\\t\n', "鳴🪅", "e\u0301", "\ud800", "__proto__", "1"];
   const frames = await store.appendBatch([
@@ -331,8 +335,7 @@ test("journal verification matches canonical hashes for flat records and reorder
 });
 
 test("large team records retain the canonical digest across batches and saved prefixes", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const ids = ['"\\\t\n', "鳴🪅", "e\u0301", "\ud800", "__proto__", "1"];
   const refs = Array.from({ length: 513 }, (_, i) => ({
     run: "storage-run",
@@ -405,8 +408,7 @@ test("large team records retain the canonical digest across batches and saved pr
 });
 
 test("full and incremental journal verification reject malformed links and extra fields", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   await store.append(entry());
   await store.close();
   const path = join(directory, "journal.jsonl");
@@ -485,8 +487,7 @@ test("owner recovery checks request uniqueness across the full journal before se
 });
 
 test("rewrite store: incomplete tails remain evidence and committed corruption is never skipped", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   await store.append(entry());
   await store.close();
   const journalPath = join(directory, "journal.jsonl");
@@ -507,8 +508,7 @@ test("rewrite store: incomplete tails remain evidence and committed corruption i
 
 test("rewrite store: hash and revision chains reject complete-frame edits", async (t) => {
   for (const corruption of ["digest", "revision", "previous", "version"]) {
-    const directory = await temporaryStore(t);
-    const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+    const { directory, store } = await openFreshStore(t);
     await store.append(entry());
     await store.append(entry("second"));
     await store.close();
@@ -533,8 +533,7 @@ test("rewrite store: hash and revision chains reject complete-frame edits", asyn
 });
 
 test("rewrite store: referenced immutable artifacts are verified on replay", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const bytes = Buffer.from("durable result bytes");
   const artifact = await store.putArtifact(bytes);
   assert.deepEqual(await store.putArtifact(bytes), artifact);
@@ -602,8 +601,7 @@ test("rewrite store: artifact publication faults keep unaccepted bytes inspectab
 });
 
 test("owner probes distinguish an empty reconciliation fence from a missing one", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const fence = join(directory, "reconciling");
   await store.assertOwner();
   await mkdir(fence);
@@ -622,8 +620,7 @@ test("owner probes distinguish an empty reconciliation fence from a missing one"
 });
 
 test("rewrite store: an altered claim fences the former owner before further writes", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const claimPath = join(directory, "owner", "claim.json");
   const original = await readFile(claimPath);
   const claim = await retainedOwner(directory);
@@ -685,8 +682,7 @@ test(
 );
 
 test("rewrite store: a complete commit marker without its newline is not discarded as an uncommitted tail", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   await store.append(entry());
   await store.close();
   const journalPath = join(directory, "journal.jsonl");
@@ -699,8 +695,7 @@ test("rewrite store: a complete commit marker without its newline is not discard
 });
 
 test("rewrite store: remote, malformed and mismatched process identities cannot grant ownership", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const path = join(directory, "owner", "claim.json");
   const original = await readFile(path);
   const claim = await retainedOwner(directory);
@@ -813,8 +808,7 @@ test("rewrite store: checkpoint publication failures preserve authoritative repl
 });
 
 test("rewrite store: checkpoint captures validated state before queued publication", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const state = initialState(store.manifest.run);
   const expected = structuredClone(state);
   const pending = store.checkpoint(state);
@@ -835,8 +829,7 @@ test("rewrite store: checkpoint captures validated state before queued publicati
 });
 
 test("rewrite store: invalid checkpoint projections cannot overwrite journal authority", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   await store.append(entry());
   await store.checkpoint();
   const expectedFrames = store.frames;
@@ -853,8 +846,7 @@ test("rewrite store: invalid checkpoint projections cannot overwrite journal aut
 });
 
 test("rewrite store: unavailable or mismatched artifact references reject before committing a frame", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   try {
     await assert.rejects(
       store.append({ ...entry(), artifacts: [{ digest: "0".repeat(64), size: 20 }] }),
@@ -902,8 +894,7 @@ test("rewrite store: retrying existing artifact bytes resyncs their file and dir
 });
 
 test("a closed store serves verified history but never publishes again", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const bytes = Buffer.from("recorded bytes");
   const artifact = await store.putArtifact(bytes);
   const request = entry();
@@ -934,8 +925,7 @@ test("a closed store serves verified history but never publishes again", async (
 });
 
 test("queued publication owns the caller's typed array before returning", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { store } = await openFreshStore(t);
   try {
     const view = new Uint8Array([1, 2, 3]);
     Object.defineProperty(view, "valueOf", { value: () => view.buffer });
@@ -982,8 +972,7 @@ test("rewrite store: repeated bytes reuse only this owner's completed durable pu
 
 test("rewrite store: repeated durable bytes detect same-size artifact edits and replacements", async (t) => {
   for (const replace of [false, true]) {
-    const directory = await temporaryStore(t);
-    const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+    const { directory, store } = await openFreshStore(t);
     const bytes = Buffer.from("immutable workspace bytes");
     const artifact = await store.putArtifact(bytes);
     const path = join(directory, "artifacts", artifact.digest);
@@ -1308,8 +1297,7 @@ test("journal group failures retain complete prefixes without acknowledging any 
 
 test("persistent journal handles fence external edits and replacements without overwriting evidence", async (t) => {
   for (const replacement of [false, true]) {
-    const directory = await temporaryStore(t);
-    const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+    const { directory, store } = await openFreshStore(t);
     await store.append(entry("first"));
     const path = join(directory, "journal.jsonl");
     const original = await readFile(path);
@@ -1324,8 +1312,7 @@ test("persistent journal handles fence external edits and replacements without o
 });
 
 test("shared artifact verification ends with the journal group and checks each size", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const bytes = Buffer.from("one checkpoint");
   const artifact = await store.putArtifact(bytes);
   const requests = (prefix: string) =>
@@ -1383,8 +1370,7 @@ test("journal checks shared chunks by size and drains siblings in failure order"
 });
 
 test("journal batches recheck shared conversation chunks after publication and repair", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   try {
     const publish = (length: number) =>
       storeConversation(
@@ -1424,8 +1410,7 @@ test("journal batches recheck shared conversation chunks after publication and r
 });
 
 test("journal replay verifies chunks referenced by conversation manifests", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const artifacts = {
     put: (bytes: Uint8Array) => store.putArtifact(bytes),
     read: (ref: { digest: string; size: number }) => store.readArtifact(ref),
@@ -1588,8 +1573,7 @@ test("a large standalone artifact does not pull a later publication into its fai
 });
 
 test("request identity and replay use the durable records across a checkpoint and a tail", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const capacity = (requestId: string, maxConcurrent: number) => {
     const transition = { kind: "capacity_changed" as const, maxConcurrent };
     return { requestId, payloadDigest: digestValue(requestId), transition };
@@ -1639,8 +1623,7 @@ test("request identity and replay use the durable records across a checkpoint an
 });
 
 test("journal inspection preserves split Unicode frames, byte offsets and oversized tails", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const block = 1024 * 1024;
   const first = await store.append(entry("🪅" + "a".repeat(2 * block)));
   const second = await store.append(entry("second"));
@@ -1666,8 +1649,7 @@ test("journal inspection preserves split Unicode frames, byte offsets and oversi
 });
 
 test("earlier missing conversation chunks take precedence over later broken references and frames", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const path = join(directory, "journal.jsonl");
   await store.append(entry("é"));
   const offset = (await readFile(path)).length;
@@ -1940,8 +1922,7 @@ test("a checkpoint cannot mix rows from two publications across a yield", async 
 });
 
 test("recovery checks the owner's claim after yielding during tail replay", async (t) => {
-  const directory = await temporaryStore(t);
-  const writer = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store: writer } = await openFreshStore(t);
   const requests = Array.from({ length: 129 }, (_, i) => {
     const transition = { kind: "capacity_changed" as const, maxConcurrent: i + 1 };
     return { requestId: "change-" + i, payloadDigest: digestValue(transition), transition };
@@ -1972,8 +1953,7 @@ test("recovery checks the owner's claim after yielding during tail replay", asyn
 });
 
 test("the writer checks its claim after cooperative encoding before replacing the projection", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const path = join(directory, "owner", "claim.json");
   const original = await readFile(path);
   const claim = await retainedOwner(directory);
@@ -2023,8 +2003,7 @@ test("checkpoint caching never trusts mutable input or a shallow freeze", () => 
 });
 
 test("every byte cut of a grouped journal preserves its complete prefix and exact tail", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const entries = [entry("first-🪅"), entry("second-あ")];
   const frames = await store.appendBatch(entries);
   await store.close();
@@ -2048,8 +2027,7 @@ test("every byte cut of a grouped journal preserves its complete prefix and exac
 });
 
 test("a failed combined journal write fences the writer before any acknowledgment", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const path = join(directory, "journal.jsonl");
   const file = await open(path, "r");
   const prototype = Object.getPrototypeOf(file);
@@ -2083,8 +2061,7 @@ test("a failed combined journal write fences the writer before any acknowledgmen
 });
 
 test("a committed transition cannot expose a mutable journal row", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { store } = await openFreshStore(t);
   try {
     const input = entry();
     Object.freeze(input.transition);
@@ -2110,8 +2087,7 @@ test("a committed transition cannot expose a mutable journal row", async (t) => 
 });
 
 test("shared journal inputs retain only a validated and deeply frozen transition", async (t) => {
-  const directory = await temporaryStore(t);
-  const store = await DurableStore.open({ directory, manifest: manifest(directory) });
+  const { directory, store } = await openFreshStore(t);
   const shared = { shareTransitions: true };
   try {
     const input = entry();

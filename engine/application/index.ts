@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, rename } from "node:fs/promises";
+import { lstat, readFile, realpath, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -28,7 +28,7 @@ import {
   indexApplicationOperations,
   type ApplicationHistory,
 } from "./journal.ts";
-import { ApplicationLock } from "./lock.ts";
+import { ApplicationLock, ensureMetadataDirectory } from "./lock.ts";
 import { applicationLeaseSchema, type ApplicationLease } from "../contracts/application.ts";
 import { ApplicationHelpers, type ApplicationHelperOptions } from "./helpers.ts";
 import { applicationArtifacts, verifiedArtifact, type ApplicationArtifacts } from "./artifacts.ts";
@@ -86,13 +86,6 @@ function sameRecord(left: unknown, right: unknown): boolean {
   return isDeepStrictEqual(left, right) || canonicalJson(left) === canonicalJson(right);
 }
 
-async function ensureDirectory(path: string): Promise<void> {
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const entry = await lstat(path);
-  if (!entry.isDirectory() || entry.isSymbolicLink())
-    throw new DomainError("conflict", "Application metadata must be a real directory");
-}
-
 export class ApplicationStore {
   readonly destination: string;
   readonly directory: string;
@@ -133,8 +126,8 @@ export class ApplicationStore {
     }
     const lock = await ApplicationLock.open(options.destination);
     const directory = join(lock.checkout.root, ".pinata", "applications");
-    await ensureDirectory(directory);
-    await ensureDirectory(join(directory, "artifacts"));
+    await ensureMetadataDirectory(directory);
+    await ensureMetadataDirectory(join(directory, "artifacts"));
     await syncDirectory(directory);
     return new ApplicationStore(options, lock, await realpath(directory));
   }

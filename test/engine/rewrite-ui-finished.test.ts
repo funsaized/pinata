@@ -6,6 +6,7 @@ import { createPaint } from "../../engine/ui/palette.ts";
 import { fleetWidget, renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { PinataScreen } from "../../engine/ui/screen.ts";
+import { startRouter } from "./rewrite-router-fixture.ts";
 import { MemoryTerminal, tick, UiSource, uiState } from "./rewrite-ui-fixture.ts";
 
 const ref = (worker = 1, assignment = 1): AssignmentRef => ({
@@ -76,9 +77,7 @@ test("settlement removes the selected row while cleanup uncertainty remains visi
   const source = new UiSource(uiState(2));
   for (const assignment of Object.values(source.state.assignments))
     assignment.execution = { phase: "running" };
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet", ref());
   source.state.assignments[assignmentKey(ref())].execution = {
     phase: "ended",
@@ -120,9 +119,7 @@ test("an older uncertain cleanup keeps the fleet visible until it is confirmed",
     execution: { phase: "ended", reason: "completed", cleanup: "confirmed" },
   };
   source.state.latest["worker-1"] = 2;
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   assert.deepEqual(
     router.fleetAssignments().map((row) => row.ref),
@@ -146,9 +143,7 @@ test("finished parents remain as context for live children and disappear with th
   source.state.workers["worker-2"].parentAssignment = ref();
   source.state.workers["worker-2"].depth = 1;
   source.state.assignments[assignmentKey(ref(2))].execution = { phase: "running" };
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet", ref(2));
   assert.equal(router.fleetAssignments().length, 2);
   assert.match(widget(source), /worker-1\/1/);
@@ -246,9 +241,7 @@ test("hidden finished workers do not affect active model labels or worker naviga
         ? { phase: "ended", reason: "completed", cleanup: "confirmed" }
         : { phase: "running" };
   }
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet");
   assert.equal(router.selected?.worker, "worker-3");
   assert.doesNotMatch(fleet(router), /old-model/);
@@ -406,9 +399,7 @@ test("widget frames and assignment switches ignore unrelated history but retain 
 test("Fleet switches to the last visible assignment in worker order and refreshes it on a snapshot", async (t) => {
   const source = new UiSource(uiState(3));
   const state = source.state;
-  const router = new ScreenRouter(source);
-  t.after(() => router.dispose());
-  await router.start();
+  const router = await startRouter(t, source);
   router.navigate("fleet", ref(3));
   router.cycleWorker(1);
   assert.deepEqual(router.selected, ref());

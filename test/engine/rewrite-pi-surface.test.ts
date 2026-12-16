@@ -70,6 +70,7 @@ import {
 import { request as extensionRequest } from "../../examples/integrations/rpc-client.ts";
 import { FixtureArtifacts } from "./rewrite-application-fixture.ts";
 import { surfaceFixture } from "./rewrite-surface-fixture.ts";
+import { deferred } from "./deferred.ts";
 
 async function noticeParent(t: TestContext) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-notices-")));
@@ -353,14 +354,6 @@ test("queued notices need membership in memory and on disk for the same parent",
   assert.deepEqual(await switched, held);
   assert.equal(sent, 1);
 });
-
-function deferred() {
-  let resolve = (): void => {};
-  const promise = new Promise<void>((ready) => {
-    resolve = ready;
-  });
-  return { promise, resolve };
-}
 
 async function fixture(
   t: TestContext,
