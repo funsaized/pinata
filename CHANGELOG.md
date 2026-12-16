@@ -5,6 +5,9 @@
 - Steering messages reach workers sooner during team launch and while other
   workers stream. Stopping queued assignments and retrying completion notices
   take less time on large runs.
+- Concurrent retries of the same notice wait for Pi to finish sending it
+  before checking delivery. This prevents a false `undelivered` result when
+  Pi pauses between messages.
 - Reattaching to a process worker uses less memory when its command history
   contains large inputs. Closing a run releases more of its cached history.
 - Read successive pages of long saved conversations and large dependency

@@ -127,6 +127,66 @@ test("notices share the current parent check and verify the saved file again on 
   assert.equal(sent, 3);
 });
 
+test("duplicates wait for their own send when Pi yields between appends", async (t) => {
+  const { manager, input, options } = await noticeParent(t);
+  const checks = t.mock.method(manager, "getEntries");
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  const sent: (string | undefined)[] = [];
+  const port = piNotifications(
+    {
+      sendMessage(message) {
+        sent.push(noticeId({ type: "custom_message", ...message }));
+        manager.appendCustomMessageEntry(
+          message.customType,
+          message.content,
+          message.display,
+          message.details,
+        );
+        clock += 10;
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const ids = ["first", "second", "second", "first"];
+  const receipts = await Promise.all(ids.map((id) => port.deliver(input(id), options)));
+  assert.deepEqual(sent, ["first", "second"]);
+  assert.deepEqual(
+    receipts,
+    ids.map(() => ({ status: "delivered" })),
+  );
+  assert.equal(checks.mock.callCount(), 2);
+});
+
+test("cancelling a duplicate leaves the sender and other receipts independent", async (t) => {
+  const { manager, input, options } = await noticeParent(t);
+  const source = new AbortController();
+  let sent = 0;
+  const port = piNotifications(
+    {
+      sendMessage(message) {
+        sent++;
+        source.abort();
+        manager.appendCustomMessageEntry(
+          message.customType,
+          message.content,
+          message.display,
+          message.details,
+        );
+      },
+    },
+    () => ({ sessionManager: manager }),
+  );
+  const notice = input("shared");
+  const sender = port.deliver(notice, options);
+  const cancelled = port.deliver(notice, { ...options, signal: source.signal });
+  const observer = port.deliver(notice, options);
+  await assert.rejects(cancelled, { name: "AbortError" });
+  assert.deepEqual(await sender, { status: "delivered" });
+  assert.deepEqual(await observer, { status: "delivered" });
+  assert.equal(sent, 1);
+});
+
 test("a saved notice needs a complete parent even across long records", async (t) => {
   const { manager, path, input, options } = await noticeParent(t);
   const ids = ["before", "after"];
@@ -175,11 +235,13 @@ test("a failed append leaves its siblings independent and retries only the missi
     () => ({ sessionManager: manager }),
   );
   const send = (id: string) => port.deliver(input(id), options);
-  await Promise.all([
+  const receipts = await Promise.all([
     send("first"),
     assert.rejects(send("second"), /parent unavailable/),
     send("third"),
+    send("second"),
   ]);
+  assert.deepEqual(receipts[3], { status: "undelivered" });
   assert.deepEqual(sent, ["first", "third"]);
   for (const id of ["first", "second", "third"])
     assert.deepEqual(await send(id), { status: "delivered" });

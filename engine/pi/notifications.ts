@@ -273,7 +273,7 @@ export function piNotifications(
   pi: Pick<ExtensionAPI, "sendMessage">,
   context: () => Parent | undefined,
 ): NotificationPort {
-  const pending = new Set<string>();
+  const pending = new Map<string, Promise<boolean> | "queued">();
   const append = messageTurns();
   const checkNotice = noticeChecks();
   return {
@@ -292,26 +292,35 @@ export function piNotifications(
         if (observed === "delivered") pending.delete(key);
         return { status: observed };
       }
-      if (!pending.has(key)) {
-        pending.add(key);
-        try {
-          const message = await noticeMessage(notice, artifacts);
-          const sent = await append(() => {
+      const existing = pending.get(key);
+      if (existing === undefined) {
+        const attempt = noticeMessage(notice, artifacts).then((message) =>
+          append(() => {
             signal.throwIfAborted();
             const current = context()?.sessionManager;
             if (current?.getSessionId() !== session || current.getSessionFile() !== path)
               return false;
             pi.sendMessage(message, { triggerTurn: false });
             return true;
-          });
-          if (!sent) {
-            pending.delete(key);
-            return { status: "undelivered" };
+          }),
+        );
+        pending.set(key, attempt);
+        let sent = false;
+        try {
+          sent = await attempt;
+          if (!sent) return { status: "undelivered" };
+        } finally {
+          if (pending.get(key) === attempt) {
+            if (sent) pending.set(key, "queued");
+            else pending.delete(key);
           }
-        } catch (error) {
-          pending.delete(key);
-          throw error;
         }
+      } else if (existing !== "queued") {
+        // A slice can yield before this ID is appended. Let the sender report
+        // any error, then check for durable proof even if the append threw.
+        signal.throwIfAborted();
+        await Promise.allSettled([existing]);
+        signal.throwIfAborted();
       }
       // Pi can queue messages until the parent finishes streaming.
       if ((await checkNotice(parent, session, notice.id)) !== "delivered")
