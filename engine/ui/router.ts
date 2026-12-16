@@ -1000,7 +1000,10 @@ export class ScreenRouter {
     this.selected = (first ?? nodes[0])?.assignment.ref;
   }
   fleetAssignments(): Assignment[] {
-    return this.fleetNodes(this.fleetCache?.ascii).map((node) => node.assignment);
+    return this.visibleFleet().map((node) => node.assignment);
+  }
+  visibleFleet(): readonly TreeNode[] {
+    return this.fleetNodes(this.fleetCache?.ascii);
   }
   private firstAssignment(): AssignmentRef | undefined {
     const first = firstAssignmentKey(this.viewState);

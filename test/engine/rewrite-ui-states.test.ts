@@ -317,6 +317,68 @@ test("short Fleet windows can focus details and page recovery evidence without l
   assert.equal(router.screen, "fleet");
 });
 
+test("stop scope counts pending workers once across follow-ups, filters and cleanup", async (t) => {
+  const source = new UiSource(uiState(3));
+  const state = source.state;
+  const [parent, child, other] = Object.values(state.assignments);
+  parent.execution = { phase: "running" };
+  const router = new ScreenRouter(source);
+  t.after(() => router.dispose());
+  await router.start();
+  router.navigate("fleet", parent.ref);
+  router.setFilter("working");
+  assert.match(
+    fleetStopScope(router),
+    /3 workers \(0 child, 2 hidden\), 3 assignments \(2 queued\)/,
+  );
+  router.setFilter("unfinished");
+  assert.match(fleetStopScope(router), /0 child, 0 hidden/);
+  state.workers[child.ref.worker].parentAssignment = parent.ref;
+  const follow = {
+    ...child,
+    sequence: state.nextSequence++,
+    ref: { ...child.ref, assignment: 2 },
+  };
+  state.assignments[assignmentKey(follow.ref)] = follow;
+  state.latest[child.ref.worker] = 2;
+  child.execution = { phase: "running" };
+  other.execution = { phase: "ended", reason: "interrupted", cleanup: "unconfirmed" };
+  state.revision++;
+  await source.emit(source.snapshot());
+  assert.match(
+    fleetStopScope(router),
+    /2 workers \(1 child, 0 hidden\), 3 assignments \(1 queued\)/,
+  );
+  router.collapse(true);
+  assert.match(fleetStopScope(router), /1 child, 1 hidden/);
+  router.collapse(false);
+  assert.match(fleetStopScope(router), /1 child, 0 hidden/);
+  assert(!availableCommand(router, other.ref, "stop"));
+  assert(availableCommand(router, other.ref, "stop-run"));
+  router.search = parent.ref.worker;
+  router.refreshView();
+  assert.match(fleetStopScope(router), /1 child, 1 hidden/);
+  child.execution = { phase: "ended", reason: "completed", cleanup: "confirmed" };
+  parent.execution = { ...child.execution };
+  state.revision++;
+  await source.emit(source.snapshot());
+  assert(availableCommand(router, child.ref, "stop"));
+  assert(!availableCommand(router, child.ref, "stop-assignment"));
+  assert.match(
+    fleetStopScope(router),
+    /1 workers? \(1 child, 1 hidden\), 1 assignments? \(1 queued\)/,
+  );
+  follow.execution = { phase: "ended", reason: "cancelled", cleanup: "confirmed" };
+  state.revision++;
+  await source.emit(source.snapshot());
+  assert(!availableCommand(router, child.ref, "stop"));
+  assert(!availableCommand(router, other.ref, "stop-run"));
+  assert.match(
+    fleetStopScope(router),
+    /0 workers \(0 child, 0 hidden\), 0 assignments \(0 queued\)/,
+  );
+});
+
 test("a run stop counts hidden and queued workers and cannot change scope during selection", async (t) => {
   const source = new UiSource(uiState(3));
   const [first] = Object.values(source.state.assignments);
