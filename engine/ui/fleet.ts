@@ -249,15 +249,11 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
     const handoff = router.handoff(Boolean(ascii));
     if (handoff) header[2] = paint("accent.pink", fit(handoff, width));
   }
-  if (assignment.execution.phase === "queued")
-    content.push(
-      ...excerpt(
-        lines(queueLabel(router.viewState, assignment), width),
-        width,
-        router.details ? Infinity : 2,
-        paint,
-      ),
-    );
+  if (assignment.execution.phase === "queued") {
+    const limit = router.details ? Infinity : 2;
+    const reason = queueLabel(router.viewState, assignment, { previewCells: width * limit });
+    for (const row of excerpt(lines(reason, width), width, limit, paint)) content.push(row);
+  }
   if (assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed")
     content.push(...lines("Cleanup unconfirmed", width).map((line) => paint("error", line)));
 
@@ -590,7 +586,7 @@ function list(
   pane: Pane,
   options: FleetFrame,
   nodes: FleetNodes,
-  dependencies: DependencyRow[],
+  dependencies: readonly DependencyRow[],
 ): string[] {
   const { paint, ascii } = options;
   const { width, height } = pane;
@@ -625,7 +621,10 @@ function list(
   const resized = router.fleetPageSize !== available;
   router.fleetPageSize = available;
   let first = Math.min(router.fleetScroll, Math.max(0, rowCount - available));
-  const focusedRow = dependencies.findIndex((row) => row.key === router.focusedDependency);
+  const focusedRow =
+    router.focusedDependency === undefined
+      ? -1
+      : dependencies.findIndex((row) => row.key === router.focusedDependency);
   const index = anchor < 0 ? -1 : anchor + focusedRow + 1;
   const focusKey = selection && `${selection}:${router.focusedDependency ?? ""}:${index}`;
   if (focusKey !== router.fleetRenderedSelection || resized) {

@@ -311,6 +311,7 @@ export function matchesFleetFilter(
 }
 
 type QueueOptions = {
+  previewCells?: number;
   compact?: boolean;
   header?: { width: number; label: (ref: AssignmentRef, width: number) => string };
 };
@@ -332,10 +333,15 @@ function waitingLabel(state: CoreState, assignment: Assignment, options: QueueOp
     if (count !== undefined && count > 1 && (compact || count * "a/1 (queued)".length > width))
       return countLabel(count);
   }
-  const blocked = assignment.after.filter((ref) => {
+  const blocked: AssignmentRef[] = [];
+  for (const ref of assignment.after) {
     const parent = state.assignments[assignmentKey(ref)];
-    return !parent || !isFinished(parent);
-  });
+    if (parent && isFinished(parent)) continue;
+    blocked.push(ref);
+    // Each ASCII reference alone takes at least three cells (a/1).
+    // Keep the complete word crossing the cutoff for Pi's line wrap.
+    if (options.previewCells !== undefined && 3 * blocked.length > options.previewCells) break;
+  }
   if (!blocked.length) return "Waiting on dependencies";
   if (compact && blocked.length > 1) return countLabel(blocked.length);
   const labels = blocked.map((ref) => {

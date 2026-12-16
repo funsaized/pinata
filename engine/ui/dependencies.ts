@@ -90,7 +90,9 @@ export function dependencyRows(
       completed: completed.length,
       attention: attention.length,
     });
-    if (expanded) rows.push(...attention, ...pending, ...completed);
+    if (expanded)
+      for (const ordered of [attention, pending, completed])
+        for (const link of ordered) rows.push(link);
   }
   return rows;
 }

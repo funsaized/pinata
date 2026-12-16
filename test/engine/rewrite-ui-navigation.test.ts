@@ -7,6 +7,7 @@ import {
   definitionSchema,
   type AssignmentRef,
 } from "../../engine/contracts/index.ts";
+import { dependencyLinks, dependencyRows } from "../../engine/ui/dependencies.ts";
 import { createPaint } from "../../engine/ui/palette.ts";
 import { renderScreen } from "../../engine/ui/render.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
@@ -284,6 +285,84 @@ test("horizontal arrows enter a child branch and fold it on return", async (t) =
   assert.equal(router.focusedDependency, undefined);
   screen.handleInput("\x1b[C");
   assert.deepEqual(router.selected, ref(2));
+});
+
+test("the dependency list can exceed the argument limit of a single push", () => {
+  const state = uiState();
+  state.assignments[assignmentKey(ref(2))].after = [ref()];
+  const [link] = dependencyLinks(state, ref(2));
+  const links = Array.from({ length: 131072 }, () => link);
+  const rows = dependencyRows(state, links, () => undefined);
+  assert.equal(rows.length, links.length + 1);
+  assert.equal(rows[0].kind, "group");
+  assert.equal(rows[1], link);
+  assert.equal(rows.at(-1), link);
+});
+
+test("Fleet refreshes links after a commit or replacement snapshot and follows focus", async (t) => {
+  const state = uiState(3);
+  const target = ref(3);
+  state.assignments[assignmentKey(target)].after = [ref(), ref(2)];
+  const { source, router } = await setup(t, new UiSource(state));
+  router.navigate("fleet", target);
+  const links = () =>
+    router
+      .dependencyRows()
+      .map((row) => (row.kind === "link" ? row.assignment.execution.phase : row.key));
+  assert.deepEqual(links(), ["prerequisites", "queued", "queued"]);
+  for (const parent of [ref(), ref(2)]) {
+    source.state.assignments[assignmentKey(parent)].execution = { phase: "preparing" };
+    await source.emit({
+      kind: "committed",
+      schemaVersion: 1,
+      id: parent.worker,
+      ownerEpoch: source.epoch,
+      revision: ++source.state.revision,
+      transition: { kind: "assignment_state", ref: parent, execution: { phase: "preparing" } },
+    });
+    const changed = router.dependencyRows().find((row) => row.key === assignmentKey(parent));
+    assert(changed?.kind === "link");
+    assert.equal(changed.assignment.execution.phase, "preparing");
+  }
+  for (const parent of [ref(), ref(2)])
+    source.state.assignments[assignmentKey(parent)].execution = {
+      phase: "ended",
+      reason: "completed",
+      cleanup: "confirmed",
+    };
+  await source.emit(source.snapshot());
+  assert.deepEqual(links(), ["prerequisites"]);
+  router.focusedDependency = assignmentKey(ref(2));
+  assert.deepEqual(links(), ["prerequisites", "ended", "ended"]);
+  router.focusedDependency = undefined;
+  assert.deepEqual(links(), ["prerequisites"]);
+  router.setFilter("finished");
+  router.navigate("fleet", ref());
+  assert.deepEqual(router.selected, ref());
+  assert.deepEqual(links(), ["dependents", "queued"]);
+});
+
+test("a short prerequisite excerpt expands to include the final waiting worker", async (t) => {
+  const state = uiState(100);
+  const target = ref(100);
+  state.assignments[assignmentKey(target)].after = Array.from({ length: 99 }, (_, i) => ref(i + 1));
+  const { router } = await setup(t, new UiSource(state));
+  router.navigate("fleet", target);
+  const draw = () =>
+    renderScreen(router, { width: 120, height: 25, paint: createPaint("terminal-default") })
+      .map(stripTerminalSequences)
+      .join("\n");
+  assert.match(draw(), /d to expand/);
+  router.details = true;
+  router.inspectorFocus = true;
+  draw();
+  assert(router.inspectorMaxScroll > 20);
+  const pages: string[] = [];
+  for (let r = 0; r <= router.inspectorMaxScroll; r += 8) {
+    router.inspectorScroll = r;
+    pages.push(draw());
+  }
+  assert.match(pages.join("\n"), /worker-99\/1 \(queued\)/);
 });
 
 test("dependency drill-in opens conversations and can reveal filtered and collapsed assignments", async (t) => {

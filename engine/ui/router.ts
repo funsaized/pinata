@@ -149,6 +149,14 @@ export class ScreenRouter {
   help = false;
   helpScroll = 0;
   focusedDependency?: string;
+  private lastDependencies?: {
+    selection: string;
+    prerequisites?: boolean;
+    dependents?: boolean;
+    focused?: string;
+    focusMatters: boolean;
+    rows: DependencyRow[];
+  };
   private readonly dependencyDisclosure = new Map<string, boolean>();
   private revealedAssignment?: AssignmentRef;
   private readonly dependencyHistory: FleetLocation[] = [];
@@ -444,6 +452,9 @@ export class ScreenRouter {
       this.receive(this.source.snapshot());
       return;
     }
+    // Questions and control events can reorder links even when
+    // the cursor reuses its assignment table.
+    this.lastDependencies = undefined;
     // Single additions can reuse the cursor's private assignment table.
     // The sequence counter still advances on every admission.
     const added = previous.nextSequence !== this.viewState.nextSequence;
@@ -603,17 +614,33 @@ export class ScreenRouter {
         dependentAssignments(this.viewState, assignmentKey(selected.ref)).length),
     );
   }
-  dependencyRows(): DependencyRow[] {
+  dependencyRows(): readonly DependencyRow[] {
     const ref = this.selected;
     if (!ref || this.selectedBranchCollapsed) return [];
-    return dependencyRows(
-      this.viewState,
-      dependencyLinks(this.viewState, ref),
-      (group) =>
-        this.dependencyDisclosure.get(this.disclosureKey(ref, group)) ??
-        (this.restoredExpandedGroups?.has(group) || undefined),
-      this.focusedDependency,
+    const state = this.viewState;
+    const selection = assignmentKey(ref);
+    const disclosure = (group: DependencyGroup) =>
+      this.dependencyDisclosure.get(this.disclosureKey(ref, group)) ??
+      (this.restoredExpandedGroups?.has(group) || undefined);
+    const prerequisites = disclosure("prerequisites");
+    const dependents = disclosure("dependents");
+    const focused = this.focusedDependency;
+    const previous = this.lastDependencies;
+    if (
+      previous?.selection === selection &&
+      previous.prerequisites === prerequisites &&
+      previous.dependents === dependents &&
+      (!previous.focusMatters || previous.focused === focused)
+    )
+      return previous.rows;
+    const rows = dependencyRows(state, dependencyLinks(state, ref), disclosure, focused);
+    // Focus only changes default disclosure for a fully completed group.
+    const focusMatters = rows.some(
+      (row) =>
+        row.kind === "group" && row.total === row.completed && disclosure(row.group) === undefined,
     );
+    this.lastDependencies = { selection, prerequisites, dependents, focused, focusMatters, rows };
+    return rows;
   }
   private disclosureKey(ref: AssignmentRef, group: DependencyGroup): string {
     return group + assignmentKey(ref);
@@ -1226,7 +1253,9 @@ export class ScreenRouter {
   moveFleetSelection(amount: number): void {
     if (this.focusedDependency || amount > 0) {
       const dependencies = this.dependencyRows();
-      const index = dependencies.findIndex((row) => row.key === this.focusedDependency);
+      const index = !this.focusedDependency
+        ? -1
+        : dependencies.findIndex((row) => row.key === this.focusedDependency);
       const next = dependencies[index + amount];
       if (next) return this.focusDependency(next.key);
       if (index >= 0 && amount < 0) return this.focusDependency();
@@ -2099,6 +2128,7 @@ Run git diff ${worktree.base} and git status --short to inspect current files.`,
     this.unsubscribe?.();
     this.disconnect?.();
     this.clearTiming();
+    this.lastDependencies = undefined;
     this.listeners.clear();
   }
 }
