@@ -40,7 +40,7 @@ export class TranscriptRows {
       const end = this.remaining;
       const from = end - 1 - ((end - 1) % 24);
       const defer =
-        purpose === "display" && lines !== Infinity
+        purpose === "measure" || lines !== Infinity
           ? (pages: Generator<TranscriptPage>) => {
               this.earlier.push(pages);
             }

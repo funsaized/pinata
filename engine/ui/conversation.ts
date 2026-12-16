@@ -280,10 +280,26 @@ function prepareLayout(
 function* previousOutput(
   prefix: string[],
   page: OutputPage,
+  width: number,
   wrap: (value: string) => string[],
   paint: (lines: string[]) => string[],
 ): Generator<TranscriptPage> {
   const source = page.value;
+  const heights = new Map<string, number>();
+  function lineHeight(line: string): number {
+    if (line.length * 2 <= width || (line.length <= width && /^[ -~]*$/.test(line))) return 1;
+    if (line.length > 1024) return wrap(line).length;
+    // Standalone decimal fields of equal length wrap alike. Keep the
+    // spaces and every other grapheme, including digits in keycaps.
+    const key = line.replace(/(^| )[0-9]+(?= |$)/g, (part) => part.replace(/[0-9]/g, "0"));
+    const known = heights.get(key);
+    if (known !== undefined) return known;
+    const count = wrap(line).length;
+    if (heights.size >= 256) heights.clear();
+    heights.set(key, count);
+    return count;
+  }
+
   let end = page.end;
   while (end >= 0) {
     let start = end;
@@ -293,8 +309,10 @@ function* previousOutput(
       page.tail ??= paint(wrap(source.slice(start + 1, end)));
       yield page.tail;
     } else {
-      const lines = wrap(source.slice(start + 1, end));
-      yield { length: lines.length, render: () => paint(lines) };
+      const value = source.slice(start + 1, end);
+      let length = 0;
+      for (const line of value.split("\n")) length += lineHeight(line);
+      yield { length, render: () => paint(wrap(value)) };
     }
     end = start;
   }
@@ -338,6 +356,7 @@ function renderEntries(
             previousOutput(
               output.splice(0),
               page,
+              toolWidth,
               (value) => presentation?.code(value, "text", toolWidth) ?? lines(value, toolWidth),
               (rows) => surfaceRows?.(kind, rows, width) ?? rows,
             ),
@@ -345,6 +364,14 @@ function renderEntries(
           output.push("");
         }
       : undefined;
+  // Hidden paragraphs and deferred output both contribute to a block's
+  // height. Keep paragraphs in the output if a card might split it.
+  const measureParagraphs =
+    block.measuring &&
+    (!pageOutput ||
+      !entries
+        .slice(block.from, block.end)
+        .some((entry) => String(object(object(entry)?.message)?.role) === "toolResult"));
   const toolHint = options.toolShortcut ?? "ctrl+o";
   const thinkingHint = options.thinkingShortcut ?? "ctrl+t";
   const code = (value: string, language: string) =>
@@ -355,7 +382,7 @@ function renderEntries(
     output.push("");
   }
   function paragraph(value: string, kind: TextBlock["kind"] = "markdown") {
-    if (block.measuring && plainParagraph(value) && fitsLine(value, contentWidth)) {
+    if (measureParagraphs && plainParagraph(value) && fitsLine(value, contentWidth)) {
       const height = kind === "user" ? block.userHeight() : 1;
       if (height !== undefined) {
         skipped += height + 1;

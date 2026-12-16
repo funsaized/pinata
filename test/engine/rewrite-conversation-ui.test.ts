@@ -476,6 +476,39 @@ test("plain tool pages keep empty rows at both ends and across page boundaries",
   assert.deepEqual(layout.slice(0, Infinity), expected);
 });
 
+test("pausing on a resized tool result preserves numbered lines, keycaps and surrounding text", () => {
+  const content = Array.from({ length: 217 }, (_, i) => {
+    const number = String(i).padStart(3, "0");
+    if (i % 5 === 0) return "第 " + number + " 章  " + (i % 10) + "\uFE0F\u20E3";
+    if (i % 7 === 0) return "a".repeat(1_030);
+    return "🚀 task " + number + "   checked  99 samples";
+  }).join("\n");
+  const entries = [
+    { message: { role: "user", content: "check" } },
+    { message: { role: "toolResult", toolName: "bash", content } },
+    { message: { role: "assistant", content: "done" } },
+  ];
+  const viewport = new ConversationViewport();
+  const full = new ConversationViewport();
+  for (const [index, width] of [30, 17, 60, 120, 30].entries()) {
+    const options = { width, paint: createPaint("terminal-default"), expanded: true };
+    const layout = conversationLayout(entries, { ...options, layoutOwner: {} });
+    const expected = renderConversation(structuredClone(entries), options);
+    const compare = (follow: boolean) =>
+      assert.deepEqual(
+        viewport.visible([layout], 23, follow),
+        full.visible([expected], 23, follow),
+      );
+    compare(index === 0);
+    for (const delta of [-43, -120, 63]) {
+      assert.deepEqual(viewport.move(delta), full.move(delta));
+      compare(false);
+    }
+    assert.equal(viewport.maxScroll, full.maxScroll);
+    assert.deepEqual(layout.slice(0, Infinity), expected);
+  }
+});
+
 test("scroll through a refreshed tool result without changing native rows or anchors", () => {
   initTheme("dark", false);
   const native = piConversationPresentation({
