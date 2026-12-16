@@ -108,20 +108,13 @@ export function runArgument(run: string): string {
 // Runtime and worker strings are data. Remove control sequences before adding
 // palette-owned styling; preserve graphemes and newlines in the readable text.
 export function displayText(value: string): string {
-  let text = "";
-  for (const character of stripTerminalSequences(value)) {
-    const code = character.codePointAt(0) ?? 0;
-    if (character === "\n") text += "\n";
-    else if (character === "\t") text += "    ";
-    else if (
-      code >= 32 &&
-      !(code >= 127 && code <= 159) &&
-      !(code >= 0x202a && code <= 0x202e) &&
-      !(code >= 0x2066 && code <= 0x2069)
-    )
-      text += character;
-  }
-  return text;
+  return stripTerminalSequences(value).replace(
+    /[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu,
+    (character) => {
+      if (character === "\t") return "    ";
+      return character === "\n" ? character : "";
+    },
+  );
 }
 
 // Clipping a styled row can segment every grapheme. Keep Pi's exact result,
@@ -142,8 +135,28 @@ export function fit(text: string, width: number, view?: object): string {
   rows.set(text, { width: columns, clipped });
   return clipped;
 }
+// The input has no newlines, tabs or styles. Each UTF-16 code
+// unit costs at most two cells. Ask Pi for uncertain cases.
+export function fitsLine(value: string, width: number): boolean {
+  let bound = value.length;
+  if (bound * 2 <= width) return true;
+  for (let index = 0; index < value.length && bound <= width; index++)
+    if (value.charCodeAt(index) > 127) bound++;
+  return bound <= width || visibleWidth(value) <= width;
+}
+
 export function lines(text: string, width: number): string[] {
-  return wrapTextWithAnsi(displayText(text), Math.max(1, width)).map((line) => fit(line, width));
+  if (width < 1) return wrapTextWithAnsi(displayText(text), 1).map((line) => fit(line, width));
+  const rows: string[] = [];
+  for (const line of displayText(text).split("\n")) {
+    if (fitsLine(line, width)) rows.push(line);
+    else {
+      for (const wrapped of wrapTextWithAnsi(line, width)) {
+        rows.push(visibleWidth(wrapped) <= width ? wrapped : fit(wrapped, width));
+      }
+    }
+  }
+  return rows;
 }
 export function padded(text: string, width: number, view?: object): string {
   // Pi clips runs between terminal sequences separately. Measuring the

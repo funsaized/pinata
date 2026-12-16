@@ -12,6 +12,8 @@ import {
   stripTerminalSequences,
   TuiAltScreen,
   visibleWidth,
+  truncateToWidth,
+  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { piConversationPresentation } from "../../engine/pi/conversation.ts";
 import {
@@ -22,9 +24,26 @@ import {
 import { createPaint, nativeRows } from "../../engine/ui/palette.ts";
 import { ScreenRouter } from "../../engine/ui/router.ts";
 import { PinataScreen } from "../../engine/ui/screen.ts";
-import { displayText } from "../../engine/ui/text.ts";
+import { displayText, lines } from "../../engine/ui/text.ts";
 import { ConversationViewport } from "../../engine/ui/viewport.ts";
 import { MemoryTerminal, UiSource } from "./rewrite-ui-fixture.ts";
+
+test("clean tool output wraps and clips like Pi at single cell and wide boundaries", () => {
+  initTheme("dark", false);
+  const presentation = piConversationPresentation();
+  const source = "\x1b[31mabc\x1b[0m\t🍭\x01\u202e\u2067\r\n\n漢字 👨‍👩‍👧‍👦 e\u0301  \n";
+  const clean = "abc    🍭\n\n漢字 👨‍👩‍👧‍👦 e\u0301  \n";
+  assert.equal(displayText(source), clean);
+  for (const text of [source, "", "word    next", "🌍".repeat(45), "a\nb\n", "a".repeat(60)]) {
+    for (const width of [1, 2, 3, 7, 30, 60, 120]) {
+      const expected = wrapTextWithAnsi(displayText(text), width).map((row) =>
+        truncateToWidth(row, width, ""),
+      );
+      assert.deepEqual(lines(text, width), expected);
+      assert.deepEqual(presentation.code(text, "text", width), expected);
+    }
+  }
+});
 
 test("literal paragraphs match Pi at wrap boundaries and send markup through the normal renderer", () => {
   const values = [
@@ -344,6 +363,190 @@ test("refreshed transcripts reuse matching text and still match a fresh layout a
       assert.equal(cards, 4);
     }
   }
+});
+
+test("a refreshed conversation reuses unchanged tool cards and rechecks the paired call", () => {
+  initTheme("dark", false);
+  const layoutOwner = {};
+  const native = piConversationPresentation();
+  let paints = 0;
+  const presentation = {
+    ...native,
+    file(text: string, path: string, width: number) {
+      paints++;
+      return native.file(text, path, width);
+    },
+  };
+  const options = { width: 60, paint: createPaint("terminal-default"), expanded: true };
+  const call = (path: string, offset = 1) => ({
+    message: {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "read", name: "read", arguments: { path, offset } }],
+    },
+  });
+  const reply = (content: string, isError = false) => ({
+    message: { role: "toolResult", toolName: "read", toolCallId: "read", content, isError },
+  });
+  const compare = (entries: unknown[]) => {
+    const got = renderConversation(structuredClone(entries), {
+      ...options,
+      presentation,
+      layoutOwner,
+    });
+    assert.deepEqual(
+      got,
+      renderConversation(structuredClone(entries), { ...options, presentation: native }),
+    );
+  };
+  const result = reply("const value = 1;");
+  compare([call("a.ts"), result]);
+  compare([{ message: { role: "user", content: "Check this" } }, result, call("a.ts")]);
+  assert.equal(paints, 1);
+  compare([call("a.ts", 2), result]);
+  compare([call("a.md", 2), result]);
+  compare([call("a.md", 2), reply("const value = 2;")]);
+  compare([call("a.md", 2), reply("const value = 2;", true)]);
+  assert.equal(paints, 5);
+  presentation.cacheKey += "/light";
+  compare([call("a.md", 2), reply("const value = 2;", true)]);
+  assert.equal(paints, 6);
+  compare([result]);
+  compare([call("a.ts"), result, reply("another answer")]);
+  compare([call("a.ts"), reply("another answer"), result]);
+});
+
+test("custom tool renderers can change without a change to the palette", () => {
+  initTheme("dark", false);
+  const base = piConversationPresentation({
+    fg: (_token, text) => text,
+    bg: (_token, text) => text,
+  });
+  const layoutOwner = {};
+  const messages = [
+    {
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "read", name: "read", arguments: { path: "a.ts" } }],
+      },
+    },
+    { message: { role: "toolResult", toolCallId: "read", toolName: "read", content: "ok" } },
+  ];
+  const options = {
+    width: 30,
+    paint: createPaint("terminal-default"),
+    layoutOwner,
+    expanded: true,
+  };
+  const presentation = { ...base };
+  for (const value of ["before", "after"]) {
+    presentation.file = () => [value];
+    const draw = (entries: unknown[]) =>
+      renderConversation(entries, { ...options, presentation }).join("\n");
+    assert.match(draw(messages), new RegExp(value));
+    assert.match(draw(structuredClone(messages)), new RegExp(value));
+  }
+  const rows = renderConversation(structuredClone(messages), {
+    ...options,
+    presentation: { ...presentation, surface: (_kind, lines) => ["new surface", ...lines] },
+  });
+  assert(rows.includes("new surface"));
+});
+
+test("plain tool pages keep empty rows at both ends and across page boundaries", () => {
+  const content =
+    "\n" +
+    Array.from({ length: 195 }, (_, i) =>
+      i % 48 === 3 ? "" : "line " + i + " 🍬 long output with a wrap",
+    ).join("\n") +
+    "\n\n";
+  const entries = [{ message: { role: "toolResult", toolName: "bash", content } }];
+  const options = { width: 30, paint: createPaint("terminal-default"), expanded: true };
+  const expected = renderConversation(structuredClone(entries), options);
+  const view = new ConversationViewport();
+  const layout = conversationLayout(entries, { ...options, layoutOwner: {} });
+  assert.deepEqual(view.visible([layout], 8, true), expected.slice(-8));
+  assert.deepEqual(expected.slice(-3), ["", "", ""]);
+  assert(layout.length < expected.length);
+  for (let at = expected.length - 8; at > 0;) {
+    view.move(-39);
+    at = Math.max(0, at - 39);
+    assert.deepEqual(view.visible([layout], 8, false), expected.slice(at, at + 8));
+  }
+  assert.equal(view.maxScroll, expected.length - 8);
+  assert.deepEqual(layout.slice(0, Infinity), expected);
+});
+
+test("scroll through a refreshed tool result without changing native rows or anchors", () => {
+  initTheme("dark", false);
+  const native = piConversationPresentation({
+    fg: (_key, text) => "\x1b[38;2;20;60;100m" + text + "\x1b[39m",
+    bg: (_key, text) => "\x1b[48;2;200;200;200m" + text + "\x1b[49m",
+  });
+  const layoutOwner = {};
+  const view = new ConversationViewport();
+  const reference = new ConversationViewport();
+  const output = Array.from({ length: 193 }, (_, i) =>
+    i % 7 === 0 ? "" : "line " + i + " 漢字\tchecked 🍬 result",
+  ).join("\n");
+  const render = (width: number, tail: string, follow: boolean, presentation = native) => {
+    const entries = [
+      { message: { role: "user", content: "first question" } },
+      {
+        message: {
+          role: "toolResult",
+          toolName: "bash",
+          toolCallId: "one",
+          content: output + "\n\n",
+        },
+      },
+      { message: { role: "assistant", content: "second step" } },
+      {
+        message: {
+          role: "toolResult",
+          toolName: "bash",
+          toolCallId: "two",
+          content: output + tail,
+          isError: true,
+        },
+      },
+      { message: { role: "assistant", content: "ready" } },
+    ];
+    const options = {
+      width,
+      expanded: true,
+      paint: createPaint("terminal-default"),
+      presentation,
+      layoutOwner,
+    };
+    const layout = conversationLayout(entries, options);
+    const expected = renderConversation(structuredClone(entries), {
+      ...options,
+      layoutOwner: {},
+      presentation: { ...presentation, canPageOutput: () => false },
+    });
+    const compare = (latest: boolean) => {
+      assert.deepEqual(
+        view.visible([["top"], layout, ["bottom"]], 16, latest),
+        reference.visible([["top"], expected, ["bottom"]], 16, latest),
+      );
+    };
+    compare(follow);
+    if (follow && tail === "\nlast") assert(layout.length < expected.length);
+    for (const delta of [-32, -37, -12, 16, -123, 33]) {
+      assert.deepEqual(view.move(delta), reference.move(delta));
+      compare(false);
+    }
+    assert.equal(view.maxScroll, reference.maxScroll);
+    assert.deepEqual(layout.slice(0, Infinity), expected);
+  };
+  render(60, "\nlast", true);
+  render(60, "\nlast", true);
+  render(30, "\nupdated\n\n", false);
+  render(120, "\n   ", true);
+  render(60, "\nchanged", true, {
+    ...native,
+    surface: (kind, rows, width) => [kind, ...rows.map((row) => row.slice(0, width))],
+  });
 });
 
 test("retained addressed messages stay visible in order without repeating the assignment brief", () => {

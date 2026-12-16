@@ -7,7 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ConversationPresentation, ConversationSurface } from "../ui/conversation.ts";
-import { displayText, fit } from "../ui/text.ts";
+import { displayText, fit, lines } from "../ui/text.ts";
 
 // Reading the palette shouldn't initialize a language grammar. Include colors
 // that a single code sample would miss, such as comments and diff lines.
@@ -55,7 +55,7 @@ export function piConversationPresentation(
       );
   }
   user.lineHeight = (width: number) => user("M", width).length;
-  return {
+  const presentation: ConversationPresentation = {
     markdown,
     outputPad,
     user,
@@ -112,13 +112,23 @@ export function piConversationPresentation(
       }).render(width);
     },
     code(text, language, width) {
-      return (
-        language === "text"
-          ? displayText(text).split("\n")
-          : highlightCode(displayText(text), language)
-      )
-        .flatMap((line) => wrapTextWithAnsi(line, width))
-        .map((line) => fit(line, width));
+      if (language === "text" && width > 0) return lines(text, width);
+      const source = displayText(text);
+      const rows = language === "text" ? source.split("\n") : highlightCode(source, language);
+      return rows.flatMap((line) => wrapTextWithAnsi(line, width)).map((line) => fit(line, width));
     },
   };
+  if (hostTheme) {
+    const { code, file, surface, cardText } = presentation;
+    presentation.canPageOutput = function () {
+      return (
+        this.code === code &&
+        this.file === file &&
+        this.cardText === cardText &&
+        this.surface === surface &&
+        this.outputPad === outputPad
+      );
+    };
+  }
+  return presentation;
 }
