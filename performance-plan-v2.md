@@ -9745,6 +9745,50 @@ copy that handles those cases. Include the viewer
 retaining snapshots at different frequencies and a
 reader incrementally extending a prior state.
 
+#### Which of those copies does a viewer actually make?
+
+`lab/p4-lqh.sh` compares eight loops. Test property
+descriptors, enumeration order and observable reads with
+numeric keys, symbols, a proxy and a getter that changes
+the remaining properties. Also compare the entire state,
+four retained snapshots by revision, readiness and graph.
+The two checks answer different questions. All eight
+produced the right final journal digest. Five failed the
+property test. In particular the fastest key loop, at
+386 ms, omitted symbols. See `lqh-keys-{4,512}` and
+the saved `difference.json` files.
+
+`lqh-retain`, two rotations over the last 384 of
+134,001 records. Median ms, retaining a snapshot
+after each indicated group. Pipe p99 in ms for
+retention on every revision. The direct loop checks
+each key for enumerability before reading it.
+
+| Copy | Each | Every 8 | Every 64 | At end | Immutable reducer | Pipe p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Release | 756 | 300 | 77 | 17 | 747 | 142 |
+| Branch | 763 | 296 | 77 | 19 | 753 | 143 |
+| Direct | 606 | 241 | 63 | 15 | 591 | 120 |
+| Reflect.get | 614 | 244 | 63 | 17 | 616 | 122 |
+
+In `lqh-early` the direct loop took 145 ms instead
+of 200 on the first 2,048 with retention at every step.
+At one snapshot per 64 revisions that fell to 64 vs 73.
+
+`lab/p4-lsv.sh` counts actual forks through the viewer.
+With 16,384 prerequisites, eight keys, four resizes and
+64 commits in bursts of eight, Fleet copied the assignment
+table once on all three arms. The queued conversation on
+release called retain 54 times and copied eight times.
+Both branch arms called it zero times and copied once.
+See `lsv-{fleet,queue}/*/refs.json`. On the branch the
+one copying edit took 5–7 ms and all 63 subsequent edits
+combined took under 1.5 ms per run. One observation each,
+six matching replays with no survivors. Keep spread.
+The best remaining version still scans the table, loses
+the engine's built-in copy operation and saves little at
+the observed frequency.
+
 #### Could the previous checkpoint supply most of the next one?
 
 `lab/p4-krs.sh`. Replay both `kqj-many` journals with
@@ -12141,6 +12185,114 @@ worker, two handoffs, live steering, checkpoints,
 late commands that return undelivered and recovery
 after stop. A flood of late commands tests retention,
 not normal steering throughput.
+
+#### Account for command memory at two handoffs
+
+In three rotations of `lrw-checkpoint-10000`,
+reading four at a time for a lone reader took
+137 vs 298 ms on the branch. Pipe p99 rose from
+0.52 to 1.49 ms. With 32 readers of 128 records,
+fixed groups of four took 89 ms at 8.19 ms p99.
+Switching to one file at a time when another reader
+was active took 81 ms at 3.65 ms p99. The control
+took 92 at 2.67. That driver kept its own command
+list alive. Drop it before the next collection.
+
+`lab/p3-lsd.sh`, six rotations per row on Node 26.14.
+Compare release, `lrn-verified` and `lsd-ready`. Each
+script starts one real surviving Pi process, steers,
+waits for the scripted answer, changes owner twice,
+retries commands, confirms stop, reconstructs the
+stopped worker and checks the whole command stream.
+The eight live inputs precede the answer. The 256 late
+ones follow it and must report undelivered. Each late
+input contains 131,072 filler characters plus an ID
+and an emoji. Retain the original and current handles
+at the second collection. Times in ms, collected host
+heap and peak family RSS in MiB.
+
+| Work after the first steer | First reattach | Retry original | Restore stopped | Live heap | Closed heap | Through exit | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One checkpoint | 4.08 → 4.09 | 0.34 → 0.49 | 10.41 → 10.41 | 14.12 → 14.10 | 14.49 → 14.46 | 1,323 → 1,291 | 420 → 409 |
+| 512 checkpoints | 22.43 → 13.48 | 0.30 → 0.42 | 31.30 → 20.02 | 15.08 → 15.01 | 14.98 → 14.72 | 4,591 → 4,578 | 449 → 449 |
+| Eight live | 4.87 → 4.52 | 0.30 → 0.41 | 13.89 → 14.58 | 14.97 → 14.44 | 14.66 → 14.60 | 1,443 → 1,442 | 432 → 431 |
+| 256 late | 119.66 → 94.19 | 0.31 → 0.41 | 134.66 → 109.17 | 142.95 → 14.73 | 14.78 → 13.74 | 3,854 → 3,454 | 695 → 577 |
+
+At 512, first reattach and stopped restore improved
+in all six pairs, 1.64× (1.45–1.97, SD 0.18) and
+1.55× (1.39–1.72, 0.13). The checkpoints themselves
+took 3,167 → 3,316. Stop took 179 → 180. Through exit
+the ratio was 0.95 (0.52–1.31, 0.28, three wins) and
+CPU was 4,001 → 3,887. No overall speedup established.
+
+With late inputs, live heap fell in all six pairs,
+9.70× (8.12–9.71, 0.64). Every tracked handle cleared
+after release. CPU through exit was 3,841 → 3,594.
+Elapsed improved in five pairs, 1.14× (0.96–1.61,
+0.26). Retrying a large input took 0.57 → 1.07 ms.
+First reattach improved in all six but pipe p99 during
+it rose from 0.96 to 2.26 ms in all six.
+
+All 72 process runs agreed with no sampled survivors,
+peak 107 descriptors. `lsd-descriptors` peaked at 46
+under a limit of 72. `lsd-guard` covers damaged records.
+In `lss-fast` and `lss-late` capture the offered input
+before the extra read. Both comparisons passed.
+`logs/lss-process-*` includes the mutation test on
+22.19, 24.19 and 26.14, check, API, reference and
+installed package. On the inherited Herdr server,
+247 of 248 passed. The real worker completed and saw
+the steering but the last 40 lines lacked its answer.
+`lab/p3-lsw.sh` repeated that unmodified test twice
+per revision and the 248 checks on separate private
+servers. All passed, with unchanged workspace lists
+and confirmed server exit. The inherited pane failure
+is unresolved.
+
+`lab/p3-lsy.sh` tests switching back to serial reads
+after long input, after a large frame or after a slow
+batch. Also separate reads from parsing and yield
+between large records. Require input delay near serial
+and keep the small checkpoint benefit.
+
+#### Read the first command before overlapping reads
+
+Four of the first pilot programs in `logs/lsy-*-type`
+needed a type annotation in the loop. The corrected
+`lab/p3-ltb.sh` also checks missing and damaged input.
+Two rotations, Node 26.14. Replay time and input pipe
+p99 in ms during the first scan. Each scan verifies all
+ordinals and builds the map. This excludes the process
+and the separate scan for a stop.
+
+| Input | Release | Four at a time | Switch after a large record |
+| --- | ---: | ---: | ---: |
+| 10k checkpoints | 281 / 0.66 | 142 / 2.45 | 135 / 0.94 |
+| 512 × 128 Ki characters | 232 / 0.91 | 193 / 3.07 | 199 / 1.09 |
+| 96 × 1 Mi characters | 466 / 5.57 | 421 / 21.29 | 396 / 11.61 |
+
+The last record in each is a stop. The text includes
+an emoji. Separating the reads from parsing and yielding
+after each long record took 484 / 9.58 in the last case.
+One large batch at the start can still hurt p99.
+
+In `lab/p3-ltd.sh`, read the first command alone.
+Try one or two reads after it, serial until shorter
+messages resume, or check raw buffers in a separate
+loop. Two rotations at 96 large records gave 339 / 4.32
+on release, 325 / 13.60 allowing the first batch,
+315 / 4.90 sampling the first record, 396 / 5.96
+with two reads. With 12 checkpoints before the long
+messages, the same sample gave 389 / 7.04 vs
+385 / 4.54 on release. All 117 runs agreed on the
+checks. No sampled survivors, peak 48 descriptors.
+
+`lab/p3-lth.sh` compares returning to four reads
+after one or four short records with staying serial
+for the rest of the stream. Include a long tail of
+checkpoints after one burst and mixtures of small
+and large records. Favor a simple rule that keeps the
+gains on small records and limits input stalls.
 
 ## Long-running sessions and verified histories
 
@@ -14857,6 +15009,67 @@ and independent changes to full and prefix digests.
 See `logs/lrl-cases-*` and `lrl-{alias,series,parallel}-*`.
 All 117 processes passed their comparisons. Peak
 109 descriptors, no observed survivors.
+
+#### Do faster restores help when workers actually use Pi?
+
+`lab/p4-lsn.sh`, then `lab/p4-lsr.sh`. Start a real
+in-process host with an inherited history per worker.
+After creation, change project instructions. Each turn
+runs the approved read tool on a different file revision
+and makes two scripted calls per worker. Check triggers,
+fresh system instructions, file contents, model, each
+worker's full saved conversation, confirmed cleanup and
+released ownership. The script bodies took 3–6 ms total
+during five follow-up rounds. The interval between calls
+includes Pi's own message and extension work.
+
+Six rotations on Node 26.14. Times in ms, medians.
+Start each follow-up clock before submitting the team
+and stop on settled results. The two request columns
+show per-run p95. Read comes from Pi's tool result.
+Pipe p99 covers all five follow-ups. Compare v0.2.2
+with `lrl-tested`.
+
+| Workers × entries | Initial round | Five follow-ups | To first request | Between calls | Read | Pipe |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 × 4,096 | 769 → 682 | 3,129 → 2,272 | 365 → 274 | 30.18 → 26.36 | 16 → 13.5 | 30.08 → 28.37 |
+| 8 × 1,024 | 656 → 588 | 2,459 → 1,952 | 287 → 227 | 20.05 → 17.28 | 15 → 13 | 13.60 → 14.91 |
+| 1 × 10k | 454 → 419 | 1,482 → 1,085 | 174 → 133 | 37.60 → 31.62 | 4 → 1.5 | 38.15 → 35.64 |
+
+| Workers | Five rounds paired ratio (range, SD) | Through exit | CPU through exit | Peak family MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1.35 (1.24–1.52, 0.09) | 4,843 → 3,813 | 5,830 → 4,836 | 407 → 407 |
+| 8 | 1.24 (1.07–1.70, 0.24) | 3,913 → 3,407 | 4,436 → 4,224 | 371 → 385 |
+| 1 | 1.38 (1.28–2.24, 0.37) | 2,797 → 2,356 | 3,729 → 3,213 | 396 → 385 |
+
+The rounds and whole process improved in every
+pair. Eight-worker peak rose every time. Pipe
+improved only twice at eight, three times at four.
+On the same branch with neither change, yielding
+alone, proofs alone and both, the four-worker sums
+were 2,439 / 2,359 / 2,381 / 2,272. The between-call
+p95 was 26 / 26 / 33 / 26. A pilot had shown 42 ms
+with both. At eight the sums were 2,266 / 2,265 /
+2,043 / 1,952 and pipe p99 was 16.73 / 15.26 /
+16.31 / 14.91. Most of the gain over release came
+before this experiment. The incremental benefit
+depends on concurrency.
+
+In `lsr-trace/lrl-tested-1`, work round two, CPU
+samples attributed about 65 ms to structured clone
+inside Pi's context handlers, 55 to JSON parsing in
+chunk verification and 26 to the SDK reading the
+session. These are round totals across workers.
+Preserve extension isolation. Check how often
+admission and preparation parse the same files when
+workers share the port's single recent verification.
+`lab/p4-lsz.sh` counts verified bytes and decoded
+entries. Compare using the retained checkpoint as
+the key, keeping only its verified order, holding a
+weak reference, or tracking the last 32 workers.
+Require full rehash on every path. The three
+`lsr-*` comparisons and trace matched in all 95
+processes, no sampled survivors, peak 79 descriptors.
 
 #### When adjacent journal records refer to overlapping histories
 
@@ -23445,6 +23658,31 @@ descriptors. Check the full workspace via
 `lab/p5-lsj.sh` before drawing any conclusion
 about how much this can save a developer.
 
+#### Run the same syncs during a whole patch workflow
+
+`lsj-small` checked the harness with 96 dirty files.
+`lsj-real` uses 2,048, setup enabled, and three
+rotations on Btrfs with the same branch code. The two
+native arms submitted 8,908 syncs. The per-turn arm
+used a median of 3,148 submissions for those syncs.
+Only the plain arm has no counter. Time in ms, RSS in
+MiB. The sync column counts the union of intervals
+with at least one sync outstanding.
+
+| Method | Sync | Freeze / second | Prepare | Inspect / patch | All | Exit / CPU | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plain | — | 1,554 / 738 | 2,211 | 1,414 / 1,785 | 7,996 | 8,413 / 11,078 | 370 |
+| Timed | 1,958 | 1,639 / 747 | 2,177 | 1,406 / 1,798 | 8,141 | 8,483 / 10,984 | 373 |
+| Separate | 1,411 | 1,524 / 723 | 1,798 | 1,427 / 1,766 | 7,694 | 8,157 / 12,055 | 373 |
+| Per turn | 1,455 | 1,489 / 719 | 1,919 | 1,421 / 1,827 | 7,758 | 8,104 / 11,878 | 361 |
+
+Loop p99 was 1.99–2.06 ms. The plain workflow
+ranged from 7,943 to 9,360 ms. The few hundred ms
+saved at the median came with higher process CPU
+and would require distributing and maintaining a
+Linux native module. Reject. All 16 comparisons
+matched. Peak 110 descriptors, no sampled survivors.
+
 ## Terminal responsiveness
 
 Start with the last stop's open issue. Running arrived
@@ -26564,3 +26802,176 @@ another 1.8 MiB for 16,384 dependents. All 70 processes
 in `lsc-*` agreed. Next test active commits and actual
 keys. Check large lists beyond the argument limit of
 a single array push before deciding.
+
+#### Follow dependency focus through the terminal
+
+`lab/p6-lsk.sh`. A single active selection and its
+current disclosure choices suffice. Invalidate on a
+committed event, replacement snapshot and disposal.
+Keep focus in the lookup for fully completed groups
+with automatic disclosure. The inspector stops after
+enough complete references to fill its two visible lines.
+The expanded form still draws everything.
+
+With 16,384 parents, 12 focus draws took 542 ms on
+`lsa-ok`, 87 with a short excerpt, 31 with reuse too.
+Fusing classification into link construction gave 29
+but lost two ms on details at 4,096. Leave the simpler
+passes in place. Active heap with reuse rose 1 MiB,
+back to the control after disposal. Both rotations
+agreed on the drawn screens. At 134,001 parents,
+`lsk-long-lsa-ok` exceeded the argument limit on push.
+`lsk-long-lsk-view` used loops and drew all three widths.
+
+`lab/p6-lsi.sh` corrects the PTY scorer. It had subtracted
+the signal module from a timestamp. `lab/p6-lsq.sh`
+corrects a new test that tried to navigate to a finished
+worker under the unfinished filter. Keep the failure in
+`logs/lso-cases-*`. The 164 UI cases then passed on
+Node 22.19, 24.19 and 26.14.
+
+Six rotations of `lsq-fleet-*` and `lsq-queue-*` on
+Node 26.14. Real viewer, Pi terminal and PTY, synthetic
+source. A queued worker has the listed number of
+prerequisites. Apply 32 committed events in bursts of
+four 135 ms apart. Move focus eight times in Fleet or
+type and erase two drafts in the queued conversation.
+Resize from 120 to 60, 30, 120 and 60 columns. Match
+each key to the first frame with that focus or draft,
+then to the end of the synchronized write at the PTY
+reader. That excludes the terminal emulator and display.
+This driver measures input and resize. A revision can
+commit without a visible change.
+
+Medians of per-process p95 in ms. Request starts on
+receipt in the viewer. Visible starts at the PTY input
+write. Paired visible ratios show range, SD and wins.
+Eight keys make each per-run p95 a maximum.
+
+| View, parents | Request | Visible | Paired ratio | Resize | Loop p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fleet, 256 | 0.83 → 0.55 | 6.21 → 4.21 | 1.45 (1.26–1.52, 0.10, 6) | 4.25 → 3.21 | 2.59 → 1.91 |
+| Fleet, 4,096 | 3.73 → 0.60 | 18.96 → 4.83 | 3.91 (3.60–4.11, 0.20, 6) | 17.19 → 6.27 | 12.31 → 1.96 |
+| Fleet, 16,384 | 11.11 → 0.58 | 81.66 → 4.46 | 17.93 (15.74–21.24, 2.44, 6) | 88.67 → 14.99 | 71.53 → 2.03 |
+| Conversation, 256 | 1.87 → 1.87 | 5.48 → 4.92 | 1.18 (0.95–1.26, 0.13, 4) | 2.90 → 2.28 | 1.96 → 1.49 |
+| Conversation, 16,384 | 1.82 → 1.76 | 39.99 → 4.68 | 8.04 (6.88–9.60, 1.18, 6) | 32.78 → 15.76 | 24.46 → 1.48 |
+
+At 16,384 the 48-key pooled p95 was 90.34 → 4.83
+in Fleet and 40.28 → 4.72 in conversation. Intermediate
+arms gave 102.08 (`lsa-ok`) and 31.74 (`lrn-verified`).
+The conversation comparison includes the earlier queue
+header change. In Fleet, frames rose 18 → 27 and terminal
+bytes 26,782 → 27,666. CPU during interaction fell
+1,205 → 203 ms, CPU through exit 3,097 → 2,008,
+wall 3,009 → 2,924 and peak family RSS 549 → 428 MiB.
+In conversation, interaction CPU fell 664 → 43,
+full CPU 2,580 → 1,991, wall 2,968 → 2,941 and peak
+444 → 414 MiB. The fixed input schedule and final
+drain are included in elapsed.
+
+All 90 runs agreed on final projection checks,
+keys, drafts and focus. All 720 keys had distinct
+matching frames. All 360 resizes reached the expected
+width, two in a frame that also showed a key. No
+sampled survivors, peak 50 descriptors. I checked the three widths in
+`lsq-{fleet,queue}-16384/lsq-checked-1/trace.json`
+against `visit.json`. At 30, the details pane stayed
+on worker-1 while Enter targeted the highlighted
+worker-6. The conversation showed worker-1, the
+queue reason, shared write access, 100.0% and draft
+`z7`. At 256 parents pooled resize p95 rose from
+4.87 to 16.36 ms in Fleet and 3.18 to 15.43 in
+conversation. The second resize lands on a commit.
+`lab/p6-lta.sh` repeats the schedule and varies
+only the offset to test Pi's 16 ms render interval.
+
+In `lta-{fleet,queue}-{0,8,23}` the pooled resize p95
+in Fleet was 5.93 → 17.12 ms at the original offset
+(12 pairs), 11.72 → 9.85 at +8 ms and 4.32 → 3.18
+at +23 ms (six pairs each). In conversation it was
+16.64 → 15.75, 9.61 → 9.15 and 2.99 → 2.04.
+All 768 keys and 384 resizes had matching frames,
+with no sampled survivors. Fleet key-to-PTY p95
+fell from 6.16–6.29 to 4.31–4.62 at all three
+offsets. The resize delay fits Pi's 16 ms interval
+between ordinary renders. Pi handles keyboard input
+immediately. Forcing every resize would reset its
+render state during a drag. Leave the interval alone.
+`logs/lsu-deps-*` covers check, 204 focused tests,
+API, reference, package and a smaller set of tests
+on Node 22.19, 24.19 and 26.14 for 1cd0ecf.
+
+#### Opening the tail before measuring the whole transcript
+
+The first draw follows the worker at the bottom.
+With native tool cards we can wrap the last lines
+until they fill the screen, leave the other lines
+untouched and still measure them when the user
+scrolls. Keep the nearest prior block of tool results
+only if its calls, arguments, result data, order
+within a card and presentation still match. Always
+give custom surfaces their full rows.
+
+Screening, two rotations. Elapsed ms refreshing
+a real router and drawing to strings after the first
+paint. The source returns a new checkpoint with
+cloned entries and a new final message. `lab/p6-lsp.sh`.
+These comparisons use branch controls.
+
+| Expanded result | `lsa-ok` | Reuse | Tail first | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Four × 1,024 lines, 16 updates at 60 columns | 1,712 | 16.73 | 71.89 | 8.86 |
+| Move or edit cards, 16 updates at 30 | 2,093 | 493 | 83.23 | 32.90 |
+| Edit one 12k result, eight updates at 30 | 2,467 | 2,348 | 118 | 118 |
+| Resize while changing three × 164 lines, 12 updates | 202 | 104 | 24.15 | 18.68 |
+
+First paint in the first row took 166 / 109 / 37 / 37 ms.
+All 80 runs across eight shapes agreed on the frames.
+See `lsp-expandmixed*`, `lsp-expandfilemove-164`
+and `lsp-mixedmove-512`.
+
+In `lab/p6-lst.sh`, force the layout to return the
+exact height and middle rows after the initial tail.
+At 30 columns on 140k ASCII lines, opening took 194
+ms with reuse alone, 156 with both changes and 28
+with delayed styling. The tail took 7.48 ms in the
+last case. Heap after opening fell from 85 to 69 MiB.
+On 12k mixed lines, 380 → 325 → 231 ms. The tail took
+8.23 ms and the rest of the layout still took 223.
+Scroll p95 at 60 columns rose from under 0.01 to
+0.57 ms. Checking short paragraphs in advance
+(`lst-measure`) gave 245 ms on the mixed case. All
+32 trials agreed on the checks.
+
+`lab/p6-ltf.sh` cleans up those two variants. The
+207 focused tests passed on both. At each of Node
+22.19, 24.19 and 26.14 compare 16,384 wrapping cases
+and 64 frame fixtures with the full layout. All
+hashes agreed. Check real frame latency, stale entries,
+input, resize and theme changes in `lab/p6-ltg.sh`.
+Require complete rows when scrolling and keep the
+simpler variant unless prechecking improves that path.
+
+#### Read through the last error in Fleet
+
+`lab/p6-lsx.sh` exercises valid single-worker
+snapshots with 134,001 lines. A prompt, summary,
+reporting error, one multiline finalization error or
+many separate errors can overflow the function
+argument list in `push` or `Math.max`. The report
+case can fail even when collapsed.
+
+`lab/p6-ltc.sh` removes spreads from calls that
+depend on result size. All five shapes drew successfully.
+The 88 processes including smaller and repeated draws
+agreed on frame checks within each shape. Drawing
+three expanded summaries at 134,001 lines still took
+1,222 ms. At 12,288 lines, two rotations of 12 draws
+of the same expanded summary cost 229 ms on the branch,
+225 with the fix, 168 keeping just the list label and
+26 keeping the expanded rows as well. Reusing the
+styled text can retain large old results and mispaint a
+custom theme. Check the content, invalidation and cost
+on real screens before adopting it. First compare
+loops with flattening sections in `lab/p6-lti.sh`.
+Require the end of each long result to remain visible.
