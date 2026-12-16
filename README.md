@@ -1906,12 +1906,23 @@ git push origin "origin/master:refs/tags/v${RELEASE_VERSION}"
 <details>
 <summary>Registry verification, retries and GitHub mirror</summary>
 
-The [release workflow](https://github.com/funsaized/pinata/blob/master/.github/workflows/release.yml) checks tests and style, tag,
-lockfile, package identity and packed paths, then publishes the exact tarball with
-provenance through `NPM_TOKEN`. Stable tags use npm `latest`; `vX.Y.Z-next.N` uses
-`next` and a GitHub prerelease. The token must belong to `funsaized` and permit
-`pi-pinata`. CI checks integrity before mirroring, then creates the GitHub release
-after both registries succeed.
+In the npm settings for `pi-pinata`, configure a [trusted publisher](https://docs.npmjs.com/trusted-publishers/)
+for GitHub Actions. Use owner `funsaized`, repository `pinata` and workflow filename
+`release.yml`. Leave the environment blank and allow `npm publish`. A new publisher
+[expires after 48 hours](https://github.blog/changelog/2026-10-02-unvalidated-npm-trusted-publishing-configurations-now-expire/)
+unless it completes a successful publish.
+
+The [release workflow](https://github.com/funsaized/pinata/blob/master/.github/workflows/release.yml)
+runs tests and style checks first. Only the npm job has `id-token: write`. It checks
+out the tested commit, validates the tag, lockfile, package identity and packed
+paths, then publishes the inspected tarball with provenance using GitHub OIDC.
+Stable tags use npm `latest`. Tags like `vX.Y.Z-next.N` use `next` and a GitHub
+prerelease.
+
+While npm scans a new version, the job retries missing-version lookups for up to
+20 minutes. Authentication errors and integrity mismatches stop the release.
+CI compares the SHA-512 digest on npm with the inspected tarball before mirroring.
+It creates the GitHub release after both registries succeed.
 
 Check `npm view pi-pinata name version maintainers --json`; for manual publication,
 `npm whoami` must identify `funsaized`. Do not read credential files. Stop if another
