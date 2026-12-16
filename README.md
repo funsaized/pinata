@@ -1869,7 +1869,14 @@ measurement profile with each result.
 The npm package is `pi-pinata`, published by `funsaized` under MIT. Zod
 is a pinned runtime dependency. Pi SDK packages are optional host peers. Releases
 require authorization for the target commit and version, pushes, tags and publication.
-Inspect registry state before choosing a version and keep credentials out of logs.
+Before choosing a version, check both the current list and npm's publication
+history. A version that was published and later removed can still appear in
+`time` even when it's missing from `versions`. Choose a version absent from both.
+Keep credentials out of logs.
+
+```sh
+npm view pi-pinata versions time --json --registry=https://registry.npmjs.org
+```
 
 On an authorized release branch:
 
@@ -1885,8 +1892,11 @@ npm pack --dry-run --json --ignore-scripts
 
 Inspect packed metadata, README/LICENSE, engine/public APIs, the subagents skill,
 five prompts, three presets, examples and the JSON catalog. Exclude run state, logs,
-tests, credentials and development dependencies. Record checks in the PR. After
-review and green CI, merge and tag that exact commit:
+tests, credentials and development dependencies. The dry run lists source files.
+The package smoke and release workflow stage those files in a temporary directory
+and add `engine/typescript-map.json` and `engine/headless/discovery.br` before
+packing the installable tarball. Record checks in the PR. After review and green
+CI, merge and tag that exact commit:
 
 ```sh
 git fetch origin
