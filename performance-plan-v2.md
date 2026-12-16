@@ -15681,6 +15681,122 @@ the branch before this change and `luj-order`.
 Decide on the incremental benefit to live follow-ups
 and input as well as the isolated cost.
 
+#### Restore several live histories on the same coordinator
+
+`lab/p4-lun.sh`, Node 26.14 on Btrfs. Eight
+rotations of v0.2.2, `lrl-tested` and `luj-order`.
+The middle arm includes the earlier session
+changes. Use one local Pi host per process with
+real conversation files, filtered parent context,
+project instructions, a frozen skill and a real
+read between two scripted requests per assignment.
+Repeat the follow-up five times per worker, four
+times for the team of 16. Verify every answer, session
+and selected model after close. Check that another
+worker's task and later parent text are absent.
+
+The second and third columns give ms in that order. Each
+follow-up interval starts before sending the first
+command in the round. Compare release to the last
+arm for both paired ratios.
+
+| Workers × entries | All follow-ups | Provider p95 | Paired follow-ups (range, SD, wins) | Through exit in ms (paired) |
+| --- | ---: | ---: | --- | ---: |
+| 1 × 10k | 1,431 / 1,082 / 1,085 | 166 / 132 / 134 | 1.33× (1.28–1.42, 0.04, 8) | 2,732 → 2,375 (1.16×) |
+| 4 × 4,096 | 2,850 / 2,272 / 1,963 | 329 / 280 / 234 | 1.45× (1.30–1.50, 0.06, 8) | 4,411 → 3,548 (1.24×) |
+| 8 × 1,024 | 2,101 / 1,916 / 1,818 | 262 / 235 / 200 | 1.18× (0.88–1.43, 0.19, 6) | 3,464 → 3,274 (1.10×) |
+| 16 × 2,048 | 4,752 / 3,800 / 3,335 | 768 / 624 / 565 | 1.45× (1.13–1.49, 0.12, 8) | 7,275 → 5,790 (1.25×) |
+
+CPU through exit, sampled RSS, the worst round's event-loop p99
+during follow-ups and input delay from an independent
+pipe, release to last arm. The final column runs
+from the scripted tool request ending until the next
+request starts.
+
+| Workers | CPU ms | Peak MiB | Loop ms | Input p99 ms | Tool p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3,661 → 3,180 | 403 → 389 | 36.80 → 36.45 | 35.72 → 34.36 | 33.57 → 32.97 |
+| 4 | 5,617 → 4,544 | 415 → 410 | 17.81 → 15.56 | 26.68 → 29.93 | 27.35 → 26.16 |
+| 8 | 4,163 → 3,888 | 373 → 390 | 9.33 → 9.60 | 13.31 → 16.20 | 18.34 → 18.75 |
+| 16 | 10,184 → 7,692 | 432 → 464 | 17.17 → 14.91 | 34.73 → 42.43 | 35.12 → 43.65 |
+
+The last change alone made little difference
+for one worker. At four it cut follow-up time
+by 1.16× (1.05–1.35, SD 0.11, eight wins)
+and time to the provider by 1.20× at p95.
+At eight workers pipe p99 and peak RSS lost
+to release in all eight. The middle arm had
+14.90 ms pipe delay there. Avoid extrapolating
+the isolated verification gains to a live
+session.
+
+In `lun-trace` the earlier arm spent 46 ms
+of one four-worker round in a conversation
+decoder that disappeared from the top samples.
+All three profiles still show 61–64 ms in Pi's
+`emitContext` cloning messages for extension
+handlers. `lab/lun-gaps.py` excludes the profiled
+round. On the last arm, 12 synchronous session
+opens took 7.3 ms in the median. None overlapped
+the eight longest timer gaps. Optimizing open
+alone won't remove those stalls.
+
+Reject the additional cache. At 16 workers the
+prototype beat the middle arm on time to the
+provider in all eight pairs. But tool p95 rose
+39.64 → 43.65 ms and lost in seven. Pipe p99
+rose 35.18 → 42.43 and lost in six. The median
+paired gain through exit over the middle arm was
+only 1.06× (0.91–1.29, SD 0.11). A small gain
+on the full job doesn't justify making controls
+and tools wait longer. The earlier changes remain.
+All 99 processes including the profile matched.
+Peak 81 descriptors, no sampled survivors.
+
+#### How verification scales when histories overlap
+
+`lab/p4-luo.sh`, six rotations on Node 26.14, same
+arms as the live host. Here a memory-backed artifact
+port supplies each file. Each worker has a distinct
+session. Change the last message and its parent
+each round, verify once on admission and again on
+dispatch. The parallel case starts all admission
+reads together. Dispatch stays serial. Keep these
+times separate from session restoration and tool
+execution.
+
+Rows show total ms spent in verification over all
+rounds. Ratios, CPU and pipe delay compare release
+and the last arm. Each row includes the first pass,
+which must build its own checks.
+
+| Sessions × entries, rounds | Verify ms | Ratio (range, SD) | CPU ms | Input p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 128 × 384 parallel, 4 | 499 / 483 / 167 | 3.00× (2.64–3.07, 0.20) | 609 → 263 | 78.15 → 4.12 |
+| 1,056 × 256 parallel, 3 | 2,098 / 1,909 / 779 | 2.69× (2.61–2.73, 0.04) | 2,853 → 1,098 | 391.76 → 6.49 |
+| 96 × 4,096 serial, 3 | 2,813 / 2,745 / 943 | 3.00× (2.90–3.14, 0.09) | 3,678 → 1,260 | 605.32 → 3.71 |
+| 16 × 10k parallel, 4 | 1,466 / 1,368 / 391 | 3.76× (3.45–3.98, 0.21) | 1,672 → 557 | 208.05 → 3.39 |
+| 1 × 100k serial, 6 | 1,309 / 314 / 304 | 4.28× (4.20–4.50, 0.11) | 1,516 → 447 | 120.17 → 2.81 |
+| 80 × 512 serial, 4 | 349 / 344 / 141 | 2.55× (2.22–2.71, 0.20) | 397 → 212 | 51.20 → 2.92 |
+
+All three arms read and checked the same bytes.
+Damage one file after timing, require rejection
+and retry from intact data. Begin another read,
+close before it completes, verify another conversation
+and check that the cache stays empty. All 108 processes
+matched the checks and finished without sampled
+survivors. Peak 44 descriptors. At 96 sessions
+collected heap rose from 9.93 to 14.21 MiB and
+peak RSS from 342 to 385 MiB. After closing,
+9.85 → 9.78 MiB collected. At 1,056, the
+verification loop plus setup, failure checks and
+exit took 2,739 → 1,480 ms. At 100k entries in one
+session the earlier branch already delivered most
+of the improvement. See `luo-*/paired`. These
+isolated wins don't resolve the live interaction
+regressions above. Keep the prototype in
+`trees/luj-order` for a future comparison.
+
 #### When adjacent journal records refer to overlapping histories
 
 `lab/manifest-turns.mjs` exercises `DurableStore` directly
