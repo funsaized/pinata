@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { digestLargeFrame } from "../storage/large-record.ts";
 import { mapFileBatch } from "../storage/file-batches.ts";
 import {
   backendIdentitySchema,
@@ -150,9 +151,16 @@ async function readFrame<T>(
   schema: z.ZodType<T>,
 ): Promise<{ value: T; digest: string; length: number } | undefined> {
   try {
-    const content = await readFile(path, "utf8");
+    const bytes = await readFile(path);
+    // Decoding a large command can consume the first slice on its own.
+    const until = performance.now() + 2;
+    const content = bytes.toString("utf8");
     const frame = transportFrameSchema.parse(JSON.parse(content));
-    if (digestValue(frame.payload) !== frame.digest)
+    const digest =
+      content.length >= 256 * 1024
+        ? await digestLargeFrame(frame.payload, until)
+        : digestValue(frame.payload);
+    if (digest !== frame.digest)
       throw new Error("Worker transport payload digest does not match its retained frame");
     return { value: schema.parse(frame.payload), digest: frame.digest, length: content.length };
   } catch (error) {

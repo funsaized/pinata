@@ -300,7 +300,7 @@ test("replaying mixed command sizes keeps input identity and ordinal checks acro
     sender: "coordinator",
     state: "recorded" as const,
     attempts: [],
-    text: "x".repeat(32_767) + "🍬\n",
+    text: "x".repeat(32_767) + "🍬\n" + "y".repeat(262_144) + "\uDFFF",
   };
   const input = { action: "input" as const, message };
   const commands: ProcessCommand[] = [];
@@ -334,6 +334,18 @@ test("replaying mixed command sizes keeps input identity and ordinal checks acro
     }),
     /different input/,
   );
+  const path = numberedPath(directory, "commands", 5);
+  const payload = commands[4];
+  const digest = digestValue(payload);
+  // Reordered JSON still has the published identity. Changed text does not.
+  await writeFile(path, JSON.stringify({ payload, digest, schemaVersion: 1 }));
+  await verifyCommandRetry(directory, proof, "input/large", input);
+  await writeFile(
+    path,
+    JSON.stringify({ payload: { ...payload, command: offered }, digest, schemaVersion: 1 }),
+  );
+  await assert.rejects(readCommandIndex(directory), /digest/);
+  await writeFile(path, canonicalJson({ payload, digest, schemaVersion: 1 }));
   await rm(numberedPath(directory, "commands", 8));
   await assert.rejects(readCommandIndex(directory), /ordinal/);
   await assert.rejects(readCommands(directory), /ordinal/);

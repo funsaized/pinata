@@ -6,9 +6,17 @@ import type { JournalRecord } from "../contracts/storage.ts";
 // Only for detached, schema-checked journal data. Feed the same canonical
 // bytes to SHA-256 in batches instead of building one string for the team.
 export async function digestLargeRecord(record: JournalRecord): Promise<string> {
+  return digestLargeFrame(record);
+}
+
+// Accept detached journal records and private JSON.parse results. Preserve
+// canonical order and encoding even for damaged frames with extra keys.
+export async function digestLargeFrame(
+  record: unknown,
+  until = performance.now() + 2,
+): Promise<string> {
   const digest = createHash("sha256");
   const keysBySize = new Map<number, string[]>();
-  let until = performance.now() + 2;
   for (const part of parts(record, keysBySize)) {
     digest.update(part);
     if (performance.now() >= until) {
@@ -22,6 +30,20 @@ export async function digestLargeRecord(record: JournalRecord): Promise<string> 
 const batchSize = 256;
 
 function* parts(value: unknown, keysBySize: Map<number, string[]>): Generator<string> {
+  if (typeof value === "string" && value.length >= 64 * 1024) {
+    yield '"';
+    let start = 0;
+    while (start < value.length) {
+      let end = Math.min(value.length, start + 32768);
+      // A JSON boundary must not turn a pair into two lone surrogates.
+      const last = value.charCodeAt(end - 1);
+      if (end < value.length && last >= 0xd800 && last <= 0xdbff) end--;
+      yield JSON.stringify(value.slice(start, end)).slice(1, -1);
+      start = end;
+    }
+    yield '"';
+    return;
+  }
   if (value === null || typeof value !== "object") {
     yield canonicalJson(value);
     return;
