@@ -130,7 +130,6 @@ export async function bindHost(options: HostOptions): Promise<Host> {
   let runtime: Runtime;
   const processOptions = {
     agentDir,
-    memoryProject: workspace,
     codemode: config.codemode,
     bootstrapModule: bootstrap?.path,
     nodeCommand: options.nodeCommand,
@@ -142,7 +141,6 @@ export async function bindHost(options: HostOptions): Promise<Host> {
       agentDir,
       modelRuntime: async () => modelRuntime,
       bootstrap,
-      memoryProject: workspace,
       codemode: config.codemode,
       createProcesses: (launch) =>
         supervisedSessionProcesses(launch, { nodeCommand: options.nodeCommand }),
@@ -172,7 +170,6 @@ export async function bindHost(options: HostOptions): Promise<Host> {
         tools: Object.keys(tools),
         workspaces: ["shared", "worktree"],
         inheritContext: false,
-        memory: { scope: "none", access: "read" },
         delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
       },
     ),

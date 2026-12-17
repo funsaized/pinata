@@ -32,7 +32,6 @@ import { runArgument, productName, displayText } from "../ui/text.ts";
 import { safePreview } from "../sources/preview.ts";
 import { ToolPages } from "../sources/pages.ts";
 import { projectRuns } from "../sources/project.ts";
-import { registerMemoryCommand } from "./memory.ts";
 import { registerSchemaCommand } from "./schema-command.ts";
 import { completionWatchType, CoordinatorCompletion } from "./completion.ts";
 
@@ -204,7 +203,12 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           return created.runtime
             .deliverNotifications(created.caller, { notificationId })
             .then(() => {
-              if (event.transition.kind === "settled") active?.completion.wake();
+              if (
+                event.transition.kind === "settled" ||
+                (event.transition.kind === "message_sent" &&
+                  event.transition.message.decision === "wait")
+              )
+                active?.completion.wake();
             })
             .catch((error: unknown) => report(active?.context ?? context, error));
         });
@@ -261,7 +265,6 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         bindings.get(context.sessionManager.getSessionId())?.completion.record(name, value, reply);
       },
     );
-    registerMemoryCommand(pi, async (context) => (await getBinding(context)).host);
 
     const visibleBindings = (context: ExtensionContext): Binding[] => [
       ...new Map(

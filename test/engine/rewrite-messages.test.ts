@@ -229,7 +229,6 @@ test(
         tools: ["read"],
         workspaces: ["shared"],
         inheritContext: false,
-        memory: { scope: "none", access: "read" },
         delegation: {
           maxDepth: 2,
           agents: ["fixture"],
@@ -280,6 +279,11 @@ test(
       world.caller,
       t.signal,
     );
+    const blockers = world.runtime.wait(
+      { targets: [ref("parent")], includeDecisions: "blocking" },
+      world.caller,
+      t.signal,
+    );
     const queued = await world.runtime.bindMessages(ref("parent")).send({
       messageId: "queued",
       to: { worker: "child" },
@@ -306,8 +310,15 @@ test(
       .send({ messageId: "decision", decision: "continue", text: "Proceed?" });
     const waiting = await waitOnParent;
     assert.deepEqual(waiting.decisions, [
-      { decisionId: decision.id, from: ref("child"), question: "Proceed?" },
+      { decisionId: decision.id, from: ref("child"), question: "Proceed?", decision: "continue" },
     ]);
+    const blocked = world.runtime
+      .bindMessages(ref("child"))
+      .send({ messageId: "blocked", decision: "wait", text: "Which file?" }, t.signal);
+    const cancelled = assert.rejects(blocked, /no longer active/);
+    const [question] = (await blockers).decisions ?? [];
+    assert.deepEqual(question.from, ref("child"));
+    assert.equal(question.question, "Which file?");
     while (world.control.snapshot().snapshot.inbox[parent.id].state !== "consumed") await delay(1);
     assert.equal(
       (
@@ -321,6 +332,7 @@ test(
       ).status,
       "accepted",
     );
+    await cancelled;
     await assert.rejects(
       world.runtime
         .bindMessages(ref("parent"))
@@ -425,7 +437,17 @@ test(
       text: "Include an example?",
       decision: "continue",
     });
+    const blocking = await runtime.wait(
+      { ...scope, includeDecisions: "blocking" },
+      caller,
+      t.signal,
+    );
+    assert.deepEqual(blocking.decisions, [question]);
     const pending = await runtime.wait(scope, caller, t.signal);
+    assert.deepEqual(
+      pending.decisions?.map(({ decision }) => decision),
+      ["wait", "continue"],
+    );
     assert.deepEqual(
       pending.decisions?.map((entry) => entry.decisionId),
       [question.decisionId, second.id],

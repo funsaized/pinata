@@ -475,7 +475,6 @@ export class ProcessBackend implements BackendPort {
   constructor(options: ProcessBackendOptions) {
     this.options = processOptionsSchema.parse({
       agentDir: resolve(options.agentDir),
-      ...(options.memoryProject ? { memoryProject: resolve(options.memoryProject) } : {}),
       ...(options.codemode === undefined ? {} : { codemode: options.codemode }),
       ...(options.extensions
         ? { extensions: options.extensions.map((path) => resolve(path)) }
@@ -493,7 +492,6 @@ export class ProcessBackend implements BackendPort {
       continuation: true,
       conversationSeed: true,
       skills: true,
-      memory: true,
       fallbacks: true,
       surviving: true,
       delegation: Boolean(options.children),

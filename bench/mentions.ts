@@ -29,7 +29,6 @@ const caller: CallerAuthority = {
     tools: ["read"],
     workspaces: ["shared"],
     inheritContext: false,
-    memory: { scope: "none", access: "read" },
     delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
   },
 };

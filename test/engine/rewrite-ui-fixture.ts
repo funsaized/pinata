@@ -53,7 +53,6 @@ export function uiState(count = 2): CoreState {
     tools: ["read", "write"],
     workspaces: ["shared", "worktree"],
     inheritContext: false,
-    memory: { scope: "none", access: "read" },
     delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
   };
   for (let index = 0; index < count; index++) {

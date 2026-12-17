@@ -79,7 +79,6 @@ async function nestedHost(t: TestContext, models?: ModelRef[]) {
       tools: [],
       workspaces: ["shared"],
       inheritContext: false,
-      memory: { scope: "none", access: "read" },
       delegation: {
         maxDepth: 1,
         agents,

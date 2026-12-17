@@ -18,7 +18,6 @@ test(
       tools: ["read", "write"],
       workspaces: ["shared"],
       inheritContext: false,
-      memory: { scope: "none", access: "read" },
       delegation: { maxDepth: 2, agents: ["fixture"], tools: ["read"], workspaces: ["shared"] },
     };
     const backend: BackendPort = {

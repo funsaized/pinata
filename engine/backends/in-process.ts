@@ -23,7 +23,6 @@ import {
   definitionSchema,
   DomainError,
   digestValue,
-  workspacePlanSchema,
   type ArtifactRef,
   type BackendCapabilities,
   type BackendHandle,
@@ -44,7 +43,6 @@ import { listTool } from "../agent/list.ts";
 import { readTool } from "../agent/read.ts";
 import { SearchGroup, type SearchScope } from "../agent/search-host.ts";
 import { searchTool } from "../agent/search.ts";
-import { memoryTools } from "../agent/memory.ts";
 import { childExtension, childTools } from "../agent/delegation.ts";
 import { messageExtension, messageTool } from "../agent/messages.ts";
 import type { MessagePort } from "../contracts/messages.ts";
@@ -73,7 +71,6 @@ export type InProcessOptions<Launch extends SessionLaunch = BackendLaunch> = {
   interactive?: boolean;
   codemode?: boolean;
   extensions?: string[];
-  memoryProject?: string;
   children?(launch: Launch): ChildPort;
   messages?(launch: Launch): MessagePort;
   createProcesses?(launch: Launch): SessionProcesses;
@@ -89,7 +86,6 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
     continuation: true,
     conversationSeed: true,
     skills: true,
-    memory: true,
     fallbacks: true,
     surviving: false,
     cleanup: "confirmed",
@@ -211,32 +207,6 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
       if (selectedSkills.diagnostics.length || selectedSkills.skills.length !== skillPaths.length)
         throw new DomainError("context_unavailable", "Frozen skills could not be loaded exactly");
       const providerPaths = loadout ? await verifyProviders(loadout) : [];
-      let memory: Awaited<ReturnType<typeof memoryTools>> | undefined;
-      if (launch.worker.grants.memory.scope !== "none") {
-        let project = this.options.memoryProject;
-        if (launch.worker.workspacePlan) {
-          const plan = workspacePlanSchema.parse(
-            JSON.parse(
-              Buffer.from(await launch.artifacts.read(launch.worker.workspacePlan)).toString(
-                "utf8",
-              ),
-            ),
-          );
-          if (
-            plan.run !== launch.ref.run ||
-            plan.worker !== launch.worker.id ||
-            plan.destination !== launch.cwd
-          )
-            throw new DomainError(
-              "capability_denied",
-              "Memory workspace binding differs from the frozen plan",
-            );
-          project = plan.source;
-        }
-        if (!project)
-          throw new DomainError("unsupported", "Scoped memory requires a host-bound project root");
-        memory = await memoryTools(launch, project);
-      }
       const usage: UsageObservation[] = [];
       const pendingInputs = new Map<string, { message: InboxMessage; entryId?: string }>();
       const consumed = new Set<string>();
@@ -255,7 +225,6 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         "ls",
         reportTool,
         ...dependencyTools,
-        ...(memory?.names ?? []),
         ...(children ? childTools : []),
         ...(messages ? [messageTool] : []),
       ]);
@@ -328,7 +297,6 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         outputType: definition.outputType,
         outputSchema,
         runtimeTools: [
-          ...(memory?.names ?? []),
           ...(children ? childTools : []),
           ...(messages ? [messageTool] : []),
           ...dependencyTools,
@@ -425,7 +393,6 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         extension,
         processExtension,
         ...(messages ? [messageExtension(messages)] : []),
-        ...(memory ? [memory.extension] : []),
         ...(children
           ? [
               childExtension(
@@ -441,7 +408,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         ...(dependencyTools.length ? [dependencyExtension(launch)] : []),
       ];
       const files = { agentsFiles: instructions.files };
-      const append = [definition.instructions, ...(memory ? [memory.prompt] : [])];
+      const append = [definition.instructions];
       const loader = new WorkerResources({
         cwd: launch.cwd,
         agentDir: this.options.agentDir,
@@ -477,7 +444,6 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           ...launch.worker.tools,
           reportTool,
           ...dependencyTools,
-          ...(memory?.names ?? []),
           ...(children ? childTools : []),
           ...(messages ? [messageTool] : []),
           ...(this.options.codemode ? ["codemode"] : []),

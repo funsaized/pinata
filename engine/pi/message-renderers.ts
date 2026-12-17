@@ -111,7 +111,6 @@ export function registerPinataMessageRenderers(
     [batchMessageType]: "Batch results",
     "pinata.control.v1": "Worker update",
     "pinata.addressed.v1": "Assignment",
-    "pinata.memory.v1": productName() + " memory",
     "pinata.schema.v1": productName() + " schema",
   };
   for (const [type, label] of Object.entries(labels))

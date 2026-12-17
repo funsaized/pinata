@@ -126,7 +126,6 @@ const respond: FauxResponseFactory = async (context) => {
   };
   if (!parent) {
     assert(Number.isSafeInteger(index), JSON.stringify(lastUser).slice(-200));
-    assert(!tools.some((tool) => tool.name.startsWith("pinata_memory")));
     if (!firstRequests.has(worker)) {
       assert.equal(JSON.stringify(context.messages).includes("Parent note 🍬"), seed === "inherit");
       firstRequests.add(worker);
@@ -138,25 +137,15 @@ const respond: FauxResponseFactory = async (context) => {
   switch (leadTurn++) {
     case 0:
       assert(JSON.stringify(context.messages).includes("Parent note 🍬"));
-      return call("pinata_memory_read", {});
-    case 1:
-      assert.equal(JSON.parse(text ?? "").revision, 0);
-      return call("pinata_memory_edit", {
-        expectedRevision: 0,
-        text: "Inspect the module.",
-        data: { size },
-      });
-    case 2:
-      assert.equal(JSON.parse(text ?? "").revision, 1);
       delegated = performance.now() - issued;
       return codemode
         ? call("codemode", {
             code: "return await tools.pinata_children(" + JSON.stringify(batch) + ")",
           })
         : call("pinata_children", batch);
-    case 3:
+    case 1:
       return call("pinata_child_wait", { workers });
-    case 4: {
+    case 2: {
       const page = toolPageSchema.safeParse(JSON.parse(text ?? ""));
       if (page.success) {
         assert.equal(page.data.offset, Buffer.byteLength(waitText));
@@ -175,14 +164,7 @@ const respond: FauxResponseFactory = async (context) => {
       }
       return call("submit_result", { summary: "Delegated", data: { children: size, blocked } });
     }
-    case 5:
-      return call("pinata_memory_read", {});
-    case 6:
-      assert.equal(JSON.parse(text ?? "").revision, 1);
-      assert.deepEqual(JSON.parse(text ?? "").value, {
-        text: "Inspect the module.",
-        data: { size },
-      });
+    case 3:
       return call("submit_result", {
         summary: "Synthesis",
         data: { children: size, blocked: false },
@@ -213,7 +195,6 @@ const host = await measure("open", () =>
       tools: ["read"],
       workspaces: ["shared"],
       inheritContext: true,
-      memory: { scope: "worker", access: "write" },
       delegation: {
         maxDepth: 1,
         agents: ["inspect"],
@@ -299,7 +280,6 @@ try {
     assert.deepEqual(worker.model, index === 0 ? alternate : primary);
     assert.equal(worker.modelSource?.kind, index === 0 ? "task" : "parent");
     assert.equal(worker.parentAssignment?.worker, "lead");
-    assert.equal(worker.grants.memory.scope, "none");
     assert.equal(Boolean(worker.context), seed === "inherit");
     if (worker.context) seeds.add(worker.context.digest);
   }

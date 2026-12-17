@@ -241,23 +241,6 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
               : "Parent context is not granted. Omit inheritContext and include needed context in task, or enable the caller grant.",
             "inheritContext",
           );
-        const memory = request.memory ?? definition.pinata.memory;
-        if (
-          memory.scope !== "none" &&
-          (memory.scope !== caller.grants.memory.scope ||
-            (memory.access === "write" && caller.grants.memory.access !== "write"))
-        )
-          throw new DomainError(
-            "capability_denied",
-            "Selected memory scope or access is not granted",
-            "memory",
-          );
-        if (memory.scope !== "none" && !capabilities.memory)
-          throw new DomainError(
-            "unsupported",
-            `Backend ${backend} does not support scoped memory`,
-            "memory",
-          );
         const depth =
           request.delegation?.maxDepth ??
           (caller.kind === "worker"
@@ -350,7 +333,6 @@ export function createWorkerResolver(options: WorkerResolverOptions): WorkerReso
             tools: selectedTools,
             workspaces: [workspace],
             inheritContext: inheritance === "parent",
-            memory,
             delegation: {
               maxDepth: depth,
               ...(depth && caller.grants.delegation.models?.length

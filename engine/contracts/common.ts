@@ -45,10 +45,6 @@ export function delegatesModel(grants: Grants, model: ModelRef): boolean {
   return grants.delegation.models?.some((choice) => sameModel(choice, model)) ?? false;
 }
 
-export const memorySchema = z.strictObject({
-  scope: z.enum(["none", "worker", "project-agent"]),
-  access: accessSchema,
-});
 export const delegationSchema = z.strictObject({
   maxDepth: revisionSchema,
   agents: z.array(idSchema),
@@ -64,7 +60,6 @@ export const grantsSchema = z.strictObject({
   tools: z.array(textSchema),
   workspaces: z.array(workspaceSchema),
   inheritContext: z.boolean(),
-  memory: memorySchema,
   delegation: delegationSchema,
 });
 export type Grants = z.infer<typeof grantsSchema>;

@@ -66,9 +66,11 @@ an exact assignment. Even a cancelled assignment can release dependents once
 cleanup is confirmed. Later follow-ups never retarget earlier edges. Transfer
 code through shared files or Git.
 
-If workers may need a decision, pass `includeDecisions: true` to `pinata_wait`.
+Blocking questions interrupt `pinata_wait` by default. Watched workers and their
+descendants can also wake an idle coordinator for an answer. Set
+`includeDecisions: true` to include questions marked `"continue"`.
 On `decision_requested`, answer one or more questions with `pinata_answer` using
-their exact `decisionId` values, then wait again for the outstanding work.
+their exact `decisionId` values, then wait again. Steering leaves the question open.
 Workers ask with `pinata_message`. Use `decision: "wait"` when blocked or
 `decision: "continue"` to keep working and receive steering on the same assignment.
 
@@ -96,8 +98,7 @@ Resolve conflicts before retrying. There are no new per-assignment file snapshot
 Preserve versions with Git commits or patches when needed. Keep recovery journals
 and never reset the whole checkout to recover a worker.
 
-Parent context, scoped memory, and child delegation require explicit
-grants or settings. Skills and worker reports cannot grant authority. On
+Parent context and child delegation require explicit host grants. Skills and worker reports cannot grant authority. On
 `capacity_blocked`, finish the parent assignment with the accepted child
 references so queued children can start. Polling does not free the slot.
 For recurring work, use an external scheduler to submit commands through an

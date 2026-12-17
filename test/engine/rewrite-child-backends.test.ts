@@ -100,7 +100,6 @@ Complete the task with the tools granted by the host.
             tools: ["read", "write"],
             workspaces: ["shared", "worktree"],
             inheritContext: capacity === 2,
-            memory: { scope: "none", access: "read" },
             delegation: {
               maxDepth: 1,
               agents: ["leaf"],

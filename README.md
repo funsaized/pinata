@@ -11,7 +11,7 @@ transcript and result so you can pick up where you left off.
 - **Get started** · [Install](#install) · [First delegation](#quick-start) · [Offline demo](#try-the-demo)
 - **Use Fleet** · [Find and steer workers](#fleet-and-conversations) · [Mentions](#agent-mentions) · [Questions](#ask-the-coordinator-for-a-decision) · [Saved runs](#revisit-a-run) · [Controls](#controls-reference) · [Palettes and motion](#palettes-and-accessibility)
 - **Plan work** · [Workflows](#workflows) · [Build Relay](#build-relay) · [Workspaces](#workspaces) · [Apply changes](#apply-isolated-work) · [Recovery](#recovery) · [Trust](#trust-boundaries)
-- **Customize** · [Define an agent](#define-your-first-agent) · [Typed reports](#typed-definitions-and-reports) · [Configuration](#configuration) · [Grants](#host-grants) · [Context and memory](#context-and-memory) · [Delegation](#nested-delegation) · [Backends](#backends-and-lifetimes)
+- **Customize** · [Define an agent](#define-your-first-agent) · [Typed reports](#typed-definitions-and-reports) · [Configuration](#configuration) · [Grants](#host-grants) · [Context](#context) · [Delegation](#nested-delegation) · [Backends](#backends-and-lifetimes)
 - **Integrate** · [Headless operation](#headless-operation) · [Tools](#tools) · [CLI](#cli-reference) · [Package API](#package-api) · [RPC](#events-and-extension-rpc)
 - **Contribute** · [Why Piñata](#why-piñata) · [Platforms](#platforms) · [Architecture](#architecture-and-implementation-index) · [Development](#development) · [Writing](#writing-and-vale) · [Performance](#performance) · [Publication](#publication)
 
@@ -165,9 +165,10 @@ use [`pinata runs` or `pinata view --latest`](#cli-reference).
 <details>
 <summary>When Pi notifies the coordinator</summary>
 
-By default, Pi notifies the coordinator when all assignments it's watching have
-ended, including failures and cancellations. The coordinator can keep working
-or wait for results. Results it already collected don't trigger another turn.
+Pi resumes an idle coordinator when a watched worker or a descendant needs an
+answer before it can continue. Pi also reports when all watched assignments
+end, including failures and cancellations. Questions and results the coordinator
+already collected don't trigger another turn.
 To skip automatic notification for new assignments, pass `notify: "none"`
 alongside `command` in `pinata_run`. Releasing a foreground wait leaves existing
 notifications in place.
@@ -593,7 +594,7 @@ inactive even if its PID has been reused; a live PID from the same boot stays bl
 ## Trust boundaries
 
 The host binds caller identity, workspace roots, tools and grants. Model requests,
-definitions, skills, memory and output are data validated within those bindings.
+definitions, skills and output are data validated within those bindings.
 They cannot replace their caller, select a root token or broaden authority.
 
 Worktrees isolate patches. Shell tools and custom extensions execute with the host account's
@@ -675,7 +676,6 @@ a lowercase letter followed by up to 31 lowercase letters, digits or hyphens.
 | `pinata.fallbacks`               | Default `[]`; up to five model candidates.                               |
 | `pinata.color`                   | `accent.blue/cyan/green/yellow/orange/red/pink/purple` or six-digit hex. |
 | `pinata.inheritContext`          | Default `none`; `parent` requests a filtered checkpoint.                 |
-| `pinata.memory`                  | Default `{ "scope": "none", "access": "read" }`.                         |
 | `pinata.delegation.maxDepth`     | Default `0`; requires handoffs and a scoped host grant.                  |
 
 Acceptance freezes the definition, model, grants, tool providers, skills and workspace
@@ -775,10 +775,11 @@ The host supplies the sender identity. The receipt confirms durable recording;
 delivery and consumption remain separate observations. Reusing `messageId` with
 the same input returns the original receipt; changing its content rejects the
 retry. Messages arrive as attributed worker data and grant no command authority.
-Pi displays coordinator messages and includes them in its next provider request
-without starting an extra coordinator turn. Peer messages use the existing input
-queue, including its consumption checkpoints. Concurrent completion or cancellation
-can leave a recorded message unread.
+Pi displays messages to the coordinator and includes them in its next provider
+request. Progress updates and questions marked `"continue"` leave an idle
+coordinator alone. Peer messages use the existing input queue, including its
+consumption checkpoints. Concurrent completion or cancellation can leave a
+recorded message unread.
 
 Read retained messages with `pinata_status` and
 `{"query":{"kind":"messages","since":0}}`. The returned `cursor` is the next
@@ -803,14 +804,19 @@ the coordinator’s text in `answer`. Other workers keep running. A worker with
 independent work can use `"continue"` to return immediately and receive the answer
 as steering on the same assignment while it is active.
 
-The coordinator calls `pinata_wait` with `includeDecisions: true` and the exact
-`targets` from its launch receipt, or a list of `workers`. The wait returns
-`decision_requested` with outstanding questions from those assignments or their delegated
-children at any depth, including questions recorded before the wait began. Ordinary progress messages do not end the
-wait. A decision request never starts an idle coordinator turn. Use a decision-aware
-wait when a worker might block for an answer.
+In Pi, `pinata_wait` returns `decision_requested` when a selected assignment or
+one of its descendants needs an answer to proceed. This includes questions
+already open when the wait starts. If a queued assignment depends on a blocked
+worker, the wait reports that worker’s question and keeps the original result
+targets. For example, waiting for `scout/2` can surface a question from `scout/1`.
 
-Pass one or more returned `decisionId` values to `pinata_answer`, then wait again:
+Set `includeDecisions: true` to include questions from workers that are still
+working, or `false` to wait only for results. Embedded hosts and RPC clients
+default to results only. They can use `includeDecisions: "blocking"` for the
+same behavior as Pi.
+
+Use `pinata_answer` with the exact `decisionId` from the question, then wait
+again. Ordinary steering leaves a blocking question open.
 
 ```json
 {
@@ -913,8 +919,8 @@ In JSON, check the worker's `model` and `modelSource`. Older runs may lack the s
 ### Host grants
 
 Authority comes from the host, separately from project config and model requests. The
-default host grants ordinary read/write tools and both workspace modes. Inheritance,
-memory and delegation default off.
+default host grants ordinary read/write tools and both workspace modes. Context inheritance
+and delegation default off.
 
 In Pi, `/pinata-grants <json>` followed by `/pinata-new` selects grants for a new run.
 Personal `<Pi agent directory>/pinata/grants.json` supplies persistent grants across
@@ -923,10 +929,10 @@ with their path. Accepted workers keep their grants.
 
 Headless hosts use `--grants <file>`; integrations use `HostOptions.grants`. Inspect
 `pinata.grants.v1` before editing it. The [grant recipe](examples/recipes/grants.json)
-contains every required field. Project config, skills, reports and memory cannot
+contains every required field. Project config, skills and reports cannot
 grant authority.
 
-## Context and memory
+## Context
 
 `pinata.inheritContext: parent` requests a filtered parent conversation. It requires
 a host grant, supporting backend and available checkpoint. Pi can supply the current
@@ -935,29 +941,10 @@ Piñata retains supported messages, complete tool pairs and compaction provenanc
 excluding host controls and incomplete pairs. Import does not replay tools. Use task
 text or `context` for explicit quoted background.
 
-| Memory scope    | Use                                               |
-| --------------- | ------------------------------------------------- |
-| `none`          | Default; no memory tools.                         |
-| `worker`        | Retained notes for one worker.                    |
-| `project-agent` | Notes for one agent within one canonical project. |
-
-The host must grant the same scope and requested access. There is no cross-project
-global profile. `pinata_memory_read` returns a revision; edit/clear requires that
-revision. Concurrent writes conflict: read, merge and retry. Clear records an empty
-revision while preserving history. Model-written notes remain subordinate to current
-instructions and grants.
-
-Pi provides direct controls without a model turn:
-
-```text
-/pinata-memory inspect scout
-/pinata-memory edit scout {"expectedRevision":0,"text":"Retained notes","data":{"checked":true}}
-/pinata-memory clear scout 1
-```
-
-Use the inspected revision. Inspection reports scope, value and provenance; edit replaces
-the value, with optional `data`. These controls use the accepted worker's scope and
-write grant, accept no path override and preserve a newer editor draft.
+Follow-ups restore the worker’s Pi conversation. To share information across
+workers, include it in the task or use [dependency results](#parallel-work-and-staged-graphs).
+For long-term notes, you can register an external Pi extension through
+`toolProviders` and grant its tools to the agents that need them.
 
 ## Nested delegation
 
@@ -1031,7 +1018,7 @@ allow. Use an external timer for recurring work.
 | `process`    | The same Pi adapter in a supervised Node worker with durable transport and original-attempt reattachment.     |
 | `herdr-pi`   | An interactive Pi worker in the root pane of a new workspace in your running Herdr session.                   |
 
-Backends share the frozen contract for tools, context, skills, memory, continuation
+Backends share the frozen contract for tools, context, skills, continuation
 and workspaces. Unsupported capabilities fail before launch. Missing Herdr does not
 switch the request to another backend.
 
@@ -1095,16 +1082,14 @@ collects schemas, tool inputs and outputs, command and event names, and CLI help
 | `pinata_recover`   | Optional exact `targets`; inspect/reattach original attempts.                                                    |
 | `pinata_page`      | `cursor` returned from a paged tool reply.                                                                       |
 
-| Worker tool                                 | Availability                                                                           |
-| ------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `submit_result`                             | Optional final report; ends the assignment on success. `outputType` can refine `data`. |
-| `pinata_message`                            | Send to the coordinator, parent or a pending peer without ending the assignment.       |
-| `pinata_dependency`                         | Exact frozen dependency results only.                                                  |
-| `pinata_children`                           | Explicit scoped delegation grant.                                                      |
-| `pinata_child_status`, `pinata_child_wait`  | Same grant; descendants only.                                                          |
-| `pinata_page`                               | Previously exposed child-tool output in this worker session.                           |
-| `pinata_memory_read`                        | Granted worker/project-agent memory.                                                   |
-| `pinata_memory_edit`, `pinata_memory_clear` | Scoped memory write grant and expected revision.                                       |
+| Worker tool                                | Availability                                                                           |
+| ------------------------------------------ | -------------------------------------------------------------------------------------- |
+| `submit_result`                            | Optional final report; ends the assignment on success. `outputType` can refine `data`. |
+| `pinata_message`                           | Send to the coordinator, parent or a pending peer without ending the assignment.       |
+| `pinata_dependency`                        | Exact frozen dependency results only.                                                  |
+| `pinata_children`                          | Explicit scoped delegation grant.                                                      |
+| `pinata_child_status`, `pinata_child_wait` | Same grant; descendants only.                                                          |
+| `pinata_page`                              | Previously exposed child-tool output in this worker session.                           |
 
 Coordinator `details` retain `pinata.surface-reply.v1`; `pinata_page` returns
 `pinata.tool-page-reply.v1`. Model content fits within 32 KiB. Larger replies return
@@ -1137,7 +1122,7 @@ they do not promise exactly-once arbitrary external tool effects.
 Worker requests require `agent` and `task`. The optional `id` defaults to `agent`.
 Other options include `origin`, `messageId`,
 `after`, `workspace`, `model`, `backend`, `lifetime`, `context`, `inheritContext`,
-`memory`, `delegation`. `origin` identifies an earlier
+and `delegation`. `origin` identifies an earlier
 assignment in the same run. It copies no context or files and adds no dependency;
 supply these explicitly when replacing work.
 
@@ -1258,8 +1243,8 @@ does not certify correctness.
 - Navigate with `/pinata`, `/pinata help`, `/pinata demo`, `/pinata-main`,
   `/pinata-fleet`, `/pinata-conversation <worker> [assignment] [--run <id>]`
   and `/pinata-palette [name]`.
-- Inspect or configure with `/pinata-schema [name]`, `/pinata-grants <json>`,
-  `/pinata-new` and `/pinata-memory inspect|edit|clear ...`.
+- Inspect or configure with `/pinata-schema [name]`, `/pinata-grants <json>`
+  and `/pinata-new`.
 - Retry uncertain addressed input with the exact `/pinata-retry <run>:<input-token>`
   Pi displayed in the original session.
 
@@ -1372,7 +1357,7 @@ command receipts.
 ### Extension ports
 
 `WorkerResolver` freezes definitions, grants, loadouts and workspace plans before
-acceptance. `BackendPort` advertises restoration, steering, context, skill, memory,
+acceptance. `BackendPort` advertises restoration, steering, context, skill,
 delegation, fallback, lifetime and cleanup capabilities. Start and reattach handles own
 input receipts, observations, completion, checkpoints and stop receipts.
 
@@ -1525,8 +1510,8 @@ stopping workers. To stop the work itself, send `stop`.
 ### Decide who presents completion notices
 
 RPC `spawn` and `execute` default to `notify: "none"`. Set `notify: "all"` if
-you want Pi to watch the assignments and announce completion. Reading a result
-leaves its notice alone. If your integration takes responsibility for presenting
+you want Pi to resume for blocking questions and announce completion. Reading
+a result leaves its notice alone. If your integration takes responsibility for presenting
 a particular notice, use `consume` to record that decision under its recipient
 label. Pi skips acknowledged notices in automatic completion watches.
 
@@ -1646,7 +1631,6 @@ pinata/
 |   |-- workspace/       # Worktrees, setup and legacy capture
 |   |-- application/     # Journaled apply, rollback and reconciliation
 |   |-- context/         # Instructions, filtering and restoration
-|   |-- memory/          # Scoped memory and revision history
 |   |-- pi/              # Extension tools, mentions, grants and notices
 |   |-- sources/         # Live and saved runtime access, paging
 |   |-- headless/        # CLI arguments, commands and output

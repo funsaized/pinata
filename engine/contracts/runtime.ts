@@ -26,7 +26,7 @@ export const waitRequestSchema = z
     workers: z.array(idSchema).optional(),
     targets: z.array(assignmentRefSchema).optional(),
     next: z.boolean().default(false),
-    includeDecisions: z.boolean().optional(),
+    includeDecisions: z.union([z.boolean(), z.literal("blocking")]).optional(),
   })
   .refine(
     (request) => !(request.workers && request.targets),
@@ -41,6 +41,7 @@ export const waitResultSchema = z.strictObject({
     .array(
       z.strictObject({
         decisionId: identitySchema,
+        decision: storedWorkerMessageSchema.shape.decision,
         from: assignmentRefSchema,
         question: textSchema,
       }),

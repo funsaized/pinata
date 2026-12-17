@@ -709,7 +709,6 @@ test("definition queries expose validated discovery metadata without mutating re
       tools: [],
       workspaces: ["shared"],
       inheritContext: false,
-      memory: { scope: "none", access: "read" },
       delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
     },
   };

@@ -23,12 +23,6 @@ import {
   childWaitResultSchema,
 } from "./delegation.ts";
 import {
-  memorySnapshotSchema,
-  memoryRevisionSchema,
-  memoryEditSchema,
-  memoryClearSchema,
-} from "./memory.ts";
-import {
   applicationJournalSchema,
   applicationCursorSchema,
   applicationReceiptSchema,
@@ -111,10 +105,6 @@ export const schemaRegistry = {
   "pinata.workspace-snapshot.v1": workspaceSnapshotSchema,
   "pinata.workspace-manifest.v1": workspaceManifestSchema,
   "pinata.workspace-plan.v1": workspacePlanSchema,
-  "pinata.memory-snapshot.v1": memorySnapshotSchema,
-  "pinata.memory-revision.v1": memoryRevisionSchema,
-  "pinata.memory-edit.v1": memoryEditSchema,
-  "pinata.memory-clear.v1": memoryClearSchema,
   "pinata.command.v1": commandEnvelopeSchema,
   "pinata.receipt.v1": commandReceiptSchema,
   "pinata.config.v1": configSchema,

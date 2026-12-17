@@ -85,7 +85,6 @@ export async function runPiSmoke(options: { packageRoot?: string; installed?: bo
       "pinata-schema",
       "pinata-new",
       "pinata-grants",
-      "pinata-memory",
       "pinata-retry",
     ])
       assert(names.includes(name), `Missing packaged command ${name}`);

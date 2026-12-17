@@ -80,7 +80,6 @@ export function childAuthority(state: CoreState, parent: AssignmentRef): CallerA
       tools: [...delegated.tools],
       workspaces: [...delegated.workspaces],
       inheritContext: worker.grants.inheritContext,
-      memory: { scope: "none", access: "read" },
       delegation: {
         ...structuredClone(delegated),
         maxDepth: delegated.maxDepth - 1,
@@ -192,7 +191,6 @@ export function validateChildWorker(state: CoreState, worker: FrozenWorker): voi
     worker.grants.delegation.workspaces.some(
       (workspace) => !caller.grants.delegation.workspaces.includes(workspace),
     ) ||
-    worker.grants.memory.scope !== "none" ||
     (worker.grants.inheritContext && !caller.grants.inheritContext)
   )
     throw new DomainError(

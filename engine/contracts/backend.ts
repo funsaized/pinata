@@ -44,7 +44,6 @@ export const backendCapabilitiesSchema = z.strictObject({
   continuation: z.boolean(),
   conversationSeed: z.boolean(),
   skills: z.boolean().optional(),
-  memory: z.boolean().optional(),
   delegation: z.boolean().optional(),
   messaging: z.boolean().optional(),
   fallbacks: z.boolean().optional(),

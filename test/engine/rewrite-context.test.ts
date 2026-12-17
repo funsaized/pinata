@@ -585,7 +585,6 @@ test("coordinator inheritance verifies the live branch and republishes the exact
       tools: ["read"],
       workspaces: ["shared"],
       inheritContext: true,
-      memory: { scope: "none", access: "read" },
       delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
     },
   };

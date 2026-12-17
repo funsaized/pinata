@@ -80,6 +80,7 @@ import { RuntimeApplications, type RuntimeApplicationPort } from "./application.
 import { ChangeQueries } from "./changes.ts";
 import { ChildBindings } from "./delegation.ts";
 import {
+  blockingDecisionScope,
   decisionInScope,
   isOpenDecision,
   messageReceipt,
@@ -1140,18 +1141,21 @@ export class Runtime {
       if (previous?.cursor === cursor && !signal?.aborted && !this.closing)
         return { completion: Promise.resolve(previous) };
       const { targets, targetKeys, results } = this.waitTargets(request);
-      const pendingDecisions = () =>
-        Object.values(this.state.messages)
-          .filter(
-            (message) =>
-              isOpenDecision(this.state, message) &&
-              decisionInScope(this.state, message.from, targetKeys),
-          )
-          .map((message) => ({
-            decisionId: message.id,
-            from: message.from,
-            question: message.text,
-          }));
+      const questions = (messages: WorkerMessage[]) => {
+        let blockers: Set<string> | undefined;
+        return messages.flatMap((message) => {
+          const { id, from, text, decision } = message;
+          if (!decision || (decision !== "wait" && request.includeDecisions !== true)) return [];
+          if (!isOpenDecision(this.state, message)) return [];
+          const scope =
+            decision === "wait"
+              ? (blockers ??= blockingDecisionScope(this.state, targetKeys))
+              : targetKeys;
+          return decisionInScope(this.state, from, scope)
+            ? [{ decisionId: id, from, question: text, decision }]
+            : [];
+        });
+      };
       const response = (
         status: WaitResult["status"],
         revision = cursor,
@@ -1172,7 +1176,7 @@ export class Runtime {
       if (signal?.aborted || this.closing)
         return { completion: Promise.resolve(response("aborted")) };
       if (request.includeDecisions) {
-        const decisions = pendingDecisions();
+        const decisions = questions(Object.values(this.state.messages));
         if (decisions.length)
           return { completion: Promise.resolve(response("decision_requested", cursor, decisions)) };
       }
@@ -1203,11 +1207,10 @@ export class Runtime {
         if (
           request.includeDecisions &&
           event.transition.kind === "message_sent" &&
-          event.transition.message.decision &&
-          decisionInScope(this.state, event.transition.message.from, targetKeys)
+          event.transition.message.decision
         ) {
-          const { id, from, text } = event.transition.message;
-          finish("decision_requested", event.revision, [{ decisionId: id, from, question: text }]);
+          const decisions = questions([event.transition.message]);
+          if (decisions.length) finish("decision_requested", event.revision, decisions);
           return;
         }
         if (event.transition.kind !== "settled") return;

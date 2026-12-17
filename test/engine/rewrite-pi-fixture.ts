@@ -46,7 +46,6 @@ export async function piFixture(
     tools,
     workspaces: ["shared"],
     inheritContext: false,
-    memory: { scope: "none", access: "read" },
     delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
   };
   const caller: CallerAuthority = { id: "fixture-coordinator", kind: "coordinator", run, grants };
