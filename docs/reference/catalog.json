@@ -1289,7 +1289,15 @@
           "type": "boolean"
         },
         "__schema23": {
-          "type": "boolean"
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "const": "blocking"
+            }
+          ]
         },
         "__schema24": {
           "type": "integer",
@@ -1675,7 +1683,7 @@
                                       "const": "status"
                                     },
                                     "state": {
-                                      "$ref": "#/definitions/__schema49"
+                                      "$ref": "#/definitions/__schema50"
                                     }
                                   },
                                   "required": ["kind", "state"],
@@ -1691,7 +1699,7 @@
                                     "messages": {
                                       "type": "array",
                                       "items": {
-                                        "$ref": "#/definitions/__schema53"
+                                        "$ref": "#/definitions/__schema54"
                                       }
                                     },
                                     "cursor": {
@@ -2209,13 +2217,13 @@
                                                             "$ref": "#/definitions/__schema6"
                                                           },
                                                           "to": {
-                                                            "$ref": "#/definitions/__schema54"
-                                                          },
-                                                          "revision": {
                                                             "$ref": "#/definitions/__schema55"
                                                           },
-                                                          "decision": {
+                                                          "revision": {
                                                             "$ref": "#/definitions/__schema56"
+                                                          },
+                                                          "decision": {
+                                                            "$ref": "#/definitions/__schema49"
                                                           },
                                                           "requestDigest": {
                                                             "$ref": "#/definitions/__schema15"
@@ -2964,7 +2972,7 @@
                                                 "$ref": "#/definitions/__schema0"
                                               },
                                               "snapshot": {
-                                                "$ref": "#/definitions/__schema49"
+                                                "$ref": "#/definitions/__schema50"
                                               },
                                               "progress": {
                                                 "type": "array",
@@ -4571,6 +4579,9 @@
                   "decisionId": {
                     "$ref": "#/definitions/__schema0"
                   },
+                  "decision": {
+                    "$ref": "#/definitions/__schema49"
+                  },
                   "from": {
                     "$ref": "#/definitions/__schema6"
                   },
@@ -4869,6 +4880,10 @@
           ]
         },
         "__schema49": {
+          "type": "string",
+          "enum": ["wait", "continue"]
+        },
+        "__schema50": {
           "type": "object",
           "properties": {
             "run": {
@@ -4895,7 +4910,7 @@
             "modelLayers": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema50"
+                  "$ref": "#/definitions/__schema51"
                 }
               ]
             },
@@ -4914,7 +4929,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema51"
+                "$ref": "#/definitions/__schema52"
               }
             },
             "latest": {
@@ -4937,7 +4952,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema52"
+                "$ref": "#/definitions/__schema53"
               }
             },
             "messages": {
@@ -4947,7 +4962,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema53"
+                "$ref": "#/definitions/__schema54"
               }
             },
             "receipts": {
@@ -5263,7 +5278,7 @@
           ],
           "additionalProperties": false
         },
-        "__schema50": {
+        "__schema51": {
           "type": "object",
           "propertyNames": {
             "type": "string"
@@ -5272,7 +5287,7 @@
             "$ref": "#/definitions/__schema17"
           }
         },
-        "__schema51": {
+        "__schema52": {
           "type": "object",
           "properties": {
             "ref": {
@@ -5314,7 +5329,7 @@
           "required": ["ref", "sequence", "task", "after", "inputs", "context", "execution"],
           "additionalProperties": false
         },
-        "__schema52": {
+        "__schema53": {
           "type": "object",
           "properties": {
             "id": {
@@ -5385,7 +5400,7 @@
           "required": ["id", "target", "sender", "kind", "text", "state", "attempts"],
           "additionalProperties": false
         },
-        "__schema53": {
+        "__schema54": {
           "type": "object",
           "properties": {
             "id": {
@@ -5395,13 +5410,13 @@
               "$ref": "#/definitions/__schema6"
             },
             "to": {
-              "$ref": "#/definitions/__schema54"
-            },
-            "revision": {
               "$ref": "#/definitions/__schema55"
             },
-            "decision": {
+            "revision": {
               "$ref": "#/definitions/__schema56"
+            },
+            "decision": {
+              "$ref": "#/definitions/__schema49"
             },
             "requestDigest": {
               "$ref": "#/definitions/__schema15"
@@ -5431,7 +5446,7 @@
           "required": ["id", "from", "to", "revision", "requestDigest", "text"],
           "additionalProperties": false
         },
-        "__schema54": {
+        "__schema55": {
           "anyOf": [
             {
               "type": "string",
@@ -5442,17 +5457,13 @@
             }
           ]
         },
-        "__schema55": {
+        "__schema56": {
           "exclusiveMinimum": 0,
           "allOf": [
             {
               "$ref": "#/definitions/__schema3"
             }
           ]
-        },
-        "__schema56": {
-          "type": "string",
-          "enum": ["wait", "continue"]
         },
         "__schema57": {
           "type": "object",
@@ -5984,13 +5995,13 @@
             "assignments": {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema51"
+                "$ref": "#/definitions/__schema52"
               }
             },
             "messages": {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema52"
+                "$ref": "#/definitions/__schema53"
               }
             },
             "decisions": {
@@ -6020,7 +6031,7 @@
             "modelLayers": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema50"
+                  "$ref": "#/definitions/__schema51"
                 }
               ]
             },
@@ -10821,7 +10832,7 @@
                               "const": "status"
                             },
                             "state": {
-                              "$ref": "#/definitions/__schema49"
+                              "$ref": "#/definitions/__schema50"
                             }
                           },
                           "required": ["kind", "state"],
@@ -10837,7 +10848,7 @@
                             "messages": {
                               "type": "array",
                               "items": {
-                                "$ref": "#/definitions/__schema53"
+                                "$ref": "#/definitions/__schema54"
                               }
                             },
                             "cursor": {
@@ -11355,13 +11366,13 @@
                                                     "$ref": "#/definitions/__schema6"
                                                   },
                                                   "to": {
-                                                    "$ref": "#/definitions/__schema54"
-                                                  },
-                                                  "revision": {
                                                     "$ref": "#/definitions/__schema55"
                                                   },
-                                                  "decision": {
+                                                  "revision": {
                                                     "$ref": "#/definitions/__schema56"
+                                                  },
+                                                  "decision": {
+                                                    "$ref": "#/definitions/__schema49"
                                                   },
                                                   "requestDigest": {
                                                     "$ref": "#/definitions/__schema15"
@@ -12089,7 +12100,7 @@
                                         "$ref": "#/definitions/__schema2"
                                       },
                                       "snapshot": {
-                                        "$ref": "#/definitions/__schema49"
+                                        "$ref": "#/definitions/__schema50"
                                       },
                                       "progress": {
                                         "type": "array",
@@ -13541,6 +13552,9 @@
                   "decisionId": {
                     "$ref": "#/definitions/__schema2"
                   },
+                  "decision": {
+                    "$ref": "#/definitions/__schema49"
+                  },
                   "from": {
                     "$ref": "#/definitions/__schema6"
                   },
@@ -13839,6 +13853,10 @@
           ]
         },
         "__schema49": {
+          "type": "string",
+          "enum": ["wait", "continue"]
+        },
+        "__schema50": {
           "type": "object",
           "properties": {
             "run": {
@@ -13865,7 +13883,7 @@
             "modelLayers": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema50"
+                  "$ref": "#/definitions/__schema51"
                 }
               ]
             },
@@ -13884,7 +13902,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema51"
+                "$ref": "#/definitions/__schema52"
               }
             },
             "latest": {
@@ -13907,7 +13925,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema52"
+                "$ref": "#/definitions/__schema53"
               }
             },
             "messages": {
@@ -13917,7 +13935,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema53"
+                "$ref": "#/definitions/__schema54"
               }
             },
             "receipts": {
@@ -14233,7 +14251,7 @@
           ],
           "additionalProperties": false
         },
-        "__schema50": {
+        "__schema51": {
           "type": "object",
           "propertyNames": {
             "type": "string"
@@ -14242,7 +14260,7 @@
             "$ref": "#/definitions/__schema17"
           }
         },
-        "__schema51": {
+        "__schema52": {
           "type": "object",
           "properties": {
             "ref": {
@@ -14284,7 +14302,7 @@
           "required": ["ref", "sequence", "task", "after", "inputs", "context", "execution"],
           "additionalProperties": false
         },
-        "__schema52": {
+        "__schema53": {
           "type": "object",
           "properties": {
             "id": {
@@ -14355,7 +14373,7 @@
           "required": ["id", "target", "sender", "kind", "text", "state", "attempts"],
           "additionalProperties": false
         },
-        "__schema53": {
+        "__schema54": {
           "type": "object",
           "properties": {
             "id": {
@@ -14365,13 +14383,13 @@
               "$ref": "#/definitions/__schema6"
             },
             "to": {
-              "$ref": "#/definitions/__schema54"
-            },
-            "revision": {
               "$ref": "#/definitions/__schema55"
             },
-            "decision": {
+            "revision": {
               "$ref": "#/definitions/__schema56"
+            },
+            "decision": {
+              "$ref": "#/definitions/__schema49"
             },
             "requestDigest": {
               "$ref": "#/definitions/__schema15"
@@ -14401,7 +14419,7 @@
           "required": ["id", "from", "to", "revision", "requestDigest", "text"],
           "additionalProperties": false
         },
-        "__schema54": {
+        "__schema55": {
           "anyOf": [
             {
               "type": "string",
@@ -14412,17 +14430,13 @@
             }
           ]
         },
-        "__schema55": {
+        "__schema56": {
           "exclusiveMinimum": 0,
           "allOf": [
             {
               "$ref": "#/definitions/__schema3"
             }
           ]
-        },
-        "__schema56": {
-          "type": "string",
-          "enum": ["wait", "continue"]
         },
         "__schema57": {
           "type": "object",
@@ -14954,13 +14968,13 @@
             "assignments": {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema51"
+                "$ref": "#/definitions/__schema52"
               }
             },
             "messages": {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema52"
+                "$ref": "#/definitions/__schema53"
               }
             },
             "decisions": {
@@ -14990,7 +15004,7 @@
             "modelLayers": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema50"
+                  "$ref": "#/definitions/__schema51"
                 }
               ]
             },
@@ -27407,7 +27421,15 @@
           "type": "boolean"
         },
         "__schema7": {
-          "type": "boolean"
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "const": "blocking"
+            }
+          ]
         }
       }
     },
@@ -27742,6 +27764,9 @@
                       "decisionId": {
                         "$ref": "#/definitions/__schema2"
                       },
+                      "decision": {
+                        "$ref": "#/definitions/__schema36"
+                      },
                       "from": {
                         "$ref": "#/definitions/__schema6"
                       },
@@ -27772,7 +27797,7 @@
               "const": "status"
             },
             "state": {
-              "$ref": "#/definitions/__schema36"
+              "$ref": "#/definitions/__schema37"
             }
           },
           "required": ["kind", "state"],
@@ -27788,7 +27813,7 @@
             "messages": {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema47"
+                "$ref": "#/definitions/__schema48"
               }
             },
             "cursor": {
@@ -28040,7 +28065,7 @@
                             "default": "read",
                             "allOf": [
                               {
-                                "$ref": "#/definitions/__schema41"
+                                "$ref": "#/definitions/__schema42"
                               }
                             ]
                           },
@@ -28070,7 +28095,7 @@
                           "color": {
                             "allOf": [
                               {
-                                "$ref": "#/definitions/__schema40"
+                                "$ref": "#/definitions/__schema41"
                               }
                             ]
                           },
@@ -28128,7 +28153,7 @@
                   "type": "boolean"
                 },
                 "grants": {
-                  "$ref": "#/definitions/__schema43"
+                  "$ref": "#/definitions/__schema44"
                 },
                 "backend": {
                   "type": "string"
@@ -28320,13 +28345,13 @@
                                     "$ref": "#/definitions/__schema6"
                                   },
                                   "to": {
-                                    "$ref": "#/definitions/__schema48"
-                                  },
-                                  "revision": {
                                     "$ref": "#/definitions/__schema49"
                                   },
-                                  "decision": {
+                                  "revision": {
                                     "$ref": "#/definitions/__schema50"
+                                  },
+                                  "decision": {
+                                    "$ref": "#/definitions/__schema36"
                                   },
                                   "requestDigest": {
                                     "$ref": "#/definitions/__schema9"
@@ -29001,7 +29026,7 @@
                         "$ref": "#/definitions/__schema2"
                       },
                       "snapshot": {
-                        "$ref": "#/definitions/__schema36"
+                        "$ref": "#/definitions/__schema37"
                       },
                       "progress": {
                         "type": "array",
@@ -29870,6 +29895,10 @@
           ]
         },
         "__schema36": {
+          "type": "string",
+          "enum": ["wait", "continue"]
+        },
+        "__schema37": {
           "type": "object",
           "properties": {
             "run": {
@@ -29896,7 +29925,7 @@
             "modelLayers": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema37"
+                  "$ref": "#/definitions/__schema38"
                 }
               ]
             },
@@ -29906,7 +29935,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema39"
+                "$ref": "#/definitions/__schema40"
               }
             },
             "assignments": {
@@ -29915,7 +29944,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema45"
+                "$ref": "#/definitions/__schema46"
               }
             },
             "latest": {
@@ -29938,7 +29967,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema46"
+                "$ref": "#/definitions/__schema47"
               }
             },
             "messages": {
@@ -29948,7 +29977,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema47"
+                "$ref": "#/definitions/__schema48"
               }
             },
             "receipts": {
@@ -30264,20 +30293,20 @@
           ],
           "additionalProperties": false
         },
-        "__schema37": {
+        "__schema38": {
           "type": "object",
           "propertyNames": {
             "type": "string"
           },
           "additionalProperties": {
-            "$ref": "#/definitions/__schema38"
+            "$ref": "#/definitions/__schema39"
           }
         },
-        "__schema38": {
+        "__schema39": {
           "type": "string",
           "enum": ["personal", "project", "run"]
         },
-        "__schema39": {
+        "__schema40": {
           "type": "object",
           "properties": {
             "id": {
@@ -30292,7 +30321,7 @@
             "color": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema40"
+                  "$ref": "#/definitions/__schema41"
                 }
               ]
             },
@@ -30327,7 +30356,7 @@
                 "layer": {
                   "allOf": [
                     {
-                      "$ref": "#/definitions/__schema38"
+                      "$ref": "#/definitions/__schema39"
                     }
                   ]
                 },
@@ -30356,7 +30385,7 @@
               }
             },
             "access": {
-              "$ref": "#/definitions/__schema41"
+              "$ref": "#/definitions/__schema42"
             },
             "workspace": {
               "$ref": "#/definitions/__schema0"
@@ -30368,10 +30397,10 @@
               "$ref": "#/definitions/__schema4"
             },
             "lifetime": {
-              "$ref": "#/definitions/__schema42"
+              "$ref": "#/definitions/__schema43"
             },
             "grants": {
-              "$ref": "#/definitions/__schema43"
+              "$ref": "#/definitions/__schema44"
             },
             "origin": {
               "allOf": [
@@ -30431,7 +30460,7 @@
           ],
           "additionalProperties": false
         },
-        "__schema40": {
+        "__schema41": {
           "anyOf": [
             {
               "type": "string",
@@ -30452,19 +30481,19 @@
             }
           ]
         },
-        "__schema41": {
+        "__schema42": {
           "type": "string",
           "enum": ["read", "write"]
         },
-        "__schema42": {
+        "__schema43": {
           "type": "string",
           "enum": ["attached", "surviving"]
         },
-        "__schema43": {
+        "__schema44": {
           "type": "object",
           "properties": {
             "access": {
-              "$ref": "#/definitions/__schema41"
+              "$ref": "#/definitions/__schema42"
             },
             "tools": {
               "type": "array",
@@ -30497,7 +30526,7 @@
                   "description": "Exact child model overrides. Omit to use normal model selection.",
                   "allOf": [
                     {
-                      "$ref": "#/definitions/__schema44"
+                      "$ref": "#/definitions/__schema45"
                     }
                   ]
                 },
@@ -30521,13 +30550,13 @@
           "required": ["access", "tools", "workspaces", "inheritContext", "delegation"],
           "additionalProperties": false
         },
-        "__schema44": {
+        "__schema45": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/__schema1"
           }
         },
-        "__schema45": {
+        "__schema46": {
           "type": "object",
           "properties": {
             "ref": {
@@ -30569,7 +30598,7 @@
           "required": ["ref", "sequence", "task", "after", "inputs", "context", "execution"],
           "additionalProperties": false
         },
-        "__schema46": {
+        "__schema47": {
           "type": "object",
           "properties": {
             "id": {
@@ -30640,7 +30669,7 @@
           "required": ["id", "target", "sender", "kind", "text", "state", "attempts"],
           "additionalProperties": false
         },
-        "__schema47": {
+        "__schema48": {
           "type": "object",
           "properties": {
             "id": {
@@ -30650,13 +30679,13 @@
               "$ref": "#/definitions/__schema6"
             },
             "to": {
-              "$ref": "#/definitions/__schema48"
-            },
-            "revision": {
               "$ref": "#/definitions/__schema49"
             },
-            "decision": {
+            "revision": {
               "$ref": "#/definitions/__schema50"
+            },
+            "decision": {
+              "$ref": "#/definitions/__schema36"
             },
             "requestDigest": {
               "$ref": "#/definitions/__schema9"
@@ -30686,7 +30715,7 @@
           "required": ["id", "from", "to", "revision", "requestDigest", "text"],
           "additionalProperties": false
         },
-        "__schema48": {
+        "__schema49": {
           "anyOf": [
             {
               "type": "string",
@@ -30697,17 +30726,13 @@
             }
           ]
         },
-        "__schema49": {
+        "__schema50": {
           "exclusiveMinimum": 0,
           "allOf": [
             {
               "$ref": "#/definitions/__schema5"
             }
           ]
-        },
-        "__schema50": {
-          "type": "string",
-          "enum": ["wait", "continue"]
         },
         "__schema51": {
           "type": "object",
@@ -30765,10 +30790,10 @@
                     "$ref": "#/definitions/__schema4"
                   },
                   "lifetime": {
-                    "$ref": "#/definitions/__schema42"
+                    "$ref": "#/definitions/__schema43"
                   },
                   "grants": {
-                    "$ref": "#/definitions/__schema43"
+                    "$ref": "#/definitions/__schema44"
                   }
                 },
                 "required": ["ref", "workspace", "backend", "lifetime", "grants"],
@@ -30940,7 +30965,7 @@
                     "lifetime": {
                       "allOf": [
                         {
-                          "$ref": "#/definitions/__schema42"
+                          "$ref": "#/definitions/__schema43"
                         }
                       ]
                     },
@@ -30981,7 +31006,7 @@
                   "additionalProperties": false
                 },
                 "worker": {
-                  "$ref": "#/definitions/__schema39"
+                  "$ref": "#/definitions/__schema40"
                 }
               },
               "required": ["request", "worker"],
@@ -31593,19 +31618,19 @@
             "workers": {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema39"
+                "$ref": "#/definitions/__schema40"
               }
             },
             "assignments": {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema45"
+                "$ref": "#/definitions/__schema46"
               }
             },
             "messages": {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema46"
+                "$ref": "#/definitions/__schema47"
               }
             },
             "decisions": {
@@ -31635,7 +31660,7 @@
             "modelLayers": {
               "allOf": [
                 {
-                  "$ref": "#/definitions/__schema37"
+                  "$ref": "#/definitions/__schema38"
                 }
               ]
             },
@@ -38334,7 +38359,7 @@
             ]
           },
           "notify": {
-            "description": "In Pi, report back once all assignments launched by the coordinator have settled. Defaults to all; none leaves results available without an automatic coordinator turn.",
+            "description": "Pi resumes for blocking questions and once all watched assignments settle. Defaults to all. Use none to suppress automatic turns.",
             "allOf": [
               {
                 "$ref": "#/definitions/__schema11"
@@ -38889,7 +38914,7 @@
       "output": "pinata.surface-reply.v1"
     },
     "pinata_wait": {
-      "description": "Wait for exact assignments or the next pending completion. Set includeDecisions to return early with outstanding decision requests from the selected assignments or their descendants. Answer them with pinata_answer, then wait again. Aborting this wait leaves workers running.",
+      "description": "Wait for assignments or the next completion. Blocking questions interrupt the wait by default. Answer with pinata_answer, then wait again. Set includeDecisions to true for all questions or false for results only. Aborting the wait leaves workers running.",
       "input": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -38946,7 +38971,15 @@
             "type": "boolean"
           },
           "__schema4": {
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string",
+                "const": "blocking"
+              }
+            ]
           }
         }
       },
@@ -39235,7 +39268,15 @@
             "type": "boolean"
           },
           "__schema7": {
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string",
+                "const": "blocking"
+              }
+            ]
           }
         }
       },

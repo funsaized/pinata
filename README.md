@@ -165,9 +165,10 @@ use [`pinata runs` or `pinata view --latest`](#cli-reference).
 <details>
 <summary>When Pi notifies the coordinator</summary>
 
-By default, Pi notifies the coordinator when all assignments it's watching have
-ended, including failures and cancellations. The coordinator can keep working
-or wait for results. Results it already collected don't trigger another turn.
+Pi resumes an idle coordinator when a watched worker or a descendant needs an
+answer before it can continue. Pi also reports when all watched assignments
+end, including failures and cancellations. Questions and results the coordinator
+already collected don't trigger another turn.
 To skip automatic notification for new assignments, pass `notify: "none"`
 alongside `command` in `pinata_run`. Releasing a foreground wait leaves existing
 notifications in place.
@@ -774,10 +775,11 @@ The host supplies the sender identity. The receipt confirms durable recording;
 delivery and consumption remain separate observations. Reusing `messageId` with
 the same input returns the original receipt; changing its content rejects the
 retry. Messages arrive as attributed worker data and grant no command authority.
-Pi displays coordinator messages and includes them in its next provider request
-without starting an extra coordinator turn. Peer messages use the existing input
-queue, including its consumption checkpoints. Concurrent completion or cancellation
-can leave a recorded message unread.
+Pi displays messages to the coordinator and includes them in its next provider
+request. Progress updates and questions marked `"continue"` leave an idle
+coordinator alone. Peer messages use the existing input queue, including its
+consumption checkpoints. Concurrent completion or cancellation can leave a
+recorded message unread.
 
 Read retained messages with `pinata_status` and
 `{"query":{"kind":"messages","since":0}}`. The returned `cursor` is the next
@@ -802,14 +804,19 @@ the coordinator’s text in `answer`. Other workers keep running. A worker with
 independent work can use `"continue"` to return immediately and receive the answer
 as steering on the same assignment while it is active.
 
-The coordinator calls `pinata_wait` with `includeDecisions: true` and the exact
-`targets` from its launch receipt, or a list of `workers`. The wait returns
-`decision_requested` with outstanding questions from those assignments or their delegated
-children at any depth, including questions recorded before the wait began. Ordinary progress messages do not end the
-wait. A decision request never starts an idle coordinator turn. Use a decision-aware
-wait when a worker might block for an answer.
+In Pi, `pinata_wait` returns `decision_requested` when a selected assignment or
+one of its descendants needs an answer to proceed. This includes questions
+already open when the wait starts. If a queued assignment depends on a blocked
+worker, the wait reports that worker’s question and keeps the original result
+targets. For example, waiting for `scout/2` can surface a question from `scout/1`.
 
-Pass one or more returned `decisionId` values to `pinata_answer`, then wait again:
+Set `includeDecisions: true` to include questions from workers that are still
+working, or `false` to wait only for results. Embedded hosts and RPC clients
+default to results only. They can use `includeDecisions: "blocking"` for the
+same behavior as Pi.
+
+Use `pinata_answer` with the exact `decisionId` from the question, then wait
+again. Ordinary steering leaves a blocking question open.
 
 ```json
 {
@@ -1503,8 +1510,8 @@ stopping workers. To stop the work itself, send `stop`.
 ### Decide who presents completion notices
 
 RPC `spawn` and `execute` default to `notify: "none"`. Set `notify: "all"` if
-you want Pi to watch the assignments and announce completion. Reading a result
-leaves its notice alone. If your integration takes responsibility for presenting
+you want Pi to resume for blocking questions and announce completion. Reading
+a result leaves its notice alone. If your integration takes responsibility for presenting
 a particular notice, use `consume` to record that decision under its recipient
 label. Pi skips acknowledged notices in automatic completion watches.
 

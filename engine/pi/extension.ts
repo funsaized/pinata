@@ -203,7 +203,12 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           return created.runtime
             .deliverNotifications(created.caller, { notificationId })
             .then(() => {
-              if (event.transition.kind === "settled") active?.completion.wake();
+              if (
+                event.transition.kind === "settled" ||
+                (event.transition.kind === "message_sent" &&
+                  event.transition.message.decision === "wait")
+              )
+                active?.completion.wake();
             })
             .catch((error: unknown) => report(active?.context ?? context, error));
         });

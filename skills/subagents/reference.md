@@ -39,9 +39,10 @@ the ID `scout`. To message it, call the same tool with the following command.
 
 `pinata_steer` takes `worker`, `messageId`, `text` and optional `requestId` for the
 current assignment. `pinata_wait` selects workers or exact `targets`. Use `next: true`
-for the next pending completion. Aborting a wait leaves workers running. If
-workers may need a decision, pass `includeDecisions: true`. On
-`decision_requested`, send the returned `decisionId` and answer text in
+for the next pending completion. Aborting a wait leaves workers running.
+Blocking questions interrupt the wait. Set `includeDecisions: true` to include
+questions marked `"continue"`. On `decision_requested`, send the returned
+`decisionId` and answer text in
 `pinata_answer`'s `answers` array, then wait for the remaining targets.
 
 `pinata_status` supports exact results/conversations, receipts, events, configuration,

@@ -481,7 +481,7 @@ async function fixture(
     sessionManager: manager,
     resourceLoader: loader,
     settingsManager: settings,
-    tools: options.coordinatorTools ? ["pinata_run", "pinata_wait"] : [],
+    tools: options.coordinatorTools ? ["pinata_run", "pinata_wait", "pinata_answer"] : [],
   });
   const notices: string[] = [];
   const autocomplete: AutocompleteProviderFactory[] = [];
@@ -2326,6 +2326,294 @@ test(
   },
 );
 
+for (const timing of ["idle", "busy"] as const)
+  test(
+    `a watched worker asks while the coordinator is ${timing} and returns its result after one answer`,
+    { timeout: 20_000 },
+    async (t) => {
+      const ask = deferred();
+      const working = deferred();
+      const yieldTurn = deferred();
+      const finish = deferred();
+      const answered = deferred();
+      const collected = deferred();
+      let coordinatorTurns = 0;
+      let workerTurns = 0;
+      const f = await fixture(t, {
+        coordinatorTools: true,
+        respond: async (context) => {
+          if (!getCurrentTools(context.messages).some((tool) => tool.name === "pinata_run")) {
+            if (++workerTurns === 1) {
+              await ask.promise;
+              return fauxAssistantMessage([
+                fauxToolCall("pinata_message", {
+                  messageId: "format",
+                  decision: "wait",
+                  text: "Use JSON?",
+                }),
+              ]);
+            }
+            assert.match(JSON.stringify(context.messages), /Use JSON lines/);
+            answered.resolve();
+            await finish.promise;
+            return fauxAssistantMessage("Format chosen.");
+          }
+          switch (++coordinatorTurns) {
+            case 1:
+              return fauxAssistantMessage([
+                fauxToolCall("pinata_run", {
+                  command: {
+                    kind: "launch",
+                    workers: [{ agent: "scout", task: "Check the format" }],
+                  },
+                }),
+              ]);
+            case 2:
+              working.resolve();
+              if (timing === "busy") await yieldTurn.promise;
+              return fauxAssistantMessage("Waiting for the scout.");
+            case 3: {
+              const messages = JSON.stringify(context.messages);
+              assert.match(messages, /Use JSON\?/);
+              const decisionId = messages.match(/worker-message:[a-f0-9]{64}/)?.[0];
+              assert(decisionId);
+              return fauxAssistantMessage([
+                fauxToolCall("pinata_answer", {
+                  answers: [{ decisionId, text: "Use JSON lines." }],
+                }),
+              ]);
+            }
+            case 4:
+              return fauxAssistantMessage("Answered.");
+            default:
+              assert.match(JSON.stringify(context.messages), /Format chosen/);
+              collected.resolve();
+              return fauxAssistantMessage("Collected.");
+          }
+        },
+      });
+      t.after(() => {
+        ask.resolve();
+        yieldTurn.resolve();
+        finish.resolve();
+      });
+      const prompt = f.session.prompt("Send the scout.");
+      await working.promise;
+      if (timing === "idle") await prompt;
+      ask.resolve();
+      if (timing === "busy") {
+        const host = f.hosts[0];
+        const waiting = await host.runtime.wait(
+          { includeDecisions: "blocking" },
+          host.caller,
+          t.signal,
+        );
+        assert.equal(waiting.status, "decision_requested");
+        assert.equal(coordinatorTurns, 2);
+        yieldTurn.resolve();
+        await prompt;
+      }
+      await answered.promise;
+      await f.session.agent.waitForIdle();
+      assert.equal(coordinatorTurns, 4);
+      finish.resolve();
+      await collected.promise;
+      await f.session.agent.waitForIdle();
+      assert.equal(coordinatorTurns, 5);
+      assert.equal(workerTurns, 2);
+      assert.deepEqual(f.errors, []);
+    },
+  );
+
+test(
+  "only unseen blocking questions on watched work can resume Pi",
+  { timeout: 20_000 },
+  async (t) => {
+    const running = deferred();
+    const finish = deferred();
+    const f = await fixture(t, {
+      respond: async () => {
+        running.resolve();
+        await finish.promise;
+        return fauxAssistantMessage("Finished.");
+      },
+    });
+    t.after(() => finish.resolve());
+    const host = f.hosts[0];
+    // Keep the reconstructed watches separate from the live extension.
+    const manager = SessionManager.inMemory(host.workspace);
+    const context = { ...f.session.extensionRunner.createContext(), sessionManager: manager };
+    const options = {
+      pi: {
+        appendEntry: (type: string, data: unknown) => {
+          manager.appendCustomEntry(type, data);
+        },
+        sendMessage: () => {
+          throw new Error("Only inspecting readiness");
+        },
+      },
+      context: () => context,
+      snapshot: () => host.source.snapshot().snapshot,
+    };
+    const completion = new CoordinatorCompletion(options);
+    const launch = await invokeCoordinatorTool(
+      "pinata_run",
+      { command: { kind: "launch", workers: [{ agent: "scout", task: "Inspect" }] } },
+      "launch",
+      host.source,
+    );
+    assert(
+      launch.status === "ok" &&
+        launch.response.method === "execute" &&
+        launch.response.result.status === "accepted",
+    );
+    await running.promise;
+    const port = host.runtime.bindMessages(launch.response.result.assignments[0]);
+    await port.send({ messageId: "progress", text: "Working" });
+    await port.send({ messageId: "optional", decision: "continue", text: "Include examples?" });
+    const wait = invokeCoordinatorTool("pinata_wait", {}, "wait", host.source, t.signal);
+    const answer = port.send(
+      { messageId: "needed", decision: "wait", text: "Which format?" },
+      t.signal,
+    );
+    const reply = await wait;
+    assert(reply.status === "ok" && reply.response.method === "wait");
+    const decisions = reply.response.result.decisions ?? [];
+    assert.deepEqual(
+      decisions.map((q) => q.question),
+      ["Which format?"],
+    );
+    completion.record("pinata_run", { notify: "none" }, launch);
+    assert.equal(completion.ready(), undefined);
+    completion.record("pinata_run", {}, launch);
+    completion.pause(true);
+    assert.equal(completion.ready(), undefined);
+    completion.pause(false);
+    const message = completion.ready();
+    assert(message);
+    assert.deepEqual(message.details, {
+      run: host.caller.run,
+      decisions: [decisions[0].decisionId],
+    });
+    manager.appendCustomMessageEntry(
+      message.customType,
+      message.content,
+      message.display,
+      message.details,
+    );
+    assert.equal(new CoordinatorCompletion(options).ready(), undefined);
+    const request = port.send(
+      { messageId: "another", decision: "wait", text: "Which path?" },
+      t.signal,
+    );
+    const second = await invokeCoordinatorTool("pinata_wait", {}, "again", host.source, t.signal);
+    assert(second.status === "ok" && second.response.method === "wait");
+    assert.equal(second.response.result.decisions?.length, 2);
+    assert(completion.ready());
+    completion.record("pinata_wait", {}, second);
+    assert.equal(new CoordinatorCompletion(options).ready(), undefined);
+    await invokeCoordinatorTool(
+      "pinata_answer",
+      {
+        answers: second.response.result.decisions?.map(({ decisionId }) => ({
+          decisionId,
+          text: "Answer",
+        })),
+      },
+      "answers",
+      host.source,
+      t.signal,
+    );
+    await Promise.all([answer, request]);
+    finish.resolve();
+    await host.runtime.wait({}, host.caller, t.signal);
+    assert.deepEqual(f.errors, []);
+  },
+);
+
+test(
+  "waiting on a queued follow-up surfaces its predecessor's blocking question and preserves the result target",
+  { timeout: 20_000 },
+  async (t) => {
+    const ask = deferred();
+    const f = await fixture(t, {
+      respond: async (_context, _options, state) => {
+        if (state.callCount === 1) {
+          await ask.promise;
+          return fauxAssistantMessage([
+            fauxToolCall("pinata_message", {
+              messageId: "policy",
+              decision: "wait",
+              text: "Skip errors?",
+            }),
+          ]);
+        }
+        return fauxAssistantMessage("Done.");
+      },
+    });
+    t.after(() => ask.resolve());
+    await f.session.prompt("@scout Check parser.");
+    const host = f.hosts[0];
+    const follow = await host.runtime.execute(
+      {
+        requestId: "follow",
+        command: { kind: "follow_up", worker: "scout", messageId: "next", text: "Review docs." },
+      },
+      host.caller,
+    );
+    assert.equal(follow.status, "accepted");
+    const waiting = invokeCoordinatorTool(
+      "pinata_wait",
+      { workers: ["scout"] },
+      "wait",
+      host.source,
+      t.signal,
+    );
+    ask.resolve();
+    const response = await waiting;
+    assert(response.status === "ok" && response.response.method === "wait");
+    const wait = response.response.result;
+    assert.deepEqual(wait.targets, follow.assignments);
+    assert.equal(wait.status, "decision_requested");
+    const [question] = wait.decisions ?? [];
+    assert.equal(question.decision, "wait");
+    assert.equal(question.from.assignment, 1);
+    const again = await invokeCoordinatorTool(
+      "pinata_wait",
+      { targets: follow.assignments },
+      "again",
+      host.source,
+      t.signal,
+    );
+    assert(again.status === "ok" && again.response.method === "wait");
+    assert.deepEqual(again.response.result.decisions, [question]);
+    const stop = new AbortController();
+    const resultsOnly = invokeCoordinatorTool(
+      "pinata_wait",
+      { includeDecisions: false },
+      "quiet",
+      host.source,
+      stop.signal,
+    );
+    await nextTurn();
+    stop.abort();
+    const released = await resultsOnly;
+    assert(released.status === "ok" && released.response.method === "wait");
+    assert.equal(released.response.result.status, "aborted");
+    await invokeCoordinatorTool(
+      "pinata_answer",
+      { answers: [{ decisionId: question.decisionId, text: "Skip them." }] },
+      "answer",
+      host.source,
+      t.signal,
+    );
+    const result = await host.runtime.wait({}, host.caller, t.signal);
+    assert.equal(result.results[0].ref.assignment, 2);
+    assert.equal(result.results[0].summary, "Done.");
+    assert.deepEqual(f.errors, []);
+  },
+);
+
 test(
   "Pi returns a worker's decision to a foreground wait and delivers the coordinator's answer in the same assignment",
   { timeout: 30_000 },
@@ -2358,7 +2646,7 @@ test(
       );
       return surfaceReplySchema.parse(result.details);
     };
-    const waited = await invoke("pinata_wait", { includeDecisions: true });
+    const waited = await invoke("pinata_wait", {});
     assert(waited.status === "ok" && waited.response.method === "wait");
     assert.equal(waited.response.result.status, "decision_requested");
     const [question] = waited.response.result.decisions ?? [];

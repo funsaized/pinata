@@ -182,6 +182,21 @@ export function decisionInScope(
   return false;
 }
 
+// A queued follow-up can be waiting on an earlier assignment. Keep the
+// requested result targets exact, but surface questions that block their start.
+export function blockingDecisionScope(state: CoreState, targets: ReadonlySet<string>): Set<string> {
+  const scope = new Set(targets);
+  for (const key of scope) {
+    const assignment = state.assignments[key];
+    if (assignment.execution.phase !== "queued" || Object.hasOwn(state.cancelled, key)) continue;
+    for (const ref of assignment.after) {
+      const predecessor = assignmentKey(ref);
+      if (state.assignments[predecessor].execution.phase !== "ended") scope.add(predecessor);
+    }
+  }
+  return scope;
+}
+
 export function prepareDecisionAnswers(
   state: CoreState,
   answers: DecisionAnswer[],

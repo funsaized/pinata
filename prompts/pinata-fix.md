@@ -10,7 +10,7 @@ Use the shared checkout by default or a worktree for patch isolation. Inspect
 the changes, run relevant checks and request review when useful. Use `send` for
 steering or a follow-up and `launch` for another batch.
 
-If a worker may block on a question, call `pinata_wait` with
-`includeDecisions: true`, answer with `pinata_answer` and wait again. Otherwise
-you can keep working or yield for the automatic batch return. Check failures,
-cancellations and cleanup. Decide acceptance and delivery from the evidence.
+Keep working or wait with `pinata_wait`. When a worker blocks on a question,
+answer with `pinata_answer` using its `decisionId`, then resume the wait.
+Check failures, cancellations and cleanup. Decide acceptance and delivery
+from the evidence.

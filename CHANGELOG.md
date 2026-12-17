@@ -2,6 +2,9 @@
 
 ## 0.2.4 (unreleased)
 
+- Blocking questions now interrupt `pinata_wait` by default. In Pi, a watched
+  worker can wake an idle coordinator for an answer. Progress updates and
+  questions that let the worker keep going stay quiet.
 - Breaking change. Piñata no longer stores or injects worker or project notes.
   Remove `memory` from grants and worker requests, and `pinata.memory` from agent
   definitions. The memory tools and `/pinata-memory` command are gone.

@@ -124,7 +124,8 @@ export function batchSummary(results: ResultCard[]): string {
 
 export function waitSummary(wait: WaitResult): string {
   const questions = (wait.decisions ?? []).map(
-    ({ from, question }) => `? ${assignmentName(from)}: ${preview(question)}`,
+    ({ from, question, decision }) =>
+      `? ${assignmentName(from)}${decision === "continue" ? " (still working)" : ""}: ${preview(question)}`,
   );
   const rows = [];
   if (wait.status === "decision_requested")

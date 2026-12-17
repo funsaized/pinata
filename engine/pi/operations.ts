@@ -78,7 +78,7 @@ export const coordinatorTools: readonly ToolOperation[] = [
         .enum(["all", "none"])
         .optional()
         .describe(
-          "In Pi, report back once all assignments launched by the coordinator have settled. Defaults to all; none leaves results available without an automatic coordinator turn.",
+          "Pi resumes for blocking questions and once all watched assignments settle. Defaults to all. Use none to suppress automatic turns.",
         ),
     }),
     request: ({ requestId, command }, callId) => ({
@@ -114,9 +114,9 @@ export const coordinatorTools: readonly ToolOperation[] = [
   {
     name: "pinata_wait",
     description:
-      "Wait for exact assignments or the next pending completion. Set includeDecisions to return early with outstanding decision requests from the selected assignments or their descendants. Answer them with pinata_answer, then wait again. Aborting this wait leaves workers running.",
+      "Wait for assignments or the next completion. Blocking questions interrupt the wait by default. Answer with pinata_answer, then wait again. Set includeDecisions to true for all questions or false for results only. Aborting the wait leaves workers running.",
     schema: waitRequestSchema,
-    request: (value) => ({ method: "wait", input: value }),
+    request: (value) => ({ method: "wait", input: { includeDecisions: "blocking", ...value } }),
   },
   {
     name: "pinata_status",

@@ -66,9 +66,11 @@ an exact assignment. Even a cancelled assignment can release dependents once
 cleanup is confirmed. Later follow-ups never retarget earlier edges. Transfer
 code through shared files or Git.
 
-If workers may need a decision, pass `includeDecisions: true` to `pinata_wait`.
+Blocking questions interrupt `pinata_wait` by default. Watched workers and their
+descendants can also wake an idle coordinator for an answer. Set
+`includeDecisions: true` to include questions marked `"continue"`.
 On `decision_requested`, answer one or more questions with `pinata_answer` using
-their exact `decisionId` values, then wait again for the outstanding work.
+their exact `decisionId` values, then wait again. Steering leaves the question open.
 Workers ask with `pinata_message`. Use `decision: "wait"` when blocked or
 `decision: "continue"` to keep working and receive steering on the same assignment.
 
