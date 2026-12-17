@@ -388,6 +388,17 @@ test(
     const publisher = new ProcessSignals(handle.identity, "coordinator", join(incoming, "missing"));
     try {
       assert(publisher.diagnostic);
+      // A new watcher can miss the first write on macOS. Probe before connecting
+      // the relay and let duplicate events drain before measuring the real write.
+      const probe = join(incoming, "ready.json");
+      await until(async () => {
+        assert.equal(reader.diagnostic, undefined);
+        if (reader.version === 0) await writeFile(probe, "{}");
+        const observed = reader.version;
+        await delay(100);
+        return observed > 0 && reader.version === observed;
+      }, "control file watcher readiness");
+
       const file = join(incoming, "0000000000000001.json");
       const before = reader.version;
       await writeFile(file, "{}");
