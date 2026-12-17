@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.4 (unreleased)
+
+- Breaking change. Piñata no longer stores or injects worker or project notes.
+  Remove `memory` from grants and worker requests, and `pinata.memory` from agent
+  definitions. The memory tools and `/pinata-memory` command are gone.
+- Finish active runs before upgrading. Use the previous version to inspect runs
+  that contain the old grants. Existing notes stay on disk. Follow-ups still
+  restore the worker’s Pi conversation.
+
 ## 0.2.3
 
 - Steering messages reach workers sooner during team launch and while other
