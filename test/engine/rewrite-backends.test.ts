@@ -254,11 +254,11 @@ test(
               ? { summary: "Malformed report", data: { unexpected: true } }
               : {
                   summary: "Typed result",
-                  data: { expectedRevision: 0, text: "This is report data only" },
+                  data: { cursor: "report-only" },
                 },
           ),
         ]),
-      { outputType: "pinata.memory-edit.v1" },
+      { outputType: "pinata.tool-page-request.v1" },
     );
     const accepted = await world.runtime.execute(
       {
@@ -279,7 +279,7 @@ test(
     const report = JSON.parse(
       Buffer.from(await verifyArtifact(world.storeDirectory, result.report)).toString("utf8"),
     );
-    assert.deepEqual(report.data, { expectedRevision: 0, text: "This is report data only" });
+    assert.deepEqual(report.data, { cursor: "report-only" });
     assert(result.reportingError);
   },
 );

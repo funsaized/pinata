@@ -81,7 +81,6 @@ const grants = {
   tools: ["read", "write"],
   workspaces: ["shared" as const],
   inheritContext: false,
-  memory: { scope: "none" as const, access: "read" as const },
   delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
 };
 const caller: CallerAuthority = { id: "user", kind: "coordinator", run: "run", grants };

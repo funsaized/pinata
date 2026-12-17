@@ -44,7 +44,6 @@ const grants: Grants = {
   tools: ["read", "write"],
   workspaces: ["shared", "worktree"],
   inheritContext: false,
-  memory: { scope: "none", access: "read" },
   delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
 };
 const caller: CallerAuthority = {

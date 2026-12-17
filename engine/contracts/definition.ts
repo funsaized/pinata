@@ -3,7 +3,6 @@ import {
   accessSchema,
   digestSchema,
   idSchema,
-  memorySchema,
   modelSchema,
   revisionSchema,
   textSchema,
@@ -50,7 +49,6 @@ export const definitionSchema = z.strictObject({
       fallbacks: z.array(modelSchema).max(5).default([]),
       color: agentColorSchema.optional(),
       inheritContext: z.enum(["none", "parent"]).default("none"),
-      memory: memorySchema.default({ scope: "none", access: "read" }),
       delegation: z.strictObject({ maxDepth: revisionSchema }).default({ maxDepth: 0 }),
       // Retained definitions may contain this former completion-capture policy.
       checkpoint: z.enum(["completion", "none"]).optional(),
@@ -61,7 +59,6 @@ export const definitionSchema = z.strictObject({
       skills: [],
       fallbacks: [],
       inheritContext: "none",
-      memory: { scope: "none", access: "read" },
       delegation: { maxDepth: 0 },
     }),
 });

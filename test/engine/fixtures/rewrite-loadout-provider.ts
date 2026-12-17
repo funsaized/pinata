@@ -14,18 +14,7 @@ export function installLoadoutProvider(runtime: ModelRuntime, agentDir?: string)
       if (agentDir) await appendFile(join(agentDir, "turns.jsonl"), JSON.stringify(context) + "\n");
       const latestUser = context.messages.findLastIndex((message) => message.role === "user");
       const current = context.messages.slice(latestUser);
-      if (JSON.stringify(current[0]).includes("remember-fixture")) {
-        if (
-          !current.some(
-            (message) => message.role === "toolResult" && message.toolName === "pinata_memory_edit",
-          )
-        )
-          return fauxAssistantMessage([
-            fauxToolCall("pinata_memory_edit", {
-              expectedRevision: 0,
-              text: "retained-fixture-note",
-            }),
-          ]);
+      if (JSON.stringify(current[0]).includes("read-skill-fixture")) {
         if (
           !current.some((message) => message.role === "toolResult" && message.toolName === "read")
         ) {

@@ -233,7 +233,6 @@ export async function withDemoFleet(view: (source: RuntimeSource) => Promise<voi
       tools: [],
       workspaces: ["shared"],
       inheritContext: false,
-      memory: { scope: "none", access: "read" },
       delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
     },
   };

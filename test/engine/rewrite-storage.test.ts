@@ -352,7 +352,6 @@ test("large team records retain the canonical digest across batches and saved pr
       tools: ids.slice(0, i % ids.length),
       workspaces: ["shared"],
       inheritContext: Boolean(i % 2),
-      memory: { scope: "none", access: "read" },
       delegation: {
         maxDepth: 1,
         agents: [],

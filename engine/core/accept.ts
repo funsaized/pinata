@@ -220,16 +220,6 @@ export function checkResolvedWorker(
       "capability_denied",
       `Worker grants exceed caller authority for ${worker.id}`,
     );
-  if (
-    worker.grants.memory.scope !== "none" &&
-    (grants.memory.scope !== worker.grants.memory.scope ||
-      (worker.grants.memory.access === "write" && grants.memory.access !== "write"))
-  )
-    throw new DomainError(
-      "capability_denied",
-      `Memory scope is not granted to ${worker.id}`,
-      "memory",
-    );
   const delegation = worker.grants.delegation;
   if (
     delegation.maxDepth > grants.delegation.maxDepth ||
@@ -281,13 +271,6 @@ export function checkResolvedWorker(
     );
   if (request.inheritContext === "parent" && !worker.grants.inheritContext)
     throw new DomainError("capability_denied", "Parent context is not granted", "inheritContext");
-  if (
-    request.memory &&
-    request.memory.scope !== "none" &&
-    (request.memory.scope !== worker.grants.memory.scope ||
-      (request.memory.access === "write" && worker.grants.memory.access !== "write"))
-  )
-    throw new DomainError("capability_denied", "Requested memory access is not granted", "memory");
   if ((request.delegation?.maxDepth ?? 0) > worker.grants.delegation.maxDepth)
     throw new DomainError(
       "capability_denied",

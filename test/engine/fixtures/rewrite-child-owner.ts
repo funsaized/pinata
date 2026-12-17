@@ -29,7 +29,6 @@ export async function openChildRecoveryHost(directory: string): Promise<Host> {
       tools: ["read"],
       workspaces: ["shared"],
       inheritContext: false,
-      memory: { scope: "none", access: "read" },
       delegation: { maxDepth: 1, agents: ["leaf"], tools: ["read"], workspaces: ["shared"] },
     },
   });

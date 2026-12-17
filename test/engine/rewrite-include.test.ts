@@ -113,7 +113,6 @@ async function fixture(t: TestContext) {
           tools: access === "read" ? ["read"] : ["read", "write"],
           workspaces: ["worktree"],
           inheritContext: false,
-          memory: { scope: "none", access: "read" },
           delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
         },
       }),

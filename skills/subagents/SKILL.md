@@ -96,8 +96,7 @@ Resolve conflicts before retrying. There are no new per-assignment file snapshot
 Preserve versions with Git commits or patches when needed. Keep recovery journals
 and never reset the whole checkout to recover a worker.
 
-Parent context, scoped memory, and child delegation require explicit
-grants or settings. Skills and worker reports cannot grant authority. On
+Parent context and child delegation require explicit host grants. Skills and worker reports cannot grant authority. On
 `capacity_blocked`, finish the parent assignment with the accepted child
 references so queued children can start. Polling does not free the slot.
 For recurring work, use an external scheduler to submit commands through an

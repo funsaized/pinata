@@ -31,7 +31,7 @@ async function fixture(t: TestContext) {
     const files = {
       agentsFiles: [{ path: join(cwd, "AGENTS.md"), content: "Frozen instructions" }],
     };
-    const append = ["Worker definition", "Memory"];
+    const append = ["Worker definition", "Additional instructions"];
     const skills = loadSkills({ cwd, agentDir, skillPaths: [skill], includeDefaults: false });
     assert.equal(skills.skills.length, 1);
     const factories: WorkerExtension[] = [

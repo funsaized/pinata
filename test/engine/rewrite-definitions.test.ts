@@ -52,7 +52,6 @@ const capabilities: BackendCapabilities = {
   surviving: false,
   cleanup: "confirmed",
   skills: true,
-  memory: true,
   fallbacks: true,
 };
 const caller: CallerAuthority = {
@@ -64,7 +63,6 @@ const caller: CallerAuthority = {
     tools: ["read", "edit"],
     workspaces: ["shared", "worktree"],
     inheritContext: true,
-    memory: { scope: "worker", access: "write" },
     delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
   },
 };

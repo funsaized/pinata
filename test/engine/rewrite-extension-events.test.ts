@@ -285,7 +285,6 @@ test(
       tools: ["read"],
       workspaces: ["shared"],
       inheritContext: false,
-      memory: { scope: "none", access: "read" },
       delegation: { maxDepth: 3, agents: ["fixture"], tools: ["read"], workspaces: ["shared"] },
     };
     const world = await surfaceFixture(t, { execution: true, backend: scripted.backend, grants });

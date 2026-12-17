@@ -9,13 +9,12 @@ import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { openHost } from "../../engine/host/index.ts";
 import { processArtifacts } from "../../engine/backends/process-transport.ts";
 import { freezeConversationSeed } from "../../engine/context/conversation.ts";
-import { MemoryStore } from "../../engine/memory/index.ts";
 import { type ArtifactRef, type SessionCheckpoint } from "../../engine/contracts/index.ts";
 import { installLoadoutProvider } from "./fixtures/rewrite-loadout-provider.ts";
 
 for (const backend of ["in-process", "process"] as const)
   test(
-    `host resolves frozen skills, scoped memory, fresh instructions and parent context through ${backend}`,
+    `host resolves frozen skills, fresh instructions and parent context through ${backend}`,
     {
       skip: backend === "process" && !["linux", "darwin"].includes(process.platform),
       timeout: 40_000,
@@ -43,7 +42,6 @@ pinata:
   access: read
   skills: [./frozen-skill]
   inheritContext: parent
-  memory: { scope: project-agent, access: write }
 ---
 definition-instructions
 `,
@@ -87,7 +85,6 @@ definition-instructions
           tools: ["read"],
           workspaces: ["shared"],
           inheritContext: true,
-          memory: { scope: "project-agent", access: "write" },
           delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
         },
       });
@@ -152,7 +149,7 @@ definition-instructions
             kind: "follow_up",
             worker: "reader",
             messageId: "next",
-            text: "remember-fixture",
+            text: "read-skill-fixture",
           },
         },
         host.caller,
@@ -167,18 +164,12 @@ definition-instructions
       );
       const turns = (await readFile(join(agentDir, "turns.jsonl"), "utf8")).trim().split("\n");
       const last = turns.at(-1) ?? "";
+      assert.match(last, /first-fixture/);
       assert.match(last, /fresh-project-instructions/);
       assert.match(last, /frozen-body/);
       assert.doesNotMatch(last, /changed-description|changed-body/);
       const status = await host.runtime.query({ kind: "status" }, host.caller);
       assert(status.kind === "status");
-      const memory = await MemoryStore.open({
-        project: workspace,
-        run: host.caller.run,
-        worker: status.state.workers.reader,
-      });
-      assert.equal((await memory.read()).value?.text, "retained-fixture-note");
-      assert.equal((await memory.read()).revision, 1);
       assert.equal(status.state.workers.reader.access, "read");
       assert.deepEqual(status.state.workers.reader.tools, ["read"]);
     },

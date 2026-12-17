@@ -109,7 +109,6 @@ test("replacement tool guard applies frozen grants to direct and nested calls", 
     tools: ["read", "write"],
     workspaces: ["shared"],
     inheritContext: false,
-    memory: { scope: "none", access: "read" },
     delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
   };
   const worker = frozenWorkerSchema.parse({

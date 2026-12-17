@@ -14,7 +14,6 @@ export * from "./application.ts";
 export * from "./surface.ts";
 export * from "./loadout.ts";
 export * from "./context.ts";
-export * from "./memory.ts";
 export * from "./delegation.ts";
 
 export * from "./pages.ts";

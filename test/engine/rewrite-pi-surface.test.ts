@@ -61,7 +61,6 @@ import {
   type Grants,
 } from "../../engine/contracts/index.ts";
 import { toolContentBytes } from "../../engine/sources/pages.ts";
-import { MemoryStore } from "../../engine/memory/index.ts";
 import {
   batchMessageType,
   completionWatchType,
@@ -1033,117 +1032,6 @@ test(
     await f.session.prompt(`/pinata-retry ${token}`);
     assert.match(f.errors.pop() ?? "", /integrity check/);
     assert.equal(host.source.snapshot().snapshot.latest.scout, 4);
-  },
-);
-
-test(
-  "Pi memory commands inspect, edit and clear frozen scopes with CAS and no model turn",
-  { timeout: 30_000 },
-  async (t) => {
-    const grants: Grants = {
-      access: "read",
-      tools: ["read", "grep", "find", "ls"],
-      workspaces: ["shared"],
-      inheritContext: false,
-      memory: { scope: "project-agent", access: "write" },
-      delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
-    };
-    const f = await fixture(t, { grants });
-    await f.session.prompt("/pinata-memory inspect missing");
-    assert.match(f.errors.pop() ?? "", /No worker missing/);
-    const host = f.hosts[0];
-    assert(host);
-    const created = await host.runtime.execute(
-      {
-        requestId: "memory-workers",
-        command: {
-          kind: "create",
-          workers: [
-            {
-              id: "writer",
-              agent: "scout",
-              task: "memory writer",
-              memory: { scope: "project-agent", access: "write" },
-            },
-            {
-              id: "reader",
-              agent: "scout",
-              task: "memory reader",
-              memory: { scope: "project-agent", access: "read" },
-            },
-            { id: "absent", agent: "scout", task: "no memory" },
-          ],
-        },
-      },
-      host.caller,
-    );
-    assert.equal(created.status, "accepted", JSON.stringify(created));
-    assert.equal(
-      (await host.runtime.wait({}, host.caller, AbortSignal.timeout(20_000))).status,
-      "settled",
-    );
-    const workers = structuredClone(host.source.snapshot().snapshot.workers);
-    const store = await MemoryStore.open({
-      project: host.workspace,
-      run: host.caller.run,
-      worker: workers.writer,
-    });
-    const calls = f.faux.state.callCount;
-    const displayed = () =>
-      f.manager.getEntries().flatMap((entry) => {
-        if (entry.type !== "custom_message" || entry.customType !== "pinata.memory.v1") return [];
-        assert.equal(typeof entry.content, "string");
-        return [JSON.parse(String(entry.content))];
-      });
-    f.session.extensionRunner.getUIContext().setEditorText("");
-    await f.session.prompt("/pinata-memory inspect writer");
-    assert.equal(
-      displayed().at(-1)?.revision,
-      0,
-      JSON.stringify({ errors: f.errors, entries: displayed() }),
-    );
-    assert.equal(displayed().at(-1)?.value, null);
-    await assert.rejects(readFile(join(store.directory, "head.json")), { code: "ENOENT" });
-
-    const input = { expectedRevision: 0, text: "retained\nUnicode 🪅", data: { checked: true } };
-    await f.session.prompt(`/pinata-memory edit writer ${JSON.stringify(input)}`);
-    assert.equal(displayed().at(-1)?.revision, 1);
-    assert.deepEqual((await store.read()).value, { text: input.text, data: input.data });
-    await f.session.prompt("/pinata-memory inspect reader");
-    assert.equal(displayed().at(-1)?.revision, 1);
-
-    const conflict = `/pinata-memory edit writer ${JSON.stringify({ ...input, text: "stale" })}`;
-    await f.session.prompt(conflict);
-    assert.match(f.errors.pop() ?? "", /expected 0, found 1/);
-    assert.equal(f.draft(), conflict);
-    assert.equal((await store.read()).revision, 1);
-    f.session.extensionRunner.getUIContext().setEditorText("a newer user draft");
-    await f.session.prompt("/pinata-memory clear writer 0");
-    assert.match(f.errors.pop() ?? "", /expected 0, found 1/);
-    assert.equal(f.draft(), "a newer user draft");
-
-    await f.session.prompt(`/pinata-grants ${JSON.stringify(grants)}`);
-    await f.session.prompt(
-      `/pinata-memory edit reader ${JSON.stringify({ expectedRevision: 1, text: "ungranted" })}`,
-    );
-    assert.match(f.errors.pop() ?? "", /explicit scoped memory write grant/);
-    await f.session.prompt("/pinata-memory clear reader 1");
-    assert.match(f.errors.pop() ?? "", /explicit scoped memory write grant/);
-    await f.session.prompt("/pinata-memory inspect absent");
-    assert.match(f.errors.pop() ?? "", /no retained-memory grant/);
-    await f.session.prompt("/pinata-memory clear writer 1");
-    assert.equal(displayed().at(-1)?.revision, 2);
-    assert.equal(displayed().at(-1)?.value, null);
-    assert.deepEqual(
-      (await store.history()).map(({ revision, value }) => ({ revision, value })),
-      [
-        { revision: 2, value: null },
-        { revision: 1, value: { text: input.text, data: input.data } },
-      ],
-    );
-    assert.deepEqual(host.source.snapshot().snapshot.workers, workers);
-    assert.equal(f.faux.state.callCount, calls);
-    assert.deepEqual(f.errors, []);
   },
 );
 
@@ -2365,7 +2253,6 @@ test("Pi uses personal grants globally and explicit grants take precedence", asy
     tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
     workspaces: ["shared", "worktree"],
     inheritContext: false,
-    memory: { scope: "none", access: "read" },
     delegation: {
       maxDepth: 2,
       agents: ["scout", "builder"],

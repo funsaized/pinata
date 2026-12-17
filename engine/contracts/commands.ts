@@ -9,7 +9,6 @@ import {
   idSchema,
   identitySchema,
   lifetimeSchema,
-  memorySchema,
   modelSchema,
   revisionSchema,
   textSchema,
@@ -39,7 +38,6 @@ export const workerRequestInputSchema = z.strictObject({
       "Quoted context text, such as upstream report contents. Use after for ordering and query result/conversation to read predecessor reports.",
     ),
   inheritContext: z.enum(["none", "parent"]).optional(),
-  memory: memorySchema.optional(),
   delegation: z.strictObject({ maxDepth: revisionSchema }).optional(),
 });
 export function withWorkerId<T extends { agent: string; id?: string }>(

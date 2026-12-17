@@ -53,8 +53,7 @@ application completion.
 `pinata_cancel` selects assignment/worker/run scope and preserves partial output.
 
 Workers with delegated authority use `pinata_children`, `pinata_child_status` and
-`pinata_child_wait`; they never receive a root source or token. Optional memory
-tools use a bound scope and CAS revision. See
+`pinata_child_wait`; they never receive a root source or token. See
 [the tool reference](../../README.md#tools) for availability and paging, or
 `pinata tools --json` for complete generated schemas.
 

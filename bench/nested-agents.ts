@@ -5,13 +5,11 @@ export const agents = [
   defineAgent({
     name: "lead",
     handoffDescription: "Coordinate the inspection.",
-    instructions:
-      "Record the scope in memory. Ask inspectors for independent findings and summarize.",
+    instructions: "Ask inspectors for independent findings and summarize.",
     handoffs: ["inspect"],
     tools: ["read"],
     pinata: {
       inheritContext: "parent",
-      memory: { scope: "worker", access: "write" },
       delegation: { maxDepth: 1 },
     },
     outputType: z.strictObject({ children: z.number().int(), blocked: z.boolean() }),

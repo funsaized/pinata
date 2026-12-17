@@ -15,7 +15,6 @@ test("personal grants are explicit, validated and fail closed when malformed", a
   const grants = grantsSchema.parse({
     access: "read",
     inheritContext: false,
-    memory: { scope: "none", access: "read" },
     tools: ["read"],
     workspaces: ["shared"],
     delegation: { maxDepth: 2, agents: ["scout"], tools: ["read"], workspaces: ["shared"] },

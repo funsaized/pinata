@@ -1,5 +1,5 @@
 {
-  "description": "Captured from the pre-removal scheduler: active interval with two accepted FIFO assignments.",
+  "description": "Adapted to current grants from the pre-removal scheduler: active interval with two accepted FIFO assignments.",
   "definition": "Frozen legacy schedule definition",
   "run": "legacy-schedules",
   "grants": {
@@ -7,10 +7,6 @@
     "tools": ["read"],
     "workspaces": ["shared"],
     "inheritContext": false,
-    "memory": {
-      "scope": "none",
-      "access": "read"
-    },
     "delegation": {
       "maxDepth": 0,
       "agents": [],
@@ -68,10 +64,6 @@
                   "tools": ["read"],
                   "workspaces": ["shared"],
                   "inheritContext": false,
-                  "memory": {
-                    "scope": "none",
-                    "access": "read"
-                  },
                   "delegation": {
                     "maxDepth": 0,
                     "agents": [],
@@ -130,10 +122,6 @@
               "tools": ["read"],
               "workspaces": ["shared"],
               "inheritContext": false,
-              "memory": {
-                "scope": "none",
-                "access": "read"
-              },
               "delegation": {
                 "maxDepth": 0,
                 "agents": [],
@@ -197,10 +185,6 @@
                   "tools": ["read"],
                   "workspaces": ["shared"],
                   "inheritContext": false,
-                  "memory": {
-                    "scope": "none",
-                    "access": "read"
-                  },
                   "delegation": {
                     "maxDepth": 0,
                     "agents": [],
@@ -260,10 +244,6 @@
               "tools": ["read"],
               "workspaces": ["shared"],
               "inheritContext": false,
-              "memory": {
-                "scope": "none",
-                "access": "read"
-              },
               "delegation": {
                 "maxDepth": 0,
                 "agents": [],
@@ -309,10 +289,6 @@
               "tools": ["read"],
               "workspaces": ["shared"],
               "inheritContext": false,
-              "memory": {
-                "scope": "none",
-                "access": "read"
-              },
               "delegation": {
                 "maxDepth": 0,
                 "agents": [],
@@ -364,10 +340,6 @@
                 "tools": ["read"],
                 "workspaces": ["shared"],
                 "inheritContext": false,
-                "memory": {
-                  "scope": "none",
-                  "access": "read"
-                },
                 "delegation": {
                   "maxDepth": 0,
                   "agents": [],
@@ -397,10 +369,6 @@
               "tools": ["read"],
               "workspaces": ["shared"],
               "inheritContext": false,
-              "memory": {
-                "scope": "none",
-                "access": "read"
-              },
               "delegation": {
                 "maxDepth": 0,
                 "agents": [],
@@ -475,10 +443,6 @@
               "tools": ["read"],
               "workspaces": ["shared"],
               "inheritContext": false,
-              "memory": {
-                "scope": "none",
-                "access": "read"
-              },
               "delegation": {
                 "maxDepth": 0,
                 "agents": [],
@@ -530,10 +494,6 @@
                 "tools": ["read"],
                 "workspaces": ["shared"],
                 "inheritContext": false,
-                "memory": {
-                  "scope": "none",
-                  "access": "read"
-                },
                 "delegation": {
                   "maxDepth": 0,
                   "agents": [],

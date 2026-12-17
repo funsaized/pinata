@@ -122,7 +122,6 @@ async function runSession(
       interactive,
       bootstrap,
       agentDir: manifest.options.agentDir,
-      memoryProject: manifest.options.memoryProject,
       codemode: manifest.options.codemode,
       extensions: manifest.options.extensions,
       ...(manifest.messaging ? { messages: () => control } : {}),

@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { dependencyQuerySchema } from "../contracts/dependencies.ts";
 import { toolPageRequestSchema } from "../contracts/pages.ts";
 import { workerMessageRequestSchema } from "../contracts/messages.ts";
@@ -6,8 +5,6 @@ import {
   childToolInputSchema,
   childQuerySchema,
   childWaitSchema,
-  memoryClearSchema,
-  memoryEditSchema,
   reportedResultSchema,
 } from "../contracts/index.ts";
 
@@ -53,20 +50,5 @@ export const workerToolSchemas = {
     input: childWaitSchema,
     output: "pinata.child-wait-result.v1",
     availability: "Only with an explicit scoped delegation grant.",
-  },
-  pinata_memory_read: {
-    input: z.strictObject({}),
-    output: "pinata.memory-snapshot.v1",
-    availability: "Only with an explicit worker or project-agent memory grant.",
-  },
-  pinata_memory_edit: {
-    input: memoryEditSchema,
-    output: "pinata.memory-snapshot.v1",
-    availability: "Only with an explicit scoped memory write grant; revision checked.",
-  },
-  pinata_memory_clear: {
-    input: memoryClearSchema,
-    output: "pinata.memory-snapshot.v1",
-    availability: "Only with an explicit scoped memory write grant; revision checked.",
   },
 } as const;

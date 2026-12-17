@@ -68,7 +68,6 @@ async function fixture(
     tools,
     workspaces: ["shared"],
     inheritContext: false,
-    memory: { scope: "none", access: "read" },
     delegation: { maxDepth: 0, agents: [], tools: [], workspaces: [] },
   };
   const definition = await artifacts.put(

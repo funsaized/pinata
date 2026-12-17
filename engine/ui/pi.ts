@@ -485,7 +485,6 @@ export function installCoordinatorUi(
             "/pinata-schema [name] — browse data formats",
             "/pinata-new — select a new run",
             "/pinata-grants <json> — set grants for the next run",
-            "/pinata-memory inspect|edit|clear — manage worker memory",
             "/pinata-retry <run>:<input-token> — retry an uncertain addressed input",
           ]
             .map((line) => uiText(line))

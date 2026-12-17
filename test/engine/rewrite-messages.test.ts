@@ -229,7 +229,6 @@ test(
         tools: ["read"],
         workspaces: ["shared"],
         inheritContext: false,
-        memory: { scope: "none", access: "read" },
         delegation: {
           maxDepth: 2,
           agents: ["fixture"],
