@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.4 (unreleased)
+## 0.2.4
 
 - Blocking questions now interrupt `pinata_wait` by default. In Pi, a watched
   worker can wake an idle coordinator for an answer. Progress updates and
