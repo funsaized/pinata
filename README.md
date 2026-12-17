@@ -8,6 +8,8 @@ transcript and result so you can pick up where you left off.
 [![CI](https://github.com/funsaized/pinata/actions/workflows/ci.yml/badge.svg)](https://github.com/funsaized/pinata/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
+![Pi launches scout, builder and reviewer. Fleet shows reviewer waiting for builder. The details expand, then reviewer checks the new retry delay in src/retry.ts.](docs/media/pinata-fleet.gif)
+
 - **Get started** · [Install](#install) · [First delegation](#quick-start) · [Offline demo](#try-the-demo)
 - **Use Fleet** · [Find and steer workers](#fleet-and-conversations) · [Mentions](#agent-mentions) · [Questions](#ask-the-coordinator-for-a-decision) · [Saved runs](#revisit-a-run) · [Controls](#controls-reference) · [Palettes and motion](#palettes-and-accessibility)
 - **Plan work** · [Workflows](#workflows) · [Build Relay](#build-relay) · [Workspaces](#workspaces) · [Apply changes](#apply-isolated-work) · [Recovery](#recovery) · [Trust](#trust-boundaries)
