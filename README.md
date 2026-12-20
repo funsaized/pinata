@@ -26,26 +26,28 @@ Piñata is open source because I believe the best way to learn is by building th
 
 ## Why Piñata
 
-- [Open Fleet](#fleet-and-conversations) to see who's working, who's waiting
-  and why. If a scout is tracing the wrong parser, open its conversation
-  and point it at the right one.
-- [Follow up](#control-a-worker) with the same worker. It keeps its conversation
-  and workspace, and you can still read the result of each earlier assignment.
-- Start with one question for `@scout`. Add workers as you go, or [plan a team](#workflows)
-  in one request. Two builders can work in parallel while a reviewer waits for both.
-- [Define your own agents](#define-your-first-agent) in Markdown or TypeScript.
-  The scout, builder and reviewer ship as Markdown files you can adapt. Choose
-  each agent's model, tools, skills and report format.
-- Work in the [same checkout](#workspaces) by default, or give a worker its own
-  Git worktree so you can review the diff before applying it.
-- [Inspect failed or cancelled work](#recovery). You can reattach to a surviving
-  worker or use the application journal to recover an interrupted patch.
-- Use [Pi tools](#tools), [call the extension over RPC](#events-and-extension-rpc)
-  or [embed Piñata in your own app](#open-a-host). All three share the same
-  commands and event model.
+If a scout is tracing the wrong parser, [open Fleet](#fleet-and-conversations)
+and point it at the right one. You can see who's waiting on that scout and why.
+Once the scout succeeds, [ask a follow-up](#control-a-worker). The scout
+keeps its conversation and workspace, and you can still read the first result.
 
-Piñata coordinates the workers. You and your coordinator decide what to test,
-when to ask for review and which changes to keep.
+- Start with `@scout` and add workers as you go.
+  You can also [plan a team](#workflows) in one request. Two builders might
+  work in parallel while a reviewer waits for both.
+- The scout, builder and reviewer ship as Markdown files you can adapt.
+  [Define your own agents](#define-your-first-agent) in Markdown
+  or TypeScript and choose their models, tools, skills and report formats.
+- Workers [share your checkout](#workspaces) by default.
+  Give a worker its own Git worktree if you want to review the diff before
+  applying it.
+- You can [inspect failed or cancelled work](#recovery),
+  reattach to a surviving worker or recover an interrupted patch from the
+  application journal.
+
+You and your coordinator decide what to test, when to ask for review and which
+changes to keep. You can coordinate workers with [Pi tools](#tools), over
+[RPC](#events-and-extension-rpc) or from [your own app](#open-a-host).
+All three share the same underlying commands and event model.
 
 ## Install
 
@@ -55,11 +57,13 @@ Use Node 22.19 or later. For the Pi extension, run
 pi install npm:pi-pinata
 ```
 
-Restart Pi to load the extension. It includes the `subagents` skill and five prompt templates,
-`/scout`, `/builder`, `/reviewer`, `/pinata-review` and `/pinata-fix`. Choose an
-available model in Pi. The `/scout` template gives your current Pi session
-instructions for investigating code. Use `@scout` with a task to give the scout
-its own conversation.
+Restart Pi and choose an available model. The extension includes the
+`subagents` skill and five prompt templates.
+
+- `/scout`, `/builder` and `/reviewer` give your current Pi session instructions
+  for a particular role. To give a scout its own conversation, send `@scout`
+  with a task.
+- `/pinata-review` and `/pinata-fix` ask the coordinator to delegate work.
 
 For the **standalone CLI**, install all three Pi packages alongside Piñata for
 the viewer and agent discovery. Keep their versions in sync. You can inspect
@@ -120,7 +124,7 @@ Run `/pinata demo` in Pi or `pinata demo` in your terminal. From a checkout,
 use `node bin/pinata.mjs demo`. A reviewer is waiting for a scout to trace an
 HTTP parser. Everything runs in a temporary directory without model calls.
 
-1. Press `Right`, then `Enter` to open the linked scout. It’s following the
+1. Press `Right`, then `Enter` to open the linked scout. It's following the
    wrong parser. Type `Trace the HTTP parser` and press `Enter`.
 2. The scout finds `server/parser.ts`. Press `Escape` to see the reviewer start.
    Press `Left`, then `Enter` to open the reviewer. Send `Review the finding`.
@@ -136,19 +140,23 @@ HTTP parser. Everything runs in a temporary directory without model calls.
 
 ### 1. See who's working
 
-Press `Shift+Down` in Pi or type `/pinata`. An **agent** is a definition, a
-**worker** is an instance and an **assignment** is one task. The number after
-the slash identifies the assignment. Use the arrow keys to select a row.
+Press `Shift+Down` in Pi or type `/pinata`. Use the arrow keys to select
+a worker. In `scout/2`, `scout` is the worker's name and `2` is its second
+assignment. The worker takes its instructions and tool requests from an
+agent definition.
+
 At 80 columns the inspector sits below the list. At 120 it moves alongside
-when there’s room. Press `d` for details even in a short window.
+when there's room. Press `d` for details even in a short window.
 
-**Depends on** lists prerequisites. **Needed by** points the other way.
-Those indented links refer to exact assignments. Follow the highlighted link
-with `Enter` or use `Right` to find its row and `Backspace` to retrace the jump.
-A prerequisite can finish, fail or be cancelled. Confirmed cleanup releases
-the dependency in each case. Read the outcome before using the result.
+**Depends on** shows which assignments the selected worker needs.
+**Needed by** shows who depends on this assignment. Press `Enter` to open
+a highlighted link, or `Right` to find that assignment in Fleet and
+`Backspace` to jump back.
 
-![Live fleet with scout/1 running and review/1 queued. Under the scout, Needed by lists the reviewer.](docs/media/relay/fleet.png)
+Check the outcome before relying on a result. Once cleanup is confirmed,
+even a failed or cancelled assignment can release the next worker.
+
+![Live Fleet view with scout/1 running and review/1 queued. Under the scout, Needed by lists the reviewer.](docs/media/relay/fleet.png)
 
 ### 2. Talk to a worker
 
@@ -157,9 +165,10 @@ connected workspace, `Enter` focuses Herdr. In a conversation, the message box
 shows what sending will do. **Steer** guides queued or active work. **Follow up**
 starts another assignment after success. From history, type `/latest` first.
 
-**Message saved** confirms durable storage. Queue and transport updates describe
-delivery. Only **Message consumed** confirms the worker took the input.
-If a receipt is uncertain, keep the draft and follow the retry hint.
+**Message saved** means Piñata recorded your message. You can follow its
+progress through the queue until **Message consumed** confirms the worker
+received it as input. If the receipt is uncertain, keep your draft and
+follow the retry hint.
 See [Recovery](#recovery) for stopped work and missing replies.
 
 ![The scout answers a follow-up about what to test. The message box below the answer now says Follow up.](docs/media/relay/conversation.png)
@@ -175,7 +184,7 @@ result, or press `Enter` for the transcript. Press `h` again to return to your
 previous view. **Finished** means execution ended and cleanup was confirmed.
 Check the status and report before accepting the work.
 
-![Finished fleet with the scout selected. Its result cites the requirement and the unimplemented parser.](docs/media/relay/finished.png)
+![Finished Fleet view with the scout selected. Its result cites the requirement and the unimplemented parser.](docs/media/relay/finished.png)
 
 ### When you need something else
 
@@ -193,7 +202,7 @@ Check the status and report before accepting the work.
 
 ### Revisit a run
 
-Press `r` in Fleet to browse this project’s live and saved runs. Check the
+Press `r` in Fleet to browse this project's live and saved runs. Check the
 short ID, workspace, creation time when available and control status.
 A settled run opens on **Finished**. An older Pi result card includes a
 conversation command with the original run ID, even if a newer run reused
@@ -220,12 +229,12 @@ their own notification policy.
 ### Agent mentions
 
 Type `@` in Pi to compare agent purposes, requested access and shell tools.
-The shipped reviewer requests write access and Bash. Check the worker’s
+The shipped reviewer requests write access and Bash. Check the worker's
 actual grants after launch. A bare handle opens an existing worker or previews
 a definition without launching it.
 
 Start a message in Pi with a worker's handle to address it. If no worker matches,
-an exact agent definition name starts one when you include a task. The selected
+a matching agent definition name starts one when you include a task. The selected
 run takes priority. To specify another visible run, use `@run-prefix:scout`.
 If the name is ambiguous, Pi shows the matches and keeps your draft.
 
@@ -253,9 +262,10 @@ labels and selection markers. `PINATA_ASCII=1` and `TERM=dumb` select ASCII
 decorations while preserving your text.
 
 With `ui.motion: "full"`, the candy character moves on a fixed track.
-A diamond traces dependency release. A check marks completion and a short
-burst marks a clean live batch. The status changes immediately. The effects
-say nothing about code quality. Choose `"reduced"` for static markers and
+A diamond moves when a dependency clears. A check marks a finished assignment,
+and you'll see a little celebration when the whole batch succeeds. The status
+updates immediately, even while the animation plays.
+Choose `"reduced"` for static markers and
 brief emphasis, or `"off"` to skip decorative transitions. See [Configuration](#configuration).
 
 <details>
@@ -267,7 +277,7 @@ the light text and charcoal background.
 
 | Palette             | Fleet screenshot                                                                                                            |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `inherit`           | ![Pi’s dark theme with a blue selection and teal worker names](docs/media/palettes/inherit.png)                             |
+| `inherit`           | ![Pi's dark theme with a blue selection and teal worker names](docs/media/palettes/inherit.png)                             |
 | `pinata`            | ![Ink-plum background with a berry selection and raspberry and turquoise worker names](docs/media/palettes/pinata.png)      |
 | `catppuccin-mocha`  | ![Dark charcoal background with pastel pink, teal and mauve worker names](docs/media/palettes/catppuccin-mocha.png)         |
 | `catppuccin-latte`  | ![Pale gray background with a cool gray selection and violet reviewer](docs/media/palettes/catppuccin-latte.png)            |
@@ -289,7 +299,7 @@ the light text and charcoal background.
 ### Controls reference
 
 These are the default keys. Press `?` for help with the current screen and
-focus. In a worker's message box, type `/` to browse commands; `Tab` inserts
+focus. In a worker's message box, type `/` to browse commands. `Tab` inserts
 the selection and `Escape` closes the list without losing your draft.
 
 | Where                 | Input                                                                             | Action                                                                                                  |
@@ -298,7 +308,7 @@ the selection and `Escape` closes the list without losing your draft.
 | Navigation            | Shift+Up or Escape                                                                | Go back one screen or close the open menu.                                                              |
 | Navigation            | Shift+Left / Shift+Right                                                          | Select the previous or next worker.                                                                     |
 | Navigation            | Alt+Left / Alt+Right                                                              | Select an earlier or later assignment for this worker.                                                  |
-| Fleet                 | Up / Down, Enter                                                                  | Open the running Herdr worker’s workspace, open a conversation or toggle a group.                       |
+| Fleet                 | Up / Down, Enter                                                                  | Open the running Herdr worker's workspace, open a conversation or toggle a group.                       |
 | Fleet                 | Left / Right                                                                      | Move between branches, dependency links and details. Right on a link shows that assignment in Fleet.    |
 | Fleet                 | Backspace                                                                         | Retrace a jump to a linked assignment.                                                                  |
 | Fleet                 | Click / double-click                                                              | Select or open an assignment, toggle a group or open a link.                                            |
@@ -366,18 +376,22 @@ address each one. Piñata validates the whole batch atomically,
 including forward references and cycles. Rejected batches reserve no worker names.
 [dynamic-shared.json](examples/recipes/dynamic-shared.json) is a runnable starting point.
 
-`after` binds a worker ID to its latest accepted assignment when the dependent is
-accepted. An explicit full reference selects an earlier assignment. Later follow-ups
-do not retarget edges or reopen downstream work. Dependencies become ready when
-exact predecessors end with confirmed cleanup; reported blockers or failed checks
-do not create an acceptance gate.
+In this example, `after` points to the latest assignments for `parser` and
+`help` when Piñata accepts the reviewer. To choose an earlier assignment,
+supply its full reference. If you give `parser` a follow-up, the reviewer
+still waits for the original assignment and won't run again automatically.
 
-For report pipelines, declare known stages together. Workers receive previews and
-`pinata_dependency` to list/read complete frozen result JSON. Use the returned
-`next` as the next `offset`. List offsets count entries; result offsets count UTF-16
-code units. Previews show at most eight short summaries. Pages fit within 32 KiB
-and retain artifact references without reading their contents. Use `context` for
-explicitly quoted report text. Share files through the checkout or ordinary Git operations.
+The reviewer can start once both builders finish and cleanup is confirmed,
+even if a builder failed, reported a blocker or was cancelled.
+
+If you already know the stages of a report, submit them together. Workers
+see previews of up to eight summaries. They can list dependencies and read
+the full result JSON as it stood at completion with `pinata_dependency`.
+
+Each page fits within 32 KiB. Pass `next` back as `offset`. The offset counts
+entries in a list and UTF-16 code units in a result. Pages include references
+to artifacts without loading their contents. You can also quote report text
+directly in `context`.
 
 ### Control a worker
 
@@ -387,7 +401,7 @@ explicitly quoted report text. Share files through the checkout or ordinary Git 
 | `steer`      | Send instructions to active or queued work.                          |
 | `follow_up`  | Queue another assignment in the same conversation/workspace.         |
 | `continue`   | Explicitly resume stopped/failed work with recoverable context.      |
-| `cancel`     | Stop an assignment, worker or run; descendants default on.           |
+| `cancel`     | Stop an assignment, worker or run. Includes descendants by default.  |
 | `background` | Release a foreground wait while work continues.                      |
 | `capacity`   | Change active assignment capacity, including descendants.            |
 
@@ -404,23 +418,24 @@ To message the parser through `pinata_run`, supply its worker ID and your text.
 }
 ```
 
-A `send` receipt reports `messageAction` as `steer` or `follow_up` and names the exact
-assignment. Use `follow_up` explicitly to queue a separate task while the worker is busy
+The `send` receipt identifies the assignment and tells you whether
+`messageAction` was `steer` or `follow_up`. Use `follow_up` explicitly to queue a separate task while the worker is busy
 or to supply dependencies with `after`. Follow-ups run in order and preserve earlier results.
 
 Capacity defaults to unbounded. Set `execution.maxConcurrent` to a positive integer
-to queue ready work; `null` removes the limit. Lowering it leaves active work running.
+to queue ready work. `null` removes the limit. Lowering it leaves active work running.
 Aborting a wait releases the caller without cancelling workers.
 
-An accepted cancellation receipt confirms the request. To wait for the results,
-call `pinata_wait` with the exact `targets`. Check `execution.cleanup` on each
-result. Cancellation retains partial output. A queued assignment can settle
-before or after a running worker records a checkpoint. Replay follows journal
-order.
+After Piñata accepts a cancellation request, call `pinata_wait` with the
+affected assignment references as `targets`. Check `execution.cleanup` on
+each result. Partial output stays available. A queued assignment can settle
+before or after a running worker records a checkpoint. Replay follows the
+order in the journal.
 
-Durable acceptance, backend transport and worker consumption are separate
-observations. After a lost reply, inspect the original receipt before retrying
-with the same request ID and payload. Changed payloads under accepted IDs conflict.
+If you lose a reply, look up the original receipt. It tells you whether
+Piñata accepted the request. Delivery and worker consumption have their own
+updates. To retry, send the same request ID and payload. Changing the payload
+under an accepted ID causes a conflict.
 
 ### Build Relay
 
@@ -433,7 +448,7 @@ scout -> parser -----+
       -> renderer ---+
 ```
 
-Create a disposable checkout; setup refuses an existing destination:
+Choose a new directory for the exercise. Setup refuses an existing destination.
 
 ```sh
 node examples/relay/setup.mjs /tmp/relay-exercise
@@ -445,9 +460,13 @@ Submitting `fleet.json` spends tokens. It uses your selected Pi model by default
 To split work across models, edit the copied [multi-model example](examples/relay/multi-model.example.json)
 and use its contents as `command.config` in `fleet.json`.
 
-Ask the coordinator to submit the request with `pinata_run`, inspect the
-results and correct failures through follow-ups. The starter stubs fail the
-independent verifier until the implementation is ready. Check the work with
+Ask the coordinator to submit `fleet.json` with `pinata_run`. While it runs,
+watch the three module builders in Fleet. The CLI builder waits for all three
+before integrating their work. The reviewer goes last.
+
+The starter stubs fail the verifier. Leave `verify.mjs` and `expected-report.md`
+unchanged so they can catch mistakes as you go. Run these checks in the
+exercise directory and send any failures back to the workers as follow-ups.
 
 ```sh
 node --test
@@ -455,11 +474,8 @@ node verify.mjs
 git diff
 ```
 
-One scout maps interfaces, three builders implement modules, a CLI builder integrates
-those exact assignments, and a reviewer reports findings. These are example choices.
-The coordinator chooses checks and follow-ups. Preserve the independent expected
-report and verifier while repairing implementation. Shared work needs no apply step;
-Piñata does not automatically commit it.
+The workers share the checkout, so you can review their edits right away.
+Piñata leaves the changes uncommitted.
 
 ## Workspaces
 
@@ -475,17 +491,14 @@ evidence and `Escape` to go back.
 | `shared`   | Work in the authorized checkout, including non-Git projects. Edits are immediately visible. |
 | `worktree` | Start from a frozen Git base and explicitly apply the worktree's current files.             |
 
-Tool access and workspace mode are independent. Workers retain conversations,
-results and cleanup evidence without per-assignment file snapshots or completion
-commits. Shared edits are already in the checkout. The coordinator owns testing,
-review and integration; it can apply work within the user's authorization without
-asking for a separate approval each time.
+Workspace mode and tool access are independent. Piñata saves conversations,
+results and cleanup records. If you need a version of the files from a
+particular assignment, make a commit or save a patch.
 
-In a shared checkout, give workers separate areas when possible and have them report
-overlaps to the coordinator. Use `after` when one assignment needs another's edits.
-Workers should reread files before editing and preserve changes they did not make.
-The coordinator resolves overlapping changes and chooses when to run checks or commit.
-Piñata does not register writers or lock project files.
+In a shared checkout, workers and editors can change the same files at once.
+Give workers separate areas where practical. Ask them to reread files before
+editing and flag overlaps so the coordinator can resolve them. Piñata leaves
+project files unlocked and doesn't track other writers.
 
 New worktrees include dirty starting content by default. Set
 `includeUncommitted: false` to start from committed content. In one coordinator
@@ -499,120 +512,145 @@ patches when a workflow needs named versions or transfers between worktrees.
 
 ### Dependencies and setup
 
-Use `after` for assignment ordering and the dependency tool or quoted `context` for
-reports. Use shared files or coordinator-selected Git operations to transfer code.
+`after` controls when a worker starts. Workers can read earlier reports
+through `pinata_dependency` or receive quoted text in `context`. To share code,
+work in the same checkout or transfer changes with Git.
 
 The source checkout's `.worktreeinclude` selects ignored local regular files, such as
 `.env.local` or `local/**`. Piñata freezes their identities at acceptance and copies
 them during initial preparation. Changed sources, links and unsafe paths are refused
-or recorded as omitted; existing destination files and follow-up edits are preserved.
+or recorded as omitted. Existing destination files and follow-up edits are preserved.
 Included contents are excluded from application even if ignore rules change.
 Limits are 1,000 files and 16 MiB per file. Use setup for dependencies.
 
-Setup runs only in writable isolated work. `setup: false` disables it; a string
-selects a shell command; omission can detect a root lockfile and package manager.
-Shell capability is required. Detected setup without that grant is skipped with a
-reason; an explicit command is rejected. `passEnv` selects safe environment names;
-values are supplied at execution and are not serialized. Success is retained for
-the relevant worker and input identity. Failed setup preserves partial edits; inspect
-uncertain interrupted setup before deciding to run it again.
+For writable worktrees, Piñata can detect a package manager from a lockfile
+at the project root. Use `setup: false` to skip installation or supply
+a shell command to run instead. Without shell access, Piñata skips detected
+setup and tells you why. It rejects explicit setup commands.
+
+`passEnv` lists the environment variables setup may use. Piñata supplies
+their values at execution time and leaves them out of the saved configuration.
+It remembers successful setup for that worker and those inputs. If setup
+fails or stops midway, check the files it left behind before running it again.
 
 ### Apply isolated work
 
-Submit the command in [isolated-follow-up.json](examples/recipes/isolated-follow-up.json)
-with `pinata_run`. Inspect its exact result with `pinata_status` and use the returned
-`worktree.path` and `worktree.base`:
+Submit [isolated-follow-up.json](examples/recipes/isolated-follow-up.json)
+with `pinata_run`. Look up the assignment with `pinata_status`, then substitute
+`worktree.path` and `worktree.base` in these commands.
 
 ```sh
 git -C WORKTREE_PATH diff BASE_COMMIT
 git -C WORKTREE_PATH status --short
 ```
 
-Send corrections with `pinata_run` using `send`, wait for that receipt's exact
-assignments, and call `pinata_integrate` with the latest stopped `ref` and destination.
-Embedded hosts use the same `send` and `apply` commands.
+For corrections, send a `send` command through `pinata_run` and wait for the
+assignments listed on the receipt. When you're ready to apply, pass the latest
+stopped assignment's `ref` and the destination to `pinata_integrate`. Embedded
+hosts use `send` and `apply`.
 
-Apply selects the current files, including untracked files, using the worker's
-latest stopped assignment reference. It does not select that assignment's past
-output. Inspect the accepted `operationId` and its outcome. Later applications
-deliver the delta from the last applied Git tree, even within the same assignment.
-Retry the same request ID to retrieve the original operation; use a new ID to
-select newer edits. Apply preserves HEAD and the index.
+Apply reads the **current worktree files**, including untracked files. Even
+within one assignment, each application picks up changes since the last
+applied Git tree. HEAD and the index stay intact.
 
-Before applying, arrange a handoff: let affected workers finish or cancel them and
-confirm cleanup, then keep the source worktree and affected destination files still
-until apply returns. Coordinate other sessions and editors too. Piñata checks the
-selected worker's stopped assignment, but does not track other checkout writers.
+Before applying, let affected workers finish or cancel them and confirm
+cleanup. Ask anyone editing the source worktree or destination files to pause
+until the operation finishes. Piñata checks that the selected worker stopped.
+Other workers and editors can still change those files.
 
-Apply checks paths, objects, destination identity and expected content. Conflicting
-edits are reported for the coordinator to resolve; apply does not merge them. These
-checks can detect changes, but cannot prevent concurrent edits. A small lock in
-`.pinata/applications/lock/` serializes apply, rollback and recovery against the same
-application journal. It does not block workers or editors.
+Piñata checks paths, Git objects, the destination's identity and the contents
+it expects to find. If it finds a conflict, it reports it for you to resolve.
+The lock in `.pinata/applications/lock/` lets only one apply, rollback or
+recovery operation use the same journal at a time.
 
-Each application journals before and after blobs and cursor meaning. `rollback` reverses
-only matching destination content; later edits conflict. `reconcile` selects the
-retained operation and owner epoch. Application blobs and helper evidence live in
-the destination's `.pinata/applications/artifacts`, so later runs can verify and
-recover earlier operations. Older journals copy missing blobs from the attached
-run when read. Reopen the originating run first if a legacy blob is unavailable;
-do not delete its artifacts. Preserve journals, worktrees and artifacts until the
-outcome is understood. See [recovery](#recovery).
+Check the `operationId` on the receipt and look up the outcome. Retry with
+the same request ID to retrieve that operation. To apply newer edits, use a
+new ID.
+
+The journal records file contents before and after each change and tracks
+which changes have already been applied. `rollback` reverses a change only
+if the destination still matches. Later edits cause a conflict. For
+`reconcile`, select the recorded operation and owner epoch.
+
+Piñata keeps the blobs and helper records in the destination's
+`.pinata/applications/artifacts` directory so you can recover across runs.
+When reading an older journal, Piñata copies missing blobs from the attached
+run. If a blob is missing, reopen the original run first. Keep its artifacts,
+journals and worktrees until you know what happened. See [Recovery](#recovery).
 
 ## Recovery
 
-In Fleet or the transcript, press `Ctrl+R` to check the **original attempt**.
-In the message box use `/recover`. Read the status and reason, then scroll
-for the attempt ID and evidence. Follow active or reattached work in Fleet.
-Wait for finalization and cleanup. If recovery is unavailable, inspect the
-saved result. If it’s uncertain, establish ownership and cleanup first.
+Press `Ctrl+R` in Fleet or the transcript, or type `/recover` in the message
+box. Piñata checks the original attempt. Scroll down for the attempt ID and
+the records behind the status.
+
+- If the worker is active or reattached, follow it in Fleet until cleanup finishes.
+- If recovery is unavailable, check the saved result.
+- If the status is uncertain, find out which host owns the attempt and whether
+  its processes have stopped before you continue.
 
 After confirmed cleanup, `/continue <text>` starts a **new assignment** with
 recoverable context. Without a usable checkpoint, `/replace <new-id> <task>`
 creates a **new worker** linked to the original assignment.
 
-Start with `pinata status RUN_DIRECTORY --json`, then inspect exact assignments with
-`pinata result RUN_DIRECTORY WORKER ASSIGNMENT` and
-`pinata conversation RUN_DIRECTORY WORKER ASSIGNMENT`. These commands read saved
-data without an owning runtime. Inspect current worktree files with Git; use
-`pinata changes` for legacy snapshots. Shared files, worktrees and previously
-captured snapshots remain inspectable after failure or cancellation.
+From a terminal, you can read saved data even when the original host is
+offline. Find the run directory with `pinata runs`.
 
-Large conversations use immutable chunks and flat manifests that share unchanged
-prefixes. Restoration preserves exact Pi JSONL bytes and branch identities. Native
-session files and old artifacts remain available. Fresh first pages validate the whole
-conversation; continuation pages verify the chunks they read, including after cache
-eviction. Engine state checkpoints remain optional projections: recovery verifies
-journal evidence and recomputes their prefix state before using them.
+```sh
+pinata status RUN_DIR --json
+pinata result RUN_DIR WORKER ASSIGNMENT
+pinata conversation RUN_DIR WORKER ASSIGNMENT
+```
 
-| Situation                   | Action                                                                                                                         |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Lost integration connection | Rediscover the Pi session/run through RPC `ping`, then query retained state.                                                   |
-| Uncertain mutation reply    | Query original `requestId`, then retry the same payload/ID if appropriate.                                                     |
-| Uncertain mentioned input   | Use displayed `/pinata-retry` in original session/run.                                                                         |
-| Host died                   | Reconcile any retained run owner as described below, then resume the Pi session or use `openHost({directory: RUN_DIRECTORY})`. |
-| Stopped work has context    | Submit canonical `continue` through `pinata_run`, RPC or the host; otherwise create a replacement with origin/context.         |
-| Interrupted application     | Query the operation and reconcile journal/owner first.                                                                         |
-| Rollback conflicts          | Preserve later edits and resolve explicitly.                                                                                   |
+Git shows the current worktree files. `pinata changes` shows snapshots saved
+by older versions. After a failure or cancellation, you can still inspect
+shared files, worktrees and any saved snapshots.
+
+<details>
+<summary>How Piñata checks saved conversations</summary>
+
+Piñata stores long conversations in immutable chunks. Flat manifests let
+versions share an unchanged prefix. Restoring a conversation preserves the
+original Pi JSONL bytes and branch identities. The native session files and
+older artifacts stay available.
+
+Opening the first page validates the entire conversation. Later pages verify
+the chunks they read, even after cache eviction. If an engine checkpoint is
+available, recovery checks the journal and recomputes the state up to that
+revision before using it.
+
+</details>
+
+| Situation                  | Action                                                                                                                                               |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Integration disconnected   | Send RPC `ping` to find the Pi session and run again, then query the saved state.                                                                    |
+| Missing command reply      | Look up the receipt by `requestId`. If you retry, keep the same ID and payload.                                                                      |
+| Uncertain mention delivery | Run the displayed `/pinata-retry` command in the original session and run.                                                                           |
+| Host crashed               | Reconcile the previous owner's claim as described below. Resume the Pi session or call `openHost({directory: RUN_DIR})`.                             |
+| Worker stopped             | With recoverable context, submit `continue` through `pinata_run`, RPC or the host. Otherwise, start a replacement and supply its origin and context. |
+| Apply was interrupted      | Look up the operation. Reconcile the journal and ownership before trying again.                                                                      |
+| Rollback conflicts         | Keep later edits and resolve the conflict manually.                                                                                                  |
 
 On the owning runtime, use `pinata_recover`, RPC `recover`, or
 `host.runtime.recover({targets}, host.caller)` with exact assignment references.
 Recovery returns `reattached`, `finalizing`, `active`, `unavailable` or `uncertain`.
-It never automatically launches a replacement. Missing sessions remain explicit errors.
+If a session is missing, recovery reports an error. Starting a replacement
+is a separate decision.
 
-Checksum-verified mention envelopes sync to `RUN_DIRECTORY/mention-inputs/` before
-dispatch, even if Pi never saved its first custom-only session. Direct Pi retry
-still requires the original session binding. If lost, inspect the retained envelope
-and use explicit canonical request recovery; do not infer a new action from text.
+Before sending a mention, Piñata saves the request and its checksum in
+`RUN_DIR/mention-inputs/`. That copy survives even if Pi never saved the
+session. To retry directly in Pi, you need the original session binding.
+If it's gone, look up the saved request by ID and recover it with the original
+payload. Retyping the message can start new work.
 
-Owner claims have exact identities and epochs and never expire by age. Reconciliation
-needs current proof the selected owner is inactive. Live, remote or uncertain owners
-stay blocked for their matching host. Preserve before and after blobs, journals, worktrees
-and cleanup receipts. Deleting ownership files or resetting the checkout discards
-recovery evidence.
+Each ownership claim identifies a particular owner and epoch. It stays in
+force until released, regardless of age. Reconciliation must confirm that
+the owner is inactive. If the owner is remote, still running or hard to
+identify, return to the matching host. Deleting ownership files or resetting
+the checkout can destroy the records you'll need for recovery.
 
 For an abandoned run claim, use the [storage recovery API](engine/storage/index.ts)
-from a matching source checkout; it is not a package export or CLI command. Read
+from a matching source checkout. This API is internal to the repository. Read
 the claim with `readOwner(directory)` and inspect its host, PID and token. Call
 `reconcileStore({directory, expectedOwnerToken: owner.token, reason})` with that
 inspected identity and a reason describing the recovery. It checks owner liveness
@@ -627,28 +665,33 @@ pending application or helper cleanup with the version that created it.
 The application lock retains an interrupted operation until explicit reconciliation.
 Unconfirmed application helper cleanup blocks further handoffs, while ordinary
 workers remain available. On Linux, an owner from a different recorded boot is
-inactive even if its PID has been reused; a live PID from the same boot stays blocked.
+inactive even if its PID has been reused. A live PID from the same boot stays blocked.
 
 ## Trust boundaries
 
-The host binds caller identity, workspace roots, tools and grants. Model requests,
-definitions, skills and output are data validated within those bindings.
-They cannot replace their caller, select a root token or broaden authority.
+The host decides who can act, which directories they can work in and
+which tools they can use. Piñata checks requests against those grants.
+Agent definitions, skills and model output can't change the caller's
+identity, choose a root token or expand permissions.
 
-Worktrees isolate patches. Shell tools and custom extensions execute with the host account's
-operating-system permissions. Use an external sandbox for untrusted code. Run claims
-and application locks coordinate cooperating processes; they do not stop other tools
-from editing files. Shared edits and worktree handoff are the coordinator's responsibility.
+A worktree keeps a patch separate from your checkout. Shell commands and
+custom extensions still run with your account's operating-system permissions.
+Run untrusted code in an external sandbox.
 
-Durable recording, transport delivery, consumption, execution, worker assessments,
-reported checks, coordinator acceptance, application and oracle correctness remain
-distinct. Piñata imposes no automatic reviewer, mandatory ownership allocation,
-production token or time budget, or verification-dependent access to completed work.
+Run ownership and application locks coordinate Piñata processes. Other
+tools can still edit the files, so coordinate shared edits and worktree
+handoffs with anyone else using the checkout.
 
-Durability assumes local atomic create and link operations and file fsync. POSIX
-directory fsync is exercised; equivalent Windows directory durability, machine
-power loss and network filesystems are outside demonstrated coverage. Torn or corrupt
-records and ambiguous effects require explicit inspection and reconciliation.
+A worker can finish successfully and still produce incorrect code. Check
+the diff and the test output alongside its report. You can inspect completed
+work even if checks failed or nobody reviewed it. Your workflow determines
+who handles each task and whether to set time or token limits.
+
+Piñata relies on atomic file creation and linking on a local filesystem.
+It uses `fsync` to persist files. Tests also exercise directory `fsync` on
+POSIX. They don't establish equivalent directory durability on Windows or
+cover power loss and network filesystems. If a record is incomplete or corrupt,
+or an operation's outcome is unclear, inspect and reconcile it before retrying.
 
 ## Custom agents
 
@@ -658,10 +701,9 @@ records and ambiguous effects require explicit inspection and reconciliation.
 | `builder`     | `read`, `write`, `edit`, `bash`      | Implement a concrete task and report actual checks.     |
 | `reviewer`    | `read`, `grep`, `find`, `ls`, `bash` | Find defects and missing evidence in a supplied change. |
 
-The reviewer requests write access because shell execution requires it. Its
-instructions leave source files and commits untouched; this is a behavioral
-instruction, and shell access can mutate files. The coordinator chooses checks and
-decides acceptance.
+The reviewer needs write access to run Bash. Its instructions tell it to
+leave source files and commits alone, but a shell command can still change
+files. For a read-only review, define an agent with just the scout's tools.
 
 ### Define your first agent
 
@@ -705,28 +747,33 @@ a lowercase letter followed by up to 31 lowercase letters, digits or hyphens.
 | Markdown body                    | Instructions; project instructions are discovered each assignment.       |
 | `model`                          | Optional exact `provider/id`.                                            |
 | `modelSettings.reasoning.effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.               |
-| `tools`                          | Default `[]`; named tools checked against host grants/classifications.   |
+| `tools`                          | Default `[]`; the host checks tool permissions and access levels.        |
 | `handoffs`                       | Default `[]`; allowed child definition names.                            |
 | `outputType`                     | Registered schema name, or a Zod schema in trusted TypeScript.           |
 | `pinata.access`                  | `read` by default; `write` requires a grant.                             |
 | `pinata.workspace`               | Default `shared`; explicit declaration overrides run workspace config.   |
-| `pinata.skills`                  | Default `[]`; files/directories relative to the definition source.       |
+| `pinata.skills`                  | Default `[]`; files or directories relative to the definition source.    |
 | `pinata.fallbacks`               | Default `[]`; up to five model candidates.                               |
 | `pinata.color`                   | `accent.blue/cyan/green/yellow/orange/red/pink/purple` or six-digit hex. |
 | `pinata.inheritContext`          | Default `none`; `parent` requests a filtered checkpoint.                 |
 | `pinata.delegation.maxDepth`     | Default `0`; requires handoffs and a scoped host grant.                  |
 
-Acceptance freezes the definition, model, grants, tool providers, skills and workspace
-plan. A new worker adopts edited frozen resources; follow-ups preserve the accepted
-worker. Project `AGENTS.md` discovery refreshes each assignment, including new or
-renamed files in non-Git projects.
+When Piñata accepts a worker, it saves the agent definition and selected
+model along with the grants, tool providers, skills and workspace plan.
+Follow-ups keep those settings. Start a new worker to pick up changes.
 
-Only explicitly selected skills load. Piñata freezes source and resources and materializes
-those bytes for execution. Skills cannot broaden tools or grants. Custom extension
-providers are trusted host code; their frozen source identity is checked before load.
-`pinata agents validate` also checks selected skill files and resources without
-opening a runtime or making model calls. Missing skills report the resolved path
-and `pinata.skills` field. Validation does not establish model or tool availability.
+Project instructions work differently. Piñata looks for `AGENTS.md` on
+each assignment, so it finds new or renamed files even outside Git projects.
+
+Workers load only the skills you select. Piñata saves a copy of each skill
+and its resources for execution. Skills can't grant access to more tools.
+Custom extension providers run as trusted host code. Piñata checks their
+source against the version it recorded before loading them.
+
+Run `pinata agents validate` to check the selected skills and resources
+without starting a runtime or contacting a model. For a missing skill, the
+error shows the resolved path and the `pinata.skills` field. You'll still
+need to check model and tool availability when you launch.
 
 ### Typed definitions and reports
 
@@ -777,12 +824,12 @@ explicit follow-up. It accepts:
 `outputType` validates `data`. Zod refinements, including asynchronous refinements,
 run in the original trusted validator. Discovery exposes input JSON Schema, which
 cannot recreate callbacks. Transforms and non-JSON types are rejected. Failed optional
-reports remain as reporting errors; ordinary final text remains valid output.
+reports remain as reporting errors. Ordinary final text remains valid output.
 
 If the model hits its output limit on its final response before submitting a
 report, the assignment fails with `execution.outputTruncated: true`. The result
 summary keeps the text the model returned, even if it ends mid-sentence. The
-fleet and coordinator show why the response stopped. Usage and cleanup are
+Fleet view and coordinator show why the response stopped. Usage and cleanup are
 recorded separately.
 
 Workers freeze the selected bootstrap path, source bytes, digest and schema descriptor.
@@ -806,23 +853,26 @@ continue working:
 Omit `to` to address the worker's original parent assignment, or the coordinator
 for a root worker. Use `"coordinator"` explicitly to reach the primary agent, or
 `{"worker":"builder"}` to address another active or queued worker in the same run.
-Add `assignment` to select an exact assignment. Stopped or canceled recipients
-reject new messages; a message never starts or resumes an assignment.
+Add `assignment` to target a particular assignment. Workers can receive
+messages while active or queued. A message won't restart a stopped worker.
 
-The host supplies the sender identity. The receipt confirms durable recording;
-delivery and consumption remain separate observations. Reusing `messageId` with
-the same input returns the original receipt; changing its content rejects the
-retry. Messages arrive as attributed worker data and grant no command authority.
+The host identifies the sender. A receipt confirms that Piñata saved the
+message. You can track delivery and consumption separately. Retry with the
+same `messageId` and content to get the original receipt. Changing the content
+under the same ID causes a conflict.
+
+Messages arrive as data from the named worker. They grant no command authority.
 Pi displays messages to the coordinator and includes them in its next provider
 request. Progress updates and questions marked `"continue"` leave an idle
 coordinator alone. Peer messages use the existing input queue, including its
 consumption checkpoints. Concurrent completion or cancellation can leave a
 recorded message unread.
 
-Read retained messages with `pinata_status` and
-`{"query":{"kind":"messages","since":0}}`. The returned `cursor` is the next
-`since` value; an optional `worker` filter selects messages sent or received by that
-worker. The query also works through extension RPC, the CLI and saved-run viewer.
+To read saved messages, call `pinata_status` with
+`{"query":{"kind":"messages","since":0}}`. Pass the returned `cursor` as
+`since` on the next call. To see messages a worker sent or received, add
+a `worker` filter. The same query works over extension RPC, in the CLI and
+in the saved-run viewer.
 
 #### Ask the coordinator for a decision
 
@@ -838,14 +888,14 @@ and a question. A decision goes to the main coordinator, including from nested w
 ```
 
 With `"wait"`, the worker keeps its assignment and capacity slot. The tool returns
-the coordinator’s text in `answer`. Other workers keep running. A worker with
+the coordinator's text in `answer`. Other workers keep running. A worker with
 independent work can use `"continue"` to return immediately and receive the answer
 as steering on the same assignment while it is active.
 
 In Pi, `pinata_wait` returns `decision_requested` when a selected assignment or
 one of its descendants needs an answer to proceed. This includes questions
 already open when the wait starts. If a queued assignment depends on a blocked
-worker, the wait reports that worker’s question and keeps the original result
+worker, the wait reports that worker's question and keeps the original result
 targets. For example, waiting for `scout/2` can surface a question from `scout/1`.
 
 Set `includeDecisions: true` to include questions from workers that are still
@@ -853,7 +903,7 @@ working, or `false` to wait only for results. Embedded hosts and RPC clients
 default to results only. They can use `includeDecisions: "blocking"` for the
 same behavior as Pi.
 
-Use `pinata_answer` with the exact `decisionId` from the question, then wait
+Use `pinata_answer` with the `decisionId` from the question, then wait
 again. Ordinary steering leaves a blocking question open.
 
 ```json
@@ -881,7 +931,7 @@ Use `pinata doctor` to check prerequisites before launching a worker.
 
 Layers resolve from personal `<Pi agent directory>/pinata.json`, project
 `.pi/pinata.json`, then run config. Omitted fields preserve lower layers. `models`,
-`fallbacks` and `toolProviders` merge by entry; other supplied fields replace the
+`fallbacks` and `toolProviders` merge by entry. Other supplied fields replace the
 corresponding field. Worker overrides resolve into frozen launch data.
 
 ```json
@@ -916,21 +966,29 @@ corresponding field. Worker overrides resolve into frozen launch data.
 | `includeUncommitted`                 | `true`; include dirty content in a new isolated base.                                    |
 | `ui.palette`, `ui.motion`, `ui.keys` | `inherit`, `full`, `{}`.                                                                 |
 
-Key actions are `openFleet`, `parentScreen`, `previousWorker`, `nextWorker`,
-`previousAssignment`, `nextAssignment`, `stop`,
-`background`, `recover`, `refresh`, `scrollUp` and `scrollDown`. Invalid/reserved or
-duplicate bindings fail explicitly; screen help reflects configured bindings.
+In `ui.keys`, choose the action you want to rebind.
+
+| Action                    | Key names                              |
+| ------------------------- | -------------------------------------- |
+| Open Fleet or go back     | `openFleet`, `parentScreen`            |
+| Switch workers            | `previousWorker`, `nextWorker`         |
+| Switch assignments        | `previousAssignment`, `nextAssignment` |
+| Control work              | `stop`, `background`, `recover`        |
+| Update or scroll the view | `refresh`, `scrollUp`, `scrollDown`    |
+
+Piñata rejects invalid, reserved or duplicate bindings. Press `?` to see
+the current bindings for a screen.
 
 Built-in `read`, `grep`, `find`, `ls` have read access. `write`, `edit`, `bash` and
 `powershell` need write access. Custom providers default to write classification
-unless host code classifies them otherwise; known web-provider tools are read-oriented.
+unless host code classifies them otherwise. Known web-provider tools are read-oriented.
 Requests must fit the frozen tool list and grant. Loader and control environment names such
 as `NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` and `PINATA_*` are refused
 in `passEnv`.
 
 ### How Piñata picks a model
 
-The coordinator can specify `provider`, `id` and `thinking` in a worker request’s
+The coordinator can specify `provider`, `id` and `thinking` in a worker request's
 `model` object. If you omit `model`, Piñata uses the first setting that applies.
 
 1. `models.<agent>` in the run's merged configuration, such as `models.scout`.
@@ -962,7 +1020,7 @@ and delegation default off.
 
 In Pi, `/pinata-grants <json>` followed by `/pinata-new` selects grants for a new run.
 Personal `<Pi agent directory>/pinata/grants.json` supplies persistent grants across
-workspaces; command and integration grants take precedence. Invalid personal grants fail
+workspaces. Command and integration grants take precedence. Invalid personal grants fail
 with their path. Accepted workers keep their grants.
 
 If you embed Piñata, pass the grants object to `openHost({ grants })` through
@@ -975,12 +1033,12 @@ Project config, skills and reports can't expand a worker's permissions.
 
 `pinata.inheritContext: parent` requests a filtered parent conversation. It requires
 a host grant, supporting backend and available checkpoint. Pi can supply the current
-parent branch; an independent headless host without parent context reports unavailable.
+parent branch. An independent headless host without parent context reports unavailable.
 Piñata retains supported messages, complete tool pairs and compaction provenance,
 excluding host controls and incomplete pairs. Import does not replay tools. Use task
 text or `context` for explicit quoted background.
 
-Follow-ups restore the worker’s Pi conversation. To share information across
+Follow-ups restore the worker's Pi conversation. To share information across
 workers, include it in the task or use [dependency results](#parallel-work-and-staged-graphs).
 For long-term notes, you can register an external Pi extension through
 `toolProviders` and grant its tools to the agents that need them.
@@ -989,7 +1047,7 @@ For long-term notes, you can register an external Pi extension through
 
 Enable nesting when a worker should divide a workstream and synthesize its children.
 Independent tasks can remain siblings. Child ancestry comes only from the bound
-`pinata_children` tool; `after`, names and origins do not establish parentage.
+`pinata_children` tool. Dependencies, names and origins are independent of ancestry.
 
 The [delegator definition](examples/agents/delegator.md),
 [fleet command](examples/recipes/authorized-nested.json) and
@@ -1001,16 +1059,18 @@ the definition to `.pi/pinata/agents/delegator.md`, paste the grant JSON into
 Submit `authorized-nested.json` through an embedded host with the example definition
 directories and grants, or use its command in `pinata_run` after configuring Pi.
 
-The parent needs positive depth and allowed `handoffs`. The host grant must permit
-depth, child definitions, tools and workspaces, and the backend must support nesting.
-`pinata_agents` reports effective `delegation.enabled` and each parent's usable scope
-or disabled reason. Plan from that discovery. Model config alone does not create an
-agent or enable delegation.
+Check `pinata_agents` for `delegation.enabled`. It lists what each parent
+can delegate or explains why delegation is disabled. The parent needs a
+positive depth and allowed `handoffs`. The backend must support nesting, and
+the host grant must cover the requested depth, agents, tools and workspaces.
 
-Children use their definitions within the parent's ceiling. Read-only parents cannot
-grant write access. Child tools control only descendants and never receive a root
-source or supervisor credentials. IDs share the run namespace; prefix them by workstream and
-batch independent children in one add call.
+Children follow their own definitions within the parent's permissions.
+For example, a read-only parent can launch only read-only children. Child
+tools control descendants and have no access to the root source or supervisor
+credentials.
+
+Worker IDs must be unique across the run. A workstream prefix helps avoid
+collisions. You can launch independent children together in one `add` call.
 
 By default, `pinata_children` omits the `model` field. To let parents choose from
 specific models, set `delegation.models` in the [host grant](#host-grants).
@@ -1033,21 +1093,25 @@ a choice outside the list. Only listed fallbacks qualify for an explicit overrid
 Omitting `model` keeps [normal model selection](#how-piñata-picks-a-model), even
 if the configured model is outside the list.
 
-Descendants share root assignment capacity. A waiting parent occupies a slot. At
-capacity one, `pinata_child_wait` returns `capacity_blocked`: finish the parent with
-child references, let children settle, then have the coordinator follow up with that
-same parent and exact `after` references for synthesis. `dependency_blocked` also
-requires ending the parent. Polling cannot free its slot. Normal parent completion
-leaves accepted children running; cancellation includes descendants by default.
-Completion notices do not automatically start another parent turn. The
-[shipped nested instructions](skills/subagents/nested.md) contain exact patterns.
+Parents and children count toward the same concurrency limit. A parent
+waiting for its children still takes up a slot. With the limit set to one,
+`pinata_child_wait` returns `capacity_blocked`.
+
+If you see `capacity_blocked` or `dependency_blocked`, polling won't help.
+Have the parent finish its assignment and return the child references.
+Once the children finish, the coordinator can ask the same parent to
+summarize their results. Pass those assignment references in `after`.
+
+Children keep running when their parent finishes normally. Cancelling the
+parent cancels its descendants by default. A completion notice alone won't
+start another parent turn. See the [nested examples](skills/subagents/nested.md).
 
 ## External triggers
 
-Coordinators and integrations decide when to submit work. An external timer can
-call an embedded host or an extension adapter using canonical commands and durable
-request IDs. Piñata dispatches accepted assignments as dependencies and capacity
-allow. Use an external timer for recurring work.
+For recurring work, have cron or another scheduler submit a command through
+an embedded host or extension RPC. Give each scheduled request a unique ID
+and reuse it for retries. Piñata starts assignments as dependencies clear
+and capacity becomes available.
 
 ## Backends and lifetimes
 
@@ -1061,7 +1125,7 @@ Backends share the frozen contract for tools, context, skills, continuation
 and workspaces. Unsupported capabilities fail before launch. Missing Herdr does not
 switch the request to another backend.
 
-Herdr workspaces open in the background. Open a worker’s workspace to see its
+Herdr workspaces open in the background. Open a worker's workspace to see its
 conversation and type directly into Pi while it works. You can also steer the
 same session from the coordinator. After Piñata saves the result, it closes the
 worker pane and leaves any panes you added open.
@@ -1072,30 +1136,34 @@ the same attempt. Set `lifetime: "attached"` on a worker to stop it when its hos
 exits. In-process workers always run attached. Explicit shutdown stops workers
 of either lifetime.
 
-Payload exit does not establish descendant cleanup or complete output. The POSIX
-supervisor controls its owned group through a live nonce-bound authenticated channel.
-Windows uses a creation-time Job Object. Stopped receipts require matching ownership
-and termination evidence. Missing, escaped or ambiguous activity stays unconfirmed;
-inspect and recover it before continuing that worker or handing off its files.
-Process output drains and synchronizes separately from payload exit. Each tiny
-streaming chunk incurs durable transport work, which can affect completion latency.
+When a worker exits, some child processes may still be running and output
+may still be arriving. Wait for a stopped receipt before handing off files.
+If Piñata can't confirm who owns a process or whether it stopped, check
+[Recovery](#recovery) before continuing that worker.
+
+On POSIX, the supervisor controls its process group over a live authenticated
+channel bound to a nonce. Windows assigns processes to a Job Object at creation.
+Both require proof of ownership and termination to confirm cleanup. The process
+backend drains and syncs output separately. Frequent small chunks can delay
+completion because the backend saves each one.
 
 ## Headless operation
 
-Programs own fleets through [host API](#open-a-host). Submit canonical commands,
-wait for exact assignments, retrieve results and close the host in `finally`.
-[embedded-host.ts](examples/integrations/embedded-host.ts) shows this lifecycle.
+To run workers from your app, [open a host](#open-a-host) and submit a
+command. The receipt lists the assignments to wait for. Read their results
+and close the host in `finally`. See [embedded-host.ts](examples/integrations/embedded-host.ts)
+for a complete example.
 
 The CLI discovers schemas and definitions and reads retained runs directly:
 
 ```sh
 pinata demo
-pinata view RUN_DIRECTORY
-pinata status RUN_DIRECTORY --json
-pinata result RUN_DIRECTORY map 1 --json
+pinata view RUN_DIR
+pinata status RUN_DIR --json
+pinata result RUN_DIR map 1 --json
 ```
 
-Git projects use a store under the common Git directory; non-Git projects use
+Git projects use a store under the common Git directory. Non-Git projects use
 `.pinata/runs`. `openHost({directory})` selects a run store. Canonical workspace
 identity handles aliases consistently. Saved views never claim ownership or control
 workers. Recovery and patch application require Pi or an embedded owning host.
@@ -1116,9 +1184,9 @@ collects schemas, tool inputs and outputs, command and event names, and CLI help
 | `pinata_wait`      | Optional `workers` or exact `targets`, `next` and `includeDecisions`.                                            |
 | `pinata_status`    | Canonical `query`, default status.                                                                               |
 | `pinata_agents`    | Discover definitions, model defaults and effective grants.                                                       |
-| `pinata_integrate` | Exact `ref`, `destination`, optional `requestId`; observe its application operation.                             |
+| `pinata_integrate` | Assignment `ref`, `destination`, optional `requestId`; observe its application operation.                        |
 | `pinata_rollback`  | `operation`, `destination`, optional `requestId`.                                                                |
-| `pinata_recover`   | Optional exact `targets`; inspect/reattach original attempts.                                                    |
+| `pinata_recover`   | Optional `targets`; inspect or reattach to the original attempts.                                                |
 | `pinata_page`      | `cursor` returned from a paged tool reply.                                                                       |
 
 | Worker tool                                | Availability                                                                           |
@@ -1130,7 +1198,7 @@ collects schemas, tool inputs and outputs, command and event names, and CLI help
 | `pinata_child_status`, `pinata_child_wait` | Same grant; descendants only.                                                          |
 | `pinata_page`                              | Previously exposed child-tool output in this worker session.                           |
 
-Coordinator `details` retain `pinata.surface-reply.v1`; `pinata_page` returns
+Coordinator `details` retain `pinata.surface-reply.v1`. `pinata_page` returns
 `pinata.tool-page-reply.v1`. Model content fits within 32 KiB. Larger replies return
 immutable UTF-8 JSON fragments with offsets, digest and `nextCursor`. Pass it as
 `cursor` to `pinata_page` and concatenate `text` in offset order. Details, CLI JSON
@@ -1140,10 +1208,13 @@ original receipt for fresh pages.
 
 ### Commands and queries
 
-Envelopes contain `requestId`, optional `expectedRevision` and `command`. Accepted
-receipts name the revision, exact assignments, messages and any application operation.
-Stale expected revisions reject. Stable IDs make acceptance retries idempotent;
-they do not promise exactly-once arbitrary external tool effects.
+Each envelope contains a `requestId` and a `command`. Add `expectedRevision`
+if the command depends on a particular run state. Piñata rejects stale revisions.
+
+The receipt lists the revision and any assignments, messages or application
+operation the command created. Retrying an accepted command with the same
+ID and payload returns the original receipt. External tools can still have
+side effects more than once.
 
 | Command                  | Behavior                                                                      |
 | ------------------------ | ----------------------------------------------------------------------------- |
@@ -1153,25 +1224,33 @@ they do not promise exactly-once arbitrary external tool effects.
 | `follow_up`              | Queue with `worker`, `messageId`, `text`, optional `after`.                   |
 | `steer`, `continue`      | Address a worker with message ID/text.                                        |
 | `answer_decisions`       | Answer one or more open requests on their original assignments.               |
-| `cancel`                 | Assignment/worker/run scope; descendants default on.                          |
+| `cancel`                 | Stop an assignment, worker or run. Includes descendants by default.           |
 | `background`, `capacity` | Release a wait or select positive/null `maxConcurrent`.                       |
 | `apply`                  | Apply current worktree files after coordinator handoff; check conflicts.      |
 | `rollback`, `reconcile`  | Recover a selected journaled application.                                     |
 
-Worker requests require `agent` and `task`. The optional `id` defaults to `agent`.
-Other options include `origin`, `messageId`,
-`after`, `workspace`, `model`, `backend`, `lifetime`, `context`, `inheritContext`,
-and `delegation`. `origin` identifies an earlier
-assignment in the same run. It copies no context or files and adds no dependency;
-supply these explicitly when replacing work.
+Each worker needs an `agent` and a `task`. Its `id` defaults to the agent name.
 
-Queries: `status`, `messages`, `config`, `receipt`, `result`, `events`, `schemas`,
-`definitions`, `conversation`, `conversation_preview`, `changes`, `application`,
-`wait`. Result, conversation, preview and changes select `ref`; receipt selects
-`requestId`; application selects `operationId`. Conversation
-paging uses returned `cursor`; events and messages use `since`. Messages can filter
-by `worker`. Unnamed model-facing schema
-discovery returns an index. Request a named schema or tool for its fields.
+| To choose                     | Optional worker fields               |
+| ----------------------------- | ------------------------------------ |
+| Identity and message tracking | `id`, `messageId`                    |
+| Prior work and dependencies   | `origin`, `after`                    |
+| Execution environment         | `workspace`, `backend`, `lifetime`   |
+| Model and instructions        | `model`, `context`, `inheritContext` |
+| Child permissions             | `delegation`                         |
+
+`origin` links a replacement to an earlier assignment in the same run.
+Supply any context, files or dependencies the replacement needs separately.
+
+| Query                                                       | What to supply                                                                       |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `status`, `config`, `definitions`                           | The query kind                                                                       |
+| `schemas`                                                   | Omit the name for the model-facing index or name a schema or tool for its fields.    |
+| `receipt`                                                   | `requestId`                                                                          |
+| `result`, `conversation`, `conversation_preview`, `changes` | `ref`. To page through a conversation, pass the returned `cursor`.                   |
+| `application`                                               | `operationId`                                                                        |
+| `events`, `messages`                                        | `since` for updates. You can filter messages by `worker`.                            |
+| `wait`                                                      | A `wait` object with optional `workers` or `targets`, `next` and `includeDecisions`. |
 
 `conversation_preview` returns up to 4,096 code points of assistant text, with its
 source and completeness. It searches at most 512 recent entries within 2 MiB of
@@ -1195,11 +1274,11 @@ their complete evidence checks.
 Surface errors also include `internal_error`, `protocol_version`, `unauthenticated`,
 `transport_closed`, `transport_limit`, with an optional field where useful.
 
-Named schemas use `v1`. Package releases and data versions are independent;
-the runtime rejects unknown data versions.
+Named schemas use `v1`. Package releases and data versions are independent.
+The runtime rejects unknown data versions.
 JSON Schema describes shape. Canonical validation also checks grants, graph
 references, resource identity and journal consistency. Pi may coerce scalar tool
-input before validation; CLI and extension RPC do not.
+input before validation. CLI and extension RPC do not.
 
 ## CLI reference
 
@@ -1227,11 +1306,11 @@ run by creation time. Ties sort by run ID and then directory. The CLI reports
 the selected run and skipped directories on stderr. Inspection never takes
 ownership. Specify a directory or `--latest`, not both.
 
-Omit the assignment number to read that worker’s latest assignment.
+Omit the assignment number to read that worker's latest assignment.
 `conversation` accepts `--cursor`, but cursors belong to the source that
 issued them. Use `pinata view RUN_DIR` to page through a long transcript
 in one session. Use `changes` for retained snapshots and
-Git for current files. `query` accepts a [canonical query](#commands-and-queries)
+Git for current files. `query` accepts a [query](#commands-and-queries)
 from a file or `-` for stdin.
 
 ### Diagnose a setup
@@ -1258,7 +1337,7 @@ directory is an error. An empty directory contains no definitions.
 
 Existing inspection and agent commands default to formatted JSON, including
 when redirected. Use `--human` for compact terminal summaries and `--json`
-for canonical output, one JSON value per line. The two flags conflict.
+for machine-readable output, one JSON value per line. The two flags conflict.
 Summaries shorten long text and hide common credential patterns. Review
 output before sharing it. Arbitrary secrets can still appear in text or in
 the underlying data.
@@ -1279,13 +1358,15 @@ does not certify correctness.
 
 ### Commands inside Pi
 
-- Navigate with `/pinata`, `/pinata help`, `/pinata demo`, `/pinata-main`,
-  `/pinata-fleet`, `/pinata-conversation <worker> [assignment] [--run <id>]`
-  and `/pinata-palette [name]`.
-- Inspect or configure with `/pinata-schema [name]`, `/pinata-grants <json>`
-  and `/pinata-new`.
-- Retry uncertain addressed input with the exact `/pinata-retry <run>:<input-token>`
-  Pi displayed in the original session.
+| Task                           | Commands                                                                 |
+| ------------------------------ | ------------------------------------------------------------------------ |
+| Open Fleet or return to Pi     | `/pinata`, `/pinata-fleet`, `/pinata-main`                               |
+| Open a conversation            | `/pinata-conversation <worker> [assignment] [--run <id>]`                |
+| Find help or try the demo      | `/pinata help`, `/pinata demo`                                           |
+| Choose colors                  | `/pinata-palette [name]`                                                 |
+| Browse schemas                 | `/pinata-schema [name]`                                                  |
+| Set grants and start a new run | `/pinata-grants <json>`, then `/pinata-new`                              |
+| Retry a mention                | `/pinata-retry <run>:<input-token>` as displayed in the original session |
 
 A schema describes a data format, including its fields and allowed values.
 `/pinata-schema` lets you search by name and page through one format at a time.
@@ -1294,13 +1375,18 @@ Use `pinata schema <name> --json` to read the full definition from a script.
 
 ## Package API
 
-Root `pi-pinata` exports `defineAgent`, `openHost`, `Runtime`, `bindRuntime`,
-`openSavedSource`, `ToolPages`, `toolContentBytes`,
-`exportSchemas`, `parseSchema`, `schemaRegistry`.
+The root package exports the following values and types.
 
-Public types: `AgentDefinitionInput`, `DefinedAgent`, `Host`, `HostOptions`,
-`RuntimeOptions`, `RuntimeSource`, `AssignmentRef`, `CallerAuthority`,
-`CommandEnvelope`, `CommandReceipt`, `RuntimeEvent`, `SurfaceCall`, `SurfaceReply`.
+| Area         | Values                                           | Types                                                                   |
+| ------------ | ------------------------------------------------ | ----------------------------------------------------------------------- |
+| Agents       | `defineAgent`                                    | `AgentDefinitionInput`, `DefinedAgent`                                  |
+| Host         | `openHost`                                       | `Host`, `HostOptions`                                                   |
+| Runtime      | `Runtime`, `bindRuntime`, `openSavedSource`      | `RuntimeOptions`, `RuntimeSource`, `RuntimeEvent`                       |
+| Commands     |                                                  | `AssignmentRef`, `CallerAuthority`, `CommandEnvelope`, `CommandReceipt` |
+| Tool replies | `ToolPages`, `toolContentBytes`                  | `SurfaceCall`, `SurfaceReply`                                           |
+| Schemas      | `exportSchemas`, `parseSchema`, `schemaRegistry` |                                                                         |
+
+For smaller imports, choose an entry point by what your app needs.
 
 | Entry                 | Boundary/exports                                                                                                                             |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1311,7 +1397,7 @@ Public types: `AgentDefinitionInput`, `DefinedAgent`, `Host`, `HostOptions`,
 | `pi-pinata/sources`   | `RuntimeSource`, `bindRuntime`, `callRuntime`, `surfaceError`, `SurfaceFailure`, `ToolPages`, `toolContentBytes`.                            |
 
 The `.mjs` bridges install a package-scoped TypeScript loader for `node_modules`
-on supported Node versions; native Pi/Bun uses its own support. Internal paths
+on supported Node versions. Native Pi/Bun uses its own support. Internal paths
 are outside the public compatibility API.
 
 ### Open a host
@@ -1342,25 +1428,35 @@ try {
 }
 ```
 
-`openHost` binds workspace identity, definitions, models, adapters and grants. It
-returns `runtime`, `caller`, `source`, `workspace`, `directory`, resolved `config`
-and asynchronous `close(reason)`. Retained manifests must match the workspace/run.
-Close records cleanup, including unconfirmed ownership.
+`openHost` checks that a saved run matches the workspace and run you selected.
+The host exposes `runtime`, `caller` and `source` for interacting with workers.
+Read `workspace`, `directory` and `config` for the resolved paths and settings.
+Await `close(reason)` to record cleanup, including any uncertainty about
+process ownership.
 
-`HostOptions` accepts `workspace`, `directory`, `run`,
-`agentDir`, ordered `definitionDirectories`, layered `config`, `parentModel`,
-`parentContext`, `grants`, `modelRuntime`, `bootstrapModule`, `nodeCommand`, `backends`,
-`tools`, `notifications`, `workspacePort`, `onDiagnostic`. These are trusted integration inputs.
+Your app supplies these trusted inputs through `HostOptions`.
+
+| Purpose                       | Options                                                                                      |
+| ----------------------------- | -------------------------------------------------------------------------------------------- |
+| Select a project and run      | `workspace`, `directory`, `run`                                                              |
+| Find definitions and settings | `agentDir`, `definitionDirectories` (in search order), `config` (layered), `bootstrapModule` |
+| Set parent context and model  | `parentModel`, `parentContext`, `modelRuntime`                                               |
+| Authorize tools               | `grants`, `tools`                                                                            |
+| Configure execution           | `nodeCommand`, `backends`, `workspacePort`                                                   |
+| Receive updates               | `notifications`, `onDiagnostic`                                                              |
+
 The bootstrap can export `agents` and/or `configureModelRuntime(runtime, manifest?)`.
-Injected model runtimes skip the hook in the owner; process workers invoke it for
+Injected model runtimes skip the hook in the owner. Process workers invoke it for
 their runtime.
 
 ### Runtime and sources
 
-`Runtime.open(options)` is the command authority. `RuntimeOptions` supplies a durable
-directory and optional manifest, worker and config resolvers, definition discovery, execution
-backends and workspace, application port, notifications and diagnostics.
-`fault` and `effectPort` are deterministic test seams.
+Call `Runtime.open(options)` to open the runtime that processes commands.
+In `RuntimeOptions`, specify the storage directory and optionally a manifest.
+The options also let you supply worker and config resolvers, definition
+discovery and execution backends. Ports handle workspaces, patch application
+and notifications. Diagnostics report failures. For deterministic tests,
+`fault` and `effectPort` let you inject failures and control effects.
 
 | Method                                                | Contract                                                                       |
 | ----------------------------------------------------- | ------------------------------------------------------------------------------ |
@@ -1388,41 +1484,49 @@ changes. A subscriber joining during delivery gets a consistent prefix and
 then the remaining events in order.
 
 `new ToolPages({artifacts, scope})` binds a trusted `ArtifactPort` and run/worker
-scope. `format(value)` preserves small JSON and stores larger immutable replies;
+scope. `format(value)` preserves small JSON and stores larger replies as immutable artifacts.
 `read(cursor)` returns exact UTF-8 fragments. Cursors authorize only already-exposed
 output. Paging failures retain original details and recovery guidance without changing
 command receipts.
 
 ### Extension ports
 
-`WorkerResolver` freezes definitions, grants, loadouts and workspace plans before
-acceptance. `BackendPort` advertises restoration, steering, context, skill,
-delegation, fallback, lifetime and cleanup capabilities. Start and reattach handles own
-input receipts, observations, completion, checkpoints and stop receipts.
+Before Piñata accepts a worker, `WorkerResolver` fixes its definition,
+grants, tool loadout and workspace plan. Each `BackendPort` declares which
+features it supports. These include restoration and steering, context and
+skills, delegation and model fallback, worker lifetime and cleanup. The
+handles returned by start and reattach track input receipts, observations
+and checkpoints through completion and shutdown.
 
-`WorkspacePort` supplies workspace lifecycle methods: `prepare`, `recover` and
-`release`. The runtime calls `release` after confirmed worker cleanup, passing the
-assignment reference and cleanup receipt. Adapters return a working directory, an
-identity and retained artifacts for recovery. The built-in
-adapter provides shared directories and Git worktrees; shared release leaves files
-in place. Its optional `capture` method only reconciles older recorded capture
-intents; new assignments do not call it.
+For custom environment setup and teardown, pass a `WorkspacePort` to
+`openHost({workspacePort})`. Pair it with a `BackendPort` if the worker also
+needs to run in a container, VM or remote host.
 
-`openHost({workspacePort})` can inject a `WorkspacePort` for environment setup and teardown. Pair
-it with a suitable `BackendPort` when execution also needs a container, VM or remote
-host. Runtime subscriptions provide observations; use the lifecycle methods for
-work that must finish before launch or release. There is no required checkout lock
-protocol for adapters.
+- `prepare` returns the working directory, its identity and recovery artifacts.
+  The optional `recover` method reports cleanup and artifacts. It can also
+  return a prepared workspace.
+- The runtime calls `release` after it confirms cleanup and passes the
+  assignment reference and cleanup receipt. The built-in adapter supports
+  shared directories and Git worktrees. Releasing a shared directory leaves
+  its files in place.
+- The optional `capture` method handles pending captures from older runs only.
 
-`Runtime.bindMessages(ref)` supplies a worker-bound `MessagePort` independently of
-child delegation. Built-in hosts attach it to each backend; custom hosts can provide
-it through the backend's `messages` option.
-`RuntimeApplicationPort` performs journaled application
-outside command serialization. `NotificationPort` distinguishes stable notice
-transport from model consumption; Pi needs the complete notice in the outgoing
-provider payload and a retained parent branch to record consumption. `onDiagnostic`
-observes adapter/subscriber failures. New surfaces should use `RuntimeSource`
-and preserve cancellation, context and recovery through these ports.
+Put work that must finish before launch or release in these lifecycle methods.
+Subscriptions let you observe progress. Adapters can choose their own approach
+to checkout locking.
+
+`Runtime.bindMessages(ref)` gives a worker a `MessagePort` even when child
+delegation is disabled. Built-in hosts attach it to each backend. Custom hosts
+can pass it through the backend's `messages` option.
+
+`RuntimeApplicationPort` applies patches through the journal outside command
+serialization. `NotificationPort` tracks delivery separately from model
+consumption. To record consumption, Pi needs the full notice in the outgoing
+provider request and a saved parent branch.
+
+For a new interface, use `RuntimeSource` and preserve cancellation, context
+and recovery through these ports. `onDiagnostic` reports adapter and
+subscriber failures.
 
 ## Events and extension RPC
 
@@ -1452,12 +1556,12 @@ The [runtime event contract](engine/contracts/runtime.ts) (`pinata.event.v1`)
 has four event kinds. The [Pi bus contract](engine/contracts/extension.ts)
 (`pinata.extension-event.v1`) publishes three of them on `pinata:event`:
 
-| Kind        | What it tells you                                                                                                                                | How to use it                                                                                                                       |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `committed` | The runtime wrote a change to the journal. The runtime event contains the transition; the bus event gives its name and selected fields.          | Order changes by `revision`. On the bus, use `run` and the stable event `id` to recognize duplicates.                               |
-| `snapshot`  | The runtime supplies the run state at a revision. A live snapshot can include the latest progress for active assignments.                        | The Pi adapter uses it to look up worker identities. It does **not** broadcast a snapshot event. Query `status` for a current view. |
-| `activity`  | A worker produced text. The bus sends up to 4,096 characters and sets `truncated` if it cut any text.                                            | Identify updates by source and ordinal for that assignment. A gap in the text does not mean a journal entry is missing.             |
-| `progress`  | `current` describes work in progress; `last` describes the last finished action, its duration and whether it failed. Either field can be absent. | Use the ordinal to order updates for that assignment. A finished action does not mean the whole assignment finished.                |
+| Kind        | What it tells you                                                                                                                                | How to use it                                                                                                           |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `committed` | The runtime wrote a change to the journal. The runtime event contains the transition; the bus event gives its name and selected fields.          | Order changes by `revision`. On the bus, use `run` and the stable event `id` to recognize duplicates.                   |
+| `snapshot`  | The runtime supplies the run state at a revision. A live snapshot can include the latest progress for active assignments.                        | The Pi adapter uses snapshots internally to look up workers. Query `status` for the current view.                       |
+| `activity`  | A worker produced text. The bus sends up to 4,096 characters and sets `truncated` if it cut any text.                                            | Identify updates by source and ordinal for that assignment. A gap in the text does not mean a journal entry is missing. |
+| `progress`  | `current` describes work in progress; `last` describes the last finished action, its duration and whether it failed. Either field can be absent. | Use the ordinal to order updates for that assignment. Look for `settled` to tell when the assignment ends.              |
 
 Each bus event carries `protocolVersion: 1`, `sessionId`, `run`, `ownerEpoch`
 (which generation of the host owns the run) and `revision` (the run's position
@@ -1482,8 +1586,8 @@ For example, if one command starts two workers, follow either worker like this:
    remains unconfirmed. On `settled`, the host has stored the assignment result.
    Query `{ kind: "result", ref }` to read it. Settlement alone does not prove
    cleanup succeeded.
-4. **Read usage in context.** `usage_observed` records usage by attempt;
-   response IDs distinguish repeated observations. The settled event summarizes
+4. **Read usage in context.** `usage_observed` records usage by attempt.
+   Response IDs distinguish repeated observations. The settled event summarizes
    the assignment's own usage, not its descendants'. If coverage is incomplete,
    `observedTotal` can still show the known portion. An unknown total is not
    zero. Usage, estimated cost, invoiced cost and context utilization answer
@@ -1493,8 +1597,8 @@ This is a typical path, not a sequence every listener will see. The
 [transition definitions](engine/contracts/lifecycle.ts) also cover messages,
 delivery, workspace changes, recovery and host controls. A listener failure
 cannot undo a command or block cleanup. Supervised process workers can replay
-their latest progress and activity after reconnecting; they do not promise a
-transcript of every live update.
+their latest progress and activity after reconnecting. Earlier live updates
+may be missing.
 
 ### Catch up after a gap
 
@@ -1562,8 +1666,8 @@ For working examples, see the [event observer](examples/integrations/event-obser
 and the [RPC client](examples/integrations/rpc-client.ts). Import
 `extensionChannels` and `extensionProtocolVersion` from `pi-pinata/contracts`.
 Validate bus messages with `extensionRequestSchema`, `extensionReplySchema`,
-`extensionReadySchema` or `extensionEventSchema`. The address routes a request; it does not authenticate the caller or
-isolate processes. The runtime checks the host's grants, regardless of what a
+`extensionReadySchema` or `extensionEventSchema`. The address routes a request.
+It provides no caller authentication or process isolation. The runtime checks the host's grants, regardless of what a
 caller sends.
 
 ## Platforms
@@ -1576,39 +1680,43 @@ caller sends.
 
 Development pins Pi SDK 1.5.0. CI exercises native Pi 1.1.0 compatibility and selects
 native Pi 1.5.0 for benchmarks. Native hosts and Node workers are separate environments.
-Native Pi launches workers through `node` on `PATH`; trusted hosts can select
+Native Pi launches workers through `node` on `PATH`. Trusted hosts can select
 `HostOptions.nodeCommand`. A Node Pi host uses its current Node executable.
 
 Windows builds packaged `PinataJobLauncher.cs` on first use, caching under
 `%LOCALAPPDATA%\\Pinata\\job-launcher` by source/compiler/architecture. A receipt
-verifies the executable; no runtime or helper is downloaded. A missing compiler or changed
+verifies the executable. No runtime or helper is downloaded. A missing compiler or changed
 cache fails launch. Job membership is established during `CreateProcessW` with
 `PROC_THREAD_ATTRIBUTE_JOB_LIST` and restricted inherited handles. The job handle
-is not inherited; kill-on-close owns descendant lifetime.
+is not inherited. Kill-on-close owns descendant lifetime.
 
 Executable arguments and Unicode environments are preserved. `.cmd`/`.bat` disables
-delayed expansion and rejects special shell characters; use an executable for arbitrary
+delayed expansion and rejects special shell characters. Use an executable for arbitrary
 ordinary argument data. Cleanup requires matching empty-and-closed job evidence
 and guardian termination. Lost acknowledgments stay unconfirmed. Saved PIDs, job
 names and `taskkill` are not cleanup authority. Job inheritance is not a permission
 sandbox.
 
-Windows tests cover creation crashes, nested jobs, descendant-held pipes, arguments,
-cancellation, reconnect and host loss. Full workspace and application fault matrices
-and terminal navigation run on Linux/macOS. Test reports identify the actual host
-and worker runtimes; an executable label alone does not establish runtime coverage.
+On Windows, tests exercise process creation crashes, nested jobs and pipes
+held open by descendants. They also check argument handling and what happens
+when you cancel, reconnect or lose the host. Linux and macOS run the full
+workspace and application fault tests along with terminal navigation tests.
+Check the test report for the actual host and worker runtimes.
 
 ## Architecture and implementation index
 
-Every surface uses one Runtime, command authority and event model.
+Pi tools and RPC send commands to the same runtime. The CLI can read saved
+runs through `RuntimeSource` without starting a live runtime.
 Pure contracts and core rules stay independent of Pi and filesystem effects.
 
 ```mermaid
 flowchart TD
-  Pi[Pi tools and fleet UI] --> Source[RuntimeSource]
+  Pi[Pi tools and Fleet UI] --> Source[RuntimeSource]
   CLI[Headless CLI] --> Source
   RPC[Pi extension event bus] --> Source
   Source --> Runtime[Runtime command authority]
+  Source --> Saved[Saved run reader]
+  Saved --> Store
   Runtime --> Core[Pure acceptance and lifecycle rules]
   Runtime --> Store[Journal, artifacts and owner claims]
   Runtime --> Backends[In-process, process and Herdr]
@@ -1661,7 +1769,7 @@ pinata/
 
 ## Development
 
-Use Node 22.19+ and retain the lockfile. Pin direct development dependencies;
+Use Node 22.19+ and retain the lockfile. Pin direct development dependencies.
 Pi stays an optional host peer. Read [STYLE.md](https://github.com/funsaized/pinata/blob/master/STYLE.md) and [AGENTS.md](https://github.com/funsaized/pinata/blob/master/AGENTS.md)
 before editing source.
 
@@ -1708,7 +1816,8 @@ python3 test/readiness/rewrite-ui-pty.py --root "$PWD" \
   --pi node "$PWD/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"
 ```
 
-It checks widths, palettes, streaming, navigation, drafts and disposal. F12 is test
+It checks how the UI handles different widths and palettes during streaming.
+It also tests navigation, draft preservation and cleanup. F12 is test
 instrumentation. Render requests and actual terminal paint are separate measurements.
 
 The `Live Pinata/Pi contract` workflow uses `OPENAI_API_KEY` on trusted PRs,
@@ -1716,7 +1825,7 @@ The `Live Pinata/Pi contract` workflow uses `OPENAI_API_KEY` on trusted PRs,
 `gpt-5.4-mini-2026-03-17`, thinking off, at most 256 output tokens and 64 KiB of input
 per request. Two assignments permit at most 24 HTTP attempts total, with HTTP retries
 disabled. It checks read-only grants, typed reporting, continuation, usage, cleanup
-and saved replay. Failed attempts retain request and usage evidence too; credential
+and saved replay. Failed attempts retain request and usage evidence too. Credential
 directories stay outside uploads.
 
 With token-spend authorization and the key already set, run
@@ -1736,18 +1845,18 @@ Setup installs checksum-verified Vale 3.26.0, Google 0.7.1 and ai-tells 1.37.0 i
 ignored `.vale/` directories. It supports x64/ARM64 on Linux/macOS/Windows and uses
 system `tar`. Ordinary scans need no network/model calls.
 
-`docs:lint` checks reader prose; the agents profile checks spelling, repetition and
-terminology in operational inputs. `--changed` covers staged/unstaged/untracked
+`docs:lint` checks reader prose. The agents profile checks spelling, repetition and
+terminology in operational inputs. `--changed` covers staged, unstaged and untracked
 prose against HEAD. Include branch commits with
 `npm run docs:lint:changed -- --base origin/master`.
-`node scripts/vale.mjs --json` emits JSON; CI retains both profile reports.
+`node scripts/vale.mjs --json` emits JSON. CI retains both profile reports.
 
-All v1 findings are advisory; missing tools, invalid configuration and execution
+All v1 findings are advisory. Missing tools, invalid configuration and execution
 errors fail. Inspect output and fix useful findings. Preserve technical qualifications
 when a suggestion changes meaning. Review claims against code and use a humanizer
 pass to remove filler, inflated claims and repetitive phrasing while preserving
-commands, grants, recovery steps and evidence limits. `.vale.ini` selects rules;
-local terminology/vocabulary live under `.vale/styles/`. Use inline code for identifiers.
+commands, grants, recovery steps and evidence limits. `.vale.ini` selects rules.
+Local terms and vocabulary live under `.vale/styles/`. Use inline code for identifiers.
 
 ### Performance
 
@@ -1779,7 +1888,7 @@ The navigation probe times arrow-key input through the render request and compos
 viewport with 8 running workers, 8 queued workers, and 1 or 1,024 older assignments.
 
 Workloads cover fan-out at 1/8/32/64 workers, dependencies, mixed work and streaming.
-Scale probes are `scale-queue-1000`, `scale-fanin-256`, `scale-batches-8`; select with
+Scale probes are `scale-queue-1000`, `scale-fanin-256`, `scale-batches-8`. Select with
 `--scenario`. `--sweep --workers 1,8 --histories 1,128` controls retained history.
 Independent axes: `--mode lean|observe`, `--viewer attached|detached`,
 `--workspace shared|worktree`, `--backend in-process|process|herdr-pi`,
@@ -1827,37 +1936,41 @@ PINATA_PI=/path/to/pi node scripts/bench-ci.mjs engine --expose-gc bench/run.ts 
 Shared-runner CI gates execution, accounting and cleanup and reports timing as advisory.
 The wrapper uses `os.tmpdir()` unless `PINATA_BENCH_ROOT` selects a root. CI uses
 `/dev/shm` on Linux and runner temporary storage on macOS. It retains complete
-successes/failures under `bench/results/` with original-path mapping and filesystem
-identity. Direct `bench/run.ts` measures beside `--out`; `--ci` does not select a
+successes and failures under `bench/results/` with original-path mapping and filesystem
+identity. Direct `bench/run.ts` measures beside `--out`. `--ci` does not select a
 medium. Comparisons require matching storage provenance and named profiles.
 
-A complete in-process over-budget attempt may retry twice; all attempts remain.
-Missing measurements, incomplete usage, failed execution or unconfirmed cleanup
+If an in-process run completes over budget, the runner may retry twice.
+It keeps every attempt. Missing measurements, incomplete usage, failed execution or unconfirmed cleanup
 fail immediately. Process and Herdr timing is advisory without matching baselines.
 Unavailable backends stay unavailable. Mac/APFS profile selection needs observed
-filesystem and device proof; Linux limits remain unchanged.
+filesystem and device proof. Linux limits remain unchanged.
 
 Startup covers committed preparation through the first ordinary workload provider
 request. Setup, acceptance, command-to-request and dependency dispatch use different
-boundaries. Compaction requests retain separate identities; full elapsed time, CPU and usage
-includes compaction. RSS samples are lower bounds with host and child coverage labeled.
-Collected heap can grow with history; descriptor counts do not establish timer coverage.
+boundaries. Compaction requests have their own IDs. Totals for elapsed time, CPU and
+usage include compaction. RSS samples are lower bounds with host and child coverage labeled.
+Heap size after garbage collection can grow with history. Track timers
+separately from file descriptors.
 
 The UI target is p95 event/key-to-render-request at most 100 ms with eight scripted
 workers. Terminal paint is measured separately. Resource probes require stable owned
 counts and confirmed runtime and supervisor cleanup. The HTTP fixture observes closure
 of its own idle connections before sampling.
 
-Retain raw cells and incomplete and failed attempts at unique paths. The wrapper forwards
-interrupts and waits to retain files; SIGKILL cannot run the final copy, so synced
-command status identifies the original directory. Match source, lockfile, scripts,
-tools, runtime, hardware, storage and launcher. Compare measurements only when their
-boundaries and coverage match. No Windows latency baseline is accepted.
+Retain raw cells and incomplete and failed attempts at unique paths. The wrapper
+forwards interrupts and waits to save the files. If `SIGKILL` interrupts
+the final copy, find the original directory in the synced command status.
 
-Before attributing a runtime performance improvement, matched profiles must show
-coordination overhead accounts for at least 10% of the affected path. Smaller changes
-remain local improvements. Retain source closures, raw attempts and the exact
-measurement profile with each result.
+When comparing results, match the source, lockfile, scripts and tools.
+Check that the runtime, hardware, storage and launcher also match. Compare
+only measurements with the same boundaries and coverage. There is no
+accepted Windows latency baseline.
+
+To claim a runtime performance improvement, first show that coordination
+accounts for at least 10% of the affected path in matched profiles. Report
+smaller changes as local improvements. Keep the source files and dependencies
+used for the measurement, the raw attempts and the full profile with each result.
 
 </details>
 
@@ -1887,9 +2000,13 @@ node test/engine/package-smoke.ts
 npm pack --dry-run --json --ignore-scripts
 ```
 
-Inspect packed metadata, README/LICENSE, engine/public APIs, the subagents skill,
-five prompts, three presets, examples and the JSON catalog. Exclude run state, logs,
-tests, credentials and development dependencies. The dry run lists source files.
+Check the package contents before release.
+
+- Verify the metadata, README, license, engine and public entry points.
+- Look for the subagents skill, five prompts, three presets, examples and JSON catalog.
+- Exclude run state, logs, tests, credentials and development dependencies.
+
+The dry run lists source files.
 The package smoke and release workflow stage those files in a temporary directory
 and add `engine/typescript-map.json` and `engine/headless/discovery.br` before
 packing the installable tarball. Record checks in the PR. After review and green
@@ -1921,15 +2038,16 @@ While npm scans a new version, the job retries missing-version lookups for up to
 CI compares the SHA-512 digest on npm with the inspected tarball before mirroring.
 It creates the GitHub release after both registries succeed.
 
-Check `npm view pi-pinata name version maintainers --json`; for manual publication,
+Check `npm view pi-pinata name version maintainers --json`. For manual publication,
 `npm whoami` must identify `funsaized`. Do not read credential files. Stop if another
 project or account owns the package. Registry absence does not reserve a name.
 Publish the inspected tarball with `npm publish "./pi-pinata-${RELEASE_VERSION}.tgz"
 --access public` using current authentication/MFA.
 
-Verify registry version/integrity/repository/maintainers, download a fresh tarball,
-compare paths and content, install in a scratch prefix and load it through an isolated
-Pi agent directory. Exercise `pinata help` and retain the tested install evidence.
+Check the published version, integrity, repository and maintainers. Download
+a fresh tarball and compare its paths and contents with the inspected copy.
+Install it in a scratch prefix and load it through an isolated Pi agent
+directory. Run `pinata help` and keep the results with the release record.
 
 Inspect failed or uncertain publication before retrying. Existing npm versions must
 match integrity. Retry an existing tag with `gh workflow run release.yml --ref
@@ -1937,18 +2055,19 @@ master -f tag="v${RELEASE_VERSION}"`. Never move published tags or overwrite pac
 versions. Corrective releases, deprecation, unpublishing and dist-tag changes need
 their own authorization.
 
-The [mirror workflow](https://github.com/funsaized/pinata/blob/master/.github/workflows/sync-github-package.yml) downloads npm
-artifacts and changes only package name/manifest formatting to `@funsaized/pi-pinata`.
-It verifies contents, executable bits and other metadata before/after publication
-with `GITHUB_TOKEN` package-write access. It neither rebuilds nor publishes to npm.
-Repeats verify existing artifacts.
+The [mirror workflow](https://github.com/funsaized/pinata/blob/master/.github/workflows/sync-github-package.yml)
+downloads the npm artifact and renames the package to `@funsaized/pi-pinata`.
+Only the name and manifest formatting change. The workflow uses `GITHUB_TOKEN`
+with package write access to publish to GitHub. It checks file contents,
+executable bits and other metadata before and after publication. Repeat runs
+verify existing artifacts.
 
-The release calls it immediately; the daily 07:23 UTC job mirrors npm's current
-`latest`. Backfill with `gh workflow run sync-github-package.yml --ref master -f
-version="$RELEASE_VERSION"`. Only npm's current latest gets GitHub's `latest`;
-older/prerelease backfills use `mirror`. Existing tags stay unchanged. Mismatches
-need investigation, not deletion/recreation. Future upstream `publishConfig` stops
-for review.
+The release triggers the mirror immediately. A daily job at 07:23 UTC also
+mirrors npm's `latest`. To backfill, run `gh workflow run sync-github-package.yml --ref master -f version="$RELEASE_VERSION"`.
+Only npm's current `latest` gets GitHub's `latest` tag. Older versions and
+prerelease versions get `mirror` on backfill. Leave existing tags in place and
+investigate mismatches before retrying. If the upstream package adds
+`publishConfig`, the workflow pauses for review.
 
 GitHub registry installs need authentication even for public packages. Enter a
 classic token with `read:packages` only at the password prompt:
@@ -1959,10 +2078,9 @@ pi install npm:@funsaized/pi-pinata
 ```
 
 Most users can install from npm. Remove the old source before switching because both
-copies register identical skills and prompts. New GitHub packages are private by default;
-visibility changes are separate, and public visibility is permanent. Authentication
-failures or 404s can mean repository/package access problems, not permission to delete
-an existing version.
+copies register identical skills and prompts. New GitHub packages start private. Changing visibility requires separate
+authorization, and public visibility is permanent. If authentication fails or
+you see a 404, check repository and package access. Leave existing versions intact.
 
 </details>
 
