@@ -27,7 +27,9 @@ pi install npm:pi-pinata
 
 Restart Pi to load the extension. It includes the `subagents` skill and five prompt templates,
 `/scout`, `/builder`, `/reviewer`, `/pinata-review` and `/pinata-fix`. Choose an
-available provider/model in Pi.
+available model in Pi. The `/scout` template gives your current Pi session
+instructions for investigating code. Use `@scout` with a task to give the scout
+its own conversation.
 
 For the **standalone CLI**, install all three Pi packages alongside Piñata for
 the viewer and agent discovery. Keep their versions in sync. You can inspect
@@ -63,17 +65,21 @@ use `npm uninstall --global pi-pinata`.
 
 2. Watch for `scout/1`, the first assignment. Press `Shift+Down` to open Fleet,
    then `Enter` to read the conversation. Press `Shift+Up` twice to return to Pi.
-   Once the scout finishes, send a follow-up. Look for `scout/2` and a separate result.
+   Direct mentions don't automatically notify the coordinator when work ends.
+   Check Fleet for the result. Once the scout succeeds, send a follow-up.
+   Look for `scout/2` and a separate result.
 
    ```text
    @scout Find one important behavior the tests don't cover. Show me the relevant files and suggest a test case.
    ```
 
-3. To try implementation, read the suggestion first. If you want that test added,
-   send this to the coordinator in Pi:
+3. Read the result of `scout/2`. If you want the test added, send the message
+   below to the coordinator in Pi. By default, the builder edits your checkout
+   directly. The coordinator watches the workers it launches with `pinata_run`
+   and can resume when they finish or need an answer.
 
    ```text
-   Ask a builder to add the test the scout suggested. Review the diff, run the relevant tests, and tell me what passed or failed.
+   Read the result of scout/2 and ask a builder to add the suggested test. Review the diff, run the relevant tests, and tell me what passed or failed.
    ```
 
 To run Piñata from your own app, see [Open a host](#open-a-host).
@@ -929,10 +935,11 @@ Personal `<Pi agent directory>/pinata/grants.json` supplies persistent grants ac
 workspaces; command and integration grants take precedence. Invalid personal grants fail
 with their path. Accepted workers keep their grants.
 
-Headless hosts use `--grants <file>`; integrations use `HostOptions.grants`. Inspect
-`pinata.grants.v1` before editing it. The [grant recipe](examples/recipes/grants.json)
-contains every required field. Project config, skills and reports cannot
-grant authority.
+If you embed Piñata, pass the grants object to `openHost({ grants })` through
+`HostOptions.grants`. The standalone CLI can show you the grant schema with
+`pinata schema pinata.grants.v1 --json`. It can't set grants or launch workers.
+The [grant recipe](examples/recipes/grants.json) shows every required field.
+Project config, skills and reports can't expand a worker's permissions.
 
 ## Context
 
