@@ -1,8 +1,7 @@
 # Piñata
 
-Give an agent a task in [Pi](https://pi.dev/), watch it work and jump into
-the conversation when it needs a steer. Piñata keeps each assignment’s
-transcript and result so you can pick up where you left off.
+Piñata is an extensible subagent framework for [Pi](https://pi.dev/), built with
+developer experience and efficiency in mind.
 
 [![npm](https://img.shields.io/npm/v/pi-pinata)](https://www.npmjs.com/package/pi-pinata)
 [![CI](https://github.com/funsaized/pinata/actions/workflows/ci.yml/badge.svg)](https://github.com/funsaized/pinata/actions/workflows/ci.yml)
@@ -10,12 +9,43 @@ transcript and result so you can pick up where you left off.
 
 ![Pi launches scout, builder and reviewer. Fleet shows reviewer waiting for builder. The details expand, then reviewer checks the new retry delay in src/retry.ts.](docs/media/pinata-fleet.gif)
 
-- **Get started** · [Install](#install) · [First delegation](#quick-start) · [Offline demo](#try-the-demo)
+- **Get started** · [Why Piñata](#why-piñata) · [Install](#install) · [First delegation](#quick-start) · [Offline demo](#try-the-demo)
 - **Use Fleet** · [Find and steer workers](#fleet-and-conversations) · [Mentions](#agent-mentions) · [Questions](#ask-the-coordinator-for-a-decision) · [Saved runs](#revisit-a-run) · [Controls](#controls-reference) · [Palettes and motion](#palettes-and-accessibility)
 - **Plan work** · [Workflows](#workflows) · [Build Relay](#build-relay) · [Workspaces](#workspaces) · [Apply changes](#apply-isolated-work) · [Recovery](#recovery) · [Trust](#trust-boundaries)
 - **Customize** · [Define an agent](#define-your-first-agent) · [Typed reports](#typed-definitions-and-reports) · [Configuration](#configuration) · [Grants](#host-grants) · [Context](#context) · [Delegation](#nested-delegation) · [Backends](#backends-and-lifetimes)
 - **Integrate** · [Headless operation](#headless-operation) · [Tools](#tools) · [CLI](#cli-reference) · [Package API](#package-api) · [RPC](#events-and-extension-rpc)
-- **Contribute** · [Why Piñata](#why-piñata) · [Platforms](#platforms) · [Architecture](#architecture-and-implementation-index) · [Development](#development) · [Writing](#writing-and-vale) · [Performance](#performance) · [Publication](#publication)
+- **Contribute** · [Platforms](#platforms) · [Architecture](#architecture-and-implementation-index) · [Development](#development) · [Writing](#writing-and-vale) · [Performance](#performance) · [Publication](#publication)
+
+## YAPSI (Yet Another Pi Subagent Implementation)
+
+I'm one of those black-box-averse folks. In all things software, I like to understand how it works and see what's going on inside. I built Piñata because I wanted a subagent setup that could be wheels on or wheels off, depending on the task and how I configured it. I wanted to see what my agents were doing, jump into a conversation, and keep the workflow as simple or structured as I needed.
+
+I also wanted it to feel good to use. We may not hand-write as much code these days, but I still remember the rush of typing out an elegant solution, compiling it, and watching it run to perfection. Working with agents should leave room for that same sense of craft. I want to try an idea and see it take shape in real time.
+
+Piñata is open source because I believe the best way to learn is by building things together. If you use it, have an idea, or see a way to improve or extend it, please open an issue or a pull request. I'd love to hear how you use it.
+
+## Why Piñata
+
+- [Open Fleet](#fleet-and-conversations) to see who's working, who's waiting
+  and why. If a scout is tracing the wrong parser, open its conversation
+  and point it at the right one.
+- [Follow up](#control-a-worker) with the same worker. It keeps its conversation
+  and workspace, and you can still read the result of each earlier assignment.
+- Start with one question for `@scout`. Add workers as you go, or [plan a team](#workflows)
+  in one request. Two builders can work in parallel while a reviewer waits for both.
+- [Define your own agents](#define-your-first-agent) in Markdown or TypeScript.
+  The scout, builder and reviewer ship as Markdown files you can adapt. Choose
+  each agent's model, tools, skills and report format.
+- Work in the [same checkout](#workspaces) by default, or give a worker its own
+  Git worktree so you can review the diff before applying it.
+- [Inspect failed or cancelled work](#recovery). You can reattach to a surviving
+  worker or use the application journal to recover an interrupted patch.
+- Use [Pi tools](#tools), [call the extension over RPC](#events-and-extension-rpc)
+  or [embed Piñata in your own app](#open-a-host). All three share the same
+  commands and event model.
+
+Piñata coordinates the workers. You and your coordinator decide what to test,
+when to ask for review and which changes to keep.
 
 ## Install
 
@@ -1535,34 +1565,6 @@ Validate bus messages with `extensionRequestSchema`, `extensionReplySchema`,
 `extensionReadySchema` or `extensionEventSchema`. The address routes a request; it does not authenticate the caller or
 isolate processes. The runtime checks the host's grants, regardless of what a
 caller sends.
-
-## YAPSI (Yet Another Pi Subagent Implementation)
-
-I'm one of those black-box-averse folks. In all things software, I like to understand how it works and see what's going on inside. I built Piñata because I wanted a subagent setup that could be wheels on or wheels off, depending on the task and how I configured it. I wanted to see what my agents were doing, jump into a conversation, and keep the workflow as simple or structured as I needed.
-
-I also wanted it to feel good to use. We may not hand-write as much code these days, but I still remember the rush of typing out an elegant solution, compiling it, and watching it run to perfection. Working with agents should leave room for that same sense of craft. I want to try an idea and see it take shape in real time.
-
-Piñata is open source because I believe the best way to learn is by building things together. If you use it, have an idea, or see a way to improve or extend it, please open an issue or a pull request. I'd love to hear how you use it.
-
-## Why Piñata
-
-- Delegate independent work in parallel and add workers as the task develops.
-  Dependency graphs stage investigation, implementation and synthesis in one request.
-- Keep a worker's conversation and workspace across follow-ups. Each assignment
-  retains its own result, so later answers preserve the original evidence.
-- Browse the agent fleet and message subagents directly from Pi.
-- Work in the same checkout, or give a worker its own Git worktree and review its changes before applying them.
-- Define agents in Markdown or TypeScript. Models, tools, skills
-  and output schemas are all tunable.
-- Inspect failed and cancelled work, recover an original supervised attempt, and
-  reconcile interrupted patch application with its journal intact.
-- Control workers with [Pi tools](#tools), [call the extension over RPC](#events-and-extension-rpc),
-  or [embed Piñata in your own app](#open-a-host).
-  All three use the same commands and report the same kinds of events.
-
-Piñata handles orchestration and gives your coordinating thread the tools to own the workflow, including testing,
-review and acceptance. The shipped scout, builder and reviewer are intentionally lean, editable
-agent definitions. Compose your own agents around the work you actually do!
 
 ## Platforms
 
