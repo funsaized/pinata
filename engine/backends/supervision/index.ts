@@ -39,6 +39,7 @@ export { observeProcess } from "./processes.ts";
 export type LaunchOptions = {
   directory: string;
   command: string;
+  stdin?: "pipe" | "ignore";
   args: string[];
   cwd: string;
   env?: Record<string, string>;
@@ -741,6 +742,7 @@ export async function launchSupervised(options: LaunchOptions): Promise<Supervis
     handle.bindAbort(options.signal);
     await handle.start({
       command: options.command,
+      stdin: options.stdin,
       args: options.args,
       cwd: options.cwd,
       ...(options.env ? { env: options.env } : {}),

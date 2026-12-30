@@ -7,6 +7,7 @@ import {
   runtimeQuerySchema,
   toolPageRequestSchema,
   waitRequestSchema,
+  waitTimeoutSchema,
 } from "../contracts/index.ts";
 
 // Both the CLI and Pi describe these operations. Only Pi needs the
@@ -114,8 +115,8 @@ export const coordinatorTools: readonly ToolOperation[] = [
   {
     name: "pinata_wait",
     description:
-      "Wait for assignments or the next completion. Blocking questions interrupt the wait by default. Answer with pinata_answer, then wait again. Set includeDecisions to true for all questions or false for results only. Aborting the wait leaves workers running.",
-    schema: waitRequestSchema,
+      "Wait for assignments or the next completion. Blocking questions interrupt the wait by default. Answer with pinata_answer, then wait again. Set includeDecisions to true for all questions or false for results only. Optional timeoutMs releases the wait with status aborted and available progress. Workers keep running.",
+    schema: waitRequestSchema.safeExtend({ timeoutMs: waitTimeoutSchema }),
     request: (value) => ({ method: "wait", input: { includeDecisions: "blocking", ...value } }),
   },
   {

@@ -21,6 +21,11 @@ import { definitionSummarySchema } from "./definition.ts";
 import { configSchema } from "./config.ts";
 import { storedWorkerMessageSchema } from "./messages.ts";
 
+export const assignmentProgressSchema = progressObservationSchema.extend({
+  ref: assignmentRefSchema,
+});
+export type AssignmentProgress = z.infer<typeof assignmentProgressSchema>;
+export const waitTimeoutSchema = revisionSchema.positive().max(2_147_483_647).optional();
 export const waitRequestSchema = z
   .strictObject({
     workers: z.array(idSchema).optional(),
@@ -37,6 +42,7 @@ export const waitResultSchema = z.strictObject({
   status: z.enum(["settled", "nothing_pending", "aborted", "decision_requested"]),
   targets: z.array(assignmentRefSchema),
   results: z.array(resultSchema),
+  progress: z.array(assignmentProgressSchema).optional(),
   decisions: z
     .array(
       z.strictObject({
@@ -89,10 +95,6 @@ export const runtimeQuerySchema = z.discriminatedUnion("kind", [
 export type RuntimeQuery = z.infer<typeof runtimeQuerySchema>;
 export const subscriptionSchema = z.strictObject({ since: revisionSchema.optional() });
 export type Subscription = z.infer<typeof subscriptionSchema>;
-export const assignmentProgressSchema = progressObservationSchema.extend({
-  ref: assignmentRefSchema,
-});
-export type AssignmentProgress = z.infer<typeof assignmentProgressSchema>;
 export const runtimeEventSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     schemaVersion: z.literal(1),

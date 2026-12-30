@@ -124,7 +124,10 @@ export function currentAction(
   const current = progress?.current;
   if (!current) return;
   const elapsed = actionDuration(Math.max(0, now - current.startedAt));
-  return `${actionName(current)}${uiText(" · ", ascii)}${elapsed}`;
+  const parts = [actionName(current), elapsed];
+  if (current.count === 1 && current.lastUpdateAt !== undefined)
+    parts.push(`updated ${actionDuration(Math.max(0, now - current.lastUpdateAt))} ago`);
+  return parts.join(uiText(" · ", ascii));
 }
 
 function excerpt(rows: string[], width: number, limit: number, paint: Paint): string[] {

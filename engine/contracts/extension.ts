@@ -21,6 +21,7 @@ import {
   recoveryRequestSchema,
   runtimeQuerySchema,
   waitRequestSchema,
+  waitTimeoutSchema,
 } from "./runtime.ts";
 import { surfaceCapabilitiesSchema, surfaceReplySchema } from "./surface.ts";
 import { usageObservationSchema, usageSchema } from "./usage.ts";
@@ -39,7 +40,6 @@ const routing = {
 };
 const target = { sessionId: identitySchema, run: identitySchema };
 const addressed = { ...routing, ...target };
-const timeoutMs = revisionSchema.positive().max(2_147_483_647).optional();
 function commands(kinds: readonly string[]) {
   return commandEnvelopeSchema.extend({
     command: z.union(
@@ -72,13 +72,13 @@ export const extensionRequestSchema = z.discriminatedUnion("operation", [
     ...addressed,
     operation: z.literal("wait"),
     input: waitRequestSchema,
-    timeoutMs,
+    timeoutMs: waitTimeoutSchema,
   }),
   z.strictObject({
     ...addressed,
     operation: z.literal("query"),
     input: runtimeQuerySchema,
-    timeoutMs,
+    timeoutMs: waitTimeoutSchema,
   }),
   z.strictObject({ ...addressed, operation: z.literal("recover"), input: recoveryRequestSchema }),
   z.strictObject({

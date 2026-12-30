@@ -13,7 +13,26 @@ import {
   type InboxMessage,
   type WorkerProgress,
 } from "../../engine/contracts/index.ts";
+import { SessionProgress } from "../../engine/backends/session-progress.ts";
+import { currentAction } from "../../engine/ui/fleet.ts";
+import { invokeCoordinatorTool } from "../../engine/pi/tools.ts";
 import { bindRuntime } from "../../engine/sources/runtime.ts";
+
+test("tool progress samples update times without exposing arguments or output", (t) => {
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const progress = new SessionProgress();
+  const tool = { toolCallId: "shell", toolName: "bash", args: { command: "private" } };
+  progress.observe({ type: "tool_execution_start", ...tool });
+  const event = { type: "tool_execution_update", ...tool, partialResult: "private" } as const;
+  now = 2000;
+  const update = progress.observe(event);
+  assert.equal(currentAction(update, false, 5000), "bash · 4s · updated 3s ago");
+  assert.doesNotMatch(JSON.stringify(update), /private/);
+  assert.equal(progress.observe(event), undefined);
+  now = 4000;
+  assert.equal(progress.observe(event)?.current?.lastUpdateAt, now);
+});
 
 test(
   "a late subscriber sees the running model turn and the last tool without any assistant prose",
@@ -62,6 +81,16 @@ test(
       const latest = updates.at(-1);
       assert(latest?.current?.action.kind === "model");
       assert.deepEqual(source.snapshot().progress?.[0]?.current, latest.current);
+      const released = await invokeCoordinatorTool(
+        "pinata_wait",
+        { workers: ["reader"], timeoutMs: 10 },
+        "bounded",
+        source,
+        t.signal,
+      );
+      assert(released.status === "ok" && released.response.method === "wait");
+      assert.equal(released.response.result.status, "aborted");
+      assert.deepEqual(released.response.result.progress?.[0]?.current, latest.current);
       assert.deepEqual(latest.last?.action, { kind: "tool", name: "read" });
       assert.equal(latest.last?.failed, false);
       assert(updates.some((update) => update.current?.count === 2));

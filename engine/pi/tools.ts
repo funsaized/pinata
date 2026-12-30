@@ -74,6 +74,17 @@ export async function invokeCoordinatorTool(
           };
       }
     }
+    if (name === "pinata_wait" && typeof parsed.timeoutMs === "number") {
+      const { timeoutMs, ...input } = parsed;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const bounded = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+        return await source.request(tool.request(input, callId), bounded);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     return await source.request(tool.request(parsed, callId), signal);
   } catch (error) {
     return { status: "error", error: surfaceError(error) };

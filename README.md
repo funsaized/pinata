@@ -903,6 +903,15 @@ working, or `false` to wait only for results. Embedded hosts and RPC clients
 default to results only. They can use `includeDecisions: "blocking"` for the
 same behavior as Pi.
 
+To check progress after a minute, call `pinata_wait` with `timeoutMs: 60000`.
+The timeout is optional and accepts 1 to 2,147,483,647 milliseconds. If it expires,
+the wait returns `aborted` with any completed results and available `progress`
+for pending targets. Workers keep running. Wait again to collect their results.
+
+Fleet shows how long the current action has run. For a single tool, it also
+shows the age of the last reported update when available. Piñata samples these
+updates at most once a second per tool. A quiet tool may still be working.
+
 Use `pinata_answer` with the `decisionId` from the question, then wait
 again. Ordinary steering leaves a blocking question open.
 
@@ -985,6 +994,10 @@ unless host code classifies them otherwise. Known web-provider tools are read-or
 Requests must fit the frozen tool list and grant. Loader and control environment names such
 as `NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` and `PINATA_*` are refused
 in `passEnv`.
+
+Worker shells read standard input from the null device by default. Commands
+such as `rg pattern` can search the workspace without waiting for input.
+Use a pipeline, a file or a here-document to supply input explicitly.
 
 ### How Piñata picks a model
 
@@ -1181,7 +1194,7 @@ collects schemas, tool inputs and outputs, command and event names, and CLI help
 | `pinata_steer`     | `worker`, `messageId`, `text`, optional `requestId`.                                                             |
 | `pinata_cancel`    | `scope`, applicable `worker`/`assignment`, optional `descendants`, `requestId`.                                  |
 | `pinata_answer`    | `answers` with decision IDs and text, optional `requestId`.                                                      |
-| `pinata_wait`      | Optional `workers` or exact `targets`, `next` and `includeDecisions`.                                            |
+| `pinata_wait`      | Optional `workers` or exact `targets`, `next`, `includeDecisions` and `timeoutMs`.                               |
 | `pinata_status`    | Canonical `query`, default status.                                                                               |
 | `pinata_agents`    | Discover definitions, model defaults and effective grants.                                                       |
 | `pinata_integrate` | Assignment `ref`, `destination`, optional `requestId`; observe its application operation.                        |

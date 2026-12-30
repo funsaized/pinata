@@ -1165,10 +1165,18 @@ export class Runtime {
         // committed event. Only the order and decision list belong to this wait.
         const ordered = [...results.values()];
         Object.freeze(ordered);
+        const progress: AssignmentProgress[] = [];
+        if (status === "aborted") {
+          for (const key of targetKeys) {
+            const update = this.progress.get(key);
+            if (update && !results.has(key)) progress.push(update);
+          }
+        }
         return Object.freeze({
           status,
           targets,
           results: ordered,
+          ...(progress.length ? { progress: immutable(progress) } : {}),
           cursor: revision,
           ...(decisions ? { decisions: immutable(decisions) } : {}),
         });

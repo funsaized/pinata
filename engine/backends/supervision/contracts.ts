@@ -52,6 +52,7 @@ export const bootstrapSchema = z.strictObject({
 
 export const payloadSchema = z.strictObject({
   command: textSchema,
+  stdin: z.enum(["pipe", "ignore"]).optional(),
   args: z.array(z.string()),
   cwd: textSchema,
   env: z.record(z.string(), z.string()).optional(),

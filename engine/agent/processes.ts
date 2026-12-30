@@ -104,6 +104,7 @@ export function supervisedSessionProcesses(
       const spawning = launchSupervised({
         directory,
         command: executable,
+        stdin: "ignore",
         args: args(command),
         cwd,
         env,

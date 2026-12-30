@@ -120,6 +120,7 @@ export const progressObservationSchema = z.strictObject({
     .strictObject({
       action: actionSchema,
       startedAt: revisionSchema,
+      lastUpdateAt: revisionSchema.optional(),
       count: revisionSchema.positive(),
     })
     .optional(),
