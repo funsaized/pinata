@@ -263,6 +263,8 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
     sections.push(lines("Cleanup unconfirmed", width).map((line) => paint("error", line)));
 
   if (router.details) {
+    const blocker = router.source.recoveryBlocker?.(ref);
+    if (blocker?.detail) sections.push(lines(safePreviewBlock(blocker.detail), width));
     if (router.source.readOnlyDetail)
       sections.push(lines(safePreviewBlock(router.source.readOnlyDetail), width));
     if (

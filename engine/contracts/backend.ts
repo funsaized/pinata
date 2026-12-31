@@ -242,6 +242,7 @@ export type BackendHandle = {
   focusWorkspace?(signal: AbortSignal): Promise<boolean>;
 };
 export type BackendReattach = {
+  enrollmentEvidence?: ArtifactRef[];
   ref: AssignmentRef;
   attemptId: string;
   ownerEpoch: string;
@@ -250,7 +251,12 @@ export type BackendReattach = {
   storeDirectory: string;
   artifacts: ArtifactPort;
 };
+export type CleanupVerification = BackendReattach & {
+  enrollmentEvidence: ArtifactRef[];
+  outcome?: BackendOutcome;
+};
 export type BackendPort = {
+  verifyCleanup?(request: CleanupVerification): Promise<CleanupReceipt>;
   kind: z.infer<typeof backendSchema>;
   capabilities: BackendCapabilities;
   reattach?(

@@ -1,39 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { readyAssignments } from "../../engine/core/readiness.ts";
 import { Runtime } from "../../engine/runtime/index.ts";
 import { openSavedSource } from "../../engine/sources/saved.ts";
 import { readOwner } from "../../engine/storage/owner.ts";
-import { queueHost } from "./fixtures/session-queue-owner.ts";
-
-async function crash(directory: string, mode: "launch" | "reopen", signal: AbortSignal) {
-  const child = spawn(
-    process.execPath,
-    [fileURLToPath(new URL("./fixtures/session-queue-owner.ts", import.meta.url)), directory, mode],
-    { stdio: ["ignore", "ignore", "pipe"], signal },
-  );
-  let diagnostics = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-    diagnostics += chunk;
-  });
-  const [code, exitSignal] = await once(child, "exit");
-  if (process.platform === "win32") assert.notEqual(code, 0, diagnostics);
-  else assert.equal(exitSignal, "SIGKILL", diagnostics);
-  assert.equal(
-    await readFile(join(directory, mode + ".ready"), "utf8"),
-    String(child.pid),
-    diagnostics,
-  );
-  const owner = await readOwner(join(directory, "run"));
-  assert.equal(owner?.pid, child.pid, diagnostics);
-  return owner;
-}
+import { crash, queueHost } from "./fixtures/session-queue-owner.ts";
 
 test(
   "two owner crashes and racing resumptions hold ready assignments until one explicit release",

@@ -354,6 +354,7 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     config,
     source: {
       ...source,
+      recoveryBlocker: (ref) => runtime.recoveryBlocker(ref),
       dispatchHeld: () => runtime.dispatchHeld(),
       async canContinue(ref) {
         const state = source.snapshot().snapshot;

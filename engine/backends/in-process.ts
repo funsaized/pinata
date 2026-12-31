@@ -1,3 +1,4 @@
+import { enrollSession, verifySessionCleanup } from "./in-process-recovery.ts";
 import { WorkerResources, type WorkerExtension } from "../agent/resources.ts";
 import { randomUUID } from "node:crypto";
 import { SessionProgress } from "./session-progress.ts";
@@ -63,6 +64,7 @@ export type SessionProcesses = {
   bash: BashOperations;
   powershell?: BashOperations;
   stop(): Promise<CleanupReceipt>;
+  drainedEnrollments?(): { enrollment: ArtifactRef; receipt: string }[] | undefined;
 };
 export type InProcessOptions<Launch extends SessionLaunch = BackendLaunch> = {
   modelRuntime(): Promise<ModelRuntime>;
@@ -80,6 +82,7 @@ const zeroUsage = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite:
 
 export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
   readonly kind = "in-process" as const;
+  readonly verifyCleanup = verifySessionCleanup;
   readonly capabilities: BackendCapabilities = {
     available: true,
     steer: true,
@@ -138,7 +141,12 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         "The resolved model is unavailable to the selected backend",
       );
     const identity = { id: randomUUID(), kind: this.kind, ownerEpoch: launch.ownerEpoch };
-    await observe({ kind: "enrolled", identity, evidence: [] });
+    // Nested process adapters use their outer supervisor's enrollment.
+    const scope =
+      launch.worker.backend === this.kind && !this.options.interactive
+        ? await enrollSession(launch, identity)
+        : undefined;
+    await observe({ kind: "enrolled", identity, evidence: scope ? [scope] : [] });
     let session: AgentSession | undefined;
     let search: SearchScope | undefined;
     let processes: SessionProcesses | undefined;
@@ -512,7 +520,11 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
         });
       };
       const progress = new SessionProgress();
+      let runningTools = 0;
       const unsubscribe = activeSession.subscribe((event: AgentSessionEvent) => {
+        // Include nested tools invoked by codemode as well as top-level Pi calls.
+        if (event.type === "tool_execution_start") runningTools++;
+        if (event.type === "tool_execution_end") runningTools--;
         const update = progress.observe(event);
         if (update) enqueue(() => observe(update));
         if (
@@ -779,7 +791,7 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           await observationQueue;
           // The assignment span and partial provider outcome must finish before
           // disposal. A stop receipt can win the controller's completion race.
-          const outcome = await done;
+          const outcome = await completed;
           try {
             await flushConsumed();
           } catch (error) {
@@ -795,6 +807,10 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
               `Conversation checkpoint: ${error instanceof Error ? error.message : String(error)}`,
             );
           }
+          const toolsIdle =
+            runningTools === 0 &&
+            !activeSession.isStreaming &&
+            activeSession.agent.state.pendingToolCalls?.size === 0;
           let processCleanup: CleanupReceipt | undefined;
           try {
             processCleanup = await processes?.stop();
@@ -819,6 +835,15 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           const incompleteSearch = await search?.stop();
           if (incompleteSearch) reasons.push(incompleteSearch);
           const evidence = [...(processCleanup?.evidence ?? [])];
+          const drained = processes ? processes.drainedEnrollments?.() : [];
+          const recoverable =
+            scope &&
+            !paths.length &&
+            toolsIdle &&
+            drained &&
+            drained.length === (processCleanup?.identities.length ?? 0) &&
+            disposed &&
+            !reasons.length;
           try {
             evidence.push(
               await launch.artifacts.put(
@@ -832,6 +857,9 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
                     disposed,
                     reasons,
                     checkpointErrors,
+                    ...(recoverable
+                      ? { scope, drained, toolsIdle, outcome: digestValue(outcome) }
+                      : {}),
                   }),
                 ),
               ),
@@ -855,11 +883,16 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
                 identities: [identity.id, ...(processCleanup?.identities ?? [])],
                 evidence,
               };
-          return { cleanup, outcome, ...(saved ? { checkpoint: saved } : {}) };
+          const proof = recoverable && cleanup.status === "stopped" ? evidence.at(-1) : undefined;
+          return {
+            cleanup,
+            outcome: proof ? { ...outcome, artifacts: [...outcome.artifacts, proof] } : outcome,
+            ...(saved ? { checkpoint: saved } : {}),
+          };
         })();
         return stopPromise;
       };
-      const done = (async (): Promise<BackendOutcome> => {
+      const completed = (async (): Promise<BackendOutcome> => {
         let errorMessage: string | undefined;
         try {
           for (const message of launch.initialMessages) {
@@ -975,6 +1008,11 @@ export class InProcessBackend<Launch extends SessionLaunch = BackendLaunch> {
           ...(errorMessage ? { error: errorMessage } : {}),
         };
       })();
+      // Close the attached resource scope before publishing its outcome. A
+      // concurrent stop shares this same receipt and must not wait on itself.
+      const done = scope
+        ? completed.then(async (outcome) => (await stop(outcome.reason)).outcome ?? outcome)
+        : completed;
       return {
         identity,
         done,

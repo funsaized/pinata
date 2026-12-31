@@ -1010,8 +1010,10 @@ export class Runtime {
         case "status": {
           const steps = this.snapshots.prepareRecovered(this.state);
           if (steps) await finishReplay(steps);
+          const recovery = this.execution?.blockers();
           return Object.freeze({
             kind: "status",
+            ...(recovery?.length ? { recovery: freezeOwned(recovery) } : {}),
             state: this.snapshot(),
             ...(this.execution?.dispatchHeld ? { dispatchHeld: true } : {}),
           });
@@ -1344,6 +1346,10 @@ export class Runtime {
     // Execution parsed the observation into private data and the assignment
     // is already immutable. Share one frozen event across all subscribers.
     if (this.subscribers.size) this.publish(freezeOwned(event));
+  }
+
+  recoveryBlocker(ref: AssignmentRef): RecoveryReceipt | undefined {
+    return this.execution?.recoveryBlocker(ref);
   }
 
   dispatchHeld(): boolean {

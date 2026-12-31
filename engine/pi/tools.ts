@@ -299,7 +299,10 @@ export function registerCoordinatorTools(
 function coordinatorContent(name: string, value: unknown, reply: SurfaceReply): unknown {
   if (reply.status !== "ok" || reply.response.method !== "query") return reply;
   const { result } = reply.response;
-  if (result.kind === "status" && (result.inspection || result.dispatchHeld))
+  if (
+    result.kind === "status" &&
+    (result.inspection || result.dispatchHeld || result.recovery?.length)
+  )
     return { summary: toolSummary(reply) };
   if (name === "pinata_agents" && result.kind === "definitions") {
     const delegation = delegationAvailability(result.definitions, result.launch);
@@ -447,6 +450,15 @@ export function toolSummary(reply: SurfaceReply | ToolPageReply, action?: string
       case "status": {
         if (result.inspection) return savedSummary(result.state, result.inspection.reason);
         const rows = Object.values(result.state.assignments);
+        if (result.recovery?.length) {
+          const blocked = result.recovery.map(({ ref }) => assignmentName(ref));
+          const queued = rows.filter((row) => row.execution.phase === "queued").length;
+          const held =
+            queued && result.dispatchHeld
+              ? ` · ${queued} queued · Resume with pinata_recover resumeQueued:true`
+              : "";
+          return "Cleanup unconfirmed for " + preview(blocked.join(", "), 160) + held;
+        }
         if (result.dispatchHeld) {
           const queued = rows.filter((row) => row.execution.phase === "queued");
           return `${queued.length} queued · Dispatch paused · Use pinata_recover with resumeQueued:true`;

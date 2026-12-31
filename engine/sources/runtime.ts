@@ -41,6 +41,9 @@ export type RuntimeSource = {
   readonly readOnlyCode?: SurfaceError["code"];
   readonly readOnlyReason?: string;
   readonly readOnlyDetail?: string;
+  recoveryBlocker?(
+    ref: AssignmentRef,
+  ): import("../contracts/runtime.ts").RecoveryReceipt | undefined;
   dispatchHeld?(): boolean;
   canContinue?(ref: AssignmentRef): Promise<boolean>;
   reconnect?(): Promise<RuntimeSource | void>;

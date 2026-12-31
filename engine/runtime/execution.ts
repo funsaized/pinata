@@ -121,6 +121,7 @@ export class ExecutionCoordinator {
   private readonly host: ExecutionHost;
   private readonly options: ExecutionOptions;
   private readonly active = new Map<string, ActiveAssignment>();
+  private readonly blocked = new Map<string, RecoveryReceipt>();
   private readonly tasks = new Set<Promise<void>>();
   private readonly dispatchChecks = new SerialQueue();
   private runCancellation?: Promise<void>;
@@ -522,6 +523,14 @@ export class ExecutionCoordinator {
     await transaction.commitAll(transitions);
   }
 
+  recoveryBlocker(ref: AssignmentRef): RecoveryReceipt | undefined {
+    return this.blocked.get(assignmentKey(ref));
+  }
+
+  blockers(): RecoveryReceipt[] {
+    return [...this.blocked.values()];
+  }
+
   async recover(targets?: AssignmentRef[]): Promise<RecoveryReceipt[]> {
     const recovery = this.reconcile(targets);
     const settled = recovery.then(
@@ -576,16 +585,19 @@ export class ExecutionCoordinator {
         if (
           !(recoverWorkspace && this.options.workspace.recover) &&
           entry.cleanup?.status !== "stopped" &&
-          !this.options.backends[entry.attempt.backend]?.reattach
-        )
-          return {
-            receipt: {
-              ref,
-              attemptId: entry.attempt.id,
-              status: "unavailable" as const,
-              detail: "Backend cannot reattach this execution; exclusion is retained",
-            },
-          };
+          (preparation ||
+            (!this.options.backends[entry.attempt.backend]?.reattach &&
+              !this.options.backends[entry.attempt.backend]?.verifyCleanup))
+        ) {
+          const receipt = immutable({
+            ref,
+            attemptId: entry.attempt.id,
+            status: "unavailable" as const,
+            detail: "Backend cannot reattach this execution; exclusion is retained",
+          });
+          this.blocked.set(key, receipt);
+          return { receipt };
+        }
         let resolveStopped = (_receipt: StopReceipt): void => {};
         const stopped = new Promise<StopReceipt>((resolve) => {
           resolveStopped = resolve;
@@ -609,6 +621,7 @@ export class ExecutionCoordinator {
           assignment.execution.phase === "stopping"
         )
           active.controller.abort(new Error("Recovering stopped or cancelled assignment"));
+        this.blocked.delete(key);
         this.active.set(key, active);
         return { active, entry: immutable(entry), recoverWorkspace };
       });
@@ -677,65 +690,108 @@ export class ExecutionCoordinator {
           receipts.push({ ref, attemptId: active.attemptId, status: "finalizing" });
           continue;
         }
-        if (entry.cleanup?.status !== "stopped") {
+        let cleanup = entry.cleanup;
+        if (cleanup?.status !== "stopped") {
           const backend = this.options.backends[entry.attempt.backend];
-          if (!backend?.reattach) throw new Error("Backend reattachment is unavailable");
-          active.handle = await backend.reattach(
-            {
-              ref,
-              attemptId: active.attemptId,
-              ownerEpoch: active.ownerEpoch,
-              runtimeOwnerEpoch: this.host.ownerEpoch,
-              identity: entry.identity,
-              storeDirectory: this.host.directory,
-              artifacts: this.host.artifacts,
-            },
-            (event, source) => this.observe(active, event, source),
-            // Even a cancelled attempt must authenticate before it can be stopped.
-            // The assignment controller suppresses input and invokes handle.stop.
-            new AbortController().signal,
-          );
-          if (
-            active.handle.identity.ownerEpoch !== active.ownerEpoch ||
-            active.handle.identity.kind !== active.worker.backend ||
-            (entry.identity && digestValue(entry.identity) !== digestValue(active.handle.identity))
-          )
-            throw new DomainError(
-              "capability_denied",
-              "Reattached handle does not match the original attempt",
+          const request = {
+            ref,
+            attemptId: active.attemptId,
+            ownerEpoch: active.ownerEpoch,
+            runtimeOwnerEpoch: this.host.ownerEpoch,
+            identity: entry.identity,
+            enrollmentEvidence: entry.enrollmentEvidence,
+            storeDirectory: this.host.directory,
+            artifacts: this.host.artifacts,
+          };
+          if (!backend?.reattach) {
+            if (!backend?.verifyCleanup || !entry.identity)
+              throw new DomainError("owner_unconfirmed", "No verifiable backend enrollment");
+            cleanup = cleanupReceiptSchema.parse(
+              await backend.verifyCleanup({
+                ...request,
+                outcome: entry.outcome,
+              }),
             );
-          await this.recordEffectObservation(`${active.attemptId}/launch`, "completed");
+            if (cleanup.status !== "stopped")
+              throw new DomainError("owner_unconfirmed", cleanup.reasons.join("; "));
+            if (
+              cleanup.ownerEpoch !== active.ownerEpoch ||
+              !cleanup.identities.includes(entry.identity.id) ||
+              !cleanup.evidence.length
+            )
+              throw new DomainError(
+                "owner_unconfirmed",
+                "Cleanup does not cover the original attempt",
+              );
+            await this.host.assertOwner();
+            await this.recordEffectObservation(`${active.attemptId}/cleanup`, "completed");
+          } else {
+            const handle = await backend.reattach(
+              request,
+              (event, source) => this.observe(active, event, source),
+              // Even a cancelled attempt must authenticate before it can be stopped.
+              // The assignment controller suppresses input and invokes handle.stop.
+              new AbortController().signal,
+            );
+            // A remote outcome may arrive before we finish recording the attachment.
+            // resume observes the original promise, including a rejection.
+            void handle.done.catch(() => {});
+            if (
+              handle.identity.ownerEpoch !== active.ownerEpoch ||
+              handle.identity.kind !== active.worker.backend ||
+              (entry.identity && digestValue(entry.identity) !== digestValue(handle.identity))
+            )
+              throw new DomainError(
+                "capability_denied",
+                "Reattached handle does not match the original attempt",
+              );
+            active.handle = handle;
+            await this.recordEffectObservation(`${active.attemptId}/launch`, "completed");
+          }
         }
-        const execution = this.resume(active, entry).finally(() => {
-          this.active.delete(assignmentKey(ref));
-          this.wake();
-        });
+        if (!active.handle && !entry.outcome)
+          throw new DomainError("owner_unconfirmed", "Cleanup lacks a retained outcome");
+        const execution = this.resume(active, entry, cleanup)
+          .catch(async (error) => {
+            if (active.handle) await this.stop(active, "Recovery failed");
+            throw error;
+          })
+          .finally(() => {
+            this.active.delete(assignmentKey(ref));
+            this.wake();
+          });
         this.track(execution);
         receipts.push({
           ref,
           attemptId: active.attemptId,
-          status: entry.cleanup?.status === "stopped" ? "finalizing" : "reattached",
+          status: cleanup?.status === "stopped" ? "finalizing" : "reattached",
         });
       } catch (cause) {
+        if (active.handle) await this.stop(active, "Attachment failed");
         this.active.delete(assignmentKey(ref));
         this.host.diagnostic(
           `Recovery retained exclusion for ${active.attemptId}: ${errorMessage(cause)}`,
         );
-        receipts.push({
+        const receipt = immutable({
           ref,
           attemptId: active.attemptId,
-          status: "uncertain",
+          status: "uncertain" as const,
           detail: errorMessage(cause),
         });
+        this.blocked.set(assignmentKey(ref), receipt);
+        receipts.push(receipt);
       }
     }
     return immutable(receipts);
   }
 
-  private async resume(active: ActiveAssignment, entry: AttemptState): Promise<void> {
+  private async resume(
+    active: ActiveAssignment,
+    entry: AttemptState,
+    verified?: CleanupReceipt,
+  ): Promise<void> {
     let outcome = entry.outcome;
-    let cleanup: CleanupReceipt | undefined =
-      entry.cleanup?.status === "stopped" ? entry.cleanup : undefined;
+    let cleanup: CleanupReceipt | undefined = verified?.status === "stopped" ? verified : undefined;
     let checkpoint = outcome?.session;
     if (!outcome) {
       const handle = active.handle;
@@ -767,6 +823,15 @@ export class ExecutionCoordinator {
       }
       checkpoint ??= outcome.session;
     }
+    await this.host.recordAll((state) =>
+      assignmentInputs(state, assignmentKey(active.assignment.ref))
+        .filter(
+          (message) =>
+            message.state === "dispatch_intent" &&
+            message.attempts.at(-1)?.id === `${active.attemptId}/input/${message.id}`,
+        )
+        .map((message) => inputState(active, message, "uncertain")),
+    );
     await this.finalize(active, { outcome, cleanup, checkpoint, retained: entry });
   }
 
@@ -1081,8 +1146,14 @@ export class ExecutionCoordinator {
         artifact,
       });
     }
-    if (checkpoint)
-      await this.record({ kind: "session_checkpoint", worker: active.worker.id, checkpoint });
+    if (checkpoint) {
+      const saved = checkpoint;
+      await this.host.record((state) => {
+        const previous = state.sessions[active.worker.id];
+        if (previous && digestValue(previous) === digestValue(saved)) return;
+        return { kind: "session_checkpoint", worker: active.worker.id, checkpoint: saved };
+      });
+    }
     if (!checkpoint && active.handle && !cleanup) {
       const effectId = `${active.attemptId}/checkpoint`;
       await this.recordEffectIntent(active, "checkpoint");

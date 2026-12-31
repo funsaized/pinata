@@ -34,6 +34,9 @@ export function supervisedSessionProcesses(
   const starting = new Set<Promise<SupervisedProcess>>();
   const controllers = new Set<AbortController>();
   const launchFailures: CleanupReceipt[] = [];
+  const enrollments = new Map<string, ArtifactRef>();
+  const drained = new Set<string>();
+  const stoppedShells: { enrollment: ArtifactRef; receipt: string }[] = [];
   let closing = false;
   let stopped: Promise<CleanupReceipt> | undefined;
 
@@ -60,6 +63,9 @@ export function supervisedSessionProcesses(
   const stopProcess = async (handle: SupervisedProcess): Promise<CleanupReceipt> => {
     try {
       const cleanup = await handle.stop({ reason: "Worker cleanup" });
+      const enrollment = enrollments.get(handle.identity.id);
+      if (enrollment && drained.has(handle.identity.id) && cleanup.status === "stopped")
+        stoppedShells.push({ enrollment, receipt: digestValue(cleanup) });
       return await importEvidence(handle.identity.directory, cleanup);
     } catch (error) {
       return {
@@ -113,9 +119,10 @@ export function supervisedSessionProcesses(
         nodeCommand: options.nodeCommand,
         signal: controller.signal,
         async onEnrolled(identity) {
-          await launch.artifacts.put(
+          const enrollment = await launch.artifacts.put(
             Buffer.from(canonicalJson({ schemaVersion: 1, attemptId: launch.attemptId, identity })),
           );
+          enrollments.set(identity.id, enrollment);
         },
         onEvent(event) {
           if (event.kind === "output") request.onData(Buffer.from(event.data, "base64"));
@@ -149,6 +156,7 @@ export function supervisedSessionProcesses(
           }),
         ]);
         await handle.outputDrained;
+        drained.add(handle.identity.id);
         controller.signal.throwIfAborted();
         return { exitCode: outcome.code ?? (outcome.signal ? 128 : null) };
       } finally {
@@ -173,6 +181,17 @@ export function supervisedSessionProcesses(
           ]),
         }
       : {}),
+    drainedEnrollments() {
+      if (
+        launchFailures.length ||
+        starting.size ||
+        handles.size ||
+        controllers.size ||
+        stoppedShells.length !== enrollments.size
+      )
+        return;
+      return stoppedShells;
+    },
     stop() {
       if (stopped) return stopped;
       closing = true;

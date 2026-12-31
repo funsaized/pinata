@@ -547,6 +547,7 @@ export class ScreenRouter {
   interruptedCleanup(assignment: Assignment): boolean {
     if (assignment.execution.phase === "ended" || assignment.execution.phase === "queued")
       return false;
+    if (this.source.recoveryBlocker?.(assignment.ref)) return true;
     const attempt = assignmentAttempts(this.viewState, assignmentKey(assignment.ref)).at(-1);
     if (!attempt || attempt.cleanup?.status === "stopped") return false;
     return (

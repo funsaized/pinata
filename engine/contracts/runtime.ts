@@ -203,6 +203,7 @@ export const queryResultSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("status"),
     state: coreStateSchema,
+    recovery: z.array(recoveryReceiptSchema).optional(),
     dispatchHeld: z.boolean().optional(),
     inspection: z
       .strictObject({

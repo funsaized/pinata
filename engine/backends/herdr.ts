@@ -22,7 +22,8 @@ import {
   type ObservationSource,
 } from "../contracts/index.ts";
 import { ProcessBackend, type ProcessBackendOptions, type WorkerProcessHandle } from "./process.ts";
-import { processStopSchema, readRecord, writeRecord } from "./process-transport.ts";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
+import { readRecord, writeRecord } from "./process-transport.ts";
 import {
   createHerdrControl,
   HerdrCommandError,
@@ -200,9 +201,13 @@ export class HerdrHandle implements BackendHandle {
   input: BackendHandle["input"] = (message) => this.process.input(message);
   checkpoint: BackendHandle["checkpoint"] = () => this.process.checkpoint();
   async focusWorkspace(signal: AbortSignal): Promise<boolean> {
-    if (this.stopping || (await paneState(this.control, this.pane, signal)) !== "owned")
+    if (
+      this.process.detached ||
+      this.stopping ||
+      (await paneState(this.control, this.pane, signal)) !== "owned"
+    )
       return false;
-    if (this.stopping) return false;
+    if (this.process.detached || this.stopping) return false;
     try {
       await this.control.request(["workspace", "focus", this.pane.workspaceId], signal);
       return true;
@@ -221,6 +226,7 @@ export class HerdrHandle implements BackendHandle {
     if (!this.stopping)
       this.stopping = (async () => {
         const stopped = await this.process.stop(reason);
+        if (this.process.detached) return stopped;
         const reasons: string[] = [];
         try {
           await closePane(this.control, this.pane);
@@ -399,6 +405,20 @@ export class HerdrBackend implements BackendPort {
       (request.identity && request.identity.kind !== "herdr-pi")
     )
       throw new DomainError("owner_unconfirmed", "Herdr pane enrollment differs from this attempt");
+    const paneEvidence = request.enrollmentEvidence?.[1];
+    const bytes = Buffer.from(canonicalJson(saved));
+    if (
+      request.enrollmentEvidence?.length &&
+      (!paneEvidence ||
+        !(
+          await readVerifiedBytes(
+            paneEvidence,
+            request.artifacts,
+            () => new Error("Pane evidence changed"),
+          )
+        ).equals(bytes))
+    )
+      throw new DomainError("owner_unconfirmed", "Herdr pane differs from the original enrollment");
     const control = this.control({
       cwd: request.storeDirectory,
       directory,
@@ -406,24 +426,18 @@ export class HerdrBackend implements BackendPort {
       artifacts: request.artifacts,
     });
     const state = await paneState(control, saved.pane, signal);
-    const completed =
-      state === "missing"
-        ? await readRecord(join(directory, "backend-stop.json"), processStopSchema)
-        : undefined;
-    if (
-      state === "reused" ||
-      (state === "missing" && (completed?.cleanup.status !== "stopped" || !completed.outcome))
-    )
+    if (state === "reused")
       throw new DomainError("owner_unconfirmed", "Herdr pane identity is unavailable or changed");
-    const paneEvidence = await request.artifacts.put(Buffer.from(canonicalJson(saved)));
+    const evidence = paneEvidence ?? (await request.artifacts.put(bytes));
     const handle = await this.process.reattach(
       {
         ...request,
         ...(request.identity ? { identity: { ...request.identity, kind: "process" } } : {}),
       },
-      observations(observe, paneEvidence),
+      observations(observe, evidence),
       signal,
+      { stoppedOnly: state === "missing" },
     );
-    return new HerdrHandle(handle, control, saved.pane, paneEvidence, saved.mode);
+    return new HerdrHandle(handle, control, saved.pane, evidence, saved.mode);
   }
 }

@@ -1688,6 +1688,12 @@
                                     "state": {
                                       "$ref": "#/definitions/__schema55"
                                     },
+                                    "recovery": {
+                                      "type": "array",
+                                      "items": {
+                                        "$ref": "#/definitions/__schema86"
+                                      }
+                                    },
                                     "dispatchHeld": {
                                       "type": "boolean"
                                     },
@@ -1815,7 +1821,7 @@
                                     "entries": {
                                       "type": "array",
                                       "items": {
-                                        "$ref": "#/definitions/__schema86"
+                                        "$ref": "#/definitions/__schema87"
                                       }
                                     },
                                     "artifact": {
@@ -2217,7 +2223,7 @@
                                                     "additionalProperties": false
                                                   },
                                                   {
-                                                    "$ref": "#/definitions/__schema87"
+                                                    "$ref": "#/definitions/__schema88"
                                                   },
                                                   {
                                                     "type": "object",
@@ -2380,7 +2386,7 @@
                                                       "acceptance": {
                                                         "allOf": [
                                                           {
-                                                            "$ref": "#/definitions/__schema87"
+                                                            "$ref": "#/definitions/__schema88"
                                                           }
                                                         ]
                                                       }
@@ -3143,7 +3149,7 @@
                                         "type": "string"
                                       },
                                       "additionalProperties": {
-                                        "$ref": "#/definitions/__schema89"
+                                        "$ref": "#/definitions/__schema90"
                                       }
                                     }
                                   },
@@ -3180,38 +3186,7 @@
                             "result": {
                               "type": "array",
                               "items": {
-                                "type": "object",
-                                "properties": {
-                                  "ref": {
-                                    "$ref": "#/definitions/__schema6"
-                                  },
-                                  "attemptId": {
-                                    "allOf": [
-                                      {
-                                        "$ref": "#/definitions/__schema0"
-                                      }
-                                    ]
-                                  },
-                                  "status": {
-                                    "type": "string",
-                                    "enum": [
-                                      "reattached",
-                                      "finalizing",
-                                      "active",
-                                      "unavailable",
-                                      "uncertain"
-                                    ]
-                                  },
-                                  "detail": {
-                                    "allOf": [
-                                      {
-                                        "$ref": "#/definitions/__schema0"
-                                      }
-                                    ]
-                                  }
-                                },
-                                "required": ["ref", "status"],
-                                "additionalProperties": false
+                                "$ref": "#/definitions/__schema86"
                               }
                             }
                           },
@@ -6080,6 +6055,34 @@
           "enum": ["dispatch_intent", "delivered", "consumed", "uncertain"]
         },
         "__schema86": {
+          "type": "object",
+          "properties": {
+            "ref": {
+              "$ref": "#/definitions/__schema6"
+            },
+            "attemptId": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema0"
+                }
+              ]
+            },
+            "status": {
+              "type": "string",
+              "enum": ["reattached", "finalizing", "active", "unavailable", "uncertain"]
+            },
+            "detail": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema0"
+                }
+              ]
+            }
+          },
+          "required": ["ref", "status"],
+          "additionalProperties": false
+        },
+        "__schema87": {
           "anyOf": [
             {
               "type": "string"
@@ -6096,7 +6099,7 @@
             {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema86"
+                "$ref": "#/definitions/__schema87"
               }
             },
             {
@@ -6105,12 +6108,12 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema86"
+                "$ref": "#/definitions/__schema87"
               }
             }
           ]
         },
-        "__schema87": {
+        "__schema88": {
           "type": "object",
           "properties": {
             "kind": {
@@ -6154,7 +6157,7 @@
                   "minItems": 1,
                   "type": "array",
                   "items": {
-                    "$ref": "#/definitions/__schema88"
+                    "$ref": "#/definitions/__schema89"
                   }
                 }
               },
@@ -6202,7 +6205,7 @@
           ],
           "additionalProperties": false
         },
-        "__schema88": {
+        "__schema89": {
           "type": "object",
           "properties": {
             "decisionId": {
@@ -6215,7 +6218,7 @@
           "required": ["decisionId", "text"],
           "additionalProperties": false
         },
-        "__schema89": {
+        "__schema90": {
           "anyOf": [
             {
               "type": "string"
@@ -6232,7 +6235,7 @@
             {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema89"
+                "$ref": "#/definitions/__schema90"
               }
             },
             {
@@ -6241,7 +6244,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema89"
+                "$ref": "#/definitions/__schema90"
               }
             }
           ]
@@ -11008,6 +11011,12 @@
                             "state": {
                               "$ref": "#/definitions/__schema55"
                             },
+                            "recovery": {
+                              "type": "array",
+                              "items": {
+                                "$ref": "#/definitions/__schema86"
+                              }
+                            },
                             "dispatchHeld": {
                               "type": "boolean"
                             },
@@ -11135,7 +11144,7 @@
                             "entries": {
                               "type": "array",
                               "items": {
-                                "$ref": "#/definitions/__schema86"
+                                "$ref": "#/definitions/__schema87"
                               }
                             },
                             "artifact": {
@@ -11537,7 +11546,7 @@
                                             "additionalProperties": false
                                           },
                                           {
-                                            "$ref": "#/definitions/__schema87"
+                                            "$ref": "#/definitions/__schema88"
                                           },
                                           {
                                             "type": "object",
@@ -11700,7 +11709,7 @@
                                               "acceptance": {
                                                 "allOf": [
                                                   {
-                                                    "$ref": "#/definitions/__schema87"
+                                                    "$ref": "#/definitions/__schema88"
                                                   }
                                                 ]
                                               }
@@ -12442,7 +12451,7 @@
                                 "type": "string"
                               },
                               "additionalProperties": {
-                                "$ref": "#/definitions/__schema89"
+                                "$ref": "#/definitions/__schema90"
                               }
                             }
                           },
@@ -12479,38 +12488,7 @@
                     "result": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {
-                          "ref": {
-                            "$ref": "#/definitions/__schema6"
-                          },
-                          "attemptId": {
-                            "allOf": [
-                              {
-                                "$ref": "#/definitions/__schema2"
-                              }
-                            ]
-                          },
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "reattached",
-                              "finalizing",
-                              "active",
-                              "unavailable",
-                              "uncertain"
-                            ]
-                          },
-                          "detail": {
-                            "allOf": [
-                              {
-                                "$ref": "#/definitions/__schema2"
-                              }
-                            ]
-                          }
-                        },
-                        "required": ["ref", "status"],
-                        "additionalProperties": false
+                        "$ref": "#/definitions/__schema86"
                       }
                     }
                   },
@@ -15224,6 +15202,34 @@
           "enum": ["dispatch_intent", "delivered", "consumed", "uncertain"]
         },
         "__schema86": {
+          "type": "object",
+          "properties": {
+            "ref": {
+              "$ref": "#/definitions/__schema6"
+            },
+            "attemptId": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema2"
+                }
+              ]
+            },
+            "status": {
+              "type": "string",
+              "enum": ["reattached", "finalizing", "active", "unavailable", "uncertain"]
+            },
+            "detail": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema2"
+                }
+              ]
+            }
+          },
+          "required": ["ref", "status"],
+          "additionalProperties": false
+        },
+        "__schema87": {
           "anyOf": [
             {
               "type": "string"
@@ -15240,7 +15246,7 @@
             {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema86"
+                "$ref": "#/definitions/__schema87"
               }
             },
             {
@@ -15249,12 +15255,12 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema86"
+                "$ref": "#/definitions/__schema87"
               }
             }
           ]
         },
-        "__schema87": {
+        "__schema88": {
           "type": "object",
           "properties": {
             "kind": {
@@ -15298,7 +15304,7 @@
                   "minItems": 1,
                   "type": "array",
                   "items": {
-                    "$ref": "#/definitions/__schema88"
+                    "$ref": "#/definitions/__schema89"
                   }
                 }
               },
@@ -15346,7 +15352,7 @@
           ],
           "additionalProperties": false
         },
-        "__schema88": {
+        "__schema89": {
           "type": "object",
           "properties": {
             "decisionId": {
@@ -15359,7 +15365,7 @@
           "required": ["decisionId", "text"],
           "additionalProperties": false
         },
-        "__schema89": {
+        "__schema90": {
           "anyOf": [
             {
               "type": "string"
@@ -15376,7 +15382,7 @@
             {
               "type": "array",
               "items": {
-                "$ref": "#/definitions/__schema89"
+                "$ref": "#/definitions/__schema90"
               }
             },
             {
@@ -15385,7 +15391,7 @@
                 "type": "string"
               },
               "additionalProperties": {
-                "$ref": "#/definitions/__schema89"
+                "$ref": "#/definitions/__schema90"
               }
             }
           ]
@@ -28042,6 +28048,37 @@
             },
             "state": {
               "$ref": "#/definitions/__schema42"
+            },
+            "recovery": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "ref": {
+                    "$ref": "#/definitions/__schema6"
+                  },
+                  "attemptId": {
+                    "allOf": [
+                      {
+                        "$ref": "#/definitions/__schema2"
+                      }
+                    ]
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": ["reattached", "finalizing", "active", "unavailable", "uncertain"]
+                  },
+                  "detail": {
+                    "allOf": [
+                      {
+                        "$ref": "#/definitions/__schema2"
+                      }
+                    ]
+                  }
+                },
+                "required": ["ref", "status"],
+                "additionalProperties": false
+              }
             },
             "dispatchHeld": {
               "type": "boolean"
