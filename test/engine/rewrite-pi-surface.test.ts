@@ -2804,3 +2804,196 @@ test("Pi resumes read-only under a live claim and restores control when it chang
   assert.equal(count(), 1);
   assert.deepEqual(f.errors, []);
 });
+
+test("Pi records shutdown intent per owner and restores one binding across reloads", async (t) => {
+  const f = await fixture(t);
+  for (const reason of ["reload", "new", "resume", "fork", "quit"] as const) {
+    const host = f.hosts.at(-1);
+    assert(host);
+    const { ownerEpoch } = host.source.snapshot();
+    if (reason === "reload") await f.session.reload();
+    else await f.session.extensionRunner.emit({ type: "session_shutdown", reason });
+    const entry = f.manager
+      .getEntries()
+      .findLast((entry) => entry.type === "custom" && entry.customType === "pinata.shutdown.v1");
+    assert(entry?.type === "custom");
+    assert.deepEqual(entry.data, {
+      session: f.manager.getSessionId(),
+      run: host.source.run,
+      ownerEpoch,
+      reason,
+    });
+    if (reason !== "reload")
+      await f.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    const restored = f.hosts.at(-1);
+    assert(restored);
+    assert.equal(restored.source.run, host.source.run);
+    assert.notEqual(restored.source.snapshot().ownerEpoch, ownerEpoch);
+  }
+  assert.equal(f.hosts.length, 6);
+  assert.equal(
+    f.manager
+      .getEntries()
+      .filter((entry) => entry.type === "custom" && entry.customType === "pinata.runtime.v1")
+      .length,
+    1,
+  );
+  assert.equal(f.faux.state.callCount, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a fork with copied Pi entries and a fixed host directory never opens the parent's run", async (t) => {
+  const f = await fixture(t, { run: "fixed-parent" });
+  const runner = f.session.extensionRunner;
+  const parent = f.hosts[0];
+  const original = f.manager.getSessionFile();
+  const leaf = f.manager.getLeafId();
+  assert(original && leaf);
+  await runner.emit({ type: "session_shutdown", reason: "fork" });
+  const fork = f.manager.createBranchedSession(leaf);
+  assert(fork);
+  await runner.emit({ type: "session_start", reason: "fork", previousSessionFile: original });
+  assert.deepEqual(f.errors, []);
+  const child = f.hosts[1];
+  assert(child);
+  assert.notEqual(child.directory, parent.directory);
+  assert.notEqual(child.source.run, parent.source.run);
+  await f.session.reload();
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.hosts[2]?.source.run, child.source.run);
+  await f.session.extensionRunner.emit({
+    type: "session_shutdown",
+    reason: "resume",
+    targetSessionFile: original,
+  });
+  f.manager.setSessionFile(original);
+  await f.session.extensionRunner.emit({
+    type: "session_start",
+    reason: "resume",
+    previousSessionFile: fork,
+  });
+  assert.equal(f.hosts[3]?.source.run, parent.source.run);
+  assert.equal(f.faux.state.callCount, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test(
+  "Pi reload keeps a watched result silent until the next user request",
+  { timeout: 20000 },
+  async (t) => {
+    const entered = deferred();
+    const prompts: string[] = [];
+    const f = await fixture(t, {
+      coordinatorTools: true,
+      respond: async (context, options) => {
+        if (getCurrentTools(context.messages).some((tool) => tool.name === "pinata_run")) {
+          prompts.push(JSON.stringify(context.messages));
+          return fauxAssistantMessage("Inspected the result.");
+        }
+        entered.resolve();
+        const signal = options?.signal;
+        assert(signal);
+        if (!signal.aborted)
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+        return fauxAssistantMessage("Interrupted", { stopReason: "aborted" });
+      },
+    });
+    const runner = f.session.extensionRunner;
+    const tool = runner.getToolDefinition("pinata_run");
+    assert(tool);
+    const response = await tool.execute(
+      "watch-before-reload",
+      {
+        command: { kind: "launch", workers: [{ agent: "scout", task: "Work until interrupted" }] },
+      },
+      t.signal,
+      undefined,
+      runner.createToolContext("watch-before-reload", undefined),
+    );
+    assert(!response.isError);
+    await entered.promise;
+    await f.session.reload();
+    await f.session.waitForIdle();
+    assert.equal(f.hosts.length, 2);
+    assert.equal(Object.keys(f.hosts[1].source.snapshot().snapshot.results).length, 1);
+    assert.equal(prompts.length, 0);
+    assert.equal(f.faux.state.callCount, 1);
+    await f.session.prompt("Report what happened.");
+    await f.session.waitForIdle();
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /scout\/1: cancelled/);
+    assert.equal(
+      f.manager
+        .getEntries()
+        .filter((e) => e.type === "custom_message" && e.customType === completionMessageType)
+        .length,
+      1,
+    );
+    await f.session.reload();
+    await f.session.waitForIdle();
+    assert.equal(f.faux.state.callCount, 2);
+    assert.deepEqual(f.errors, []);
+  },
+);
+
+test("Pi refuses a changed run manifest before acquiring control and returns structured tool errors", async (t) => {
+  const f = await fixture(t);
+  const first = f.hosts[0];
+  const original = join(first.directory, "run.json");
+  await f.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  const manifest = JSON.parse(await readFile(original, "utf8"));
+  await writeFile(original, JSON.stringify({ ...manifest, run: "different-run" }));
+  const runner = f.session.extensionRunner;
+  await runner.emit({ type: "session_start", reason: "resume" });
+  const status = runner.getToolDefinition("pinata_status");
+  assert(status);
+  const response = await status.execute(
+    "failed",
+    {},
+    undefined,
+    undefined,
+    runner.createToolContext("failed", undefined),
+  );
+  assert(response.isError);
+  const detail = surfaceReplySchema.parse(response.details);
+  assert(detail.status === "error");
+  assert.equal(detail.error.code, "conflict");
+  assert.match(detail.error.message, /manifest/i);
+  assert.doesNotMatch(
+    JSON.stringify(response.content),
+    /Retained output page|Previous owner|\{\}|\bat \w+\(/,
+  );
+  assert.equal(f.hosts.length, 1);
+  assert.equal(f.faux.state.callCount, 0);
+  assert(!(await readdir(first.directory)).includes("owner"));
+});
+
+test("failed fork initialization releases its claim and cannot fall back to the parent on startup", async (t) => {
+  const f = await fixture(t, { run: "fixed-parent" });
+  const runner = f.session.extensionRunner;
+  const parent = f.hosts[0];
+  const leaf = f.manager.getLeafId();
+  assert(leaf);
+  await runner.emit({ type: "session_shutdown", reason: "fork" });
+  f.manager.createBranchedSession(leaf);
+  const append = f.manager.appendCustomEntry.bind(f.manager);
+  const failed = t.mock.method(f.manager, "appendCustomEntry", (kind: string, data?: unknown) => {
+    if (kind === "pinata.runtime.v1") throw new Error("Fixture binding failed");
+    return append(kind, data);
+  });
+  await runner.emit({ type: "session_start", reason: "fork" });
+  failed.mock.restore();
+  const abandoned = f.hosts[1];
+  assert(abandoned && abandoned.source.run !== parent.source.run);
+  assert(!(await readdir(abandoned.directory)).includes("owner"));
+  assert.equal(f.errors.length, 1);
+  await runner.emit({ type: "session_shutdown", reason: "quit" });
+  await runner.emit({ type: "session_start", reason: "startup" });
+  const restored = f.hosts[2];
+  assert(restored);
+  assert.notEqual(restored.directory, parent.directory);
+  assert.notEqual(restored.source.run, parent.source.run);
+  assert.equal(f.faux.state.callCount, 0);
+});

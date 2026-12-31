@@ -33,7 +33,7 @@ import { safePreview } from "../sources/preview.ts";
 import { ToolPages } from "../sources/pages.ts";
 import { projectRuns } from "../sources/project.ts";
 import { registerSchemaCommand } from "./schema-command.ts";
-import { completionWatchType, CoordinatorCompletion } from "./completion.ts";
+import { CoordinatorCompletion } from "./completion.ts";
 
 import { bindingType, savedBinding, ownerIdentity } from "./saved.ts";
 import { openProjectSource } from "../sources/saved.ts";
@@ -103,7 +103,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     };
     const addressedInputs = new WeakMap<InputEvent, Promise<InputEventResult>>();
     let configuredGrants = options.host?.grants;
-    let nextRun = false;
+    const closing = new Set<string>();
     const report = (context: ExtensionContext, error: unknown): void => {
       context.ui.notify(
         displayText(error instanceof Error ? error.message : String(error)),
@@ -112,21 +112,26 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     };
     const select = async (
       context: ExtensionContext,
-      refresh = false,
+      { refresh = false, replace = false }: { refresh?: boolean; replace?: boolean } = {},
     ): Promise<Binding | Inspection> => {
       const session = context.sessionManager.getSessionId();
       const existing = bindings.get(session);
-      if (existing && !nextRun) {
+      if (closing.has(session)) throw new DomainError("conflict", "Pi session is closing");
+      if (existing && !replace) {
         existing.context = context;
         await bindEvents(existing);
         return existing;
       }
       const creating = pending.get(session);
-      if (creating) return creating;
-      const replace = nextRun;
-      nextRun = false;
+      if (creating) {
+        if (!replace) return creating;
+        await creating;
+        return select(context, { replace: true });
+      }
       const opening = (async (): Promise<Binding | Inspection> => {
         const saved = replace ? undefined : await savedBinding(context, options.host);
+        const fresh =
+          replace || (!saved && Boolean(context.sessionManager.getHeader()?.parentSession));
         const prior = inspections.get(session);
         const owner = saved && (await ownerIdentity(saved.store));
         if (!refresh && prior && saved && prior.source.run === saved.run && prior.owner === owner)
@@ -139,6 +144,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         try {
           created = await (options.open ?? openHost)({
             ...options.host,
+            ...(fresh ? { directory: undefined, run: undefined, recovery: false } : {}),
             workspace: saved?.workspace ?? options.host?.workspace ?? context.cwd,
             ...(saved ? { directory: saved.store, run: saved.run, recovery: true } : {}),
             agentDir,
@@ -172,7 +178,9 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
               ...source,
               readOnlyReason:
                 failure.code === "owner_unconfirmed"
-                  ? "Previous owner unconfirmed"
+                  ? failure.message.includes("PID is live")
+                    ? "Open the owning session to make changes"
+                    : "Previous owner unconfirmed"
                   : "Couldn't open run",
               readOnlyCode: failure.code,
               readOnlyDetail: failure.message,
@@ -182,7 +190,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
                   context.sessionManager.getSessionId() !== session
                 )
                   throw new DomainError("conflict", "Select the current session to reconnect");
-                return getSource(context, true);
+                return getSource(context, { refresh: true });
               },
             },
           };
@@ -196,68 +204,84 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           inspections.set(session, inspection);
           return inspection;
         }
-        await prior?.events?.close();
-        inspections.delete(session);
-        host = created;
-        const workerNames = new Set<string>();
-        active = {
-          session,
-          host: created,
-          workerNames,
-          context,
-          unsubscribe: () => {},
-          pages: new ToolPages({
-            artifacts: processArtifacts(created.directory),
-            scope: created.caller.run,
-          }),
-          completion: new CoordinatorCompletion({
-            pi,
-            context: () => active?.context ?? context,
-            snapshot: () => created.source.snapshot().snapshot,
-          }),
-        };
-        await bindEvents(active);
-        active.unsubscribe = created.runtime.subscribe({}, created.caller, (event) => {
-          if (event.kind === "snapshot") {
-            for (const name of Object.keys(event.snapshot.workers)) workerNames.add(name);
-          } else if (event.kind === "committed" && event.transition.kind === "accepted") {
-            for (const worker of event.transition.workers) workerNames.add(worker.id);
-          }
-          if (
-            event.kind !== "committed" ||
-            (event.transition.kind !== "settled" &&
-              !(
-                event.transition.kind === "message_sent" &&
-                event.transition.message.to === "coordinator"
-              ))
-          )
-            return;
-          const notificationId =
-            event.transition.kind === "settled"
-              ? event.transition.notificationId
-              : event.transition.message.id;
-          return created.runtime
-            .deliverNotifications(created.caller, { notificationId })
-            .then(() => {
-              if (
-                event.transition.kind === "settled" ||
-                (event.transition.kind === "message_sent" &&
-                  event.transition.message.decision === "wait")
-              )
-                active?.completion.wake();
-            })
-            .catch((error: unknown) => report(active?.context ?? context, error));
-        });
+        try {
+          await prior?.events?.close();
+          inspections.delete(session);
+          host = created;
+          const workerNames = new Set<string>();
+          active = {
+            session,
+            host: created,
+            workerNames,
+            context,
+            unsubscribe: () => {},
+            pages: new ToolPages({
+              artifacts: processArtifacts(created.directory),
+              scope: created.caller.run,
+            }),
+            completion: new CoordinatorCompletion({
+              restored: Boolean(saved),
+              pi,
+              context: () => active?.context ?? context,
+              snapshot: () => created.source.snapshot().snapshot,
+            }),
+          };
+          await bindEvents(active);
+          active.unsubscribe = created.runtime.subscribe({}, created.caller, (event) => {
+            if (event.kind === "snapshot") {
+              for (const name of Object.keys(event.snapshot.workers)) workerNames.add(name);
+            } else if (event.kind === "committed" && event.transition.kind === "accepted") {
+              for (const worker of event.transition.workers) workerNames.add(worker.id);
+            }
+            if (
+              event.kind !== "committed" ||
+              (event.transition.kind !== "settled" &&
+                !(
+                  event.transition.kind === "message_sent" &&
+                  event.transition.message.to === "coordinator"
+                ))
+            )
+              return;
+            const notificationId =
+              event.transition.kind === "settled"
+                ? event.transition.notificationId
+                : event.transition.message.id;
+            return created.runtime
+              .deliverNotifications(created.caller, { notificationId })
+              .then(() => {
+                if (
+                  event.transition.kind === "settled" ||
+                  (event.transition.kind === "message_sent" &&
+                    event.transition.message.decision === "wait")
+                )
+                  active?.completion.wake();
+              })
+              .catch((error: unknown) => report(active?.context ?? context, error));
+          });
+          if (!saved)
+            pi.appendEntry(bindingType, {
+              session,
+              run: created.caller.run,
+              directory: created.directory,
+              workspace: created.workspace,
+            });
+        } catch (error) {
+          active?.completion.close();
+          active?.unsubscribe();
+          await created.close("Pi binding initialization failed");
+          await active?.events?.then(
+            (events) => events.close(),
+            () => {},
+          );
+          throw error;
+        }
         if (existing) bindings.set(`${session}/${existing.host.caller.run}`, existing);
         bindings.set(session, active);
-        if (!saved)
-          pi.appendEntry(bindingType, {
-            session,
-            run: created.caller.run,
-            directory: created.directory,
-            workspace: created.workspace,
-          });
-        await created.runtime.deliverNotifications(created.caller);
+        try {
+          await created.runtime.deliverNotifications(created.caller);
+        } catch (error) {
+          report(context, surfaceError(error).message);
+        }
         return active;
       })();
       pending.set(session, opening);
@@ -269,9 +293,9 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     };
     const getSource = async (
       context: ExtensionContext,
-      refresh = false,
+      { refresh = false }: { refresh?: boolean } = {},
     ): Promise<RuntimeSource> => {
-      const selected = await select(context, refresh);
+      const selected = await select(context, { refresh });
       return "host" in selected ? selected.host.source : selected.source;
     };
     const getBinding = async (context: ExtensionContext): Promise<Binding> => {
@@ -552,18 +576,21 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         else binding.completion.wake();
       }
     });
-    pi.on("session_start", async (_event, context) => {
+    pi.on("session_start", async (event, context) => {
       const session = context.sessionManager.getSessionId();
       sessionManager = context.sessionManager;
+      closing.delete(session);
+      const repeated = startedSessions.has(session);
       startedSessions.add(session);
-      let binding: Binding | Inspection;
       try {
-        binding = await select(context);
+        await select(context, {
+          replace: !repeated && (event.reason === "fork" || event.reason === "new"),
+        });
       } catch (error) {
         report(context, surfaceError(error).message);
         return;
       }
-      if (context.mode === "tui") {
+      if (!repeated && context.mode === "tui") {
         context.ui.addAutocompleteProvider?.((base) =>
           mentionAutocomplete(base, () => {
             const current = bindings.get(session);
@@ -575,45 +602,58 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           }),
         );
       }
-      if (
-        "host" in binding &&
-        context.sessionManager
-          .getBranch()
-          .some((entry) => entry.type === "custom" && entry.customType === completionWatchType)
-      )
-        binding.completion.wake();
     });
-    pi.on("session_shutdown", async (_event, context) => {
-      await Promise.allSettled(pending.values());
+    pi.on("session_shutdown", async (event, context) => {
       const session = context.sessionManager.getSessionId();
-      if (sessionManager === context.sessionManager) sessionManager = undefined;
+      closing.add(session);
       startedSessions.delete(session);
-      await inspections.get(session)?.events?.close();
+      const opening = pending.get(session);
+      if (opening) await Promise.allSettled([opening]);
+      if (sessionManager === context.sessionManager) sessionManager = undefined;
+      const inspection = inspections.get(session);
       inspections.delete(session);
+      await inspection?.events?.close();
       for (const [key, binding] of bindings) {
         if (binding.session !== session) continue;
-        const events = await binding.events;
-        events?.stop();
+        bindings.delete(key);
         binding.completion.close();
         binding.unsubscribe();
-        const closed = await binding.host.close("Pi session closed");
-        await events?.close();
-        if (closed.status !== "closed")
-          context.ui.notify(
-            closed.reason ??
-              "Owned activity remains unconfirmed; inspect retained cleanup evidence before continuing.",
-            "warning",
-          );
-        bindings.delete(key);
+        const events = await binding.events;
+        events?.stop();
+        const reason = event.reason ?? "unknown";
+        try {
+          pi.appendEntry("pinata.shutdown.v1", {
+            session,
+            run: binding.host.source.run,
+            reason,
+            ownerEpoch: binding.host.source.snapshot().ownerEpoch,
+          });
+        } catch {
+          context.ui.notify("Pi could not record the session shutdown reason", "warning");
+        }
+        try {
+          const closed = await binding.host.close("Pi session " + reason);
+          if (closed.status !== "closed")
+            context.ui.notify(
+              closed.reason ?? "Cleanup unconfirmed. Inspect the saved run.",
+              "warning",
+            );
+        } catch (error) {
+          report(context, surfaceError(error).message);
+        } finally {
+          await events?.close();
+        }
       }
     });
     pi.registerCommand("pinata-new", {
       description: `Select a new ${productName()} run without cancelling existing workers.`,
       handler: async (args, context) => {
         if (rejectExtraArguments(context, "/pinata-new", args)) return;
-        nextRun = true;
-        const binding = await getBinding(context);
-        context.ui.notify(`Selected run ${runArgument(binding.host.caller.run)}`, "info");
+        const binding = await select(context, { replace: true });
+        if ("host" in binding) {
+          await ui.bind(context, binding.host.source);
+          context.ui.notify(`Selected run ${runArgument(binding.host.caller.run)}`, "info");
+        }
       },
     });
     pi.registerCommand("pinata-grants", {

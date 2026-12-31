@@ -38,12 +38,14 @@ export async function savedBinding(
   if (!parsed.success) throw new DomainError("conflict", "Invalid saved Piñata binding");
   const saved = parsed.data;
   const workspace = await realpath(host?.workspace ?? context.cwd);
-  const expected =
-    host?.directory ??
-    join((await discoverWorkspaceStore(workspace)).store, digestValue(saved.run));
+  const standard = join((await discoverWorkspaceStore(workspace)).store, digestValue(saved.run));
+  // /pinata-new and forks always use a fresh project run, even when the
+  // embedding host selected a fixed directory for the original session.
+  const custom = saved.directory !== standard;
+  const expected = custom && host?.directory ? await realpath(host.directory) : standard;
   if (
     workspace !== saved.workspace ||
-    (host?.run && host.run !== saved.run) ||
+    (custom && host?.run && host.run !== saved.run) ||
     expected !== saved.directory ||
     (await realpath(expected)) !== saved.directory
   )
