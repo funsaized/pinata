@@ -835,6 +835,8 @@ export class ExecutionCoordinator {
       assignmentInputs(state, assignmentKey(active.assignment.ref))
         .filter(
           (message) =>
+            // The current sender still owns its receipt, even if done won the race.
+            !active.sending.has(message.id) &&
             message.state === "dispatch_intent" &&
             message.attempts.at(-1)?.id === `${active.attemptId}/input/${message.id}`,
         )

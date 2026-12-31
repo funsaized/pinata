@@ -2871,13 +2871,17 @@ for (const failure of ["checkpoint", "capture"] as const) {
   );
 }
 
-for (const cancelled of [true, false])
+for (const mode of ["cancel", "normal", "late"])
   test(
-    cancelled
-      ? "replayed cancellation reconnects solely to stop and never forwards pending input"
-      : "explicit recovery reattaches the original attempt and replays observations without relaunching or resending uncertain input",
+    mode === "late"
+      ? "a delayed undelivered receipt after reattachment survives concurrent settlement"
+      : mode === "cancel"
+        ? "replayed cancellation reconnects solely to stop and never forwards pending input"
+        : "explicit recovery reattaches the original attempt and replays observations without relaunching or resending uncertain input",
     { timeout: 10_000 },
     async (t) => {
+      const cancelled = mode === "cancel";
+      const late = deferred<void>();
       const fixture = await world(t, { execution: false });
       accepted(await fixture.runtime.execute(createBase, caller));
       accepted(
@@ -2995,6 +2999,10 @@ for (const cancelled of [true, false])
           input: async (message) => {
             inputs.push(message.id);
             delivered.resolve();
+            if (mode === "late") {
+              await late.promise;
+              return { status: "undelivered" };
+            }
             return { status: "transport_handled" };
           },
           stop: async () => ({
@@ -3044,6 +3052,7 @@ for (const cancelled of [true, false])
         },
       });
       const waiting = await fixture.runtime.wait({}, caller);
+      late.resolve();
       assert.equal(waiting.results[0].summary, "Recovered work");
       assert.equal(waiting.results[0].usage.total?.input, 2);
       assert.equal(reattachments, 1);
@@ -3054,6 +3063,8 @@ for (const cancelled of [true, false])
       assert.equal(Object.keys(recovered.outbox).length, 1);
       assert.equal(recovered.attempts[attemptId].cleanup?.ownerEpoch, ownerEpoch);
       await fixture.reopen();
+      if (mode === "late")
+        assert.equal((await fixture.status()).inbox["recorded-input"].state, "recorded");
       assert.deepEqual(fixture.workspace.released, [prepared.identity]);
       assert.equal(Object.keys((await fixture.status()).outbox).length, 1);
     },

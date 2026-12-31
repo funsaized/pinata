@@ -42,7 +42,7 @@ import { coordinatorTools } from "./operations.ts";
 
 export { coordinatorTools };
 
-type SourceProvider = (context: ExtensionContext) => Promise<RuntimeSource>;
+type SourceProvider = (context: ExtensionContext, refresh: boolean) => Promise<RuntimeSource>;
 
 export async function invokeCoordinatorTool(
   name: string,
@@ -59,8 +59,8 @@ export async function invokeCoordinatorTool(
         error: { code: "invalid_input", message: `Unknown coordinator tool: ${name}` },
       };
     const parsed = z.record(z.string(), z.unknown()).parse(tool.schema.parse(value));
-    if (name === "pinata_status") {
-      const query = runtimeQuerySchema.parse(parsed.query);
+    const query = name === "pinata_status" ? runtimeQuerySchema.parse(parsed.query) : undefined;
+    if (query) {
       if (query.kind === "schemas" && query.name) {
         const target = coordinatorTools.find((candidate) => candidate.name === query.name);
         if (target)
@@ -78,8 +78,6 @@ export async function invokeCoordinatorTool(
           };
       }
     }
-    if (name === "pinata_recover" && !source.capabilities.recover && source.reconnect)
-      source = (await source.reconnect()) ?? source;
     if (source.readOnlyReason && name !== "pinata_status")
       return {
         status: "error",
@@ -88,22 +86,31 @@ export async function invokeCoordinatorTool(
           message: "Read only · " + source.readOnlyReason,
         },
       };
-    if (name === "pinata_wait" && source.dispatchHeld?.() && parsed.timeoutMs === undefined) {
+    const waiting =
+      query?.kind === "wait"
+        ? query.wait
+        : name === "pinata_wait" && parsed.timeoutMs === undefined
+          ? waitRequestSchema.parse(parsed)
+          : undefined;
+    if (waiting && (source.dispatchHeld?.() || source.recoveryBlocker)) {
       const { assignments } = source.snapshot().snapshot;
-      const waiting = waitRequestSchema.parse(parsed);
-      if (
-        Object.values(assignments).some(
-          ({ execution, ref }) =>
-            execution.phase === "queued" &&
-            (waiting.targets
-              ? waiting.targets.some((target) => assignmentKey(target) === assignmentKey(ref))
-              : !waiting.workers || waiting.workers.includes(ref.worker)),
-        )
-      )
-        throw new DomainError(
-          "conflict",
-          "Dispatch paused · Use pinata_recover with resumeQueued:true or wait with a timeout",
-        );
+      const selected = Object.values(assignments).filter(
+        ({ ref, execution }) =>
+          execution.phase !== "ended" &&
+          (waiting.targets
+            ? waiting.targets.some((target) => assignmentKey(target) === assignmentKey(ref))
+            : !waiting.workers || waiting.workers.includes(ref.worker)),
+      );
+      const reasons = selected.map(({ execution, ref }) =>
+        source.recoveryBlocker?.(ref)
+          ? "Cleanup unconfirmed · Inspect pinata_status or use pinata_wait with a timeout"
+          : execution.phase === "queued" && source.dispatchHeld?.()
+            ? "Dispatch paused · Use pinata_recover with resumeQueued:true or wait with a timeout"
+            : undefined,
+      );
+      const reason = reasons.find(Boolean);
+      if (reason && (!waiting.next || reasons.every(Boolean)))
+        throw new DomainError("conflict", reason);
     }
     if (name === "pinata_wait" && typeof parsed.timeoutMs === "number") {
       const { timeoutMs, ...input } = parsed;
@@ -209,7 +216,10 @@ export function registerCoordinatorTools(
         try {
           if (!context)
             throw new DomainError("context_unavailable", "Coordinator tools require a Pi session");
-          active = await source(context);
+          active = await source(
+            context,
+            tool.name === "pinata_recover" && tool.schema.safeParse(value).success,
+          );
           if (active.capabilities.live) pages = await pageProvider(context);
         } catch (cause) {
           const error = surfaceError(cause);
@@ -281,7 +291,11 @@ export function registerCoordinatorTools(
           text = pages ? await pages.format(message) : canonicalJson(message);
           if (Buffer.byteLength(text) > toolContentBytes)
             text =
-              "Saved reply exceeds the display limit. Expand details or query a single assignment with pinata_status.";
+              reply.status === "ok" &&
+              reply.response.method === "query" &&
+              reply.response.result.kind === "conversation"
+                ? "Saved conversation exceeds the display limit. Open it in Fleet or expand details for this page."
+                : "Saved reply exceeds the display limit. Expand details or query a single assignment with pinata_status.";
         } catch {
           // Presentation and notification failures cannot revoke an accepted command.
           text =

@@ -210,8 +210,17 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
       try {
         return (await transfer).source;
       } finally {
+        const missed =
+          binding.leaving && bindings.get(session) === binding && !closing.has(session);
         binding.leaving = false;
         pending.delete(session);
+        // A settlement can invalidate the plan while its watch is paused.
+        if (missed) {
+          await host.runtime
+            .deliverNotifications(host.caller)
+            .catch((error: unknown) => report(context, error));
+          binding.completion.wake();
+        }
       }
     };
     const select = async (
@@ -414,8 +423,8 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     );
     registerCoordinatorTools(
       pi,
-      async (context) => {
-        const source = await getSource(context);
+      async (context, refresh) => {
+        const source = await getSource(context, { refresh });
         await ui.bind(context, source);
         return source;
       },

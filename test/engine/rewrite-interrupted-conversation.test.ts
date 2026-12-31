@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { runCli } from "../../engine/headless/main.ts";
+import { bindPiEvents } from "../../engine/pi/events.ts";
+import { request } from "../../examples/integrations/rpc-client.ts";
+import { startRouter } from "./rewrite-router-fixture.ts";
 import {
   assignmentKey,
   type AssignmentRef,
@@ -149,6 +154,40 @@ test(
         } while (cursor);
         assert.equal(count, worker === "ui" ? 201 : 24);
       }
+      const target = ref("architect");
+      const input = { kind: "conversation" as const, ref: target };
+      const expected = await saved.request({ method: "query", input });
+      assert(
+        expected.status === "ok" &&
+          expected.response.method === "query" &&
+          expected.response.result.kind === "conversation",
+      );
+      const bus = createEventBus();
+      const events = await bindPiEvents({ bus, sessionId: "tard", source: saved });
+      t.after(() => events.close());
+      const rpc = await request(
+        bus,
+        { protocolVersion: 1, id: "inspect", sessionId: "tard", run, operation: "query", input },
+        t.signal,
+      );
+      assert.deepEqual(rpc.reply, expected);
+      let output = "";
+      assert.equal(
+        await runCli(["conversation", directory, target.worker, "1", "--json"], {
+          out(text) {
+            output += text;
+          },
+          error: assert.fail,
+          input: async () => "",
+          signal: t.signal,
+        }),
+        0,
+      );
+      assert.deepEqual(JSON.parse(output), JSON.parse(JSON.stringify(expected)));
+      const router = await startRouter(t, saved);
+      router.selected = target;
+      await router.loadConversation();
+      assert.deepEqual(router.conversation(target).page?.entries, expected.response.result.entries);
       const queries = new ConversationQueries({ read: artifactReader(directory) });
       for (const worker of ["architect", "ui"]) {
         const target = ref(worker);

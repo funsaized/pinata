@@ -6,8 +6,12 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { DomainError, surfaceReplySchema } from "../../engine/contracts/index.ts";
-import { registerCoordinatorTools } from "../../engine/pi/tools.ts";
+import {
+  type AssignmentRef,
+  DomainError,
+  surfaceReplySchema,
+} from "../../engine/contracts/index.ts";
+import { invokeCoordinatorTool, registerCoordinatorTools } from "../../engine/pi/tools.ts";
 import { UiSource } from "./rewrite-ui-fixture.ts";
 
 function statusTool(source: Parameters<typeof registerCoordinatorTools>[1]) {
@@ -114,4 +118,28 @@ test("saved status keeps attempt evidence in details without live pages or watch
   assert.doesNotMatch(JSON.stringify(output.content), /Missing proof|Inspect worker/);
   assert.equal(tool.pages.mock.callCount(), 0);
   assert.equal(tool.record.mock.callCount(), 0);
+});
+
+test("Pi guards both indefinite wait paths and allows timed inspection during recovery", async () => {
+  const source = Object.assign(new UiSource(), {
+    dispatchHeld: () => true,
+    recoveryBlocker: (ref: AssignmentRef) =>
+      ref.worker === "worker-1" ? { ref, status: "uncertain" as const } : undefined,
+  });
+  Object.values(source.state.assignments)[0].execution = { phase: "stopping" };
+  for (const name of ["pinata_wait", "pinata_status"]) {
+    for (const worker of ["worker-1", "worker-2"]) {
+      const wait = { workers: [worker] };
+      const value = name === "pinata_wait" ? wait : { query: { kind: "wait", wait } };
+      const reply = await invokeCoordinatorTool(name, value, "inspect", source);
+      assert(reply.status === "error");
+      assert.match(
+        reply.error.message,
+        worker === "worker-1" ? /Cleanup unconfirmed/ : /Dispatch paused/,
+      );
+    }
+  }
+  assert.equal(source.calls.length, 0);
+  await invokeCoordinatorTool("pinata_wait", { timeoutMs: 100 }, "inspect", source);
+  assert.equal(source.calls.length, 1);
 });

@@ -160,10 +160,12 @@ async function fixture(t: TestContext, port?: RuntimeApplicationPort) {
     get runtime() {
       return runtime;
     },
-    async reopen() {
+    async reopen(recovery = false) {
       await runtime.close();
       runtime = await Runtime.open({
         directory,
+        recovery,
+        execution: { backends: { "in-process": backend }, workspace },
         application: port ?? createApplicationPort(f.applicationOptions),
       });
     },
@@ -335,7 +337,8 @@ test("uncertain application effects remain inspectable across reopen and require
     throw new Error("Expected retained operation");
   assert.equal(observed.operation.status, "uncertain");
   assert.match(observed.operation.error?.message ?? "", /reply loss/);
-  await f.reopen();
+  await f.reopen(true);
+  for (let pass = 0; pass < 2; pass++) assert.deepEqual(await f.runtime.recover({}, caller), []);
   assert.deepEqual(await f.runtime.execute(request, caller), accepted);
   assert.equal(calls, 1);
   const invalid = await f.runtime.execute(
