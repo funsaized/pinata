@@ -28,11 +28,13 @@ import {
   DomainError,
   runtimeQuerySchema,
   toolPageRequestSchema,
+  toolPageSchema,
+  type CoreState,
   type SurfaceReply,
   type ToolPageReply,
 } from "../contracts/index.ts";
 import { type RuntimeSource, surfaceError } from "../sources/runtime.ts";
-import { ToolPages } from "../sources/pages.ts";
+import { toolContentBytes, type ToolPages } from "../sources/pages.ts";
 import { piParameters } from "./schema.ts";
 import { coordinatorTools } from "./operations.ts";
 
@@ -74,6 +76,16 @@ export async function invokeCoordinatorTool(
           };
       }
     }
+    if (name === "pinata_recover" && !source.capabilities.recover && source.reconnect)
+      source = (await source.reconnect()) ?? source;
+    if (source.readOnlyReason && name !== "pinata_status")
+      return {
+        status: "error",
+        error: {
+          code: source.readOnlyCode ?? "capability_denied",
+          message: "Read only · " + source.readOnlyReason,
+        },
+      };
     if (name === "pinata_wait" && typeof parsed.timeoutMs === "number") {
       const { timeoutMs, ...input } = parsed;
       const controller = new AbortController();
@@ -85,7 +97,30 @@ export async function invokeCoordinatorTool(
         clearTimeout(timer);
       }
     }
-    return await source.request(tool.request(parsed, callId), signal);
+    const reply = await source.request(tool.request(parsed, callId), signal);
+    if (
+      source.readOnlyReason &&
+      reply.status === "ok" &&
+      reply.response.method === "query" &&
+      reply.response.result.kind === "status"
+    ) {
+      return {
+        status: "ok",
+        response: {
+          method: "query",
+          result: {
+            ...reply.response.result,
+            inspection: {
+              code: source.readOnlyCode,
+              reason: source.readOnlyReason,
+              detail: source.readOnlyDetail,
+              actions: source.reconnect ? ["pinata_status", "pinata_recover"] : ["pinata_status"],
+            },
+          },
+        },
+      };
+    }
+    return reply;
   } catch (error) {
     return { status: "error", error: surfaceError(error) };
   }
@@ -94,7 +129,7 @@ export async function invokeCoordinatorTool(
 export function registerCoordinatorTools(
   pi: ExtensionAPI,
   source: SourceProvider,
-  pageProvider: (context: ExtensionContext) => Promise<ToolPages>,
+  pageProvider: (context: ExtensionContext) => Promise<ToolPages | undefined>,
   onReply?: (name: string, value: unknown, reply: SurfaceReply, context: ExtensionContext) => void,
 ): void {
   for (const tool of coordinatorTools)
@@ -118,14 +153,20 @@ export function registerCoordinatorTools(
         const detail = result.details;
         const parsed = surfaceReplySchema.safeParse(detail);
         const { action } = toolCall(tool.name, context?.args);
+        const page = toolPageSchema.safeParse(detail);
+        const textPart = result.content.find((part) => part.type === "text");
+        const firstLine = textPart?.text.split(/\r?\n/, 1)[0];
+        const fallback = firstLine && firstLine.trim() !== "{}" ? preview(firstLine) : "";
         const rows = [
           parsed.success
             ? toolSummary(parsed.data, action)
-            : uiText("Retained output page · expand for details"),
+            : page.success
+              ? toolSummary(page.data)
+              : fallback || "Tool reply unavailable. Inspect the run in Fleet.",
         ];
         if (options.expanded) {
           if (parsed.success) rows.push(...toolTargets(parsed.data).map(conversationCommand));
-          rows.push(JSON.stringify(detail, null, 2));
+          if (parsed.success || page.success) rows.push(JSON.stringify(detail, null, 2));
         }
         const text = displayText(rows.join("\n"));
         return new Text(
@@ -144,11 +185,33 @@ export function registerCoordinatorTools(
         _update,
         context,
       ): Promise<AgentToolResult<SurfaceReply | ToolPageReply>> {
-        if (!context) throw new Error("Coordinator tools require a host-bound Pi context");
-        const pages = await pageProvider(context);
+        let active: RuntimeSource | undefined;
+        let pages: ToolPages | undefined;
+        try {
+          if (!context)
+            throw new DomainError("context_unavailable", "Coordinator tools require a Pi session");
+          active = await source(context);
+          if (active.capabilities.live) pages = await pageProvider(context);
+        } catch (cause) {
+          const error = surfaceError(cause);
+          const details: SurfaceReply = {
+            status: "error",
+            error: { ...error, field: error.field ?? (active ? "pages" : "host.open") },
+          };
+          return {
+            content: [{ type: "text", text: toolSummary(details) }],
+            details,
+            isError: true,
+          };
+        }
         if (tool.name === "pinata_page") {
           let page: ToolPageReply;
           try {
+            if (!pages)
+              throw new DomainError(
+                "context_unavailable",
+                "Page expired. Read the original query again.",
+              );
             page = await pages.read(toolPageRequestSchema.parse(value).cursor);
           } catch (error) {
             page = {
@@ -168,94 +231,92 @@ export function registerCoordinatorTools(
             ...("status" in page ? { isError: true } : {}),
           };
         }
-        const reply = await invokeCoordinatorTool(
-          tool.name,
-          value,
-          callId,
-          await source(context),
-          signal,
-        );
-        try {
-          onReply?.(tool.name, value, reply, context);
-        } catch {
-          // Completion tracking cannot revoke an accepted command or collected result.
-          context.ui.notify(
-            "Completion tracking could not be updated; retrieve the accepted assignments using their receipt",
-            "warning",
-          );
-        }
-        const delegation =
-          tool.name === "pinata_agents" &&
-          reply.status === "ok" &&
-          reply.response.method === "query" &&
-          reply.response.result.kind === "definitions"
-            ? delegationAvailability(
-                reply.response.result.definitions,
-                reply.response.result.launch,
-              )
-            : undefined;
+        const reply = await invokeCoordinatorTool(tool.name, value, callId, active, signal);
         const rejected =
           reply.status === "error" ||
           (reply.response.method === "execute" && reply.response.result.status === "rejected");
+        let text: string;
+        try {
+          if (active.capabilities.live) {
+            try {
+              onReply?.(tool.name, value, reply, context);
+            } catch {
+              context.ui.notify(
+                "Completion tracking could not be updated; retrieve the accepted assignments using their receipt",
+                "warning",
+              );
+            }
+          }
+          const content = coordinatorContent(tool.name, value, reply);
+          text = pages ? await pages.format(content) : canonicalJson(content);
+          if (Buffer.byteLength(text) > toolContentBytes)
+            text =
+              "Saved reply exceeds the display limit. Expand details or query a single assignment with pinata_status.";
+        } catch {
+          // Presentation and notification failures cannot revoke an accepted command.
+          text =
+            "Reply retained in details. Check pinata_status before retrying with the original request ID.";
+        }
         return {
-          content: [
-            {
-              type: "text",
-              text: await pages.format(
-                tool.name === "pinata_agents" &&
-                  reply.status === "ok" &&
-                  reply.response.method === "query" &&
-                  reply.response.result.kind === "definitions"
-                  ? {
-                      kind: "agents",
-                      delegation: {
-                        enabled: [...(delegation?.values() ?? [])].some((entry) => entry.enabled),
-                        parents: [...(delegation?.entries() ?? [])]
-                          .filter(([, entry]) => entry.enabled)
-                          .map(([name]) => name),
-                      },
-                      agents: reply.response.result.definitions.map(
-                        ({ definition, path, digest }) => ({
-                          name: definition.name,
-                          description: definition.handoffDescription,
-                          model: definition.model,
-                          settings: definition.pinata,
-                          tools: definition.tools,
-                          handoffs: definition.handoffs,
-                          delegation: delegation?.get(definition.name),
-                          path,
-                          digest,
-                        }),
-                      ),
-                      launch: reply.response.result.launch,
-                      details: "Use pinata_status query kind definitions for full instructions.",
-                    }
-                  : tool.name === "pinata_status" &&
-                      reply.status === "ok" &&
-                      reply.response.method === "query" &&
-                      reply.response.result.kind === "schemas" &&
-                      !(
-                        value &&
-                        typeof value === "object" &&
-                        "query" in value &&
-                        value.query &&
-                        typeof value.query === "object" &&
-                        "name" in value.query
-                      )
-                    ? {
-                        kind: "schema_index",
-                        names: Object.keys(reply.response.result.schemas),
-                        next: "Request query {kind: schemas, name: <name>} for one schema.",
-                      }
-                    : reply,
-              ),
-            },
-          ],
+          content: [{ type: "text", text }],
           details: reply,
           ...(rejected ? { isError: true } : {}),
         };
       },
     });
+}
+
+function coordinatorContent(name: string, value: unknown, reply: SurfaceReply): unknown {
+  if (reply.status !== "ok" || reply.response.method !== "query") return reply;
+  const { result } = reply.response;
+  if (result.kind === "status" && result.inspection) return { summary: toolSummary(reply) };
+  if (name === "pinata_agents" && result.kind === "definitions") {
+    const delegation = delegationAvailability(result.definitions, result.launch);
+    return {
+      kind: "agents",
+      delegation: {
+        enabled: [...delegation.values()].some((entry) => entry.enabled),
+        parents: [...delegation.entries()]
+          .filter(([, entry]) => entry.enabled)
+          .map(([name]) => name),
+      },
+      agents: result.definitions.map(({ definition, path, digest }) => ({
+        name: definition.name,
+        description: definition.handoffDescription,
+        model: definition.model,
+        settings: definition.pinata,
+        tools: definition.tools,
+        handoffs: definition.handoffs,
+        delegation: delegation.get(definition.name),
+        path,
+        digest,
+      })),
+      launch: result.launch,
+      details: "Use pinata_status query kind definitions for full instructions.",
+    };
+  }
+  if (
+    name === "pinata_status" &&
+    result.kind === "schemas" &&
+    !z.object({ query: z.object({ name: z.string() }) }).safeParse(value).success
+  )
+    return {
+      kind: "schema_index",
+      names: Object.keys(result.schemas),
+      next: "Request query {kind: schemas, name: <name>} for one schema.",
+    };
+  return reply;
+}
+
+function savedSummary(state: CoreState, reason: string): string {
+  const blocked = Object.values(state.attempts)
+    .filter(({ cleanup, outcome }) => cleanup?.status === "unconfirmed" || (outcome && !cleanup))
+    .map(({ attempt }) => assignmentName(attempt.ref));
+  const more = blocked.length > 5 ? " +" + (blocked.length - 5) : "";
+  const detail = blocked.length
+    ? "Cleanup unconfirmed for " + blocked.slice(0, 5).join(", ") + more
+    : preview(reason);
+  return uiText("Read only · ") + detail;
 }
 
 // The host also asks for previews of partial arguments. Only project known
@@ -313,6 +374,15 @@ function toolTargets(reply: SurfaceReply): AssignmentRef[] {
 
 export function toolSummary(reply: SurfaceReply | ToolPageReply, action?: string): string {
   if ("status" in reply && reply.status === "error") {
+    if (reply.error.field === "pages")
+      return "Couldn't load tool pages. Reconnect and repeat the read.";
+    if (reply.error.field === "host.open") {
+      const reason =
+        reply.error.code === "owner_unconfirmed"
+          ? "Previous owner unconfirmed"
+          : preview(reply.error.message);
+      return uiText("Couldn't open run · ") + reason;
+    }
     const uncertain = ["commit_unknown", "transport_closed", "internal_error"].includes(
       reply.error.code,
     );
@@ -344,6 +414,7 @@ export function toolSummary(reply: SurfaceReply | ToolPageReply, action?: string
       case "receipt":
         return result.receipt ? receiptSummary(result.receipt) : "Receipt unavailable";
       case "status": {
+        if (result.inspection) return savedSummary(result.state, result.inspection.reason);
         const rows = Object.values(result.state.assignments);
         return (["working", "queued", "attention", "finished"] as const)
           .map((filter) => {
@@ -368,6 +439,11 @@ export function toolSummary(reply: SurfaceReply | ToolPageReply, action?: string
             .slice(-5)
             .join("\n") || "No messages"
         );
+      case "conversation":
+      case "conversation_preview":
+        return result.partial
+          ? "Saved before cleanup finished"
+          : result.kind.replaceAll("_", " ") + uiText(" · expand for details");
       case "application":
         return result.operation?.receipt?.status ?? "No application receipt yet";
       default:

@@ -225,6 +225,7 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
     caption = [agent, safePreview(worker.model.id), worker.model.thinking]
       .filter(Boolean)
       .join(sep);
+  const interrupted = router.interruptedCleanup(assignment);
   const header = [
     paint(
       router.inspectorFocus ? "focus" : "strong",
@@ -232,8 +233,8 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
     ),
     fit(
       paint(
-        waiting ? "warning" : statusColor(assignment),
-        waiting ? "Waiting" : status(assignment),
+        interrupted ? "error" : waiting ? "warning" : statusColor(assignment),
+        interrupted ? "Cleanup unconfirmed" : waiting ? "Waiting" : status(assignment),
       ) + (elapsed === undefined ? "" : paint("muted", sep + "Observed here " + duration(elapsed))),
       width,
     ),
@@ -260,6 +261,22 @@ function inspector(router: ScreenRouter, pane: Pane, options: FleetFrame): strin
   }
   if (assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed")
     sections.push(lines("Cleanup unconfirmed", width).map((line) => paint("error", line)));
+
+  if (router.details) {
+    if (router.source.readOnlyDetail)
+      sections.push(lines(safePreviewBlock(router.source.readOnlyDetail), width));
+    if (
+      interrupted ||
+      (assignment.execution.phase === "ended" && assignment.execution.cleanup === "unconfirmed")
+    ) {
+      const next = router.source.capabilities.recover
+        ? "Recover from Actions"
+        : router.source.reconnect
+          ? "Refresh to reconnect"
+          : "Open the owning session";
+      sections.push(lines("Can't continue" + sep + "Cleanup unconfirmed" + sep + next, width));
+    }
+  }
 
   if (result && assignment.execution.phase === "ended") {
     sections.push(
@@ -713,19 +730,31 @@ function list(
       paint("border", compact ? disclosure.trim() || " " : branch + disclosure);
     // In compact mode, align statuses at the right edge. Give each
     // identity the space left by its own status and keep the ordinal.
-    const rowStatus = question?.decision === "wait" ? "Waiting" : status(assignment);
+    const interrupted = router.interruptedCleanup(assignment);
+    const rowStatus = interrupted
+      ? compact && !double && width >= 40
+        ? "Cleanup unconfirmed"
+        : "Cleanup !"
+      : question?.decision === "wait"
+        ? "Waiting"
+        : status(assignment);
     const statusCells = compact ? Math.min(rowStatus.length, Math.floor(width / 2)) : statusWidth;
     const nameCells = compact ? Math.max(1, width - statusCells - 1) : identityWidth;
     const nameWidth = Math.max(1, nameCells - visibleWidth(identity));
     const name = paint(color, workerLabel(assignment.ref, nameWidth, ascii));
     const context =
       double || infoWidth >= 8
-        ? activityLabel(router, assignment, options.now, question, ascii)
+        ? interrupted
+          ? "Can't continue until confirmed"
+          : activityLabel(router, assignment, options.now, question, ascii)
         : "";
     const text =
       padded(identity + (selected ? paint("strong", name) : name), nameCells, router) +
       " " +
-      paint(questionColor ?? statusColor(assignment), padded(rowStatus, statusCells)) +
+      paint(
+        interrupted ? "error" : (questionColor ?? statusColor(assignment)),
+        padded(rowStatus, statusCells),
+      ) +
       (infoWidth >= 8
         ? "  " + paint(questionColor ?? "text", ellipsis(context, infoWidth, ascii))
         : "");
@@ -783,12 +812,12 @@ export function renderFleet(router: ScreenRouter, settings: FleetOptions): strin
   const run = router.viewState.run.replace(/^([0-9a-f]{8})-[0-9a-f-]{27}$/i, "$1");
   const scope =
     width < 46
-      ? router.source.capabilities.control
+      ? router.source.capabilities.control || router.source.readOnlyReason
         ? connection
         : "read-only"
       : [
           connection,
-          router.source.capabilities.control ? "" : "read-only",
+          router.source.capabilities.control || router.source.readOnlyReason ? "" : "read-only",
           project,
           "Run " + displayText(run),
         ]
@@ -802,12 +831,20 @@ export function renderFleet(router: ScreenRouter, settings: FleetOptions): strin
       width,
     ),
   ];
+  if (router.source.readOnlyReason && height >= 2)
+    output.push(
+      paint(
+        "warning",
+        ellipsis("Read only" + sep + safePreview(router.source.readOnlyReason), width, ascii),
+      ),
+    );
   if (!router.searching && !router.search && !router.assignmentCount) {
     router.completions.end();
-    return [...output, "", ...welcome(router, width, height - 2, paint, Boolean(ascii))].slice(
-      0,
-      height,
-    );
+    return [
+      ...output,
+      "",
+      ...welcome(router, width, height - output.length - 1, paint, Boolean(ascii)),
+    ].slice(0, height);
   }
   if (height >= 3) output.push(filterStrip(router, options, output.length));
   if (router.search || router.searching) {

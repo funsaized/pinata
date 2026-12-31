@@ -297,7 +297,7 @@ async function scanJournal(
   return { frames, tail };
 }
 
-async function readManifest(directory: string): Promise<Manifest> {
+export async function readManifest(directory: string): Promise<Manifest> {
   try {
     return manifestSchema.parse(JSON.parse(await readFile(join(directory, "run.json"), "utf8")));
   } catch (cause) {
@@ -317,13 +317,24 @@ export async function inspectForOwner(directory: string): Promise<StoreInspectio
   return { ...inspection, requests };
 }
 
+// Saved history is independently verifiable even with a torn owner claim.
+async function savedOwner(directory: string): Promise<OwnerClaim | undefined> {
+  try {
+    return await readOwner(directory);
+  } catch (error) {
+    if (error instanceof StorageError && error.code === "owner_unconfirmed") return;
+    throw error;
+  }
+}
+
 async function inspect(
   directory: string,
   reader?: JournalRead | OwnerIndex,
 ): Promise<StoreInspection> {
   const manifest = await readManifest(directory);
   const journal = await scanJournal(directory, reader);
-  const owner = await readOwner(directory);
+  const owner =
+    reader && "hash" in reader ? await savedOwner(directory) : await readOwner(directory);
   return { manifest, ...journal, ...(owner ? { owner } : {}) };
 }
 
@@ -393,7 +404,7 @@ export async function recheckSavedStore(
     await verifyReferences(directory, check.references, verified);
     const capture: JournalRead = { hash, references: [], requests: new Set(), size: check.size };
     const journal = await scanJournal(directory, capture, { check, verified, blocks });
-    const owner = await readOwner(directory);
+    const owner = await savedOwner(directory);
     const frame = journal.frames.at(-1);
     if (!frame) return { manifest, owner, ...journal, check };
     const requests = new Set(check.requests);

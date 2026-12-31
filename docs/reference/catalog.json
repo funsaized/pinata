@@ -1684,6 +1684,36 @@
                                     },
                                     "state": {
                                       "$ref": "#/definitions/__schema55"
+                                    },
+                                    "inspection": {
+                                      "type": "object",
+                                      "properties": {
+                                        "code": {
+                                          "allOf": [
+                                            {
+                                              "$ref": "#/definitions/__schema0"
+                                            }
+                                          ]
+                                        },
+                                        "reason": {
+                                          "$ref": "#/definitions/__schema0"
+                                        },
+                                        "detail": {
+                                          "allOf": [
+                                            {
+                                              "$ref": "#/definitions/__schema0"
+                                            }
+                                          ]
+                                        },
+                                        "actions": {
+                                          "type": "array",
+                                          "items": {
+                                            "$ref": "#/definitions/__schema0"
+                                          }
+                                        }
+                                      },
+                                      "required": ["reason", "actions"],
+                                      "additionalProperties": false
                                     }
                                   },
                                   "required": ["kind", "state"],
@@ -1772,6 +1802,10 @@
                                       "type": "string",
                                       "enum": ["assignment", "checkpoint", "unavailable"]
                                     },
+                                    "partial": {
+                                      "type": "boolean",
+                                      "const": true
+                                    },
                                     "entries": {
                                       "type": "array",
                                       "items": {
@@ -1812,6 +1846,10 @@
                                     "source": {
                                       "type": "string",
                                       "enum": ["assignment", "checkpoint", "unavailable"]
+                                    },
+                                    "partial": {
+                                      "type": "boolean",
+                                      "const": true
                                     },
                                     "artifact": {
                                       "allOf": [
@@ -8883,6 +8921,10 @@
               "type": "string",
               "enum": ["assignment", "checkpoint", "unavailable"]
             },
+            "partial": {
+              "type": "boolean",
+              "const": true
+            },
             "entries": {
               "type": "array",
               "items": {
@@ -10959,6 +11001,36 @@
                             },
                             "state": {
                               "$ref": "#/definitions/__schema55"
+                            },
+                            "inspection": {
+                              "type": "object",
+                              "properties": {
+                                "code": {
+                                  "allOf": [
+                                    {
+                                      "$ref": "#/definitions/__schema2"
+                                    }
+                                  ]
+                                },
+                                "reason": {
+                                  "$ref": "#/definitions/__schema2"
+                                },
+                                "detail": {
+                                  "allOf": [
+                                    {
+                                      "$ref": "#/definitions/__schema2"
+                                    }
+                                  ]
+                                },
+                                "actions": {
+                                  "type": "array",
+                                  "items": {
+                                    "$ref": "#/definitions/__schema2"
+                                  }
+                                }
+                              },
+                              "required": ["reason", "actions"],
+                              "additionalProperties": false
                             }
                           },
                           "required": ["kind", "state"],
@@ -11047,6 +11119,10 @@
                               "type": "string",
                               "enum": ["assignment", "checkpoint", "unavailable"]
                             },
+                            "partial": {
+                              "type": "boolean",
+                              "const": true
+                            },
                             "entries": {
                               "type": "array",
                               "items": {
@@ -11087,6 +11163,10 @@
                             "source": {
                               "type": "string",
                               "enum": ["assignment", "checkpoint", "unavailable"]
+                            },
+                            "partial": {
+                              "type": "boolean",
+                              "const": true
                             },
                             "artifact": {
                               "allOf": [
@@ -27953,6 +28033,36 @@
             },
             "state": {
               "$ref": "#/definitions/__schema42"
+            },
+            "inspection": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema2"
+                    }
+                  ]
+                },
+                "reason": {
+                  "$ref": "#/definitions/__schema2"
+                },
+                "detail": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema2"
+                    }
+                  ]
+                },
+                "actions": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/__schema2"
+                  }
+                }
+              },
+              "required": ["reason", "actions"],
+              "additionalProperties": false
             }
           },
           "required": ["kind", "state"],
@@ -28065,6 +28175,10 @@
               "type": "string",
               "enum": ["assignment", "checkpoint", "unavailable"]
             },
+            "partial": {
+              "type": "boolean",
+              "const": true
+            },
             "entries": {
               "type": "array",
               "items": {
@@ -28105,6 +28219,10 @@
             "source": {
               "type": "string",
               "enum": ["assignment", "checkpoint", "unavailable"]
+            },
+            "partial": {
+              "type": "boolean",
+              "const": true
             },
             "artifact": {
               "allOf": [

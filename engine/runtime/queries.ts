@@ -31,10 +31,12 @@ import {
   type QueryResult,
   type RuntimeQuery,
 } from "../contracts/runtime.ts";
+import { assignmentAttempts } from "../core/indexes.ts";
 import type { CoreState } from "../contracts/lifecycle.ts";
 import { freezeOwned } from "./immutable.ts";
 import { readConversationPreview } from "./preview.ts";
 import {
+  checkTranscript,
   openConversationFile,
   pageSize,
   readIndexedPage,
@@ -48,6 +50,8 @@ type ConversationRequest = Extract<RuntimeQuery, { kind: "conversation" }>;
 const cursorSchema = z.strictObject({
   ref: assignmentRefSchema,
   source: z.enum(["assignment", "checkpoint"]),
+  partial: z.literal(true).optional(),
+  checkpoint: z.strictObject({ id: z.string(), branch: z.string() }).optional(),
   artifact: artifactRefSchema,
   offset: revisionSchema,
 });
@@ -148,9 +152,29 @@ export function savedConversation(
 ): ConversationSnapshot | undefined {
   if (ref.run !== state.run || !Object.hasOwn(state.assignments, assignmentKey(ref)))
     throw new DomainError("dependency_missing", "Unknown conversation assignment", "ref");
-  const result = state.results[assignmentKey(ref)]?.result;
+  const key = assignmentKey(ref);
+  const result = state.results[key]?.result;
   if (result?.transcript) return { source: "assignment", artifact: result.transcript };
-  if (result?.session) return { source: "checkpoint", artifact: result.session };
+  // A worker-wide session_checkpoint can belong to a later assignment.
+  const outcome = assignmentAttempts(state, key).at(-1)?.outcome;
+  const session = outcome?.session;
+  const checkpoint = session ? { id: session.id, branch: session.branch } : undefined;
+  if (result?.session)
+    return {
+      source: "checkpoint",
+      artifact: result.session,
+      ...(session?.artifact.digest === result.session.digest ? { checkpoint } : {}),
+    };
+  const transcript = outcome?.transcript ?? session?.transcript;
+  if (transcript)
+    return {
+      source: "assignment",
+      artifact: transcript,
+      partial: true,
+      ...(session?.format === "pi" ? { checkpoint } : {}),
+    };
+  if (session)
+    return { source: "checkpoint", artifact: session.artifact, partial: true, checkpoint };
   return undefined;
 }
 
@@ -191,7 +215,9 @@ export class ConversationQueries {
       this.previews.set(key, pending);
     }
     try {
-      return structuredClone(await pending);
+      const preview = structuredClone(await pending);
+      if (snapshot?.partial) preview.partial = true;
+      return preview;
     } catch (error) {
       if (this.previews.get(key) === pending) this.previews.delete(key);
       throw error;
@@ -259,6 +285,7 @@ export class ConversationQueries {
         kind: "conversation",
         ref,
         source: cursor.source,
+        ...(cursor.partial ? { partial: true } : {}),
         artifact: cursor.artifact,
         entries,
         complete: offset === length,
@@ -285,6 +312,7 @@ export class ConversationQueries {
       cursor.source,
       cursor.artifact.digest,
       cursor.artifact.size,
+      cursor.checkpoint,
     ]);
     const cached = this.snapshots.get(key);
     // An index never stands in for the evidence. Its page reader
@@ -356,18 +384,18 @@ export class ConversationQueries {
         "context_unavailable",
         "Conversation manifest format does not match its source",
       );
-    if (
-      manifest.metadata.kind === "assignment" &&
-      assignmentKey(manifest.metadata.ref) !== assignmentKey(cursor.ref)
-    )
-      throw new DomainError(
-        "context_unavailable",
-        "Saved transcript belongs to another assignment",
-      );
+    if (manifest.metadata.kind === "assignment")
+      checkTranscript(manifest.metadata, cursor.ref, cursor.checkpoint);
     // A signed continuation cursor attests that this immutable manifest and
     // its complete entry chain were checked on the first page, even if the
     // bounded cache has since evicted it. Each requested chunk is rehashed.
-    if (owner) await verifyConversation(manifest, this.artifacts, owner);
+    if (owner)
+      await verifyConversation(
+        manifest,
+        this.artifacts,
+        owner,
+        cursor.source === "checkpoint" ? cursor.checkpoint : undefined,
+      );
     return {
       kind: "chunks",
       manifest,
@@ -401,7 +429,7 @@ export class ConversationQueries {
   private encode(cursor: ConversationCursor, first?: CachedConversation): string {
     // A viewer with the previous complete transcript can skip a verified
     // range. Ordinary callers still get the next page in order.
-    if (first?.kind === "chunks" && first.verified) {
+    if (!cursor.partial && !cursor.checkpoint && first?.kind === "chunks" && first.verified) {
       for (const saved of Array.from(this.snapshots.values()).reverse()) {
         if (
           saved.kind !== "chunks" ||

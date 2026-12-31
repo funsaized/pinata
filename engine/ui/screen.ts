@@ -646,6 +646,10 @@ export class PinataScreen implements Component, Focusable {
           !this.router.hasPendingInput(ref) &&
           !availableCommand(this.router, ref, name)
         ) {
+          if (name === "continue" && inputAction(this.router, ref) === "Recover") {
+            this.router.notice = "Can't continue · Cleanup unconfirmed";
+            return;
+          }
           this.router.notice =
             "Cannot " +
             name +

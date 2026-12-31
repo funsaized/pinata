@@ -35,13 +35,12 @@ import { projectRuns } from "../sources/project.ts";
 import { registerSchemaCommand } from "./schema-command.ts";
 import { completionWatchType, CoordinatorCompletion } from "./completion.ts";
 
-const bindingType = "pinata.runtime.v1";
-const bindingSchema = z.strictObject({
-  session: z.string(),
-  run: z.string(),
-  directory: z.string(),
-  workspace: z.string(),
-});
+import { bindingType, savedBinding, ownerIdentity } from "./saved.ts";
+import { openProjectSource } from "../sources/saved.ts";
+import { surfaceError, type RuntimeSource } from "../sources/runtime.ts";
+import { DomainError } from "../contracts/index.ts";
+
+type Inspection = { source: RuntimeSource; owner?: string; events?: PiEventBinding };
 export type PiExtensionOptions = {
   host?: Omit<HostOptions, "notifications" | "parentContext">;
   open?: typeof openHost;
@@ -85,7 +84,8 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
   return (pi) => {
     if (process.env.PINATA_AGENT === "1") return;
     const bindings = new Map<string, Binding>();
-    const pending = new Map<string, Promise<Binding>>();
+    const pending = new Map<string, Promise<Binding | Inspection>>();
+    const inspections = new Map<string, Inspection>();
     const startedSessions = new Set<string>();
     const bindEvents = (binding: Binding): Promise<PiEventBinding> | undefined => {
       if (!startedSessions.has(binding.session)) return;
@@ -110,7 +110,10 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         "error",
       );
     };
-    const getBinding = async (context: ExtensionContext): Promise<Binding> => {
+    const select = async (
+      context: ExtensionContext,
+      refresh = false,
+    ): Promise<Binding | Inspection> => {
       const session = context.sessionManager.getSessionId();
       const existing = bindings.get(session);
       if (existing && !nextRun) {
@@ -122,46 +125,79 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
       if (creating) return creating;
       const replace = nextRun;
       nextRun = false;
-      const opening = (async (): Promise<Binding> => {
-        const saved = replace
-          ? undefined
-          : context.sessionManager
-              .getEntries()
-              .flatMap((entry) => {
-                if (entry.type !== "custom" || entry.customType !== bindingType) return [];
-                const value = bindingSchema.safeParse(entry.data);
-                return value.success && value.data.session === session ? [value.data] : [];
-              })
-              .at(-1);
+      const opening = (async (): Promise<Binding | Inspection> => {
+        const saved = replace ? undefined : await savedBinding(context, options.host);
+        const prior = inspections.get(session);
+        const owner = saved && (await ownerIdentity(saved.store));
+        if (!refresh && prior && saved && prior.source.run === saved.run && prior.owner === owner)
+          return prior;
         const agentDir = options.host?.agentDir ?? getAgentDir();
         let active: Binding | undefined;
         const inheritContext = coordinatorSeeds();
         let host: Host | undefined;
-        const created = await (options.open ?? openHost)({
-          ...options.host,
-          workspace: saved?.workspace ?? options.host?.workspace ?? context.cwd,
-          ...(saved ? { directory: saved.directory, run: saved.run } : {}),
-          agentDir,
-          grants: configuredGrants ?? (await readPersonalGrants(agentDir)),
-          modelRuntime: options.host?.modelRuntime ?? (await modelRuntime(context, agentDir)),
-          parentModel:
-            options.host?.parentModel ??
-            (context.model
-              ? {
-                  provider: context.model.provider,
-                  id: context.model.id,
-                  thinking: context.thinkingLevel ?? "off",
-                }
-              : undefined),
-          notifications: piNotifications(pi, () => {
-            const parent = active?.context ?? context;
-            return parent.sessionManager.getSessionId() === session ? parent : undefined;
-          }),
-          parentContext: async (_request, caller) => {
-            if (!host) throw new Error("Parent context requested before the host was ready");
-            return inheritContext(active?.context ?? context, caller, host.directory);
-          },
-        });
+        let created: Host;
+        try {
+          created = await (options.open ?? openHost)({
+            ...options.host,
+            workspace: saved?.workspace ?? options.host?.workspace ?? context.cwd,
+            ...(saved ? { directory: saved.store, run: saved.run } : {}),
+            agentDir,
+            grants: configuredGrants ?? (await readPersonalGrants(agentDir)),
+            modelRuntime: options.host?.modelRuntime ?? (await modelRuntime(context, agentDir)),
+            parentModel:
+              options.host?.parentModel ??
+              (context.model
+                ? {
+                    provider: context.model.provider,
+                    id: context.model.id,
+                    thinking: context.thinkingLevel ?? "off",
+                  }
+                : undefined),
+            notifications: piNotifications(pi, () => {
+              const parent = active?.context ?? context;
+              return parent.sessionManager.getSessionId() === session ? parent : undefined;
+            }),
+            parentContext: async (_request, caller) => {
+              if (!host) throw new Error("Parent context requested before the host was ready");
+              return inheritContext(active?.context ?? context, caller, host.directory);
+            },
+          });
+        } catch (error) {
+          if (!saved) throw error;
+          const failure = surfaceError(error);
+          const { source } = await openProjectSource(saved.store, saved);
+          const inspection: Inspection = {
+            owner,
+            source: {
+              ...source,
+              readOnlyReason:
+                failure.code === "owner_unconfirmed"
+                  ? "Previous owner unconfirmed"
+                  : "Couldn't open run",
+              readOnlyCode: failure.code,
+              readOnlyDetail: failure.message,
+              reconnect: async () => {
+                if (
+                  inspections.get(session) !== inspection ||
+                  context.sessionManager.getSessionId() !== session
+                )
+                  throw new DomainError("conflict", "Select the current session to reconnect");
+                return getSource(context, true);
+              },
+            },
+          };
+          await prior?.events?.close();
+          if (startedSessions.has(session))
+            inspection.events = await bindPiEvents({
+              bus: pi.events,
+              sessionId: session,
+              source: inspection.source,
+            });
+          inspections.set(session, inspection);
+          return inspection;
+        }
+        await prior?.events?.close();
+        inspections.delete(session);
         host = created;
         const workerNames = new Set<string>();
         active = {
@@ -214,12 +250,13 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         });
         if (existing) bindings.set(`${session}/${existing.host.caller.run}`, existing);
         bindings.set(session, active);
-        pi.appendEntry(bindingType, {
-          session,
-          run: created.caller.run,
-          directory: created.directory,
-          workspace: created.workspace,
-        });
+        if (!saved)
+          pi.appendEntry(bindingType, {
+            session,
+            run: created.caller.run,
+            directory: created.directory,
+            workspace: created.workspace,
+          });
         await created.runtime.deliverNotifications(created.caller);
         return active;
       })();
@@ -230,23 +267,30 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         pending.delete(session);
       }
     };
-    const ui = installCoordinatorUi(
-      pi,
-      async (context) => (await getBinding(context)).host.source,
-      {
-        runs: (context, source) =>
-          projectRuns(source.location?.workspace ?? context.cwd, () =>
-            visibleBindings(context).map((binding) => binding.host.source),
-          ),
-        demoSettings: (context) =>
-          bindings.get(context.sessionManager.getSessionId())?.host.config.ui,
-        settings: (_context, source) =>
-          [...bindings.values()].find((binding) => binding.host.source === source)?.host.config.ui,
-        mode: (_context, source) =>
-          [...bindings.values()].find((binding) => binding.host.source === source)?.host.config
-            .mode,
-      },
-    );
+    const getSource = async (
+      context: ExtensionContext,
+      refresh = false,
+    ): Promise<RuntimeSource> => {
+      const selected = await select(context, refresh);
+      return "host" in selected ? selected.host.source : selected.source;
+    };
+    const getBinding = async (context: ExtensionContext): Promise<Binding> => {
+      const selected = await select(context);
+      if ("host" in selected) return selected;
+      throw new DomainError("owner_unconfirmed", selected.source.readOnlyReason ?? "Read only");
+    };
+    const ui = installCoordinatorUi(pi, getSource, {
+      runs: (context, source) =>
+        projectRuns(source.location?.workspace ?? context.cwd, () =>
+          visibleBindings(context).map((binding) => binding.host.source),
+        ),
+      demoSettings: (context) =>
+        bindings.get(context.sessionManager.getSessionId())?.host.config.ui,
+      settings: (_context, source) =>
+        [...bindings.values()].find((binding) => binding.host.source === source)?.host.config.ui,
+      mode: (_context, source) =>
+        [...bindings.values()].find((binding) => binding.host.source === source)?.host.config.mode,
+    });
     let sessionManager: ExtensionContext["sessionManager"] | undefined;
     registerPinataMessageRenderers(
       pi,
@@ -256,11 +300,11 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     registerCoordinatorTools(
       pi,
       async (context) => {
-        const source = (await getBinding(context)).host.source;
+        const source = await getSource(context);
         await ui.bind(context, source);
         return source;
       },
-      async (context) => (await getBinding(context)).pages,
+      async (context) => bindings.get(context.sessionManager.getSessionId())?.pages,
       (name, value, reply, context) => {
         bindings.get(context.sessionManager.getSessionId())?.completion.record(name, value, reply);
       },
@@ -512,7 +556,13 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
       const session = context.sessionManager.getSessionId();
       sessionManager = context.sessionManager;
       startedSessions.add(session);
-      const binding = await getBinding(context);
+      let binding: Binding | Inspection;
+      try {
+        binding = await select(context);
+      } catch (error) {
+        report(context, surfaceError(error).message);
+        return;
+      }
       if (context.mode === "tui") {
         context.ui.addAutocompleteProvider?.((base) =>
           mentionAutocomplete(base, () => {
@@ -526,6 +576,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         );
       }
       if (
+        "host" in binding &&
         context.sessionManager
           .getBranch()
           .some((entry) => entry.type === "custom" && entry.customType === completionWatchType)
@@ -537,6 +588,8 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
       const session = context.sessionManager.getSessionId();
       if (sessionManager === context.sessionManager) sessionManager = undefined;
       startedSessions.delete(session);
+      await inspections.get(session)?.events?.close();
+      inspections.delete(session);
       for (const [key, binding] of bindings) {
         if (binding.session !== session) continue;
         const events = await binding.events;

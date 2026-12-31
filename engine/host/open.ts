@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
+  assignmentKey,
   DomainError,
   digestValue,
   grantsSchema,
@@ -332,6 +333,41 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     config,
     source: {
       ...source,
+      async canContinue(ref) {
+        const state = source.snapshot().snapshot;
+        const worker = state.workers[ref.worker];
+        const execution = state.assignments[assignmentKey(ref)]?.execution;
+        const checkpoint = state.sessions[ref.worker];
+        const capabilities = worker && backends[worker.backend]?.capabilities;
+        if (
+          ref.run !== run ||
+          state.latest[ref.worker] !== ref.assignment ||
+          execution?.phase !== "ended" ||
+          execution.cleanup !== "confirmed" ||
+          !capabilities?.available ||
+          !capabilities.continuation ||
+          checkpoint?.worker !== ref.worker
+        )
+          return false;
+        try {
+          if (checkpoint.format === "scripted") {
+            await verifyArtifact(directory, checkpoint.artifact);
+            return Boolean(options.backends?.[worker.backend]);
+          }
+          const [{ readPiSession }, { validateSessionBytes }] = await Promise.all([
+            import("../storage/conversation.ts"),
+            import("../agent/conversation.ts"),
+          ]);
+          const { bytes } = await readPiSession(checkpoint.artifact, processArtifacts(directory));
+          let branch = false;
+          const saved = await validateSessionBytes(bytes, (entry) => {
+            if (entry.id === checkpoint.branch) branch = true;
+          });
+          return saved.id === checkpoint.id && branch;
+        } catch {
+          return false;
+        }
+      },
       focusWorkspace: (ref, signal) => runtime.focusWorkspace(ref, caller, signal),
       inspectWorktree: previews.inspect,
       location: { workspace, directory },

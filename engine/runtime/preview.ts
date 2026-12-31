@@ -1,16 +1,15 @@
-import {
-  assignmentKey,
-  DomainError,
-  type AssignmentRef,
-  type ConversationPreview,
-} from "../contracts/index.ts";
+import { DomainError, type AssignmentRef, type ConversationPreview } from "../contracts/index.ts";
 import type { ArtifactPort } from "../contracts/backend.ts";
 import {
   parseConversationManifest,
   readConversationBytes,
   readConversationPage,
 } from "../storage/conversation.ts";
-import { transcriptSchema, type ConversationSnapshot } from "./conversation-file.ts";
+import {
+  checkTranscript,
+  transcriptSchema,
+  type ConversationSnapshot,
+} from "./conversation-file.ts";
 
 const byteLimit = 2 * 1024 * 1024;
 const entryLimit = 512;
@@ -70,11 +69,7 @@ export async function readConversationPreview(
   const manifest = parseConversationManifest(bytes);
   if (!manifest) {
     const transcript = transcriptSchema.parse(JSON.parse(bytes.toString("utf8")));
-    if (assignmentKey(transcript.ref) !== assignmentKey(result.ref))
-      throw new DomainError(
-        "context_unavailable",
-        "Conversation preview belongs to another assignment",
-      );
+    checkTranscript(transcript, result.ref, snapshot?.checkpoint);
     const message = lastAssistantText(transcript.entries.slice(-entryLimit));
     return {
       ...result,
@@ -82,14 +77,9 @@ export async function readConversationPreview(
       complete: Boolean(message) || transcript.entries.length <= entryLimit,
     };
   }
-  if (
-    manifest.metadata.kind !== "assignment" ||
-    assignmentKey(manifest.metadata.ref) !== assignmentKey(result.ref)
-  )
-    throw new DomainError(
-      "context_unavailable",
-      "Conversation preview belongs to another assignment",
-    );
+  if (manifest.metadata.kind !== "assignment")
+    throw new DomainError("context_unavailable", "Expected a saved assignment transcript");
+  checkTranscript(manifest.metadata, result.ref, snapshot?.checkpoint);
   let remainingBytes = byteLimit - bytes.byteLength;
   let remainingEntries = entryLimit;
   for (let index = manifest.chunks.length - 1; index >= 0; index--) {

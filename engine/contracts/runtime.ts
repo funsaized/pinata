@@ -152,6 +152,7 @@ export const conversationQueryResultSchema = z.strictObject({
   kind: z.literal("conversation"),
   ref: assignmentRefSchema,
   source: z.enum(["assignment", "checkpoint", "unavailable"]),
+  partial: z.literal(true).optional(),
   entries: z.array(z.json()),
   artifact: artifactRefSchema.optional(),
   cursor: textSchema.optional(),
@@ -162,6 +163,7 @@ export const conversationPreviewSchema = z.strictObject({
   kind: z.literal("conversation_preview"),
   ref: assignmentRefSchema,
   source: z.enum(["assignment", "checkpoint", "unavailable"]),
+  partial: z.literal(true).optional(),
   artifact: artifactRefSchema.optional(),
   message: z.strictObject({ text: z.string(), truncated: z.boolean() }).optional(),
   complete: z.boolean(),
@@ -197,7 +199,18 @@ export const queryResultSchema = z.discriminatedUnion("kind", [
   changesQueryResultSchema,
   z.strictObject({ kind: z.literal("application"), operation: applicationStateSchema.nullable() }),
   z.strictObject({ kind: z.literal("wait"), wait: waitResultSchema }),
-  z.strictObject({ kind: z.literal("status"), state: coreStateSchema }),
+  z.strictObject({
+    kind: z.literal("status"),
+    state: coreStateSchema,
+    inspection: z
+      .strictObject({
+        code: textSchema.optional(),
+        reason: textSchema,
+        detail: textSchema.optional(),
+        actions: z.array(textSchema),
+      })
+      .optional(),
+  }),
   z.strictObject({
     kind: z.literal("messages"),
     messages: z.array(storedWorkerMessageSchema),

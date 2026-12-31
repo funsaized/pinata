@@ -15,6 +15,8 @@ import { finishReplay } from "../storage/replay.ts";
 export type ConversationSnapshot = {
   source: "assignment" | "checkpoint";
   artifact: ArtifactRef;
+  partial?: true;
+  checkpoint?: { id: string; branch: string };
 };
 export const pageSize = 100;
 type Reader = Pick<ArtifactPort, "read">;
@@ -51,34 +53,53 @@ function checkLink(value: unknown, ids: Set<string>): void {
   ids.add(id);
 }
 
+export function checkTranscript(
+  transcript: { ref: AssignmentRef; [key: string]: unknown },
+  ref: AssignmentRef,
+  checkpoint?: ConversationSnapshot["checkpoint"],
+): void {
+  if (assignmentKey(transcript.ref) !== assignmentKey(ref))
+    throw new DomainError("context_unavailable", "Saved transcript belongs to another assignment");
+  if (
+    checkpoint &&
+    (transcript.session !== checkpoint.id || transcript.throughEntry !== checkpoint.branch)
+  )
+    throw new DomainError("context_unavailable", "Saved transcript does not match its checkpoint");
+}
+
 // Keep the original parser for small files, unusual envelopes and error reporting.
 function readWhole(bytes: Buffer, request: Request): Entries {
   const text = bytes.toString("utf8");
   if (request.source === "assignment") {
     const transcript = transcriptSchema.parse(JSON.parse(text));
-    if (assignmentKey(transcript.ref) !== assignmentKey(request.ref))
-      throw new DomainError(
-        "context_unavailable",
-        "Saved transcript belongs to another assignment",
-      );
+    checkTranscript(transcript, request.ref, request.checkpoint);
     return transcript.entries;
   }
   if (!text.endsWith("\n"))
     throw new DomainError("context_unavailable", "Saved conversation has an incomplete record");
   const lines = text.slice(0, -1).split("\n");
-  headerSchema.parse(JSON.parse(lines[0]));
+  const header = headerSchema.parse(JSON.parse(lines[0]));
   const ids = new Set<string>();
-  return lines.slice(1).map((line) => {
+  const entries = lines.slice(1).map((line) => {
     const value: unknown = JSON.parse(line);
     checkLink(value, ids);
     return entry(value);
   });
+  checkCheckpoint(request, header.id, ids);
+  return entries;
+}
+
+function checkCheckpoint(request: Request, id: string, ids: Set<string>): void {
+  if (request.checkpoint && (id !== request.checkpoint.id || !ids.has(request.checkpoint.branch)))
+    throw new DomainError(
+      "context_unavailable",
+      "Saved conversation does not contain its checkpoint branch",
+    );
 }
 
 function* checkpointPages(bytes: Buffer): Generator<void, number[] | undefined> {
   const start = bytes.indexOf(10) + 1;
   if (!start || bytes.at(-1) !== 10) return;
-  headerSchema.parse(JSON.parse(bytes.toString("utf8", 0, start - 1)));
   const starts = [start];
   let offset = start;
   while (offset < bytes.length) {
@@ -92,10 +113,7 @@ function* checkpointPages(bytes: Buffer): Generator<void, number[] | undefined> 
 
 // Locate candidate page boundaries in the original UTF-8 bytes. Only
 // JSON.parse can accept the envelope and the contents of every page.
-function* assignmentPages(
-  bytes: Buffer,
-  ref: AssignmentRef,
-): Generator<void, number[] | undefined> {
+function* assignmentPages(bytes: Buffer, request: Request): Generator<void, number[] | undefined> {
   const match = /"entries"[ \t\r\n]*:[ \t\r\n]*\[/.exec(bytes.toString("latin1", 0, 8192));
   if (!match) return;
   const start = match.index + match[0].length;
@@ -132,7 +150,8 @@ function* assignmentPages(
       // Prove that the chosen array is the effective root entries
       // property, even with a nested field or duplicate property names.
       const empty = transcriptSchema.parse(JSON.parse(left + right));
-      if (empty.entries.length || assignmentKey(empty.ref) !== assignmentKey(ref)) return;
+      if (empty.entries.length) return;
+      checkTranscript(empty, request.ref, request.checkpoint);
       const one = transcriptSchema.parse(JSON.parse(left + "null" + right));
       if (one.entries.length !== 1 || one.entries[0] !== null) return;
       starts.push(i + 1);
@@ -161,7 +180,7 @@ function* scan(
   const starts =
     request.source === "checkpoint"
       ? yield* checkpointPages(bytes)
-      : yield* assignmentPages(bytes, request.ref);
+      : yield* assignmentPages(bytes, request);
   if (!starts || starts.length < 2) return;
   const ids = request.source === "checkpoint" ? new Set<string>() : undefined;
   const entries: Entries | undefined = bytes.length <= limit ? [] : undefined;
@@ -182,6 +201,12 @@ function* scan(
     length += values.length;
     yield;
   }
+  if (ids)
+    checkCheckpoint(
+      request,
+      headerSchema.parse(JSON.parse(bytes.toString("utf8", 0, starts[0] - 1))).id,
+      ids,
+    );
   if (entries) return { kind: "entries", entries, bytes: bytes.length };
   const offsets = Uint32Array.from(starts);
   return {

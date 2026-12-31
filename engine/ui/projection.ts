@@ -103,6 +103,7 @@ export function assignmentDetails(
   const key = assignmentKey(assignment.ref);
   const worker = state.workers[assignment.ref.worker];
   const result = state.results[key]?.result;
+  const attempt = assignmentAttempts(state, key).at(-1);
   const delivery = Object.values(state.outbox).find(
     (notice) => "result" in notice && assignmentKey(notice.ref) === key,
   );
@@ -126,8 +127,19 @@ export function assignmentDetails(
   execution.fields.push(
     ["Backend", `${worker.backend}${sep}${worker.lifetime}`],
     ["Workspace", `${worker.workspace}${sep}${worker.access} access`],
-    ["Cleanup", assignment.execution.phase === "ended" ? assignment.execution.cleanup : "pending"],
+    [
+      "Cleanup",
+      assignment.execution.phase === "ended"
+        ? assignment.execution.cleanup
+        : (attempt?.cleanup?.status ?? (attempt?.outcome ? "unconfirmed" : "pending")),
+    ],
   );
+  if (attempt) {
+    execution.fields.push(["Attempt", attempt.attempt.id]);
+    if (attempt.outcome) execution.fields.push(["Outcome", attempt.outcome.reason]);
+    if (attempt.cleanup?.status === "unconfirmed")
+      for (const reason of attempt.cleanup.reasons) execution.fields.push(["Reason", reason]);
+  }
   if (worker.parentAssignment)
     execution.fields.push([
       "Parent",
@@ -445,7 +457,7 @@ export function composerHint(action: ComposerAction): string {
     case "Recover":
       return "Cleanup unconfirmed";
     case "Replace":
-      return "No checkpoint · /replace";
+      return "Conversation unavailable · Use /replace";
     case "Inspect":
       return "Commands only";
   }

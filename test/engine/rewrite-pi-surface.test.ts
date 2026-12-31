@@ -2763,3 +2763,44 @@ test("receipt previews agree with Pi on sanitized Unicode around the width limit
     }
   }
 });
+
+test("Pi resumes read-only under a live claim and restores control when it changes", async (t) => {
+  const f = await fixture(t);
+  const runner = f.session.extensionRunner;
+  const host = f.hosts[0];
+  const count = () =>
+    f.manager
+      .getEntries()
+      .filter((e) => e.type === "custom" && e.customType === "pinata.runtime.v1").length;
+  assert.equal(count(), 1);
+  await runner.emit({ type: "session_shutdown", reason: "reload" });
+  const other = await openHost({ workspace: host.workspace, directory: host.directory });
+  try {
+    await runner.emit({ type: "session_start", reason: "reload" });
+    const tool = runner.getToolDefinition("pinata_status");
+    assert(tool);
+    const context = runner.createToolContext("inspect", undefined);
+    for (let i = 0; i < 2; i++) {
+      const read = await tool.execute("inspect", {}, undefined, undefined, context);
+      assert.match(JSON.stringify(read.content), /Read only/);
+      assert.equal(f.hosts.length, 1);
+    }
+    assert.equal(count(), 1);
+    assert.equal(f.faux.state.callCount, 0);
+  } finally {
+    await other.close();
+  }
+  const tool = runner.getToolDefinition("pinata_status");
+  assert(tool);
+  const result = await tool.execute(
+    "inspect",
+    {},
+    undefined,
+    undefined,
+    runner.createToolContext("inspect", undefined),
+  );
+  assert.doesNotMatch(JSON.stringify(result.content), /Read only/);
+  assert.equal(f.hosts.length, 2);
+  assert.equal(count(), 1);
+  assert.deepEqual(f.errors, []);
+});

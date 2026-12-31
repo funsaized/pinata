@@ -38,7 +38,11 @@ export type RuntimeSource = {
   onConnectionChange?(consume: (connected: boolean) => void): () => void;
   focusWorkspace?(ref: AssignmentRef, signal: AbortSignal): Promise<boolean>;
   inspectWorktree?(ref: AssignmentRef, signal: AbortSignal): Promise<string>;
-  reconnect?(): Promise<void>;
+  readonly readOnlyCode?: SurfaceError["code"];
+  readonly readOnlyReason?: string;
+  readonly readOnlyDetail?: string;
+  canContinue?(ref: AssignmentRef): Promise<boolean>;
+  reconnect?(): Promise<RuntimeSource | void>;
 };
 export class SurfaceFailure extends Error {
   readonly detail: SurfaceError;
