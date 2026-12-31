@@ -186,7 +186,12 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           ownerEpoch: plan.ownerEpoch,
         });
         binding.leaving = true;
-        const receipt = await leaveRunning(plan);
+        const receipt = await leaveRunning(plan).catch((error: unknown) => {
+          // A rejected plan leaves the binding live. Once teardown begins
+          // only a fresh owner can safely restore control.
+          if (!host.runtime.isClosing) throw error;
+          return { status: "owner_unconfirmed" as const, reason: surfaceError(error).message };
+        });
         binding.completion.close();
         binding.unsubscribe();
         bindings.delete(session);

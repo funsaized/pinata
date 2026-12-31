@@ -1508,6 +1508,10 @@ export class Runtime {
     });
   }
 
+  get isClosing(): boolean {
+    return this.closing;
+  }
+
   leavePlan(): LeavePlan | undefined {
     if (!this.closing) return this.execution?.leavePlan();
   }

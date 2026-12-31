@@ -400,9 +400,11 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     },
     leavePlan: () => runtime.leavePlan(),
     async leaveRunning(plan) {
-      const receipt = await runtime.leaveRunning(plan, caller);
-      await previews.close();
-      return receipt;
+      try {
+        return await runtime.leaveRunning(plan, caller);
+      } finally {
+        if (runtime.isClosing) await previews.close();
+      }
     },
     async close(reason = "Host closed") {
       await previews.close();
