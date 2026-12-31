@@ -19,6 +19,7 @@ import {
   type Grants,
   type ModelRef,
   type ShutdownReceipt,
+  type LeavePlan,
   type AssignmentRef,
   type FrozenWorker,
   type WorkspacePort,
@@ -71,6 +72,8 @@ export type Host = {
   workspace: string;
   config: Config;
   source: RuntimeSource;
+  leavePlan?(): LeavePlan | undefined;
+  leaveRunning?(plan: LeavePlan): Promise<ShutdownReceipt>;
   close(reason?: string): Promise<ShutdownReceipt>;
 };
 
@@ -394,6 +397,12 @@ export async function bindHost(options: HostOptions): Promise<Host> {
       focusWorkspace: (ref, signal) => runtime.focusWorkspace(ref, caller, signal),
       inspectWorktree: previews.inspect,
       location: { workspace, directory },
+    },
+    leavePlan: () => runtime.leavePlan(),
+    async leaveRunning(plan) {
+      const receipt = await runtime.leaveRunning(plan, caller);
+      await previews.close();
+      return receipt;
     },
     async close(reason = "Host closed") {
       await previews.close();

@@ -1,4 +1,5 @@
-import { realpath } from "node:fs/promises";
+import { validateSessionBytes } from "../agent/conversation.ts";
+import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
@@ -68,4 +69,35 @@ export async function ownerIdentity(directory: string): Promise<string | undefin
     if (error instanceof StorageError && error.code === "owner_unconfirmed") return "incomplete";
     throw error;
   }
+}
+
+// A first message may exist only in memory. Do not disconnect spenders
+// until Pi has written the exact session binding needed to find them.
+export async function requireSavedBinding(
+  context: ExtensionContext,
+  host: HostOptions,
+): Promise<Manifest> {
+  const path = context.sessionManager.getSessionFile();
+  const session = context.sessionManager.getSessionId();
+  const manifest = await savedBinding(context, host);
+  if (path && manifest && manifest.run === host.run && manifest.store === host.directory) {
+    let last: z.infer<typeof bindingSchema> | undefined;
+    try {
+      const { id } = await validateSessionBytes(await readFile(path), (entry) => {
+        if (entry.type !== "custom" || entry.customType !== bindingType) return;
+        const parsed = bindingSchema.safeParse(entry.data);
+        if (parsed.success && parsed.data.session === session) last = parsed.data;
+      });
+      if (
+        id === session &&
+        last?.run === manifest.run &&
+        last.directory === manifest.store &&
+        last.workspace === manifest.workspace
+      )
+        return manifest;
+    } catch (cause) {
+      throw new StorageError("conflict", "Could not verify the saved Pi session", { cause });
+    }
+  }
+  throw new DomainError("conflict", "Save this Pi session before leaving workers running");
 }

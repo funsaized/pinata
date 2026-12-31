@@ -131,6 +131,7 @@ export function serveFileChildren(
         pending.size < 32
           ? await boundedRecord(numberedPath(directory, "child-requests", ordinal), requestSchema)
           : undefined;
+      if (closed) return;
       if (!record) {
         if (signals) await signals.wait(version);
         else await delay(20);
@@ -140,6 +141,9 @@ export function serveFileChildren(
       const index = ordinal++;
       const responsePath = numberedPath(directory, "child-replies", index);
       const prior = await boundedRecord(responsePath, responseSchema);
+      // A detach can race any file read. Never admit a new wait or
+      // question after close has aborted the previous owner's pending set.
+      if (closed) return;
       if (prior) {
         if (prior.id !== record.id) throw new Error("Retained child reply identity mismatch");
         continue;
@@ -204,8 +208,14 @@ export function serveFileChildren(
       closed = true;
       signals?.wake();
       for (const entry of pending.values()) entry.controller.abort();
-      await done;
-      await Promise.all([...pending.values()].map((entry) => entry.promise));
+      // Drain accepted commands even if the reader failed. Suppressing
+      // replies leaves outstanding request IDs for the next controller.
+      const operations = await Promise.allSettled([
+        done,
+        ...[...pending.values()].map((entry) => entry.promise),
+      ]);
+      for (const operation of operations)
+        if (operation.status === "rejected") throw operation.reason;
     },
   };
 }

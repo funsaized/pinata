@@ -231,7 +231,9 @@ export class ProcessHandle implements BackendHandle {
         this.signals,
         this.messagePort,
       );
-      void this.children.done.catch((error: unknown) => this.rejectDone(error));
+      void this.children.done.catch((error: unknown) => {
+        if (!this.detached) this.rejectDone(error);
+      });
     }
     const abort = () => {
       void this.stop("Worker cancellation requested").catch((error: unknown) =>
@@ -240,7 +242,9 @@ export class ProcessHandle implements BackendHandle {
     };
     signal.addEventListener("abort", abort, { once: true });
     this.removeAbort = () => signal.removeEventListener("abort", abort);
-    this.polling = this.pollObservations().catch((error: unknown) => this.rejectDone(error));
+    this.polling = this.pollObservations().catch((error: unknown) => {
+      if (!this.detached) this.rejectDone(error);
+    });
     if (signal.aborted) abort();
   }
 
@@ -271,6 +275,7 @@ export class ProcessHandle implements BackendHandle {
         numberedPath(this.directory, "observations", ordinal),
         processObservationSchema,
       );
+      if (this.detached) return;
       if (record) {
         if (record.sourceId !== this.identity.id || record.ordinal !== ordinal)
           throw new Error("Worker observation identity or ordinal differs from its enrollment");
@@ -279,6 +284,7 @@ export class ProcessHandle implements BackendHandle {
         continue;
       }
       const ended = await readRecord(join(this.directory, "outcome.json"), processOutcomeSchema);
+      if (this.detached) return;
       if (ended) {
         if (ordinal <= ended.throughOrdinal) {
           const flushed = await readRecord(
@@ -430,12 +436,15 @@ export class ProcessHandle implements BackendHandle {
       throw new DomainError("unsupported", "Attached workers cannot detach from their runtime");
     this.active = false;
     this.removeAbort();
+    // Stop forwarding requests before closing the host can turn a pending
+    // decision into a durable error reply. Drain all work before release.
+    const children = this.children?.close();
     this.signals.close();
     this.removeSupervisorEvents();
     try {
-      await this.polling;
-      await this.children?.close();
+      await children;
     } finally {
+      await Promise.all([this.polling, this.commands]);
       this.supervisor.detach();
     }
   }

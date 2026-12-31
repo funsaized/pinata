@@ -35,7 +35,7 @@ export async function openChildRecoveryHost(directory: string, recoverRun?: stri
   });
 }
 
-async function main(directory: string, lifetime: "attached" | "surviving"): Promise<void> {
+export async function prepareChildRecovery(directory: string): Promise<void> {
   for (const name of ["workspace", "agent", "definitions"])
     await mkdir(join(directory, name), { recursive: true });
   await writeFile(
@@ -66,6 +66,10 @@ pinata:
 Hold the requested fixture.
 `,
   );
+}
+
+async function main(directory: string, lifetime: "attached" | "surviving"): Promise<void> {
+  await prepareChildRecovery(directory);
   const host = await openChildRecoveryHost(directory);
   const receipt = await host.runtime.execute(
     {

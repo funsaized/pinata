@@ -48,6 +48,7 @@ import {
   type QueryResult,
   type AssignmentProgress,
   type RuntimeEvent,
+  type LeavePlan,
   type ShutdownReceipt,
   type ShutdownRequest,
   type WaitRequest,
@@ -453,6 +454,7 @@ export class Runtime {
     }
     const execute = async () => {
       try {
+        if (this.closing) throw new DomainError("conflict", "Runtime is closing");
         this.authorize(caller, true);
         await this.store.assertOwner();
         const payloadDigest = digestValue(request);
@@ -546,6 +548,7 @@ export class Runtime {
   }
 
   private async tryInputs(inputs: readonly PendingInput[]): Promise<CommandReceipt[] | undefined> {
+    if (this.closing) return;
     const before = this.state;
     try {
       const plans: Plan[] = [];
@@ -1505,15 +1508,42 @@ export class Runtime {
     });
   }
 
-  async close(request: ShutdownRequest = { reason: "Runtime closed" }): Promise<ShutdownReceipt> {
+  leavePlan(): LeavePlan | undefined {
+    if (!this.closing) return this.execution?.leavePlan();
+  }
+
+  async leaveRunning(plan: LeavePlan, caller: CallerAuthority): Promise<ShutdownReceipt> {
+    const { closing } = await this.serialize(async () => {
+      this.authorize(caller, true);
+      if (caller.kind !== "coordinator")
+        throw new DomainError("capability_denied", "Only a coordinator can leave workers running");
+      await this.store.assertOwner();
+      const current = this.leavePlan();
+      if (!current || digestValue(current) !== digestValue(plan))
+        throw new DomainError("conflict", "Fleet changed. Review which workers can stay running.");
+      // Begin teardown inside the reservation queue, drain it outside.
+      return { closing: this.shutdownHost({ reason: "Leave running" }, current) };
+    });
+    return closing;
+  }
+
+  close(request: ShutdownRequest = { reason: "Runtime closed" }): Promise<ShutdownReceipt> {
+    return this.shutdownHost(request);
+  }
+
+  private async shutdownHost(
+    request: ShutdownRequest,
+    leave?: LeavePlan,
+  ): Promise<ShutdownReceipt> {
     if (this.shutdown) {
       if ("failure" in this.shutdown) throw this.shutdown.failure;
       return "receipt" in this.shutdown ? this.shutdown.receipt : this.shutdown;
     }
     this.closing = true;
-    for (const check of this.decisionWaiters) check();
     this.shutdown = (async (): Promise<ShutdownReceipt> => {
-      const confirmed = (await this.execution?.close(request.reason)) ?? true;
+      const stopping = this.execution?.close(request.reason, leave);
+      for (const check of this.decisionWaiters) check();
+      const confirmed = (await stopping) ?? true;
       const applicationConfirmed = (await this.applications?.close()) ?? true;
       await this.delivery?.close();
       return this.serialize(async () => {

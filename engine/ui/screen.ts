@@ -212,7 +212,7 @@ export class PinataScreen implements Component, Focusable {
     });
   }
   handleInput(data: string): void {
-    if (!this.alive) return;
+    if (!this.alive || this.router.leaving) return;
     if (this.palettePicker) {
       this.palettePicker.handleInput?.(data);
       this.requestRender();
@@ -255,6 +255,21 @@ export class PinataScreen implements Component, Focusable {
       this.requestRender();
       return;
     }
+    if (typeof this.router.actions === "object") {
+      const review = this.router.actions;
+      const page = Math.max(1, this.options.tui.terminal.rows - 3);
+      if (matchesKey(data, "escape") || matchesKey(data, "n")) this.router.actions = false;
+      else if (matchesKey(data, "up")) review.scroll--;
+      else if (matchesKey(data, "down")) review.scroll++;
+      else if (matchesKey(data, "pageUp")) review.scroll -= page;
+      else if (matchesKey(data, "pageDown")) review.scroll += page;
+      else if (matchesKey(data, "y")) {
+        this.router.actions = false;
+        this.run(() => this.router.leaveRunning(review.plan));
+      }
+      this.requestRender();
+      return;
+    }
     if (this.router.actions) {
       if (matchesKey(data, "escape")) this.router.actions = false;
       else if (matchesKey(data, "up"))
@@ -270,10 +285,14 @@ export class PinataScreen implements Component, Focusable {
           this.requestRender();
           return;
         }
-        this.router.actions = false;
-        this.run(async () => {
-          await this.router.control(action.kind, action.scope);
-        });
+        const { kind, scope } = action;
+        if (kind === "leave") {
+          const plan = this.router.leavePlan();
+          if (plan) this.router.actions = { plan: structuredClone(plan), scroll: 0 };
+        } else {
+          this.router.actions = false;
+          this.run(() => this.router.control(kind, scope));
+        }
       }
       this.requestRender();
       return;
@@ -504,6 +523,11 @@ export class PinataScreen implements Component, Focusable {
   }
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (!this.alive) return undefined;
+    if (this.router.leaving) return { handled: true };
+    if (typeof this.router.actions === "object" && event.type === "wheel") {
+      this.router.actions.scroll += event.wheelDelta ?? 0;
+      return { handled: true, render: true };
+    }
     if (this.palettePicker) return this.palettePicker.handleMouse?.(event) ?? { handled: true };
     if (this.runPicker) {
       const index = this.runPicker.hitRows.get(event.y);

@@ -6,7 +6,7 @@ import {
   type ConversationKeys,
   type UiKeys,
 } from "./keys.ts";
-import { displayText, fit, padded, uiText, productName } from "./text.ts";
+import { displayText, fit, lines, padded, uiText, productName } from "./text.ts";
 import { availableCommand, fleetStopScope, inputAction } from "./actions.ts";
 import { composerHint } from "./projection.ts";
 import type { ScreenRouter } from "./router.ts";
@@ -260,7 +260,7 @@ export function helpPanel(
 }
 
 export type AgentAction = {
-  kind: "cancel" | "background" | "recover" | "inspect";
+  kind: "cancel" | "background" | "recover" | "inspect" | "leave";
   scope?: "assignment" | "worker" | "run";
   label: string;
   description: string;
@@ -305,7 +305,7 @@ export function agentActions(router: ScreenRouter): AgentAction[] {
       "Open the saved result and execution details for this assignment.",
     ],
   ];
-  return actions
+  const menu: AgentAction[] = actions
     .map(([kind, scope, label, description]) => {
       let unavailable: string | undefined;
       if (kind !== "inspect" && !router.source.capabilities.control) unavailable = "Read-only";
@@ -327,6 +327,51 @@ export function agentActions(router: ScreenRouter): AgentAction[] {
       return { kind, scope, label, description, unavailable };
     })
     .sort((a, b) => Number(Boolean(a.unavailable)) - Number(Boolean(b.unavailable)));
+  // Keep existing actions in place when eligibility changes between frames.
+  if (router.leavePlan())
+    menu.push({
+      kind: "leave",
+      label: "Leave running",
+      description: "Review which workers can keep spending tokens after you disconnect.",
+    });
+  return menu;
+}
+
+function leavePanel(
+  review: Exclude<ScreenRouter["actions"], boolean>,
+  width: number,
+  height: number,
+  paint: Paint,
+): string[] {
+  const { plan } = review;
+  const workers = (refs: typeof plan.keep) =>
+    refs.flatMap((ref) => lines(ref.worker + "/" + ref.assignment, width));
+  const body = [
+    paint("strong", "May keep spending tokens"),
+    ...workers(plan.keep),
+    ...(plan.stop.length ? ["", paint("warning", "Must stop"), ...workers(plan.stop)] : []),
+    "",
+    ...(plan.queued
+      ? lines(plan.queued + " queued. Resume explicitly after reconnecting.", width)
+      : []),
+    ...lines("Questions and child requests wait for reconnection.", width),
+  ];
+  const available = Math.max(1, height - 2);
+  review.scroll = Math.max(0, Math.min(review.scroll, body.length - available));
+  const scroll = body.length > available ? " · ↑↓" : "";
+  const choice = plan.stop.length ? "y confirm" : "y leave";
+  return [
+    paint(
+      "strong",
+      plan.stop.length
+        ? `Keep ${plan.keep.length} running · Stop ${plan.stop.length}?`
+        : "Leave running?",
+    ),
+    ...body.slice(review.scroll, review.scroll + available),
+    paint("muted", uiText(choice + " · Esc stay" + scroll)),
+  ]
+    .slice(0, height)
+    .map((row) => fit(row, width));
 }
 
 export function actionsPanel(
@@ -335,6 +380,7 @@ export function actionsPanel(
   height: number,
   paint: Paint,
 ): string[] {
+  if (typeof router.actions === "object") return leavePanel(router.actions, width, height, paint);
   const worker = router.selected ? router.viewState.workers[router.selected.worker] : undefined;
   const color = worker ? (worker.color ?? agentAccent(worker.agent)) : "muted";
   const target = router.selected

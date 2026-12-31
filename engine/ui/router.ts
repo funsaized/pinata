@@ -12,6 +12,7 @@ import { resumeConversation } from "../contracts/conversation-cursor.ts";
 import {
   activityTail,
   assignmentKey,
+  canonicalJson,
   commandEnvelopeSchema,
   type Assignment,
   type AssignmentProgress,
@@ -24,6 +25,7 @@ import {
   conversationPreviewSchema,
   type CoreState,
   type DefinitionSummary,
+  type LeavePlan,
   type RecoveryReceipt,
   type RuntimeEvent,
   type Transition,
@@ -192,7 +194,8 @@ export class ScreenRouter {
     additions?: Assignment[];
     matched: Assignment[];
   };
-  actions = false;
+  actions: boolean | { plan: LeavePlan; scroll: number } = false;
+  leaving = false;
   actionIndex = 0;
   search = "";
   searchBeforeEdit = "";
@@ -1827,6 +1830,42 @@ export class ScreenRouter {
     else this.refreshView();
   }
 
+  leavePlan(): LeavePlan | undefined {
+    if (
+      this.screen !== "fleet" ||
+      this.leaving ||
+      !this.connectionAvailable ||
+      !this.source.capabilities.control ||
+      !this.source.capabilities.live ||
+      !this.source.leaveRunning
+    )
+      return;
+    const plan = this.source.leavePlan?.();
+    return plan?.keep.length ? plan : undefined;
+  }
+
+  async leaveRunning(plan: LeavePlan): Promise<void> {
+    const source = this.source;
+    const current = this.leavePlan();
+    if (!current || !source.leaveRunning || canonicalJson(current) !== canonicalJson(plan)) {
+      this.notice = "Fleet changed. Review Leave running again.";
+      this.changed();
+      return;
+    }
+    this.leaving = true;
+    this.notice = "Disconnecting workers…";
+    this.changed();
+    try {
+      const saved = await source.leaveRunning(plan);
+      if (this.source === source) await this.rebind(saved);
+    } catch (error) {
+      this.fail(error);
+    } finally {
+      this.leaving = false;
+      this.changed();
+    }
+  }
+
   async rebind(source: RuntimeSource): Promise<void> {
     if (!this.alive || source === this.source) return;
     if (
@@ -1839,6 +1878,10 @@ export class ScreenRouter {
     this.connected = false;
     this.connectionAvailable = true;
     this.currentSource = source;
+    this.actions = false;
+    this.clearTiming();
+    this.activity.clear();
+    this.activitySources.clear();
     this.generation++;
     this.cancelPreview();
     this.previews.clear();

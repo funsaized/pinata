@@ -39,7 +39,7 @@ import type {
   InboxMessage,
   Transition,
 } from "../contracts/lifecycle.ts";
-import type { RecoveryReceipt } from "../contracts/runtime.ts";
+import type { LeavePlan, RecoveryReceipt } from "../contracts/runtime.ts";
 import { readyAssignments } from "../core/readiness.ts";
 import {
   assignmentAttempts,
@@ -49,6 +49,7 @@ import {
   hasQueuedAssignments,
   occupiedAssignments,
   occupiedCount,
+  queuedCount,
 } from "../core/indexes.ts";
 import { dependencyResults } from "../core/state.ts";
 import { assignmentUsage } from "../core/usage.ts";
@@ -108,8 +109,10 @@ type ActiveAssignment = {
   prepared?: PreparedWorkspace;
   handle?: BackendHandle;
   stop?: Promise<StopReceipt>;
-  stopped: Promise<StopReceipt>;
-  resolveStopped: (receipt: StopReceipt) => void;
+  stopped: Promise<StopReceipt | undefined>;
+  departing?: boolean;
+  finishing?: boolean;
+  resolveStopped: (receipt?: StopReceipt) => void;
   sending: Set<string>;
   delivery?: { pending: boolean };
   launchInvoked: boolean;
@@ -329,6 +332,7 @@ export class ExecutionCoordinator {
       this.halted = true;
       this.host.diagnostic(`Execution halted with retained ownership: ${errorMessage(error)}`);
       for (const active of this.active.values()) {
+        if (active.departing) continue;
         active.controller.abort(error);
         if (active.handle) void this.stop(active, "runtime failure");
       }
@@ -339,8 +343,8 @@ export class ExecutionCoordinator {
 
   private reserve(state: CoreState, assignment: Assignment): ActiveAssignment {
     const key = assignmentKey(assignment.ref);
-    let resolveStopped = (_receipt: StopReceipt): void => {};
-    const stopped = new Promise<StopReceipt>((resolve) => {
+    let resolveStopped = (_receipt?: StopReceipt): void => {};
+    const stopped = new Promise<StopReceipt | undefined>((resolve) => {
       resolveStopped = resolve;
     });
     const active: ActiveAssignment = {
@@ -598,8 +602,8 @@ export class ExecutionCoordinator {
           this.blocked.set(key, receipt);
           return { receipt };
         }
-        let resolveStopped = (_receipt: StopReceipt): void => {};
-        const stopped = new Promise<StopReceipt>((resolve) => {
+        let resolveStopped = (_receipt?: StopReceipt): void => {};
+        const stopped = new Promise<StopReceipt | undefined>((resolve) => {
           resolveStopped = resolve;
         });
         const active: ActiveAssignment = {
@@ -805,8 +809,12 @@ export class ExecutionCoordinator {
       );
       const completion = await Promise.race([
         completed,
-        active.stopped.then((receipt) => ({ kind: "stopped" as const, receipt })),
+        active.stopped.then((receipt) =>
+          receipt ? { kind: "stopped" as const, receipt } : { kind: "detached" as const },
+        ),
       ]);
+      if (active.departing || completion.kind === "detached") return;
+      active.finishing = true;
       if (completion.kind === "error") throw completion.error;
       if (completion.kind === "outcome") outcome = completion.outcome;
       else {
@@ -1035,8 +1043,12 @@ export class ExecutionCoordinator {
         else this.deliverInputs(active);
         const completion = await Promise.race([
           completed,
-          active.stopped.then((receipt) => ({ kind: "stopped" as const, receipt })),
+          active.stopped.then((receipt) =>
+            receipt ? { kind: "stopped" as const, receipt } : { kind: "detached" as const },
+          ),
         ]);
+        if (active.departing || completion.kind === "detached") return;
+        active.finishing = true;
         if (completion.kind === "error") throw completion.error;
         if (completion.kind === "outcome") outcome = completion.outcome;
         else {
@@ -1366,7 +1378,7 @@ export class ExecutionCoordinator {
   }
 
   private deliverInputs(active: ActiveAssignment | undefined): void {
-    if (!active?.handle || active.stop || active.controller.signal.aborted) return;
+    if (this.closing || !active?.handle || active.stop || active.controller.signal.aborted) return;
     // One sender per worker. Later arrivals wake it without overtaking an
     // earlier batch or holding the runtime queue during backend I/O.
     if (active.delivery) {
@@ -1704,16 +1716,62 @@ export class ExecutionCoordinator {
     };
   }
 
-  async close(reason: string): Promise<boolean> {
+  leavePlan(): LeavePlan | undefined {
+    if (this.closing || this.halted) return;
+    return this.host.read((state) => {
+      const plan: LeavePlan = {
+        ownerEpoch: this.host.ownerEpoch,
+        keep: [],
+        stop: [],
+        queued: queuedCount(state),
+      };
+      for (const { ref, execution } of occupiedAssignments(state)) {
+        const active = this.active.get(assignmentKey(ref));
+        if (
+          execution.phase !== "running" ||
+          !active?.handle ||
+          active.stop ||
+          active.delivery ||
+          active.controller.signal.aborted ||
+          active.finishing ||
+          state.attempts[active.attemptId]?.outcome
+        )
+          return;
+        const backend = this.options.backends[active.worker.backend];
+        const canLeave =
+          active.worker.lifetime === "surviving" &&
+          backend?.capabilities.surviving &&
+          backend.reattach &&
+          active.handle.detach;
+        (canLeave ? plan.keep : plan.stop).push(ref);
+      }
+      return plan.keep.length ? immutable(plan) : undefined;
+    });
+  }
+
+  async close(reason: string, leave?: LeavePlan): Promise<boolean> {
     this.closing = true;
+    const kept = new Set(leave?.keep.map(assignmentKey));
+    // Mark every departure before yielding. An outcome racing detach stays
+    // in the supervisor's outbox for the next controller.
+    for (const key of kept) {
+      const active = this.active.get(key);
+      if (!active?.handle?.detach) throw new DomainError("conflict", "Departure plan changed");
+      active.departing = true;
+      active.resolveStopped();
+      this.track(active.handle.detach());
+    }
     for (const active of this.active.values()) {
+      if (active.departing) continue;
       active.controller.abort(new Error(reason));
       if (active.handle) this.track(this.stop(active, reason).then(() => undefined));
     }
     while (this.tasks.size) await Promise.all(this.tasks);
     return this.host.transaction(async (transaction) => {
       const state = transaction.state();
-      return !this.halted && occupiedCount(state) === 0;
+      return (
+        !this.halted && occupiedAssignments(state).every(({ ref }) => kept.has(assignmentKey(ref)))
+      );
     });
   }
 }

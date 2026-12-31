@@ -35,10 +35,15 @@ import { projectRuns } from "../sources/project.ts";
 import { registerSchemaCommand } from "./schema-command.ts";
 import { CoordinatorCompletion } from "./completion.ts";
 
-import { bindingType, savedBinding, ownerIdentity } from "./saved.ts";
+import { bindingType, savedBinding, ownerIdentity, requireSavedBinding } from "./saved.ts";
 import { openProjectSource } from "../sources/saved.ts";
 import { surfaceError, type RuntimeSource } from "../sources/runtime.ts";
-import { DomainError } from "../contracts/index.ts";
+import {
+  DomainError,
+  type Manifest,
+  type SurfaceError,
+  type LeavePlan,
+} from "../contracts/index.ts";
 
 type Inspection = { source: RuntimeSource; owner?: string; events?: PiEventBinding };
 export type PiExtensionOptions = {
@@ -59,6 +64,7 @@ type Binding = {
   pages: ToolPages;
   completion: CoordinatorCompletion;
   events?: Promise<PiEventBinding>;
+  leaving?: boolean;
 };
 
 async function modelRuntime(context: ExtensionContext, agentDir: string): Promise<ModelRuntime> {
@@ -110,6 +116,104 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         "error",
       );
     };
+    const inspect = async (
+      context: ExtensionContext,
+      saved: Manifest,
+      owner: string | undefined,
+      failure: SurfaceError,
+      reason?: string,
+    ): Promise<Inspection> => {
+      const session = context.sessionManager.getSessionId();
+      const { source } = await openProjectSource(saved.store, saved);
+      const inspection: Inspection = {
+        owner,
+        source: {
+          ...source,
+          readOnlyReason:
+            reason ??
+            (failure.code === "owner_unconfirmed"
+              ? failure.message.includes("PID is live")
+                ? "Open the owning session to make changes"
+                : "Previous owner unconfirmed"
+              : "Couldn't open run"),
+          readOnlyCode: failure.code,
+          readOnlyDetail: failure.message,
+          reconnect: async () => {
+            if (
+              inspections.get(session) !== inspection ||
+              context.sessionManager.getSessionId() !== session
+            )
+              throw new DomainError("conflict", "Select the current session to reconnect");
+            return getSource(context, { refresh: true });
+          },
+        },
+      };
+      await inspections.get(session)?.events?.close();
+      if (startedSessions.has(session))
+        inspection.events = await bindPiEvents({
+          bus: pi.events,
+          sessionId: session,
+          source: inspection.source,
+        });
+      inspections.set(session, inspection);
+      return inspection;
+    };
+    const leave = async (binding: Binding, plan: LeavePlan): Promise<RuntimeSource> => {
+      const { session, host, context } = binding;
+      const leaveRunning = host.leaveRunning;
+      if (
+        !leaveRunning ||
+        bindings.get(session) !== binding ||
+        pending.has(session) ||
+        closing.has(session)
+      )
+        throw new DomainError(
+          "conflict",
+          "Select the current session before leaving workers running",
+        );
+      const transfer = (async () => {
+        const saved = await requireSavedBinding(context, {
+          directory: host.directory,
+          workspace: host.workspace,
+          run: host.source.run,
+        });
+        if (closing.has(session) || context.sessionManager.getSessionId() !== session)
+          throw new DomainError("conflict", "Session changed");
+        pi.appendEntry("pinata.shutdown.v1", {
+          session,
+          run: host.source.run,
+          reason: "leave",
+          ownerEpoch: plan.ownerEpoch,
+        });
+        binding.leaving = true;
+        const receipt = await leaveRunning(plan);
+        binding.completion.close();
+        binding.unsubscribe();
+        bindings.delete(session);
+        await (await binding.events)?.close();
+        const reason =
+          receipt.status === "closed"
+            ? "Workers left running · Reconnect for control"
+            : "Cleanup unconfirmed";
+        return inspect(
+          context,
+          saved,
+          await ownerIdentity(saved.store),
+          {
+            code: receipt.status === "closed" ? "capability_denied" : "owner_unconfirmed",
+            message: receipt.reason ?? reason,
+          },
+          reason,
+        );
+      })();
+      pending.set(session, transfer);
+      try {
+        return (await transfer).source;
+      } finally {
+        binding.leaving = false;
+        pending.delete(session);
+      }
+    };
     const select = async (
       context: ExtensionContext,
       { refresh = false, replace = false }: { refresh?: boolean; replace?: boolean } = {},
@@ -117,7 +221,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
       const session = context.sessionManager.getSessionId();
       const existing = bindings.get(session);
       if (closing.has(session)) throw new DomainError("conflict", "Pi session is closing");
-      if (existing && !replace) {
+      if (existing && !existing.leaving && !replace) {
         existing.context = context;
         await bindEvents(existing);
         return existing;
@@ -171,38 +275,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         } catch (error) {
           if (!saved) throw error;
           const failure = surfaceError(error);
-          const { source } = await openProjectSource(saved.store, saved);
-          const inspection: Inspection = {
-            owner,
-            source: {
-              ...source,
-              readOnlyReason:
-                failure.code === "owner_unconfirmed"
-                  ? failure.message.includes("PID is live")
-                    ? "Open the owning session to make changes"
-                    : "Previous owner unconfirmed"
-                  : "Couldn't open run",
-              readOnlyCode: failure.code,
-              readOnlyDetail: failure.message,
-              reconnect: async () => {
-                if (
-                  inspections.get(session) !== inspection ||
-                  context.sessionManager.getSessionId() !== session
-                )
-                  throw new DomainError("conflict", "Select the current session to reconnect");
-                return getSource(context, { refresh: true });
-              },
-            },
-          };
-          await prior?.events?.close();
-          if (startedSessions.has(session))
-            inspection.events = await bindPiEvents({
-              bus: pi.events,
-              sessionId: session,
-              source: inspection.source,
-            });
-          inspections.set(session, inspection);
-          return inspection;
+          return inspect(context, saved, owner, failure);
         }
         try {
           await prior?.events?.close();
@@ -211,7 +284,24 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           const workerNames = new Set<string>();
           active = {
             session,
-            host: created,
+            host: {
+              ...created,
+              source: {
+                ...created.source,
+                request: (input, signal) => created.source.request(input, signal),
+                leavePlan: () =>
+                  active &&
+                  bindings.get(session) === active &&
+                  !active.leaving &&
+                  active.context.sessionManager.getSessionFile()
+                    ? created.leavePlan?.()
+                    : undefined,
+                leaveRunning: async (plan) => {
+                  if (!active) throw new DomainError("conflict", "Run is not bound");
+                  return leave(active, plan);
+                },
+              },
+            },
             workerNames,
             context,
             unsubscribe: () => {},
@@ -234,6 +324,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
               for (const worker of event.transition.workers) workerNames.add(worker.id);
             }
             if (
+              active?.leaving ||
               event.kind !== "committed" ||
               (event.transition.kind !== "settled" &&
                 !(

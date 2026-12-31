@@ -132,6 +132,12 @@ export const runtimeEventSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type RuntimeEvent = z.infer<typeof runtimeEventSchema>;
+export type LeavePlan = {
+  ownerEpoch: string;
+  keep: import("./common.ts").AssignmentRef[];
+  stop: import("./common.ts").AssignmentRef[];
+  queued: number;
+};
 export const shutdownRequestSchema = z.strictObject({ reason: textSchema });
 export type ShutdownRequest = z.infer<typeof shutdownRequestSchema>;
 export const shutdownReceiptSchema = z.strictObject({

@@ -229,6 +229,9 @@ export type BackendLaunch = {
   ownerEpoch: string;
 };
 export type BackendHandle = {
+  // Stop serving this handle without stopping the supervised attempt.
+  // Implementations must quiesce pending callbacks and preserve durable requests.
+  detach?(): Promise<void>;
   identity: BackendIdentity;
   done: Promise<BackendOutcome>;
   // Only for a local FIFO that enqueues each input before returning its

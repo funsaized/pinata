@@ -4,6 +4,7 @@ import {
   surfaceCallSchema,
   surfaceReplySchema,
   runtimeQuerySchema,
+  type LeavePlan,
   type CallerAuthority,
   type AssignmentRef,
   type RuntimeEvent,
@@ -44,6 +45,8 @@ export type RuntimeSource = {
   recoveryBlocker?(
     ref: AssignmentRef,
   ): import("../contracts/runtime.ts").RecoveryReceipt | undefined;
+  leavePlan?(): LeavePlan | undefined;
+  leaveRunning?(plan: LeavePlan): Promise<RuntimeSource>;
   dispatchHeld?(): boolean;
   canContinue?(ref: AssignmentRef): Promise<boolean>;
   reconnect?(): Promise<RuntimeSource | void>;
