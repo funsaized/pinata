@@ -124,6 +124,45 @@ async function retainProcessOutput(
   return output;
 }
 
+async function verifyWorkerCleanup(
+  request: BackendReattach,
+  cleanup: CleanupReceipt,
+  session?: SessionCheckpoint,
+): Promise<void> {
+  // The inner Pi session has its own identity. Confirm that the worker
+  // stopped that session, even when its guardian is still alive.
+  let proof: Buffer | undefined;
+  for (const ref of cleanup.evidence)
+    proof = await readVerifiedBytes(
+      ref,
+      request.artifacts,
+      () => new Error("Worker cleanup evidence changed"),
+    );
+
+  const verified =
+    proof &&
+    z
+      .object({
+        schemaVersion: z.literal(1),
+        kind: z.literal("pi-session-cleanup"),
+        identity: z.object({
+          id: z.literal(cleanup.identities[0]),
+          kind: z.literal("in-process"),
+          ownerEpoch: z.literal(request.ownerEpoch),
+        }),
+        session: session ? z.literal(session.id) : z.string(),
+        disposed: z.literal(true),
+        idle: z.literal(true),
+        reasons: z.array(z.string()).length(0),
+      })
+      .safeParse(JSON.parse(proof.toString("utf8")));
+  if (!verified?.success)
+    throw new DomainError(
+      "owner_unconfirmed",
+      "Cleanup evidence differs from the stopped worker session",
+    );
+}
+
 export class ProcessHandle implements BackendHandle {
   readonly identity: BackendIdentity;
   readonly done: Promise<BackendOutcome>;
@@ -402,14 +441,9 @@ export class ProcessHandle implements BackendHandle {
   }
 
   stop(reason: string): ReturnType<BackendHandle["stop"]> {
-    if (this.detached) return this.stopOwned(reason);
-    if (!this.stopping) this.stopping = this.stopOwned(reason);
-    return this.stopping;
-  }
-
-  private async stopOwned(reason: string): ReturnType<BackendHandle["stop"]> {
-    if (!this.active)
-      return {
+    if (this.stopping) return this.stopping;
+    if (this.detached)
+      return Promise.resolve({
         cleanup: {
           status: "unconfirmed",
           ownerEpoch: this.identity.ownerEpoch,
@@ -417,7 +451,12 @@ export class ProcessHandle implements BackendHandle {
           evidence: [],
           reasons: ["Detached worker belongs to another controller"],
         },
-      };
+      });
+    this.stopping = this.stopOwned(reason);
+    return this.stopping;
+  }
+
+  private async stopOwned(reason: string): ReturnType<BackendHandle["stop"]> {
     this.removeAbort();
     const reasons: string[] = [];
     try {
@@ -686,20 +725,21 @@ export class ProcessBackend implements BackendPort {
     const evidence =
       request.enrollmentEvidence?.[0] ??
       (first?.observation.kind === "enrolled" ? first.observation.evidence[0] : undefined);
+    const retained =
+      evidence &&
+      (await readVerifiedBytes(
+        evidence,
+        request.artifacts,
+        () => new Error("Enrollment evidence changed"),
+      ));
     if (
-      !evidence ||
+      !retained ||
       first?.ordinal !== 1 ||
       first.sourceId !== manifest.identity.id ||
       first.observation.kind !== "enrolled" ||
       canonicalJson(first.observation.identity) !== canonicalJson(manifest.identity) ||
       canonicalJson(first.observation.evidence) !== canonicalJson([evidence]) ||
-      !(
-        await readVerifiedBytes(
-          evidence,
-          request.artifacts,
-          () => new Error("Enrollment evidence changed"),
-        )
-      ).equals(Buffer.from(canonicalJson(enrollment)))
+      !retained.equals(Buffer.from(canonicalJson(enrollment)))
     )
       throw new DomainError(
         "owner_unconfirmed",
@@ -784,38 +824,11 @@ export class ProcessBackend implements BackendPort {
         "owner_unconfirmed",
         "Worker has no matching durable terminal outcome and stop receipt",
       );
-    // The inner Pi session has its own identity. Confirm that the worker
-    // stopped that session, even when its guardian is still alive.
-    let proof: Buffer | undefined;
-    for (const ref of stopped.cleanup.evidence)
-      proof = await readVerifiedBytes(
-        ref,
-        request.artifacts,
-        () => new Error("Worker cleanup evidence changed"),
-      );
-    const session = stopped.checkpoint ?? ended.outcome.session;
-    const verified =
-      proof &&
-      z
-        .object({
-          schemaVersion: z.literal(1),
-          kind: z.literal("pi-session-cleanup"),
-          identity: z.object({
-            id: z.literal(stopped.cleanup.identities[0]),
-            kind: z.literal("in-process"),
-            ownerEpoch: z.literal(request.ownerEpoch),
-          }),
-          session: session ? z.literal(session.id) : z.string(),
-          disposed: z.literal(true),
-          idle: z.literal(true),
-          reasons: z.array(z.string()).length(0),
-        })
-        .safeParse(JSON.parse(proof.toString("utf8")));
-    if (!verified?.success)
-      throw new DomainError(
-        "owner_unconfirmed",
-        "Cleanup evidence differs from the stopped worker session",
-      );
+    await verifyWorkerCleanup(
+      request,
+      stopped.cleanup,
+      stopped.checkpoint ?? ended.outcome.session,
+    );
     signal.throwIfAborted();
     const reason = `Runtime ${request.runtimeOwnerEpoch} recovered stopped attempt ${request.attemptId}`;
     const cleanupReceipt = await stopSupervisor(supervisor, { reason });

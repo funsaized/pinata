@@ -407,18 +407,20 @@ export class HerdrBackend implements BackendPort {
       throw new DomainError("owner_unconfirmed", "Herdr pane enrollment differs from this attempt");
     const paneEvidence = request.enrollmentEvidence?.[1];
     const bytes = Buffer.from(canonicalJson(saved));
-    if (
-      request.enrollmentEvidence?.length &&
-      (!paneEvidence ||
-        !(
-          await readVerifiedBytes(
-            paneEvidence,
-            request.artifacts,
-            () => new Error("Pane evidence changed"),
-          )
-        ).equals(bytes))
-    )
-      throw new DomainError("owner_unconfirmed", "Herdr pane differs from the original enrollment");
+    if (request.enrollmentEvidence?.length) {
+      const retained =
+        paneEvidence &&
+        (await readVerifiedBytes(
+          paneEvidence,
+          request.artifacts,
+          () => new Error("Pane evidence changed"),
+        ));
+      if (!retained?.equals(bytes))
+        throw new DomainError(
+          "owner_unconfirmed",
+          "Herdr pane differs from the original enrollment",
+        );
+    }
     const control = this.control({
       cwd: request.storeDirectory,
       directory,
