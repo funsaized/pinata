@@ -21,6 +21,11 @@ import { definitionSummarySchema } from "./definition.ts";
 import { configSchema } from "./config.ts";
 import { storedWorkerMessageSchema } from "./messages.ts";
 
+export const assignmentProgressSchema = progressObservationSchema.extend({
+  ref: assignmentRefSchema,
+});
+export type AssignmentProgress = z.infer<typeof assignmentProgressSchema>;
+export const waitTimeoutSchema = revisionSchema.positive().max(2_147_483_647).optional();
 export const waitRequestSchema = z
   .strictObject({
     workers: z.array(idSchema).optional(),
@@ -37,6 +42,7 @@ export const waitResultSchema = z.strictObject({
   status: z.enum(["settled", "nothing_pending", "aborted", "decision_requested"]),
   targets: z.array(assignmentRefSchema),
   results: z.array(resultSchema),
+  progress: z.array(assignmentProgressSchema).optional(),
   decisions: z
     .array(
       z.strictObject({
@@ -52,6 +58,7 @@ export const waitResultSchema = z.strictObject({
 export type WaitResult = z.infer<typeof waitResultSchema>;
 
 export const recoveryRequestSchema = z.strictObject({
+  resumeQueued: z.boolean().optional(),
   targets: z.array(assignmentRefSchema).optional(),
 });
 export type RecoveryRequest = z.infer<typeof recoveryRequestSchema>;
@@ -89,10 +96,6 @@ export const runtimeQuerySchema = z.discriminatedUnion("kind", [
 export type RuntimeQuery = z.infer<typeof runtimeQuerySchema>;
 export const subscriptionSchema = z.strictObject({ since: revisionSchema.optional() });
 export type Subscription = z.infer<typeof subscriptionSchema>;
-export const assignmentProgressSchema = progressObservationSchema.extend({
-  ref: assignmentRefSchema,
-});
-export type AssignmentProgress = z.infer<typeof assignmentProgressSchema>;
 export const runtimeEventSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     schemaVersion: z.literal(1),
@@ -129,6 +132,12 @@ export const runtimeEventSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type RuntimeEvent = z.infer<typeof runtimeEventSchema>;
+export type LeavePlan = {
+  ownerEpoch: string;
+  keep: import("./common.ts").AssignmentRef[];
+  stop: import("./common.ts").AssignmentRef[];
+  queued: number;
+};
 export const shutdownRequestSchema = z.strictObject({ reason: textSchema });
 export type ShutdownRequest = z.infer<typeof shutdownRequestSchema>;
 export const shutdownReceiptSchema = z.strictObject({
@@ -150,6 +159,7 @@ export const conversationQueryResultSchema = z.strictObject({
   kind: z.literal("conversation"),
   ref: assignmentRefSchema,
   source: z.enum(["assignment", "checkpoint", "unavailable"]),
+  partial: z.literal(true).optional(),
   entries: z.array(z.json()),
   artifact: artifactRefSchema.optional(),
   cursor: textSchema.optional(),
@@ -160,6 +170,7 @@ export const conversationPreviewSchema = z.strictObject({
   kind: z.literal("conversation_preview"),
   ref: assignmentRefSchema,
   source: z.enum(["assignment", "checkpoint", "unavailable"]),
+  partial: z.literal(true).optional(),
   artifact: artifactRefSchema.optional(),
   message: z.strictObject({ text: z.string(), truncated: z.boolean() }).optional(),
   complete: z.boolean(),
@@ -195,7 +206,20 @@ export const queryResultSchema = z.discriminatedUnion("kind", [
   changesQueryResultSchema,
   z.strictObject({ kind: z.literal("application"), operation: applicationStateSchema.nullable() }),
   z.strictObject({ kind: z.literal("wait"), wait: waitResultSchema }),
-  z.strictObject({ kind: z.literal("status"), state: coreStateSchema }),
+  z.strictObject({
+    kind: z.literal("status"),
+    state: coreStateSchema,
+    recovery: z.array(recoveryReceiptSchema).optional(),
+    dispatchHeld: z.boolean().optional(),
+    inspection: z
+      .strictObject({
+        code: textSchema.optional(),
+        reason: textSchema,
+        detail: textSchema.optional(),
+        actions: z.array(textSchema),
+      })
+      .optional(),
+  }),
   z.strictObject({
     kind: z.literal("messages"),
     messages: z.array(storedWorkerMessageSchema),

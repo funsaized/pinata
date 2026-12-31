@@ -12,6 +12,7 @@ import { resumeConversation } from "../contracts/conversation-cursor.ts";
 import {
   activityTail,
   assignmentKey,
+  canonicalJson,
   commandEnvelopeSchema,
   type Assignment,
   type AssignmentProgress,
@@ -24,12 +25,14 @@ import {
   conversationPreviewSchema,
   type CoreState,
   type DefinitionSummary,
+  type LeavePlan,
   type RecoveryReceipt,
   type RuntimeEvent,
   type Transition,
   type SurfaceReply,
 } from "../contracts/index.ts";
 import {
+  assignmentAttempts,
   assignmentCount,
   assignmentOrder,
   occupiedCount,
@@ -44,6 +47,7 @@ import {
 import { ProjectionCursor } from "../core/state.ts";
 import { type RuntimeSource, surfaceError } from "../sources/runtime.ts";
 import {
+  composerAction,
   decisionGroups,
   fleetFilters,
   matchesFleetFilter,
@@ -84,6 +88,7 @@ export type MessageAction = "send" | "steer" | "follow_up" | "continue";
 export type { DependencyGroup, DependencyRow };
 export class ConversationView extends ConversationViewport {
   page?: ConversationQueryResult;
+  canContinue?: boolean;
   loading = false;
   error?: string;
   refreshPending?: boolean;
@@ -118,7 +123,10 @@ export type PreviewView = {
 // A single router owns selection and drafts across the Pi screen and standalone
 // viewer. Sources own authority, execution, reconnect and full retained evidence.
 export class ScreenRouter {
-  readonly source: RuntimeSource;
+  private currentSource: RuntimeSource;
+  get source(): RuntimeSource {
+    return this.currentSource;
+  }
   private cursor: ProjectionCursor;
   screen: ScreenName = "main";
   selected?: AssignmentRef;
@@ -186,7 +194,8 @@ export class ScreenRouter {
     additions?: Assignment[];
     matched: Assignment[];
   };
-  actions = false;
+  actions: boolean | { plan: LeavePlan; scroll: number } = false;
+  leaving = false;
   actionIndex = 0;
   search = "";
   searchBeforeEdit = "";
@@ -237,7 +246,7 @@ export class ScreenRouter {
   private readonly previews = new Map<string, PreviewView>();
 
   constructor(source: RuntimeSource, options: RouterOptions = {}) {
-    this.source = source;
+    this.currentSource = source;
     this.options = options;
     const initial = source.snapshot();
     this.cursor = new ProjectionCursor(initial.snapshot);
@@ -282,7 +291,9 @@ export class ScreenRouter {
   async start(): Promise<void> {
     if (this.connected || !this.alive) return;
     this.connected = true;
-    this.disconnect = this.source.onConnectionChange?.((connected) => {
+    const source = this.source;
+    this.disconnect = source.onConnectionChange?.((connected) => {
+      if (!this.alive || this.source !== source) return;
       this.connectionAvailable = connected;
       if (!connected) {
         this.cancelWorkspaceFocus();
@@ -307,9 +318,14 @@ export class ScreenRouter {
         this.schedulePreview();
       }
     });
-    const unsubscribe = await this.source.subscribe((event) => this.receive(event));
-    if (this.alive) this.unsubscribe = unsubscribe;
-    else unsubscribe();
+    const unsubscribe = await source.subscribe((event) => {
+      if (this.source === source) this.receive(event);
+    });
+    if (!this.alive || this.source !== source) {
+      unsubscribe();
+      return;
+    }
+    this.unsubscribe = unsubscribe;
     await this.loadSettings();
     if (this.alive && this.source.capabilities.control && !this.hasWorkers) {
       try {
@@ -531,6 +547,19 @@ export class ScreenRouter {
       void this.loadConversation().catch((error: unknown) => this.fail(error));
   }
 
+  interruptedCleanup(assignment: Assignment): boolean {
+    if (assignment.execution.phase === "ended" || assignment.execution.phase === "queued")
+      return false;
+    if (this.source.recoveryBlocker?.(assignment.ref)) return true;
+    const attempt = assignmentAttempts(this.viewState, assignmentKey(assignment.ref)).at(-1);
+    if (!attempt || attempt.cleanup?.status === "stopped") return false;
+    return (
+      attempt.cleanup?.status === "unconfirmed" ||
+      (!!attempt.outcome &&
+        (!this.source.capabilities.live || attempt.attempt.ownerEpoch !== this.epoch))
+    );
+  }
+
   private showsActivity(key: string): boolean {
     if (this.screen === "conversation")
       return this.selected !== undefined && assignmentKey(this.selected) === key;
@@ -567,7 +596,12 @@ export class ScreenRouter {
       case "backend_enrolled":
         return false;
       case "cleanup_observed":
-        return edited !== undefined;
+        if (edited || transition.receipt.status === "unconfirmed") return true;
+      // falls through
+      case "attempt_outcome": {
+        const { attempt } = this.viewState.attempts[transition.attemptId];
+        return attempt.ownerEpoch !== this.epoch || (details && selected(attempt.ref));
+      }
       case "inbox_not_delivered":
       case "inbox_state":
         return this.delivery?.id === transition.messageId;
@@ -578,7 +612,6 @@ export class ScreenRouter {
         return details && selected(transition.attempt.ref);
       case "model_observed":
       case "usage_observed":
-      case "attempt_outcome":
         return details && selected(this.viewState.attempts[transition.attemptId].attempt.ref);
       case "context_observed":
         return (
@@ -601,7 +634,12 @@ export class ScreenRouter {
   private transcriptChanged(transition: Transition, selected?: string): boolean {
     if (!selected) return false;
     if (transition.kind === "settled") return assignmentKey(transition.result.ref) === selected;
-    if (transition.kind !== "response_observed") return false;
+    if (
+      transition.kind !== "response_observed" &&
+      transition.kind !== "attempt_outcome" &&
+      transition.kind !== "cleanup_observed"
+    )
+      return false;
     const { attempt } = this.viewState.attempts[transition.attemptId];
     return assignmentKey(attempt.ref) === selected;
   }
@@ -1673,6 +1711,15 @@ export class ScreenRouter {
     view.refreshPending = false;
     this.changed();
     try {
+      if (
+        !more &&
+        composerAction(this.viewState, ref, this.source.capabilities.control) === "Continue"
+      ) {
+        view.canContinue = false;
+        const available = await this.source.canContinue?.(ref);
+        if (!this.alive || generation !== this.generation) return;
+        view.canContinue = available === true;
+      }
       // Keep the displayed transcript stable while collecting immutable pages.
       let cursor = more ? view.page?.cursor : undefined;
       let entries = more ? [...(view.page?.entries ?? [])] : [];
@@ -1715,6 +1762,7 @@ export class ScreenRouter {
           page.artifact &&
           view.page?.complete &&
           view.page.source === page.source &&
+          view.page.partial === page.partial &&
           view.page.artifact?.digest === page.artifact.digest &&
           view.page.artifact.size === page.artifact.size
         ) {
@@ -1782,17 +1830,79 @@ export class ScreenRouter {
     else this.refreshView();
   }
 
+  leavePlan(): LeavePlan | undefined {
+    if (
+      this.screen !== "fleet" ||
+      this.leaving ||
+      !this.connectionAvailable ||
+      !this.source.capabilities.control ||
+      !this.source.capabilities.live ||
+      !this.source.leaveRunning
+    )
+      return;
+    const plan = this.source.leavePlan?.();
+    return plan?.keep.length ? plan : undefined;
+  }
+
+  async leaveRunning(plan: LeavePlan): Promise<void> {
+    const source = this.source;
+    const current = this.leavePlan();
+    if (!current || !source.leaveRunning || canonicalJson(current) !== canonicalJson(plan)) {
+      this.notice = "Fleet changed. Review Leave running again.";
+      this.changed();
+      return;
+    }
+    this.leaving = true;
+    this.notice = "Disconnecting workers…";
+    this.changed();
+    try {
+      const saved = await source.leaveRunning(plan);
+      if (this.source === source) await this.rebind(saved);
+    } catch (error) {
+      this.fail(error);
+    } finally {
+      this.leaving = false;
+      this.changed();
+    }
+  }
+
+  async rebind(source: RuntimeSource): Promise<void> {
+    if (!this.alive || source === this.source) return;
+    if (
+      source.run !== this.source.run ||
+      source.location?.directory !== this.source.location?.directory
+    )
+      throw new Error("Cannot reconnect to a different run");
+    this.unsubscribe?.();
+    this.disconnect?.();
+    this.connected = false;
+    this.connectionAvailable = true;
+    this.currentSource = source;
+    this.actions = false;
+    this.clearTiming();
+    this.activity.clear();
+    this.activitySources.clear();
+    this.generation++;
+    this.cancelPreview();
+    this.previews.clear();
+    this.conversations.clear();
+    this.notice = "";
+    await this.start();
+  }
+
   async reconnect(): Promise<void> {
-    if (!this.source.reconnect) {
+    const source = this.source;
+    if (!source.reconnect) {
       this.notice =
         "This saved source has no live attachment. Open the owning runtime to reconnect";
       this.changed();
       return;
     }
     try {
-      await this.source.reconnect();
-      this.receive(this.source.snapshot());
-      await this.loadConversation();
+      const replacement = await source.reconnect();
+      if (!this.alive || this.source !== source) return;
+      if (replacement && replacement !== source) await this.rebind(replacement);
+      else this.receive(this.source.snapshot());
     } catch (error) {
       this.fail(error);
     }
@@ -2021,7 +2131,16 @@ Run git diff ${worktree.base} and git status --short to inspect current files.`,
               },
             };
     const generation = this.generation;
-    const reply = await this.source.request(call);
+    if (kind === "recover") {
+      this.notice = "Checking cleanup";
+      this.changed();
+    }
+    const reply = await this.source.request(call).finally(() => {
+      if (kind === "recover" && this.notice === "Checking cleanup") {
+        this.notice = "";
+        this.changed();
+      }
+    });
     if (
       !this.alive ||
       (kind !== "cancel" && kind !== "background" && generation !== this.generation)

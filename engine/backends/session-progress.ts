@@ -3,7 +3,7 @@ import type { WorkerProgress } from "../contracts/backend.ts";
 
 type RunningAction = NonNullable<WorkerProgress["current"]>;
 
-// Only phase boundaries cross the backend port. Tool arguments and output stay in Pi.
+// Only action metadata crosses the backend port. Tool arguments and output stay in Pi.
 export class SessionProgress {
   private turn = 0;
   private ordinal = 0;
@@ -39,6 +39,16 @@ export class SessionProgress {
           count: 1,
         });
         break;
+      case "tool_execution_update": {
+        const tool = this.tools.get(event.toolCallId);
+        if (!tool || event.parentToolCallId) return;
+        const now = Date.now();
+        // Sample streaming tools without forwarding every output chunk.
+        if (tool.lastUpdateAt !== undefined && now - tool.lastUpdateAt < 1000) return;
+        tool.lastUpdateAt = now;
+        if (tool !== this.tools.values().next().value) return;
+        break;
+      }
       case "tool_execution_end": {
         const tool = this.tools.get(event.toolCallId);
         if (!tool || event.parentToolCallId) return;

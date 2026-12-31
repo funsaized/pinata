@@ -39,13 +39,7 @@ const bootstrap = bootstrapSchema.parse(
 if (bootstrap.directory !== directory)
   throw new Error("Supervisor directory identity differs from its bootstrap");
 let identity: SupervisorIdentity | undefined;
-type PayloadProcess = {
-  stdin: Writable;
-  stdout: Readable;
-  stderr: Readable;
-  once(event: "exit", listener: (code: number | null, signal: string | null) => void): unknown;
-};
-let payload: PayloadProcess | undefined;
+let payloadInput: Writable | undefined;
 const windowsJob = process.platform === "win32" ? await WindowsJob.open(bootstrap.id) : undefined;
 let windowsProof: StopEvidence["windows"];
 let status: SupervisorStatus = {
@@ -198,16 +192,17 @@ async function startPayload(spec: Payload): Promise<SupervisorStatus> {
     spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: [spec.stdin ?? "pipe", "pipe", "pipe"],
       detached: false,
     });
-  payload = child;
+  payloadInput = spec.stdin === "ignore" ? undefined : (child.stdin ?? undefined);
   const spawned = windowsJob
     ? windowsJob.start(spec)
     : new Promise<void>((resolve, reject) => {
         child.once("spawn", resolve);
         child.once("error", reject);
       });
+  if (!child.stdout || !child.stderr) throw new Error("Payload output pipes are unavailable");
   const readers = (
     [
       ["stdout", child.stdout],
@@ -411,20 +406,21 @@ async function handleRequest(socket: Socket, input: unknown): Promise<void> {
       case "start":
         value = await startPayload(request.command.payload);
         break;
-      case "input":
-        if (!payload || payload.stdin.destroyed || status.phase !== "running")
+      case "input": {
+        const input = payloadInput;
+        if (!input || input.destroyed || status.phase !== "running")
           throw new Error("Payload input is unavailable");
         await new Promise<void>((resolve, reject) =>
-          payload?.stdin.write(
-            request.command.action === "input" ? request.command.text : "",
-            (error) => (error ? reject(error) : resolve()),
+          input.write(request.command.action === "input" ? request.command.text : "", (error) =>
+            error ? reject(error) : resolve(),
           ),
         );
         value = { accepted: true };
         break;
+      }
       case "input_end":
-        if (!payload) throw new Error("Payload has not started");
-        payload.stdin.end();
+        if (!payloadInput) throw new Error("Payload input is unavailable");
+        payloadInput.end();
         value = { accepted: true };
         break;
       case "enroll": {

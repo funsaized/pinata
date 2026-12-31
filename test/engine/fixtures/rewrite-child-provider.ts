@@ -1,4 +1,4 @@
-import { appendFile, writeFile } from "node:fs/promises";
+import { appendFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
@@ -35,6 +35,10 @@ export function installChildProvider(runtime: ModelRuntime, directory?: string):
             (message) => message.role === "toolResult" && message.toolName === "pinata_children",
           )
         ) {
+          if (directory && JSON.stringify(user).includes("handoff-fixture")) {
+            while (!(await readdir(directory)).includes("allow-child"))
+              await delay(20, undefined, { signal: options?.signal });
+          }
           if (recovering && directory)
             await writeFile(join(directory, "orphan-parent-ready"), String(process.pid));
           return fauxAssistantMessage([

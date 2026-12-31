@@ -279,12 +279,14 @@ export async function verifyConversation(
   manifest: ConversationManifest,
   artifacts: Reader,
   owner: object = artifacts,
+  checkpoint?: { id: string; branch: string },
 ): Promise<void> {
   const hash = createHash("sha256");
   let ids = new Set<string>();
   // Bound the work before the first read. Rehash every file and check
   // the order again from the references actually read.
-  const previous = checked.get(owner);
+  // Compact verification may only reconstruct the IDs needed by the final chunk.
+  const previous = checkpoint ? undefined : checked.get(owner);
   const bounded =
     manifest.chunks.length <= 4096 &&
     (manifest.metadata.kind !== "pi" || manifest.metadata.session.length <= 4096);
@@ -337,6 +339,11 @@ export async function verifyConversation(
       checkLinks(ids, verified);
     }
   }
+  if (checkpoint && (manifest.metadata.session !== checkpoint.id || !ids.has(checkpoint.branch)))
+    throw new DomainError(
+      "context_unavailable",
+      "Saved conversation does not contain its checkpoint branch",
+    );
   const content = hash.digest("hex");
   if (content !== manifest.content.digest)
     throw new DomainError(

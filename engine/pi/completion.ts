@@ -54,12 +54,15 @@ export class CoordinatorCompletion {
   private readonly dispatched = new Set<string>();
   private readonly dispatchedDecisions = new Set<string>();
   private closed = false;
+  private awaitingUser: boolean;
 
   constructor(options: {
+    restored?: boolean;
     pi: Pick<ExtensionAPI, "appendEntry" | "sendMessage">;
     context: () => ExtensionContext;
     snapshot: () => CoreState;
   }) {
+    this.awaitingUser = options.restored ?? false;
     this.pi = options.pi;
     this.context = options.context;
     this.snapshot = options.snapshot;
@@ -117,6 +120,7 @@ export class CoordinatorCompletion {
       if (value && typeof value === "object" && "notify" in value && value.notify === "none")
         return;
       if (this.ledger().watches.has(receipt.requestId)) return;
+      this.awaitingUser = false;
       this.pi.appendEntry(completionWatchType, {
         kind: "watch",
         requestId: receipt.requestId,
@@ -140,13 +144,15 @@ export class CoordinatorCompletion {
   }
 
   pause(paused: boolean): void {
+    if (!paused) this.awaitingUser = false;
     if (this.ledger().paused !== paused)
       this.pi.appendEntry(completionWatchType, { kind: "paused", paused });
   }
 
   ready(): CustomMessageEntryDraft | undefined {
     const context = this.context();
-    if (this.closed || context.sessionManager.getSessionId() !== this.session) return;
+    if (this.closed || this.awaitingUser || context.sessionManager.getSessionId() !== this.session)
+      return;
     const ledger = this.ledger();
     if (ledger.paused || !ledger.watches.size) return;
     const state = this.snapshot();

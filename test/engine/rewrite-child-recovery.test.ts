@@ -29,9 +29,13 @@ async function until(predicate: () => Promise<boolean>, description: string): Pr
   }
 }
 
-for (const lifetime of ["attached", "surviving"] as const)
+for (const [lifetime, cancel] of [
+  ["attached", false],
+  ["surviving", false],
+  ["surviving", true],
+] as const)
   test(
-    `nested ${lifetime} processes preserve exact attempts and clean up after real root owner loss`,
+    `nested ${lifetime} processes preserve exact attempts and clean up after real root owner loss${cancel ? " during cancellation" : ""}`,
     { skip: !["linux", "darwin"].includes(process.platform), timeout: 90_000 },
     async (t) => {
       const directory = await realpath(await mkdtemp(join(tmpdir(), "pinata-child-recovery-")));
@@ -42,6 +46,7 @@ for (const lifetime of ["attached", "surviving"] as const)
           fileURLToPath(new URL("./fixtures/rewrite-child-owner.ts", import.meta.url)),
           directory,
           lifetime,
+          ...(cancel ? ["cancel"] : []),
         ],
         { stdio: ["ignore", "ignore", "pipe", "ipc"] },
       );
@@ -84,11 +89,13 @@ for (const lifetime of ["attached", "surviving"] as const)
         if (verified) await rm(directory, { recursive: true, force: true });
         else t.diagnostic(`Retained nested owner-loss evidence at ${directory}`);
       });
-      await until(async () => {
-        if (child.exitCode !== null || child.signalCode !== null)
-          throw new Error(`Nested owner exited before readiness: ${errors}`);
-        return ready;
-      }, "parent and child running behind provider barrier");
+      if (cancel) await exited;
+      else
+        await until(async () => {
+          if (child.exitCode !== null || child.signalCode !== null)
+            throw new Error(`Nested owner exited before readiness: ${errors}`);
+          return ready;
+        }, "parent and child running behind provider barrier");
       const before = coreStateSchema.parse(
         JSON.parse(await readFile(join(directory, "ready.json"), "utf8")),
       );
@@ -123,19 +130,21 @@ for (const lifetime of ["attached", "surviving"] as const)
       );
       const journalBefore = await readFile(join(store, "journal.jsonl"));
       const ownedProcesses = [...payloads, ...supervisors.map((identity) => identity.process)];
-      child.kill("SIGKILL");
+      if (!cancel) child.kill("SIGKILL");
       const [, signal] = await exited;
       assert.equal(signal, "SIGKILL", errors);
       await assert.rejects(Runtime.open({ directory: store }), /owner|claim/i);
-      const reconciliation = await reconcileStore({
-        directory: store,
-        expectedOwnerToken: owner.token,
-        reason: `The scripted root was killed while its ${lifetime} parent and child were active`,
-      });
-      const retained = JSON.parse(
-        await readFile(join(reconciliation.evidenceDirectory, "reconciliation.json"), "utf8"),
-      );
-      assert.equal(retained.owner.token, owner.token);
+      if (!cancel) {
+        const reconciliation = await reconcileStore({
+          directory: store,
+          expectedOwnerToken: owner.token,
+          reason: `The scripted root was killed while its ${lifetime} parent and child were active`,
+        });
+        const retained = JSON.parse(
+          await readFile(join(reconciliation.evidenceDirectory, "reconciliation.json"), "utf8"),
+        );
+        assert.equal(retained.owner.token, owner.token);
+      }
       const stopped = async () => {
         const observations = await Promise.all(
           ownedProcesses.map((identity) => observeProcess(identity.pid)),
@@ -165,17 +174,17 @@ for (const lifetime of ["attached", "surviving"] as const)
           assert(current && !current.state.startsWith("Z"));
         }
       }
-      const reopened = await openChildRecoveryHost(directory);
+      const reopened = await openChildRecoveryHost(directory, cancel ? before.run : undefined);
       t.after(() => reopened.close("Recovery fixture teardown"));
       const initial = await reopened.runtime.query({ kind: "status" }, reopened.caller);
       assert(initial.kind === "status");
       assert.deepEqual(Object.keys(initial.state.attempts).sort(), attemptIds);
-      assert.equal(occupiedAssignments(initial.state).length, 2);
+      if (!cancel) assert.equal(occupiedAssignments(initial.state).length, 2);
       const recovery = await reopened.runtime.recover({}, reopened.caller);
-      assert.equal(recovery.length, 2);
+      if (!cancel) assert.equal(recovery.length, 2);
       if (lifetime === "surviving") {
         assert(
-          recovery.every((receipt) => receipt.status === "reattached"),
+          recovery.every((receipt) => receipt.status === (cancel ? "active" : "reattached")),
           JSON.stringify(recovery),
         );
         const cancelled = await reopened.runtime.execute(

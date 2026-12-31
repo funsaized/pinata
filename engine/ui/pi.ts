@@ -374,6 +374,11 @@ export function installCoordinatorUi(
         };
         bindings.set(key, binding);
         await router.start();
+      } else if (
+        !binding.router.source.capabilities.live &&
+        (resolved.capabilities.live || resolved.reconnect)
+      ) {
+        await binding.router.rebind(resolved);
       }
       binding.context = context;
       if (selected !== binding) {

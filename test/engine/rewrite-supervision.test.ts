@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess, execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
@@ -270,6 +270,64 @@ test(
       confirmationMs: 2000,
     });
     assert.equal(receipt.status, "stopped");
+  },
+);
+
+test(
+  "a supervised process with ignored stdin gets EOF without a writer",
+  { skip: !supported, timeout: 15_000 },
+  async (t) => {
+    const { handle, events } = await launch(t, "stdin-eof", { stdin: "ignore" });
+    assert.deepEqual(await handle.exit, { code: 0, signal: null });
+    await handle.outputDrained;
+    assert.equal(output(events), "");
+    assert.equal((await handle.stop({ graceMs: 10 })).status, "stopped");
+  },
+);
+
+test(
+  "worker shells use null stdin and keep explicit pipelines working",
+  { skip: !posix, timeout: 30_000 },
+  async (t) => {
+    const storeDirectory = await temporaryDirectory(t);
+    const cwd = await temporaryDirectory(t);
+    const scope = supervisedSessionProcesses({
+      attemptId: "shell-input",
+      ownerEpoch: randomUUID(),
+      storeDirectory,
+      artifacts: {
+        async put(bytes) {
+          return { digest: digestBytes(bytes), size: bytes.length };
+        },
+        async read() {
+          throw new Error("Unexpected artifact read");
+        },
+      },
+    });
+    try {
+      const run = async (command: string) => {
+        let output = "";
+        const result = await scope.bash.exec(command, cwd, {
+          signal: t.signal,
+          timeout: 10,
+          onData(data) {
+            output += data.toString();
+          },
+        });
+        assert.equal(result.exitCode, 0, output);
+        return output.trim();
+      };
+      assert.equal(
+        await run("cat && printf piped | cat && cat <<'EOF'\n-input\nEOF"),
+        "piped-input",
+      );
+      if (!spawnSync("rg", ["--version"]).error) {
+        await writeFile(join(cwd, "sample.ts"), "preparePick");
+        assert.match(await run("rg 'preparePick' -g'*.{ts,mjs,cjs}'"), /sample.ts:preparePick/);
+      }
+    } finally {
+      assert.equal((await scope.stop()).status, "stopped");
+    }
   },
 );
 

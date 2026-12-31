@@ -394,6 +394,10 @@ function conversationHeader(
     else rows.push(warning);
   }
 
+  if (router.conversation(ref).page?.partial)
+    rows.push(paint("warning", "Saved before cleanup finished"));
+  else if (router.interruptedCleanup(assignment)) rows.push(paint("error", "Cleanup unconfirmed"));
+
   const context = router.viewState.contextUsage[assignmentKey(ref)];
   const workspace = paint("accent.purple", worker.workspace);
   const rights = paint("accent.yellow", worker.access);
@@ -442,7 +446,9 @@ function conversationFocus(
     ? uiText("↑↓", ascii)
     : action === "Inspect"
       ? "Commands"
-      : hint;
+      : action === "Replace"
+        ? "Use /replace"
+        : hint;
   for (const label of [hint, short]) {
     const left = focus + paint("strong", label);
     const gap = width - visibleWidth(left + state);

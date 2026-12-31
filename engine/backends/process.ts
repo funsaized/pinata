@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import { readVerifiedBytes } from "../storage/artifact-reader.ts";
 import {
   BackendStartFailure,
   canonicalJson,
@@ -23,11 +26,12 @@ import {
   type SessionCheckpoint,
   type TransportReceipt,
 } from "../contracts/index.ts";
-import { isMissing } from "../storage/io.ts";
+import { isMissing, statOptional } from "../storage/io.ts";
 import {
   attachSupervisor,
   launchSupervised,
   reconcileSupervisor,
+  stopSupervisor,
   supervisionCapability,
   SupervisorLaunchError,
   type SupervisedProcess,
@@ -51,6 +55,7 @@ import {
   writeCommand,
   readRecord,
   writeRecord,
+  type ProcessCommand,
   type ProcessAction,
   type CommandProof,
   type ProcessManifest,
@@ -70,6 +75,7 @@ export type ProcessBackendOptions = WorkerProcessOptions & {
   messages?(ref: BackendLaunch["ref"]): MessagePort;
 };
 export type WorkerProcessHandle = BackendHandle & {
+  readonly detached: boolean;
   detach(): Promise<void>;
   handoff(runtimeOwnerEpoch: string): Promise<void>;
 };
@@ -116,6 +122,45 @@ async function retainProcessOutput(
     }
   }
   return output;
+}
+
+async function verifyWorkerCleanup(
+  request: BackendReattach,
+  cleanup: CleanupReceipt,
+  session?: SessionCheckpoint,
+): Promise<void> {
+  // The inner Pi session has its own identity. Confirm that the worker
+  // stopped that session, even when its guardian is still alive.
+  let proof: Buffer | undefined;
+  for (const ref of cleanup.evidence)
+    proof = await readVerifiedBytes(
+      ref,
+      request.artifacts,
+      () => new Error("Worker cleanup evidence changed"),
+    );
+
+  const verified =
+    proof &&
+    z
+      .object({
+        schemaVersion: z.literal(1),
+        kind: z.literal("pi-session-cleanup"),
+        identity: z.object({
+          id: z.literal(cleanup.identities[0]),
+          kind: z.literal("in-process"),
+          ownerEpoch: z.literal(request.ownerEpoch),
+        }),
+        session: session ? z.literal(session.id) : z.string(),
+        disposed: z.literal(true),
+        idle: z.literal(true),
+        reasons: z.array(z.string()).length(0),
+      })
+      .safeParse(JSON.parse(proof.toString("utf8")));
+  if (!verified?.success)
+    throw new DomainError(
+      "owner_unconfirmed",
+      "Cleanup evidence differs from the stopped worker session",
+    );
 }
 
 export class ProcessHandle implements BackendHandle {
@@ -186,7 +231,9 @@ export class ProcessHandle implements BackendHandle {
         this.signals,
         this.messagePort,
       );
-      void this.children.done.catch((error: unknown) => this.rejectDone(error));
+      void this.children.done.catch((error: unknown) => {
+        if (!this.detached) this.rejectDone(error);
+      });
     }
     const abort = () => {
       void this.stop("Worker cancellation requested").catch((error: unknown) =>
@@ -195,7 +242,9 @@ export class ProcessHandle implements BackendHandle {
     };
     signal.addEventListener("abort", abort, { once: true });
     this.removeAbort = () => signal.removeEventListener("abort", abort);
-    this.polling = this.pollObservations().catch((error: unknown) => this.rejectDone(error));
+    this.polling = this.pollObservations().catch((error: unknown) => {
+      if (!this.detached) this.rejectDone(error);
+    });
     if (signal.aborted) abort();
   }
 
@@ -226,6 +275,7 @@ export class ProcessHandle implements BackendHandle {
         numberedPath(this.directory, "observations", ordinal),
         processObservationSchema,
       );
+      if (this.detached) return;
       if (record) {
         if (record.sourceId !== this.identity.id || record.ordinal !== ordinal)
           throw new Error("Worker observation identity or ordinal differs from its enrollment");
@@ -234,6 +284,7 @@ export class ProcessHandle implements BackendHandle {
         continue;
       }
       const ended = await readRecord(join(this.directory, "outcome.json"), processOutcomeSchema);
+      if (this.detached) return;
       if (ended) {
         if (ordinal <= ended.throughOrdinal) {
           const flushed = await readRecord(
@@ -375,26 +426,46 @@ export class ProcessHandle implements BackendHandle {
     await this.detach();
   }
 
+  get detached(): boolean {
+    return !this.active && !this.stopping;
+  }
+
   async detach(): Promise<void> {
     if (this.stopping) throw new Error("Stopping workers cannot detach");
     if (this.supervisor.identity.lifetime !== "surviving")
       throw new DomainError("unsupported", "Attached workers cannot detach from their runtime");
     this.active = false;
     this.removeAbort();
+    // Stop forwarding requests before closing the host can turn a pending
+    // decision into a durable error reply. Drain all work before release.
+    const children = this.children?.close();
     this.signals.close();
     this.removeSupervisorEvents();
-    await this.polling;
-    await this.children?.close();
-    this.supervisor.detach();
+    try {
+      await children;
+    } finally {
+      await Promise.all([this.polling, this.commands]);
+      this.supervisor.detach();
+    }
   }
 
   stop(reason: string): ReturnType<BackendHandle["stop"]> {
-    if (!this.stopping) this.stopping = this.stopOwned(reason);
+    if (this.stopping) return this.stopping;
+    if (this.detached)
+      return Promise.resolve({
+        cleanup: {
+          status: "unconfirmed",
+          ownerEpoch: this.identity.ownerEpoch,
+          identities: [this.identity.id],
+          evidence: [],
+          reasons: ["Detached worker belongs to another controller"],
+        },
+      });
+    this.stopping = this.stopOwned(reason);
     return this.stopping;
   }
 
   private async stopOwned(reason: string): ReturnType<BackendHandle["stop"]> {
-    const ownedHandle = this.active;
     this.removeAbort();
     const reasons: string[] = [];
     try {
@@ -455,11 +526,7 @@ export class ProcessHandle implements BackendHandle {
       ...(outcome ? { outcome: { ...outcome, artifacts: [...outcome.artifacts, ...output] } } : {}),
       ...(stopped?.checkpoint ? { checkpoint: stopped.checkpoint } : {}),
     };
-    if (ownedHandle)
-      await writeRecord(
-        join(this.directory, "backend-stop.json"),
-        processStopSchema.parse(receipt),
-      );
+    await writeRecord(join(this.directory, "backend-stop.json"), processStopSchema.parse(receipt));
     return receipt;
   }
 }
@@ -631,6 +698,7 @@ export class ProcessBackend implements BackendPort {
     request: BackendReattach,
     observe: Observe,
     signal: AbortSignal,
+    options: { stoppedOnly?: boolean } = {},
   ): Promise<WorkerProcessHandle> {
     signal.throwIfAborted();
     const directory = processDirectory(request.storeDirectory, request.attemptId);
@@ -648,6 +716,9 @@ export class ProcessBackend implements BackendPort {
       enrollment.supervisor.ownerEpoch !== request.ownerEpoch ||
       manifest.launch.storeDirectory !== request.storeDirectory ||
       enrollment.supervisor.directory !== join(directory, "guardian") ||
+      manifest.launch.worker.id !== request.ref.worker ||
+      manifest.launch.worker.lifetime !== enrollment.supervisor.lifetime ||
+      manifest.identity.ownerEpoch !== request.ownerEpoch ||
       manifest.identity.kind !== this.kind ||
       canonicalJson(manifest.identity) !== canonicalJson(enrollment.identity) ||
       (request.identity && canonicalJson(request.identity) !== canonicalJson(manifest.identity))
@@ -656,12 +727,44 @@ export class ProcessBackend implements BackendPort {
         "owner_unconfirmed",
         "Retained worker enrollment does not match this attempt",
       );
-    let supervisor: SupervisedProcess;
-    try {
-      supervisor = await attachSupervisor(enrollment.supervisor);
-    } catch (error) {
-      return this.recoverStopped(request, manifest, enrollment.supervisor, observe, signal, error);
-    }
+    const first = await readRecord(
+      numberedPath(directory, "observations", 1),
+      processObservationSchema,
+    );
+    const evidence =
+      request.enrollmentEvidence?.[0] ??
+      (first?.observation.kind === "enrolled" ? first.observation.evidence[0] : undefined);
+    const retained =
+      evidence &&
+      (await readVerifiedBytes(
+        evidence,
+        request.artifacts,
+        () => new Error("Enrollment evidence changed"),
+      ));
+    if (
+      !retained ||
+      first?.ordinal !== 1 ||
+      first.sourceId !== manifest.identity.id ||
+      first.observation.kind !== "enrolled" ||
+      canonicalJson(first.observation.identity) !== canonicalJson(manifest.identity) ||
+      canonicalJson(first.observation.evidence) !== canonicalJson([evidence]) ||
+      !retained.equals(Buffer.from(canonicalJson(enrollment)))
+    )
+      throw new DomainError(
+        "owner_unconfirmed",
+        "Supervisor differs from the original worker enrollment",
+      );
+
+    // A worker exits immediately after acknowledging stop. Its guardian can
+    // still be listening if the host died before requesting supervisor cleanup.
+    // Never append an attach command behind that terminal command.
+    const stop = await readStopCommand(directory);
+    if (stop)
+      return this.recoverStopped(request, manifest, enrollment.supervisor, observe, signal, stop);
+    if (options.stoppedOnly)
+      throw new DomainError("owner_unconfirmed", "Missing Herdr pane has no worker stop receipt");
+    signal.throwIfAborted();
+    const supervisor = await attachSupervisor(enrollment.supervisor);
     const handle = new ProcessHandle({
       directory,
       manifest,
@@ -693,21 +796,26 @@ export class ProcessBackend implements BackendPort {
     supervisor: SupervisorIdentity,
     observe: Observe,
     signal: AbortSignal,
-    attachmentError: unknown,
+    command: ProcessCommand,
   ): Promise<WorkerProcessHandle> {
     const directory = processDirectory(request.storeDirectory, request.attemptId);
+    const path = numberedPath(directory, "responses", command.ordinal);
+    const reader = new ControlReader();
+    const deadline = performance.now() + this.commandTimeoutMs;
+    let response = await reader.read(path, processResponseSchema);
+    while (
+      !response &&
+      performance.now() < deadline &&
+      !(await statOptional(join(supervisor.directory, "stop.json")))
+    ) {
+      await delay(50, undefined, { signal });
+      response = await reader.read(path, processResponseSchema);
+    }
     const ended = await readRecord(join(directory, "outcome.json"), processOutcomeSchema);
-    const command = await readStopCommand(directory);
-    const response = command
-      ? await readRecord(
-          numberedPath(directory, "responses", command.ordinal),
-          processResponseSchema,
-        )
-      : undefined;
     const stopped =
       response?.status === "ok" &&
-      response.id === command?.id &&
-      response.ordinal === command?.ordinal
+      response.id === command.id &&
+      response.ordinal === command.ordinal
         ? response.stopped
         : undefined;
     if (
@@ -715,30 +823,37 @@ export class ProcessBackend implements BackendPort {
       !stopped?.outcome ||
       stopped.cleanup.status !== "stopped" ||
       stopped.cleanup.ownerEpoch !== request.ownerEpoch ||
+      !stopped.cleanup.identities.length ||
+      !stopped.cleanup.evidence.length ||
+      (stopped.checkpoint && stopped.checkpoint.worker !== request.ref.worker) ||
+      (ended.outcome.session && ended.outcome.session.worker !== request.ref.worker) ||
       canonicalJson(stopped.outcome) !== canonicalJson(ended.outcome)
     )
       throw new DomainError(
         "owner_unconfirmed",
-        `Worker has no matching durable terminal outcome and stop receipt: ${errorMessage(attachmentError)}`,
+        "Worker has no matching durable terminal outcome and stop receipt",
       );
+    await verifyWorkerCleanup(
+      request,
+      stopped.cleanup,
+      stopped.checkpoint ?? ended.outcome.session,
+    );
     signal.throwIfAborted();
+    const reason = `Runtime ${request.runtimeOwnerEpoch} recovered stopped attempt ${request.attemptId}`;
+    const cleanupReceipt = await stopSupervisor(supervisor, { reason });
     const guardian = await retainSupervisorEvidence(
       supervisor,
-      await reconcileSupervisor(supervisor, {
-        reason: `Runtime ${request.runtimeOwnerEpoch} recovered stopped attempt ${request.attemptId}`,
-      }),
+      cleanupReceipt.status === "stopped"
+        ? cleanupReceipt
+        : await reconcileSupervisor(supervisor, { reason }),
       request.artifacts,
     );
     if (guardian.status !== "stopped")
-      throw new BackendStartFailure(
-        "Stopped worker supervision remains unconfirmed",
-        {
-          identity: manifest.identity,
-          cleanup: guardian,
-          artifacts: guardian.evidence,
-        },
-        { cause: attachmentError },
-      );
+      throw new BackendStartFailure("Stopped worker supervision remains unconfirmed", {
+        identity: manifest.identity,
+        cleanup: guardian,
+        artifacts: guardian.evidence,
+      });
     const output = await retainProcessOutput(supervisor, request.artifacts);
     const outcome: BackendOutcome = {
       ...ended.outcome,
@@ -755,6 +870,19 @@ export class ProcessBackend implements BackendPort {
       outcome,
       ...(stopped.checkpoint ? { checkpoint: stopped.checkpoint } : {}),
     });
+    const completed = await readRecord(join(directory, "backend-stop.json"), processStopSchema);
+    if (
+      completed &&
+      (completed.cleanup.status !== "stopped" ||
+        completed.cleanup.ownerEpoch !== request.ownerEpoch ||
+        !completed.cleanup.identities.includes(manifest.identity.id) ||
+        !completed.outcome ||
+        canonicalJson(completed.outcome) !== canonicalJson(outcome))
+    )
+      throw new DomainError(
+        "owner_unconfirmed",
+        "Backend stop receipt does not confirm the original worker outcome",
+      );
     await writeRecord(
       join(directory, `recovered-stop-${digestValue(request.runtimeOwnerEpoch)}.json`),
       receipt,
@@ -774,6 +902,7 @@ export class ProcessBackend implements BackendPort {
     }
     return {
       identity: structuredClone(manifest.identity),
+      detached: false,
       done: Promise.resolve(outcome),
       input: async () => ({ status: "undelivered" }),
       stop: async () => structuredClone(receipt),

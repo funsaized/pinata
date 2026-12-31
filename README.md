@@ -221,7 +221,7 @@ alongside `command` in `pinata_run`. Releasing a foreground wait leaves existing
 notifications in place.
 
 Aborting the coordinator pauses automatic returns until the next user turn.
-Closing Pi pauses them until you reopen the session. Embedded hosts choose
+After you reopen Pi, watches resume on the next user turn. Embedded hosts choose
 their own notification policy.
 
 </details>
@@ -580,6 +580,37 @@ journals and worktrees until you know what happened. See [Recovery](#recovery).
 
 ## Recovery
 
+Resume the original Pi session and open Fleet. Piñata checks the saved
+project and run, reconnects surviving workers and restores watches. Opening
+the session alone starts no coordinator turn. A fork gets its own run.
+If another host owns the run or cleanup lacks proof, inspect the saved
+conversation and press `d` for evidence. In a read-only view, use
+`/reconnect` after the owner releases control. Use `/pinata-new` for a
+separate run.
+
+When Fleet shows paused dispatch, review the queue with `pinata_status`.
+To release the whole queue, call `pinata_recover` with
+`{"resumeQueued":true}` and omit targets. This also applies to child work
+requested while Pi was away. Existing workers can still spend tokens.
+Answer pending questions by decision ID.
+
+### Leave supervised workers running
+
+In Fleet, press `a`, choose **Leave running** and review which assignments
+will keep spending tokens and which will stop. Press `y` to confirm or
+`Esc` to go back. Piñata checks that Pi saved the session binding before
+releasing control. The action requires a surviving worker with a backend
+that can detach and reconnect, and a stable fleet with no handoff in
+progress. Attached workers stop. Queued work and unanswered questions wait
+for a controller. Reconnect in Fleet or resume the saved session to take
+control again.
+
+Ordinary shutdown stops workers of both lifetimes. `Ctrl+B` and
+`/background` only release a foreground wait. Interrupting the coordinator
+pauses automatic returns. Use `stop` to cancel work.
+
+### Recover an assignment
+
 Press `Ctrl+R` in Fleet or the transcript, or type `/recover` in the message
 box. Piñata checks the original attempt. Scroll down for the attempt ID and
 the records behind the status.
@@ -614,6 +645,12 @@ versions share an unchanged prefix. Restoring a conversation preserves the
 original Pi JSONL bytes and branch identities. The native session files and
 older artifacts stay available.
 
+A settled assignment uses its own transcript or checkpoint. An interrupted
+assignment can show the conversation saved in its exact attempt outcome.
+“Saved before cleanup finished” means the conversation may be partial.
+Older in-process runs without a complete resource record stay unconfirmed,
+even when every known subprocess exited.
+
 Opening the first page validates the entire conversation. Later pages verify
 the chunks they read, even after cache eviction. If an engine checkpoint is
 available, recovery checks the journal and recomputes the state up to that
@@ -626,7 +663,7 @@ revision before using it.
 | Integration disconnected   | Send RPC `ping` to find the Pi session and run again, then query the saved state.                                                                    |
 | Missing command reply      | Look up the receipt by `requestId`. If you retry, keep the same ID and payload.                                                                      |
 | Uncertain mention delivery | Run the displayed `/pinata-retry` command in the original session and run.                                                                           |
-| Host crashed               | Reconcile the previous owner's claim as described below. Resume the Pi session or call `openHost({directory: RUN_DIR})`.                             |
+| Host crashed               | Resume the original Pi session. If control is blocked, inspect the previous claim and the saved run.                                                 |
 | Worker stopped             | With recoverable context, submit `continue` through `pinata_run`, RPC or the host. Otherwise, start a replacement and supply its origin and context. |
 | Apply was interrupted      | Look up the operation. Reconcile the journal and ownership before trying again.                                                                      |
 | Rollback conflicts         | Keep later edits and resolve the conflict manually.                                                                                                  |
@@ -649,7 +686,13 @@ the owner is inactive. If the owner is remote, still running or hard to
 identify, return to the matching host. Deleting ownership files or resetting
 the checkout can destroy the records you'll need for recovery.
 
-For an abandoned run claim, use the [storage recovery API](engine/storage/index.ts)
+For a trusted session, `openHost({directory, workspace, run, recovery: true})`
+checks the journal and owner history before reconciling a dead local owner.
+It holds dispatch while restoring occupied or queued work. An ordinary open
+still rejects an abandoned claim. For inspection alone, use the saved source.
+Recovery leaves application locks in place.
+
+For offline repair of an abandoned run claim, use the [storage recovery API](engine/storage/index.ts)
 from a matching source checkout. This API is internal to the repository. Read
 the claim with `readOwner(directory)` and inspect its host, PID and token. Call
 `reconcileStore({directory, expectedOwnerToken: owner.token, reason})` with that
@@ -903,6 +946,15 @@ working, or `false` to wait only for results. Embedded hosts and RPC clients
 default to results only. They can use `includeDecisions: "blocking"` for the
 same behavior as Pi.
 
+To check progress after a minute, call `pinata_wait` with `timeoutMs: 60000`.
+The timeout is optional and accepts 1 to 2,147,483,647 milliseconds. If it expires,
+the wait returns `aborted` with any completed results and available `progress`
+for pending targets. Workers keep running. Wait again to collect their results.
+
+Fleet shows how long the current action has run. For a single tool, it also
+shows the age of the last reported update when available. Piñata samples these
+updates at most once a second per tool. A quiet tool may still be working.
+
 Use `pinata_answer` with the `decisionId` from the question, then wait
 again. Ordinary steering leaves a blocking question open.
 
@@ -985,6 +1037,10 @@ unless host code classifies them otherwise. Known web-provider tools are read-or
 Requests must fit the frozen tool list and grant. Loader and control environment names such
 as `NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` and `PINATA_*` are refused
 in `passEnv`.
+
+Worker shells read standard input from the null device by default. Commands
+such as `rg pattern` can search the workspace without waiting for input.
+Use a pipeline, a file or a here-document to supply input explicitly.
 
 ### How Piñata picks a model
 
@@ -1181,12 +1237,12 @@ collects schemas, tool inputs and outputs, command and event names, and CLI help
 | `pinata_steer`     | `worker`, `messageId`, `text`, optional `requestId`.                                                             |
 | `pinata_cancel`    | `scope`, applicable `worker`/`assignment`, optional `descendants`, `requestId`.                                  |
 | `pinata_answer`    | `answers` with decision IDs and text, optional `requestId`.                                                      |
-| `pinata_wait`      | Optional `workers` or exact `targets`, `next` and `includeDecisions`.                                            |
+| `pinata_wait`      | Optional `workers` or exact `targets`, `next`, `includeDecisions` and `timeoutMs`.                               |
 | `pinata_status`    | Canonical `query`, default status.                                                                               |
 | `pinata_agents`    | Discover definitions, model defaults and effective grants.                                                       |
 | `pinata_integrate` | Assignment `ref`, `destination`, optional `requestId`; observe its application operation.                        |
 | `pinata_rollback`  | `operation`, `destination`, optional `requestId`.                                                                |
-| `pinata_recover`   | Optional `targets`; inspect or reattach to the original attempts.                                                |
+| `pinata_recover`   | Check original attempts with optional `targets`. Use `resumeQueued: true` alone to release the queue.            |
 | `pinata_page`      | `cursor` returned from a paged tool reply.                                                                       |
 
 | Worker tool                                | Availability                                                                           |

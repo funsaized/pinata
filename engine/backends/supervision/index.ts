@@ -39,6 +39,7 @@ export { observeProcess } from "./processes.ts";
 export type LaunchOptions = {
   directory: string;
   command: string;
+  stdin?: "pipe" | "ignore";
   args: string[];
   cwd: string;
   env?: Record<string, string>;
@@ -112,6 +113,26 @@ async function savedCleanup(identity: SupervisorIdentity): Promise<CleanupReceip
     if (isMissing(error)) return undefined;
     throw error;
   }
+}
+
+// Verification must never reconnect or send a stop request to a saved PID.
+export async function inspectDrainedCleanup(identity: SupervisorIdentity): Promise<CleanupReceipt> {
+  await validateLocalIdentity(identity);
+  const status = statusSchema.parse(
+    JSON.parse(await readFile(join(identity.directory, "status.json"), "utf8")),
+  );
+  const receipt = await savedCleanup(identity);
+  if (
+    status.supervisor !== identity.id ||
+    !status.exit ||
+    !status.outputDrained ||
+    status.escaped.length ||
+    receipt?.status !== "stopped" ||
+    receipt.identities.length !== 1 ||
+    receipt.identities[0] !== publicSupervisorId(identity)
+  )
+    throw new Error("No matching stopped supervisor and output drain");
+  return receipt;
 }
 
 async function cleanupReceipt(
@@ -741,6 +762,7 @@ export async function launchSupervised(options: LaunchOptions): Promise<Supervis
     handle.bindAbort(options.signal);
     await handle.start({
       command: options.command,
+      stdin: options.stdin,
       args: options.args,
       cwd: options.cwd,
       ...(options.env ? { env: options.env } : {}),

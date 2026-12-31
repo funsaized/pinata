@@ -1,3 +1,4 @@
+import { reconcileSession } from "./recovery.ts";
 import { worktreePreviews } from "./patch.ts";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath } from "node:fs/promises";
@@ -5,6 +6,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
+  assignmentKey,
   DomainError,
   digestValue,
   grantsSchema,
@@ -17,6 +19,7 @@ import {
   type Grants,
   type ModelRef,
   type ShutdownReceipt,
+  type LeavePlan,
   type AssignmentRef,
   type FrozenWorker,
   type WorkspacePort,
@@ -43,6 +46,7 @@ import { processArtifacts } from "../backends/process-transport.ts";
 import { loadBootstrap } from "../definitions/typed.ts";
 
 export type HostOptions = {
+  recovery?: boolean;
   workspace?: string;
   directory?: string;
   run?: string;
@@ -68,6 +72,8 @@ export type Host = {
   workspace: string;
   config: Config;
   source: RuntimeSource;
+  leavePlan?(): LeavePlan | undefined;
+  leaveRunning?(plan: LeavePlan): Promise<ShutdownReceipt>;
   close(reason?: string): Promise<ShutdownReceipt>;
 };
 
@@ -84,6 +90,11 @@ export async function bindHost(options: HostOptions): Promise<Host> {
       if (!isMissing(error)) throw error;
     }
   }
+  if (options.recovery && (!existing || !options.run || !options.workspace))
+    throw new DomainError(
+      "conflict",
+      "Recovery requires a matching saved run, directory and workspace",
+    );
   const workspace = await realpath(options.workspace ?? existing?.workspace ?? process.cwd());
   if (
     existing &&
@@ -257,7 +268,13 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     join(workspace, ".pi", "pinata", "agents"),
   ];
   if (bootstrap?.agents.size) await availableDefinitions(definitions, bootstrap);
+  if (options.recovery && existing) {
+    if (existing.store !== directory)
+      throw new DomainError("conflict", "Saved store directory changed");
+    await reconcileSession(existing);
+  }
   runtime = await Runtime.open({
+    recovery: options.recovery,
     directory,
     resolveConfig: (runConfig) => resolveRunConfig(configLayers, runConfig),
     application: createApplicationPort(),
@@ -271,7 +288,7 @@ export async function bindHost(options: HostOptions): Promise<Host> {
         }),
       ),
     ...(existing
-      ? {}
+      ? { manifest: existing }
       : {
           manifest: {
             schemaVersion: 1,
@@ -322,6 +339,14 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     notifications: options.notifications,
     onDiagnostic: options.onDiagnostic,
   });
+  if (options.recovery) {
+    try {
+      await runtime.recover({}, caller);
+    } catch (error) {
+      await runtime.close({ reason: "Session recovery failed" });
+      throw error;
+    }
+  }
   const source = bindRuntime(runtime, caller);
   const previews = worktreePreviews(source, directory, options.nodeCommand);
   return {
@@ -332,9 +357,54 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     config,
     source: {
       ...source,
+      recoveryBlocker: (ref) => runtime.recoveryBlocker(ref),
+      dispatchHeld: () => runtime.dispatchHeld(),
+      async canContinue(ref) {
+        const state = source.snapshot().snapshot;
+        const worker = state.workers[ref.worker];
+        const execution = state.assignments[assignmentKey(ref)]?.execution;
+        const checkpoint = state.sessions[ref.worker];
+        const capabilities = worker && backends[worker.backend]?.capabilities;
+        if (
+          ref.run !== run ||
+          state.latest[ref.worker] !== ref.assignment ||
+          execution?.phase !== "ended" ||
+          execution.cleanup !== "confirmed" ||
+          !capabilities?.available ||
+          !capabilities.continuation ||
+          checkpoint?.worker !== ref.worker
+        )
+          return false;
+        try {
+          if (checkpoint.format === "scripted") {
+            await verifyArtifact(directory, checkpoint.artifact);
+            return Boolean(options.backends?.[worker.backend]);
+          }
+          const [{ readPiSession }, { validateSessionBytes }] = await Promise.all([
+            import("../storage/conversation.ts"),
+            import("../agent/conversation.ts"),
+          ]);
+          const { bytes } = await readPiSession(checkpoint.artifact, processArtifacts(directory));
+          let branch = false;
+          const saved = await validateSessionBytes(bytes, (entry) => {
+            if (entry.id === checkpoint.branch) branch = true;
+          });
+          return saved.id === checkpoint.id && branch;
+        } catch {
+          return false;
+        }
+      },
       focusWorkspace: (ref, signal) => runtime.focusWorkspace(ref, caller, signal),
       inspectWorktree: previews.inspect,
       location: { workspace, directory },
+    },
+    leavePlan: () => runtime.leavePlan(),
+    async leaveRunning(plan) {
+      try {
+        return await runtime.leaveRunning(plan, caller);
+      } finally {
+        if (runtime.isClosing) await previews.close();
+      }
     },
     async close(reason = "Host closed") {
       await previews.close();

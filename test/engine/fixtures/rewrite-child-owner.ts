@@ -6,7 +6,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { openHost, type Host } from "../../../engine/host/index.ts";
 import { installChildProvider } from "./rewrite-child-provider.ts";
 
-export async function openChildRecoveryHost(directory: string): Promise<Host> {
+export async function openChildRecoveryHost(directory: string, recoverRun?: string): Promise<Host> {
   const agentDir = join(directory, "agent");
   const modelRuntime = await ModelRuntime.create({
     authPath: join(agentDir, "auth.json"),
@@ -16,6 +16,7 @@ export async function openChildRecoveryHost(directory: string): Promise<Host> {
   });
   installChildProvider(modelRuntime, agentDir);
   return openHost({
+    ...(recoverRun ? { recovery: true, run: recoverRun } : {}),
     workspace: join(directory, "workspace"),
     directory: join(directory, "run"),
     agentDir,
@@ -34,7 +35,7 @@ export async function openChildRecoveryHost(directory: string): Promise<Host> {
   });
 }
 
-async function main(directory: string, lifetime: "attached" | "surviving"): Promise<void> {
+export async function prepareChildRecovery(directory: string): Promise<void> {
   for (const name of ["workspace", "agent", "definitions"])
     await mkdir(join(directory, name), { recursive: true });
   await writeFile(
@@ -65,6 +66,10 @@ pinata:
 Hold the requested fixture.
 `,
   );
+}
+
+async function main(directory: string, lifetime: "attached" | "surviving"): Promise<void> {
+  await prepareChildRecovery(directory);
   const host = await openChildRecoveryHost(directory);
   const receipt = await host.runtime.execute(
     {
@@ -90,6 +95,20 @@ Hold the requested fixture.
       try {
         await readFile(join(directory, "agent", "orphan-leaf-ready"));
         await writeFile(join(directory, "ready.json"), JSON.stringify(status.state));
+        if (process.argv[4] === "cancel") {
+          host.runtime.subscribe({}, host.caller, (event) => {
+            if (event.kind === "committed" && event.transition.kind === "control_accepted")
+              process.kill(process.pid, "SIGKILL");
+          });
+          await host.runtime.execute(
+            {
+              requestId: "stop-recovered-subtree",
+              command: { kind: "cancel", scope: "worker", worker: "parent" },
+            },
+            host.caller,
+          );
+          throw new Error("Cancellation was not committed");
+        }
         process.send?.({ phase: "ready" });
         await new Promise(() => {});
       } catch (error) {

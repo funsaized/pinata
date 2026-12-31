@@ -33,15 +33,19 @@ import { safePreview } from "../sources/preview.ts";
 import { ToolPages } from "../sources/pages.ts";
 import { projectRuns } from "../sources/project.ts";
 import { registerSchemaCommand } from "./schema-command.ts";
-import { completionWatchType, CoordinatorCompletion } from "./completion.ts";
+import { CoordinatorCompletion } from "./completion.ts";
 
-const bindingType = "pinata.runtime.v1";
-const bindingSchema = z.strictObject({
-  session: z.string(),
-  run: z.string(),
-  directory: z.string(),
-  workspace: z.string(),
-});
+import { bindingType, savedBinding, ownerIdentity, requireSavedBinding } from "./saved.ts";
+import { openProjectSource } from "../sources/saved.ts";
+import { surfaceError, type RuntimeSource } from "../sources/runtime.ts";
+import {
+  DomainError,
+  type Manifest,
+  type SurfaceError,
+  type LeavePlan,
+} from "../contracts/index.ts";
+
+type Inspection = { source: RuntimeSource; owner?: string; events?: PiEventBinding };
 export type PiExtensionOptions = {
   host?: Omit<HostOptions, "notifications" | "parentContext">;
   open?: typeof openHost;
@@ -60,6 +64,7 @@ type Binding = {
   pages: ToolPages;
   completion: CoordinatorCompletion;
   events?: Promise<PiEventBinding>;
+  leaving?: boolean;
 };
 
 async function modelRuntime(context: ExtensionContext, agentDir: string): Promise<ModelRuntime> {
@@ -85,7 +90,8 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
   return (pi) => {
     if (process.env.PINATA_AGENT === "1") return;
     const bindings = new Map<string, Binding>();
-    const pending = new Map<string, Promise<Binding>>();
+    const pending = new Map<string, Promise<Binding | Inspection>>();
+    const inspections = new Map<string, Inspection>();
     const startedSessions = new Set<string>();
     const bindEvents = (binding: Binding): Promise<PiEventBinding> | undefined => {
       if (!startedSessions.has(binding.session)) return;
@@ -103,124 +109,284 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     };
     const addressedInputs = new WeakMap<InputEvent, Promise<InputEventResult>>();
     let configuredGrants = options.host?.grants;
-    let nextRun = false;
+    const closing = new Set<string>();
     const report = (context: ExtensionContext, error: unknown): void => {
       context.ui.notify(
         displayText(error instanceof Error ? error.message : String(error)),
         "error",
       );
     };
-    const getBinding = async (context: ExtensionContext): Promise<Binding> => {
+    const inspect = async (
+      context: ExtensionContext,
+      saved: Manifest,
+      owner: string | undefined,
+      failure: SurfaceError,
+      reason?: string,
+    ): Promise<Inspection> => {
+      const session = context.sessionManager.getSessionId();
+      const { source } = await openProjectSource(saved.store, saved);
+      const inspection: Inspection = {
+        owner,
+        source: {
+          ...source,
+          readOnlyReason:
+            reason ??
+            (failure.code === "owner_unconfirmed"
+              ? failure.message.includes("PID is live")
+                ? "Open the owning session to make changes"
+                : "Previous owner unconfirmed"
+              : "Couldn't open run"),
+          readOnlyCode: failure.code,
+          readOnlyDetail: failure.message,
+          reconnect: async () => {
+            if (
+              inspections.get(session) !== inspection ||
+              context.sessionManager.getSessionId() !== session
+            )
+              throw new DomainError("conflict", "Select the current session to reconnect");
+            return getSource(context, { refresh: true });
+          },
+        },
+      };
+      await inspections.get(session)?.events?.close();
+      if (startedSessions.has(session))
+        inspection.events = await bindPiEvents({
+          bus: pi.events,
+          sessionId: session,
+          source: inspection.source,
+        });
+      inspections.set(session, inspection);
+      return inspection;
+    };
+    const leave = async (binding: Binding, plan: LeavePlan): Promise<RuntimeSource> => {
+      const { session, host, context } = binding;
+      const leaveRunning = host.leaveRunning;
+      if (
+        !leaveRunning ||
+        bindings.get(session) !== binding ||
+        pending.has(session) ||
+        closing.has(session)
+      )
+        throw new DomainError(
+          "conflict",
+          "Select the current session before leaving workers running",
+        );
+      const transfer = (async () => {
+        const saved = await requireSavedBinding(context, {
+          directory: host.directory,
+          workspace: host.workspace,
+          run: host.source.run,
+        });
+        if (closing.has(session) || context.sessionManager.getSessionId() !== session)
+          throw new DomainError("conflict", "Session changed");
+        pi.appendEntry("pinata.shutdown.v1", {
+          session,
+          run: host.source.run,
+          reason: "leave",
+          ownerEpoch: plan.ownerEpoch,
+        });
+        binding.leaving = true;
+        const receipt = await leaveRunning(plan).catch((error: unknown) => {
+          // A rejected plan leaves the binding live. Once teardown begins
+          // only a fresh owner can safely restore control.
+          if (!host.runtime.isClosing) throw error;
+          return { status: "owner_unconfirmed" as const, reason: surfaceError(error).message };
+        });
+        binding.completion.close();
+        binding.unsubscribe();
+        bindings.delete(session);
+        await (await binding.events)?.close();
+        const reason =
+          receipt.status === "closed"
+            ? "Workers left running · Reconnect for control"
+            : "Cleanup unconfirmed";
+        return inspect(
+          context,
+          saved,
+          await ownerIdentity(saved.store),
+          {
+            code: receipt.status === "closed" ? "capability_denied" : "owner_unconfirmed",
+            message: receipt.reason ?? reason,
+          },
+          reason,
+        );
+      })();
+      pending.set(session, transfer);
+      try {
+        return (await transfer).source;
+      } finally {
+        const missed =
+          binding.leaving && bindings.get(session) === binding && !closing.has(session);
+        binding.leaving = false;
+        pending.delete(session);
+        // A settlement can invalidate the plan while its watch is paused.
+        if (missed) {
+          await host.runtime
+            .deliverNotifications(host.caller)
+            .catch((error: unknown) => report(context, error));
+          binding.completion.wake();
+        }
+      }
+    };
+    const select = async (
+      context: ExtensionContext,
+      { refresh = false, replace = false }: { refresh?: boolean; replace?: boolean } = {},
+    ): Promise<Binding | Inspection> => {
       const session = context.sessionManager.getSessionId();
       const existing = bindings.get(session);
-      if (existing && !nextRun) {
+      if (closing.has(session)) throw new DomainError("conflict", "Pi session is closing");
+      if (existing && !existing.leaving && !replace) {
         existing.context = context;
         await bindEvents(existing);
         return existing;
       }
       const creating = pending.get(session);
-      if (creating) return creating;
-      const replace = nextRun;
-      nextRun = false;
-      const opening = (async (): Promise<Binding> => {
-        const saved = replace
-          ? undefined
-          : context.sessionManager
-              .getEntries()
-              .flatMap((entry) => {
-                if (entry.type !== "custom" || entry.customType !== bindingType) return [];
-                const value = bindingSchema.safeParse(entry.data);
-                return value.success && value.data.session === session ? [value.data] : [];
-              })
-              .at(-1);
+      if (creating) {
+        if (!replace) return creating;
+        await creating;
+        return select(context, { replace: true });
+      }
+      const opening = (async (): Promise<Binding | Inspection> => {
+        const saved = replace ? undefined : await savedBinding(context, options.host);
+        const fresh =
+          replace || (!saved && Boolean(context.sessionManager.getHeader()?.parentSession));
+        const prior = inspections.get(session);
+        const owner = saved && (await ownerIdentity(saved.store));
+        if (!refresh && prior && saved && prior.source.run === saved.run && prior.owner === owner)
+          return prior;
         const agentDir = options.host?.agentDir ?? getAgentDir();
         let active: Binding | undefined;
         const inheritContext = coordinatorSeeds();
         let host: Host | undefined;
-        const created = await (options.open ?? openHost)({
-          ...options.host,
-          workspace: saved?.workspace ?? options.host?.workspace ?? context.cwd,
-          ...(saved ? { directory: saved.directory, run: saved.run } : {}),
-          agentDir,
-          grants: configuredGrants ?? (await readPersonalGrants(agentDir)),
-          modelRuntime: options.host?.modelRuntime ?? (await modelRuntime(context, agentDir)),
-          parentModel:
-            options.host?.parentModel ??
-            (context.model
-              ? {
-                  provider: context.model.provider,
-                  id: context.model.id,
-                  thinking: context.thinkingLevel ?? "off",
-                }
-              : undefined),
-          notifications: piNotifications(pi, () => {
-            const parent = active?.context ?? context;
-            return parent.sessionManager.getSessionId() === session ? parent : undefined;
-          }),
-          parentContext: async (_request, caller) => {
-            if (!host) throw new Error("Parent context requested before the host was ready");
-            return inheritContext(active?.context ?? context, caller, host.directory);
-          },
-        });
-        host = created;
-        const workerNames = new Set<string>();
-        active = {
-          session,
-          host: created,
-          workerNames,
-          context,
-          unsubscribe: () => {},
-          pages: new ToolPages({
-            artifacts: processArtifacts(created.directory),
-            scope: created.caller.run,
-          }),
-          completion: new CoordinatorCompletion({
-            pi,
-            context: () => active?.context ?? context,
-            snapshot: () => created.source.snapshot().snapshot,
-          }),
-        };
-        await bindEvents(active);
-        active.unsubscribe = created.runtime.subscribe({}, created.caller, (event) => {
-          if (event.kind === "snapshot") {
-            for (const name of Object.keys(event.snapshot.workers)) workerNames.add(name);
-          } else if (event.kind === "committed" && event.transition.kind === "accepted") {
-            for (const worker of event.transition.workers) workerNames.add(worker.id);
-          }
-          if (
-            event.kind !== "committed" ||
-            (event.transition.kind !== "settled" &&
-              !(
-                event.transition.kind === "message_sent" &&
-                event.transition.message.to === "coordinator"
-              ))
-          )
-            return;
-          const notificationId =
-            event.transition.kind === "settled"
-              ? event.transition.notificationId
-              : event.transition.message.id;
-          return created.runtime
-            .deliverNotifications(created.caller, { notificationId })
-            .then(() => {
-              if (
-                event.transition.kind === "settled" ||
-                (event.transition.kind === "message_sent" &&
-                  event.transition.message.decision === "wait")
-              )
-                active?.completion.wake();
-            })
-            .catch((error: unknown) => report(active?.context ?? context, error));
-        });
+        let created: Host;
+        try {
+          created = await (options.open ?? openHost)({
+            ...options.host,
+            ...(fresh ? { directory: undefined, run: undefined, recovery: false } : {}),
+            workspace: saved?.workspace ?? options.host?.workspace ?? context.cwd,
+            ...(saved ? { directory: saved.store, run: saved.run, recovery: true } : {}),
+            agentDir,
+            grants: configuredGrants ?? (await readPersonalGrants(agentDir)),
+            modelRuntime: options.host?.modelRuntime ?? (await modelRuntime(context, agentDir)),
+            parentModel:
+              options.host?.parentModel ??
+              (context.model
+                ? {
+                    provider: context.model.provider,
+                    id: context.model.id,
+                    thinking: context.thinkingLevel ?? "off",
+                  }
+                : undefined),
+            notifications: piNotifications(pi, () => {
+              const parent = active?.context ?? context;
+              return parent.sessionManager.getSessionId() === session ? parent : undefined;
+            }),
+            parentContext: async (_request, caller) => {
+              if (!host) throw new Error("Parent context requested before the host was ready");
+              return inheritContext(active?.context ?? context, caller, host.directory);
+            },
+          });
+        } catch (error) {
+          if (!saved) throw error;
+          const failure = surfaceError(error);
+          return inspect(context, saved, owner, failure);
+        }
+        try {
+          await prior?.events?.close();
+          inspections.delete(session);
+          host = created;
+          const workerNames = new Set<string>();
+          active = {
+            session,
+            host: {
+              ...created,
+              source: {
+                ...created.source,
+                request: (input, signal) => created.source.request(input, signal),
+                leavePlan: () =>
+                  active &&
+                  bindings.get(session) === active &&
+                  !active.leaving &&
+                  active.context.sessionManager.getSessionFile()
+                    ? created.leavePlan?.()
+                    : undefined,
+                leaveRunning: async (plan) => {
+                  if (!active) throw new DomainError("conflict", "Run is not bound");
+                  return leave(active, plan);
+                },
+              },
+            },
+            workerNames,
+            context,
+            unsubscribe: () => {},
+            pages: new ToolPages({
+              artifacts: processArtifacts(created.directory),
+              scope: created.caller.run,
+            }),
+            completion: new CoordinatorCompletion({
+              restored: Boolean(saved),
+              pi,
+              context: () => active?.context ?? context,
+              snapshot: () => created.source.snapshot().snapshot,
+            }),
+          };
+          await bindEvents(active);
+          active.unsubscribe = created.runtime.subscribe({}, created.caller, (event) => {
+            if (event.kind === "snapshot") {
+              for (const name of Object.keys(event.snapshot.workers)) workerNames.add(name);
+            } else if (event.kind === "committed" && event.transition.kind === "accepted") {
+              for (const worker of event.transition.workers) workerNames.add(worker.id);
+            }
+            if (
+              active?.leaving ||
+              event.kind !== "committed" ||
+              (event.transition.kind !== "settled" &&
+                !(
+                  event.transition.kind === "message_sent" &&
+                  event.transition.message.to === "coordinator"
+                ))
+            )
+              return;
+            const notificationId =
+              event.transition.kind === "settled"
+                ? event.transition.notificationId
+                : event.transition.message.id;
+            return created.runtime
+              .deliverNotifications(created.caller, { notificationId })
+              .then(() => {
+                if (
+                  event.transition.kind === "settled" ||
+                  (event.transition.kind === "message_sent" &&
+                    event.transition.message.decision === "wait")
+                )
+                  active?.completion.wake();
+              })
+              .catch((error: unknown) => report(active?.context ?? context, error));
+          });
+          if (!saved)
+            pi.appendEntry(bindingType, {
+              session,
+              run: created.caller.run,
+              directory: created.directory,
+              workspace: created.workspace,
+            });
+        } catch (error) {
+          active?.completion.close();
+          active?.unsubscribe();
+          await created.close("Pi binding initialization failed");
+          await active?.events?.then(
+            (events) => events.close(),
+            () => {},
+          );
+          throw error;
+        }
         if (existing) bindings.set(`${session}/${existing.host.caller.run}`, existing);
         bindings.set(session, active);
-        pi.appendEntry(bindingType, {
-          session,
-          run: created.caller.run,
-          directory: created.directory,
-          workspace: created.workspace,
-        });
-        await created.runtime.deliverNotifications(created.caller);
+        try {
+          await created.runtime.deliverNotifications(created.caller);
+        } catch (error) {
+          report(context, surfaceError(error).message);
+        }
         return active;
       })();
       pending.set(session, opening);
@@ -230,23 +396,30 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         pending.delete(session);
       }
     };
-    const ui = installCoordinatorUi(
-      pi,
-      async (context) => (await getBinding(context)).host.source,
-      {
-        runs: (context, source) =>
-          projectRuns(source.location?.workspace ?? context.cwd, () =>
-            visibleBindings(context).map((binding) => binding.host.source),
-          ),
-        demoSettings: (context) =>
-          bindings.get(context.sessionManager.getSessionId())?.host.config.ui,
-        settings: (_context, source) =>
-          [...bindings.values()].find((binding) => binding.host.source === source)?.host.config.ui,
-        mode: (_context, source) =>
-          [...bindings.values()].find((binding) => binding.host.source === source)?.host.config
-            .mode,
-      },
-    );
+    const getSource = async (
+      context: ExtensionContext,
+      { refresh = false }: { refresh?: boolean } = {},
+    ): Promise<RuntimeSource> => {
+      const selected = await select(context, { refresh });
+      return "host" in selected ? selected.host.source : selected.source;
+    };
+    const getBinding = async (context: ExtensionContext): Promise<Binding> => {
+      const selected = await select(context);
+      if ("host" in selected) return selected;
+      throw new DomainError("owner_unconfirmed", selected.source.readOnlyReason ?? "Read only");
+    };
+    const ui = installCoordinatorUi(pi, getSource, {
+      runs: (context, source) =>
+        projectRuns(source.location?.workspace ?? context.cwd, () =>
+          visibleBindings(context).map((binding) => binding.host.source),
+        ),
+      demoSettings: (context) =>
+        bindings.get(context.sessionManager.getSessionId())?.host.config.ui,
+      settings: (_context, source) =>
+        [...bindings.values()].find((binding) => binding.host.source === source)?.host.config.ui,
+      mode: (_context, source) =>
+        [...bindings.values()].find((binding) => binding.host.source === source)?.host.config.mode,
+    });
     let sessionManager: ExtensionContext["sessionManager"] | undefined;
     registerPinataMessageRenderers(
       pi,
@@ -255,12 +428,12 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
     );
     registerCoordinatorTools(
       pi,
-      async (context) => {
-        const source = (await getBinding(context)).host.source;
+      async (context, refresh) => {
+        const source = await getSource(context, { refresh });
         await ui.bind(context, source);
         return source;
       },
-      async (context) => (await getBinding(context)).pages,
+      async (context) => bindings.get(context.sessionManager.getSessionId())?.pages,
       (name, value, reply, context) => {
         bindings.get(context.sessionManager.getSessionId())?.completion.record(name, value, reply);
       },
@@ -508,12 +681,21 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
         else binding.completion.wake();
       }
     });
-    pi.on("session_start", async (_event, context) => {
+    pi.on("session_start", async (event, context) => {
       const session = context.sessionManager.getSessionId();
       sessionManager = context.sessionManager;
+      closing.delete(session);
+      const repeated = startedSessions.has(session);
       startedSessions.add(session);
-      const binding = await getBinding(context);
-      if (context.mode === "tui") {
+      try {
+        await select(context, {
+          replace: !repeated && (event.reason === "fork" || event.reason === "new"),
+        });
+      } catch (error) {
+        report(context, surfaceError(error).message);
+        return;
+      }
+      if (!repeated && context.mode === "tui") {
         context.ui.addAutocompleteProvider?.((base) =>
           mentionAutocomplete(base, () => {
             const current = bindings.get(session);
@@ -525,42 +707,58 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           }),
         );
       }
-      if (
-        context.sessionManager
-          .getBranch()
-          .some((entry) => entry.type === "custom" && entry.customType === completionWatchType)
-      )
-        binding.completion.wake();
     });
-    pi.on("session_shutdown", async (_event, context) => {
-      await Promise.allSettled(pending.values());
+    pi.on("session_shutdown", async (event, context) => {
       const session = context.sessionManager.getSessionId();
-      if (sessionManager === context.sessionManager) sessionManager = undefined;
+      closing.add(session);
       startedSessions.delete(session);
+      const opening = pending.get(session);
+      if (opening) await Promise.allSettled([opening]);
+      if (sessionManager === context.sessionManager) sessionManager = undefined;
+      const inspection = inspections.get(session);
+      inspections.delete(session);
+      await inspection?.events?.close();
       for (const [key, binding] of bindings) {
         if (binding.session !== session) continue;
-        const events = await binding.events;
-        events?.stop();
+        bindings.delete(key);
         binding.completion.close();
         binding.unsubscribe();
-        const closed = await binding.host.close("Pi session closed");
-        await events?.close();
-        if (closed.status !== "closed")
-          context.ui.notify(
-            closed.reason ??
-              "Owned activity remains unconfirmed; inspect retained cleanup evidence before continuing.",
-            "warning",
-          );
-        bindings.delete(key);
+        const events = await binding.events;
+        events?.stop();
+        const reason = event.reason ?? "unknown";
+        try {
+          pi.appendEntry("pinata.shutdown.v1", {
+            session,
+            run: binding.host.source.run,
+            reason,
+            ownerEpoch: binding.host.source.snapshot().ownerEpoch,
+          });
+        } catch {
+          context.ui.notify("Pi could not record the session shutdown reason", "warning");
+        }
+        try {
+          const closed = await binding.host.close("Pi session " + reason);
+          if (closed.status !== "closed")
+            context.ui.notify(
+              closed.reason ?? "Cleanup unconfirmed. Inspect the saved run.",
+              "warning",
+            );
+        } catch (error) {
+          report(context, surfaceError(error).message);
+        } finally {
+          await events?.close();
+        }
       }
     });
     pi.registerCommand("pinata-new", {
       description: `Select a new ${productName()} run without cancelling existing workers.`,
       handler: async (args, context) => {
         if (rejectExtraArguments(context, "/pinata-new", args)) return;
-        nextRun = true;
-        const binding = await getBinding(context);
-        context.ui.notify(`Selected run ${runArgument(binding.host.caller.run)}`, "info");
+        const binding = await select(context, { replace: true });
+        if ("host" in binding) {
+          await ui.bind(context, binding.host.source);
+          context.ui.notify(`Selected run ${runArgument(binding.host.caller.run)}`, "info");
+        }
       },
     });
     pi.registerCommand("pinata-grants", {

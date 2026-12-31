@@ -120,6 +120,7 @@ export const progressObservationSchema = z.strictObject({
     .strictObject({
       action: actionSchema,
       startedAt: revisionSchema,
+      lastUpdateAt: revisionSchema.optional(),
       count: revisionSchema.positive(),
     })
     .optional(),
@@ -228,6 +229,9 @@ export type BackendLaunch = {
   ownerEpoch: string;
 };
 export type BackendHandle = {
+  // Stop serving this handle without stopping the supervised attempt.
+  // Implementations must quiesce pending callbacks and preserve durable requests.
+  detach?(): Promise<void>;
   identity: BackendIdentity;
   done: Promise<BackendOutcome>;
   // Only for a local FIFO that enqueues each input before returning its
@@ -241,6 +245,7 @@ export type BackendHandle = {
   focusWorkspace?(signal: AbortSignal): Promise<boolean>;
 };
 export type BackendReattach = {
+  enrollmentEvidence?: ArtifactRef[];
   ref: AssignmentRef;
   attemptId: string;
   ownerEpoch: string;
@@ -249,7 +254,12 @@ export type BackendReattach = {
   storeDirectory: string;
   artifacts: ArtifactPort;
 };
+export type CleanupVerification = BackendReattach & {
+  enrollmentEvidence: ArtifactRef[];
+  outcome?: BackendOutcome;
+};
 export type BackendPort = {
+  verifyCleanup?(request: CleanupVerification): Promise<CleanupReceipt>;
   kind: z.infer<typeof backendSchema>;
   capabilities: BackendCapabilities;
   reattach?(

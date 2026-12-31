@@ -6,11 +6,19 @@ import { composerAction } from "./projection.ts";
 import type { ScreenRouter } from "./router.ts";
 
 export function inputAction(router: ScreenRouter, ref: AssignmentRef) {
-  return composerAction(
+  const action = composerAction(
     router.viewState,
     ref,
     router.connectionAvailable && router.source.capabilities.control,
   );
+  if (action === "Continue" && !router.conversation(ref).canContinue) return "Replace";
+  if (
+    action !== "Inspect" &&
+    action !== "History" &&
+    router.interruptedCleanup(router.viewState.assignments[assignmentKey(ref)])
+  )
+    return "Recover";
+  return action;
 }
 export function availableCommand(router: ScreenRouter, ref: AssignmentRef, name: string): boolean {
   const state = router.viewState;

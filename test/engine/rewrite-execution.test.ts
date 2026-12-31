@@ -2871,163 +2871,204 @@ for (const failure of ["checkpoint", "capture"] as const) {
   );
 }
 
-test(
-  "explicit recovery reattaches the original attempt and replays observations without relaunching or resending uncertain input",
-  { timeout: 10_000 },
-  async (t) => {
-    const fixture = await world(t, { execution: false });
-    accepted(await fixture.runtime.execute(createBase, caller));
-    accepted(
-      await fixture.runtime.execute(
-        {
-          requestId: "steer",
-          command: {
-            kind: "steer",
-            worker: "base",
-            messageId: "recorded-input",
-            text: "New input",
-          },
-        },
-        caller,
-      ),
-    );
-    const state = await fixture.status();
-    const initial = Object.values(state.inbox).find((message) => message.kind === "initial");
-    assert(initial);
-    await fixture.runtime.close();
-    const store = await DurableStore.open({ directory: fixture.directory });
-    const attemptId = `${assignmentKey(ref("base"))}/attempt/1`;
-    const ownerEpoch = store.owner.epoch;
-    const identity: BackendIdentity = { id: "durable-worker", kind: "in-process", ownerEpoch };
-    const prepared: PreparedWorkspace = {
-      identity: assignmentKey(ref("base")),
-      cwd: fixture.directory,
-      artifacts: [],
-    };
-    fixture.workspace.resources.add(prepared.identity);
-    const evidence = await store.putArtifact(Buffer.from("durable enrollment"));
-    const observation: BackendObservation = { kind: "enrolled", identity, evidence: [evidence] };
-    const source = { sourceId: "worker-outbox", ordinal: 0 };
-    const transitions: Transition[] = [
-      { kind: "assignment_state", ref: ref("base"), execution: { phase: "preparing" } },
-      {
-        kind: "attempt_started",
-        attempt: { id: attemptId, ref: ref("base"), ordinal: 1, backend: "in-process", ownerEpoch },
-      },
-      { kind: "workspace_prepared", attemptId, prepared },
-      {
-        kind: "effect_intent",
-        effect: { id: `${attemptId}/launch`, ref: ref("base"), kind: "launch" },
-      },
-      {
-        kind: "inbox_state",
-        messageId: initial.id,
-        state: "dispatch_intent",
-        attemptId: `${attemptId}/input/${initial.id}`,
-      },
-      {
-        kind: "inbox_state",
-        messageId: initial.id,
-        state: "transport_handled",
-        attemptId: `${attemptId}/input/${initial.id}`,
-      },
-    ];
-    for (const [index, transition] of transitions.entries())
-      await store.append({
-        requestId: `seed-${index}`,
-        payloadDigest: digestValue(transition),
-        transition,
-      });
-    await store.append({
-      requestId: `backend/${JSON.stringify([attemptId, source.sourceId, source.ordinal])}`,
-      payloadDigest: digestValue({ source, observation }),
-      artifacts: [evidence],
-      transition: { kind: "backend_enrolled", attemptId, identity, evidence: [evidence] },
-    });
-    await store.close();
-    let reattachments = 0;
-    const delivered = deferred<void>();
-    const done = deferred<BackendOutcome>();
-    const inputs: string[] = [];
-    fixture.backend.reattach = async (request, observe) => {
-      reattachments++;
-      assert.equal(request.ownerEpoch, ownerEpoch);
-      assert.notEqual(request.runtimeOwnerEpoch, ownerEpoch);
-      assert.deepEqual(request.identity, identity);
-      await observe(observation, source);
-      await observe(observation, source);
-      const artifact = await request.artifacts.put(Buffer.from("restored checkpoint"));
-      const checkpoint: SessionCheckpoint = {
-        id: "restored",
-        worker: "base",
-        artifact,
-        format: "scripted",
-        branch: "restored-branch",
-      };
-      await observe(
-        { kind: "input_consumed", messageId: initial.id, checkpoint: artifact },
-        { ...source, ordinal: 1 },
-      );
-      return {
-        identity,
-        done: done.promise,
-        checkpoint: async () => checkpoint,
-        input: async (message) => {
-          inputs.push(message.id);
-          delivered.resolve();
-          return { status: "transport_handled" };
-        },
-        stop: async () => ({
-          cleanup: {
-            status: "stopped",
-            ownerEpoch,
-            identities: [identity.id],
-            evidence: [artifact],
-          },
-          checkpoint,
-        }),
-      };
-    };
-    await fixture.reopen();
-    assert.equal(fixture.backend.launches.length, 0);
-    assert.deepEqual(await fixture.runtime.recover({}, caller), [
-      { ref: ref("base"), attemptId, status: "reattached" },
-    ]);
-    await delivered.promise;
-    assert.deepEqual(inputs, ["recorded-input"]);
-    assert.equal((await fixture.runtime.recover({}, caller))[0].status, "active");
-    done.resolve({
-      reason: "completed",
-      summary: "Recovered work",
-      artifacts: [],
-      usage: {
-        expectedAttempts: [attemptId],
-        observations: [
+for (const mode of ["cancel", "normal", "late"])
+  test(
+    mode === "late"
+      ? "a delayed undelivered receipt after reattachment survives concurrent settlement"
+      : mode === "cancel"
+        ? "replayed cancellation reconnects solely to stop and never forwards pending input"
+        : "explicit recovery reattaches the original attempt and replays observations without relaunching or resending uncertain input",
+    { timeout: 10_000 },
+    async (t) => {
+      const cancelled = mode === "cancel";
+      const late = deferred<void>();
+      const fixture = await world(t, { execution: false });
+      accepted(await fixture.runtime.execute(createBase, caller));
+      accepted(
+        await fixture.runtime.execute(
           {
-            attempt: attemptId,
-            source: "total",
-            kind: "attempt_total",
-            usage: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0 },
+            requestId: "steer",
+            command: {
+              kind: "steer",
+              worker: "base",
+              messageId: "recorded-input",
+              text: "New input",
+            },
           },
-        ],
-        complete: true,
-      },
-    });
-    const waiting = await fixture.runtime.wait({}, caller);
-    assert.equal(waiting.results[0].summary, "Recovered work");
-    assert.equal(waiting.results[0].usage.total?.input, 2);
-    assert.equal(reattachments, 1);
-    assert.equal(fixture.backend.launches.length, 0);
-    const recovered = await fixture.status();
-    assert.equal(recovered.inbox[initial.id].state, "consumed");
-    assert.equal(Object.keys(recovered.attempts).length, 1);
-    assert.equal(Object.keys(recovered.outbox).length, 1);
-    assert.equal(recovered.attempts[attemptId].cleanup?.ownerEpoch, ownerEpoch);
-    await fixture.reopen();
-    assert.deepEqual(fixture.workspace.released, [prepared.identity]);
-    assert.equal(Object.keys((await fixture.status()).outbox).length, 1);
-  },
-);
+          caller,
+        ),
+      );
+      const state = await fixture.status();
+      const initial = Object.values(state.inbox).find((message) => message.kind === "initial");
+      assert(initial);
+      await fixture.runtime.close();
+      const store = await DurableStore.open({ directory: fixture.directory });
+      const attemptId = `${assignmentKey(ref("base"))}/attempt/1`;
+      const ownerEpoch = store.owner.epoch;
+      const identity: BackendIdentity = { id: "durable-worker", kind: "in-process", ownerEpoch };
+      const prepared: PreparedWorkspace = {
+        identity: assignmentKey(ref("base")),
+        cwd: fixture.directory,
+        artifacts: [],
+      };
+      fixture.workspace.resources.add(prepared.identity);
+      const evidence = await store.putArtifact(Buffer.from("durable enrollment"));
+      const observation: BackendObservation = { kind: "enrolled", identity, evidence: [evidence] };
+      const source = { sourceId: "worker-outbox", ordinal: 0 };
+      const transitions: Transition[] = [
+        { kind: "assignment_state", ref: ref("base"), execution: { phase: "preparing" } },
+        {
+          kind: "attempt_started",
+          attempt: {
+            id: attemptId,
+            ref: ref("base"),
+            ordinal: 1,
+            backend: "in-process",
+            ownerEpoch,
+          },
+        },
+        { kind: "workspace_prepared", attemptId, prepared },
+        {
+          kind: "effect_intent",
+          effect: { id: `${attemptId}/launch`, ref: ref("base"), kind: "launch" },
+        },
+        {
+          kind: "inbox_state",
+          messageId: initial.id,
+          state: "dispatch_intent",
+          attemptId: `${attemptId}/input/${initial.id}`,
+        },
+        {
+          kind: "inbox_state",
+          messageId: initial.id,
+          state: "transport_handled",
+          attemptId: `${attemptId}/input/${initial.id}`,
+        },
+      ];
+      for (const [index, transition] of transitions.entries())
+        await store.append({
+          requestId: `seed-${index}`,
+          payloadDigest: digestValue(transition),
+          transition,
+        });
+      await store.append({
+        requestId: `backend/${JSON.stringify([attemptId, source.sourceId, source.ordinal])}`,
+        payloadDigest: digestValue({ source, observation }),
+        artifacts: [evidence],
+        transition: { kind: "backend_enrolled", attemptId, identity, evidence: [evidence] },
+      });
+      await store.close();
+      if (cancelled) {
+        const previous = await Runtime.open({ directory: fixture.directory });
+        accepted(
+          await previous.execute(
+            { requestId: "stop", command: { kind: "cancel", scope: "worker", worker: "base" } },
+            caller,
+          ),
+        );
+        await previous.close();
+      }
+      let reattachments = 0;
+      const delivered = deferred<void>();
+      const done = deferred<BackendOutcome>();
+      const inputs: string[] = [];
+      fixture.backend.reattach = async (request, observe, signal) => {
+        signal.throwIfAborted();
+        reattachments++;
+        assert.equal(request.ownerEpoch, ownerEpoch);
+        assert.notEqual(request.runtimeOwnerEpoch, ownerEpoch);
+        assert.deepEqual(request.identity, identity);
+        await observe(observation, source);
+        await observe(observation, source);
+        const artifact = await request.artifacts.put(Buffer.from("restored checkpoint"));
+        const checkpoint: SessionCheckpoint = {
+          id: "restored",
+          worker: "base",
+          artifact,
+          format: "scripted",
+          branch: "restored-branch",
+        };
+        await observe(
+          { kind: "input_consumed", messageId: initial.id, checkpoint: artifact },
+          { ...source, ordinal: 1 },
+        );
+        return {
+          identity,
+          done: done.promise,
+          checkpoint: async () => checkpoint,
+          input: async (message) => {
+            inputs.push(message.id);
+            delivered.resolve();
+            if (mode === "late") {
+              await late.promise;
+              return { status: "undelivered" };
+            }
+            return { status: "transport_handled" };
+          },
+          stop: async () => ({
+            cleanup: {
+              status: "stopped",
+              ownerEpoch,
+              identities: [identity.id],
+              evidence: [artifact],
+            },
+            checkpoint,
+          }),
+        };
+      };
+      await fixture.reopen();
+      assert.equal(fixture.backend.launches.length, 0);
+      assert.deepEqual(await fixture.runtime.recover({}, caller), [
+        { ref: ref("base"), attemptId, status: "reattached" },
+      ]);
+      if (cancelled) {
+        const waiting = await fixture.runtime.wait({}, caller, t.signal);
+        assert.equal(waiting.results[0].execution.phase, "ended");
+        assert.equal(waiting.results[0].execution.reason, "cancelled");
+        assert.equal(waiting.results[0].execution.cleanup, "confirmed");
+        assert.deepEqual(inputs, []);
+        assert.deepEqual(await fixture.runtime.recover({}, caller), []);
+        assert.equal(reattachments, 1);
+        return;
+      }
+      await delivered.promise;
+      assert.deepEqual(inputs, ["recorded-input"]);
+      assert.equal((await fixture.runtime.recover({}, caller))[0].status, "active");
+      done.resolve({
+        reason: "completed",
+        summary: "Recovered work",
+        artifacts: [],
+        usage: {
+          expectedAttempts: [attemptId],
+          observations: [
+            {
+              attempt: attemptId,
+              source: "total",
+              kind: "attempt_total",
+              usage: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0 },
+            },
+          ],
+          complete: true,
+        },
+      });
+      const waiting = await fixture.runtime.wait({}, caller);
+      late.resolve();
+      assert.equal(waiting.results[0].summary, "Recovered work");
+      assert.equal(waiting.results[0].usage.total?.input, 2);
+      assert.equal(reattachments, 1);
+      assert.equal(fixture.backend.launches.length, 0);
+      const recovered = await fixture.status();
+      assert.equal(recovered.inbox[initial.id].state, "consumed");
+      assert.equal(Object.keys(recovered.attempts).length, 1);
+      assert.equal(Object.keys(recovered.outbox).length, 1);
+      assert.equal(recovered.attempts[attemptId].cleanup?.ownerEpoch, ownerEpoch);
+      await fixture.reopen();
+      if (mode === "late")
+        assert.equal((await fixture.status()).inbox["recorded-input"].state, "recorded");
+      assert.deepEqual(fixture.workspace.released, [prepared.identity]);
+      assert.equal(Object.keys((await fixture.status()).outbox).length, 1);
+    },
+  );
 
 test(
   "capacity changes preserve active work and pump queued workers in acceptance order",

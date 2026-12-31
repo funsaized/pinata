@@ -471,6 +471,63 @@ test(
 );
 
 test(
+  "recovering a published stop finishes guardian cleanup without appending an attach",
+  { skip: !supported, timeout: 40_000 },
+  async (t) => {
+    const world = await fixture(t, { lifetime: "surviving", task: "cancel" });
+    const original = await world.start();
+    const directory = join(world.storeDirectory, "workers", digestValue(world.launch.attemptId));
+    const enrollment = await readRecord(
+      join(directory, "enrollment.json"),
+      processEnrollmentSchema,
+    );
+    assert(enrollment);
+    world.handles.push({
+      stop: async (reason) => ({
+        cleanup: await stopSupervisor(enrollment.supervisor, { reason }),
+      }),
+    });
+    await original.detach();
+    const stop: ProcessCommand = {
+      schemaVersion: 1,
+      id: "stop",
+      ordinal: 1,
+      runtimeOwnerEpoch: world.launch.ownerEpoch,
+      command: { action: "stop", reason: "Interrupted cancellation" },
+    };
+    await writeCommand(directory, stop);
+    const request = {
+      ref: world.launch.ref,
+      attemptId: world.launch.attemptId,
+      ownerEpoch: world.launch.ownerEpoch,
+      identity: original.identity,
+      runtimeOwnerEpoch: randomUUID(),
+      storeDirectory: world.storeDirectory,
+      artifacts: world.launch.artifacts,
+    };
+    await assert.rejects(
+      world.backend.reattach(
+        { ...request, enrollmentEvidence: [world.launch.worker.definition] },
+        world.observe,
+        new AbortController().signal,
+      ),
+      /original worker enrollment/,
+    );
+    for (let index = 0; index < 2; index++) {
+      const restored = await world.backend.reattach(
+        { ...request, runtimeOwnerEpoch: randomUUID() },
+        world.observe,
+        new AbortController().signal,
+      );
+      const receipt = await restored.stop("Finish interrupted stop");
+      assert.equal(receipt.cleanup.status, "stopped", JSON.stringify(receipt.cleanup));
+      assert.equal((await restored.done).reason, "cancelled");
+      assert.deepEqual(await readCommands(directory), [stop]);
+    }
+  },
+);
+
+test(
   "replacement process cancellation reconciles dropped wake notifications and keeps its partial outcome",
   { skip: !supported, timeout: 40_000 },
   async (t) => {
@@ -839,19 +896,26 @@ test(
     const newEpoch = randomUUID();
     await handle.handoff(newEpoch);
     assert.equal(fake.calls.filter((args) => args[1] === "close").length, 0);
-    const recovered = await backend.reattach(
-      {
-        ref: world.launch.ref,
-        attemptId: world.launch.attemptId,
-        ownerEpoch: world.launch.ownerEpoch,
-        runtimeOwnerEpoch: newEpoch,
-        identity: handle.identity,
-        storeDirectory: world.storeDirectory,
-        artifacts: world.launch.artifacts,
-      },
-      world.observe,
-      new AbortController().signal,
-    );
+    const request = {
+      ref: world.launch.ref,
+      attemptId: world.launch.attemptId,
+      ownerEpoch: world.launch.ownerEpoch,
+      runtimeOwnerEpoch: newEpoch,
+      identity: handle.identity,
+      storeDirectory: world.storeDirectory,
+      artifacts: world.launch.artifacts,
+    };
+    const reconnect = () => backend.reattach(request, world.observe, new AbortController().signal);
+    assert.equal((await handle.stop("Stale owner")).cleanup.status, "unconfirmed");
+    assert.equal(fake.state.alive, true);
+    const terminal = fake.state.terminal;
+    fake.state.terminal = "replacement";
+    await assert.rejects(reconnect(), /identity is unavailable or changed/);
+    fake.state.terminal = terminal;
+    fake.state.alive = false;
+    await assert.rejects(reconnect(), /no worker stop receipt/);
+    fake.state.alive = true;
+    const recovered = await reconnect();
     world.handles.push(recovered);
     assert.equal((await recovered.done).reason, "completed");
     assert.equal(await recovered.focusWorkspace(new AbortController().signal), true);

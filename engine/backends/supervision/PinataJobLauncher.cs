@@ -221,11 +221,23 @@ public static class PinataJobLauncher
         {
             var security =
                 new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), InheritHandle = true };
-            Check(CreatePipe(out childIn, out parentIn, ref security, 0), "CreatePipe(stdin)");
+            if (payload.ContainsKey("stdin") && Text(payload, "stdin") == "ignore")
+            {
+                // GENERIC_READ, shared read/write, OPEN_EXISTING
+                childIn = CreateFileW("NUL", 0x80000000, 3, ref security, 3, 0, IntPtr.Zero);
+                if (childIn == new IntPtr(-1))
+                {
+                    childIn = IntPtr.Zero;
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Open NUL for stdin");
+                }
+            }
+            else
+                Check(CreatePipe(out childIn, out parentIn, ref security, 0), "CreatePipe(stdin)");
             Check(CreatePipe(out parentOut, out childOut, ref security, 0), "CreatePipe(stdout)");
             Check(CreatePipe(out parentErr, out childErr, ref security, 0), "CreatePipe(stderr)");
             foreach (IntPtr handle in new[] { parentIn, parentOut, parentErr })
-                Check(SetHandleInformation(handle, 1, 0), "SetHandleInformation");
+                if (handle != IntPtr.Zero)
+                    Check(SetHandleInformation(handle, 1, 0), "SetHandleInformation");
             Boundary("pipes-created");
             IntPtr size = IntPtr.Zero;
             InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref size);
@@ -308,7 +320,8 @@ public static class PinataJobLauncher
             Close(ref childOut);
             Close(ref childErr);
             Close(ref pi.Thread);
-            input = new FileStream(new SafeFileHandle(parentIn, true), FileAccess.Write);
+            if (parentIn != IntPtr.Zero)
+                input = new FileStream(new SafeFileHandle(parentIn, true), FileAccess.Write);
             parentIn = IntPtr.Zero;
             stdoutReader = ReadOutput(parentOut, "stdout");
             parentOut = IntPtr.Zero;
@@ -599,6 +612,9 @@ public static class PinataJobLauncher
     static extern bool TerminateJobObject(IntPtr job, uint code);
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, ref SecurityAttributes security,
+                                     uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     static extern bool CreatePipe(out IntPtr read, out IntPtr write, ref SecurityAttributes security, uint size);
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]

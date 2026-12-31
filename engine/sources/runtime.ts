@@ -4,6 +4,7 @@ import {
   surfaceCallSchema,
   surfaceReplySchema,
   runtimeQuerySchema,
+  type LeavePlan,
   type CallerAuthority,
   type AssignmentRef,
   type RuntimeEvent,
@@ -38,7 +39,17 @@ export type RuntimeSource = {
   onConnectionChange?(consume: (connected: boolean) => void): () => void;
   focusWorkspace?(ref: AssignmentRef, signal: AbortSignal): Promise<boolean>;
   inspectWorktree?(ref: AssignmentRef, signal: AbortSignal): Promise<string>;
-  reconnect?(): Promise<void>;
+  readonly readOnlyCode?: SurfaceError["code"];
+  readonly readOnlyReason?: string;
+  readonly readOnlyDetail?: string;
+  recoveryBlocker?(
+    ref: AssignmentRef,
+  ): import("../contracts/runtime.ts").RecoveryReceipt | undefined;
+  leavePlan?(): LeavePlan | undefined;
+  leaveRunning?(plan: LeavePlan): Promise<RuntimeSource>;
+  dispatchHeld?(): boolean;
+  canContinue?(ref: AssignmentRef): Promise<boolean>;
+  reconnect?(): Promise<RuntimeSource | void>;
 };
 export class SurfaceFailure extends Error {
   readonly detail: SurfaceError;
