@@ -700,6 +700,9 @@
             "input": {
               "type": "object",
               "properties": {
+                "resumeQueued": {
+                  "type": "boolean"
+                },
                 "targets": {
                   "type": "array",
                   "items": {
@@ -1684,6 +1687,9 @@
                                     },
                                     "state": {
                                       "$ref": "#/definitions/__schema55"
+                                    },
+                                    "dispatchHeld": {
+                                      "type": "boolean"
                                     },
                                     "inspection": {
                                       "type": "object",
@@ -11001,6 +11007,9 @@
                             },
                             "state": {
                               "$ref": "#/definitions/__schema55"
+                            },
+                            "dispatchHeld": {
+                              "type": "boolean"
                             },
                             "inspection": {
                               "type": "object",
@@ -28034,6 +28043,9 @@
             "state": {
               "$ref": "#/definitions/__schema42"
             },
+            "dispatchHeld": {
+              "type": "boolean"
+            },
             "inspection": {
               "type": "object",
               "properties": {
@@ -32116,6 +32128,9 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
+        "resumeQueued": {
+          "type": "boolean"
+        },
         "targets": {
           "type": "array",
           "items": {
@@ -39589,11 +39604,14 @@
       "output": "pinata.surface-reply.v1"
     },
     "pinata_recover": {
-      "description": "Explicitly reattach original owned attempts or reconcile stopped work from retained evidence. Recovery never blindly relaunches an uncertain attempt.",
+      "description": "Explicitly reattach original owned attempts or reconcile stopped work from retained evidence. Set resumeQueued:true without targets to release all held work.",
       "input": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "properties": {
+          "resumeQueued": {
+            "type": "boolean"
+          },
           "targets": {
             "type": "array",
             "items": {

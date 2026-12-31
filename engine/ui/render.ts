@@ -446,7 +446,9 @@ function conversationFocus(
     ? uiText("↑↓", ascii)
     : action === "Inspect"
       ? "Commands"
-      : hint;
+      : action === "Replace"
+        ? "Use /replace"
+        : hint;
   for (const label of [hint, short]) {
     const left = focus + paint("strong", label);
     const gap = width - visibleWidth(left + state);

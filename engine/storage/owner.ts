@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { mkdir, readFile, rmdir, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { z } from "zod";
 import { ownerSchema, type Owner } from "../contracts/index.ts";
 import {
   publishImmutable,
@@ -76,6 +77,28 @@ export async function readOwner(directory: string): Promise<OwnerClaim | undefin
       "Malformed owner claim requires offline reconciliation",
       { cause },
     );
+  }
+}
+
+// Automatic recovery requires both halves of claim publication. Offline
+// reconciliation remains available for inspecting older or incomplete stores.
+export async function verifyOwnerHistory(directory: string, owner: OwnerClaim): Promise<void> {
+  try {
+    z.uuidv4().parse(owner.epoch);
+    z.uuidv4().parse(owner.token);
+    const start = owner.startIdentity;
+    const valid =
+      (process.platform === "linux" &&
+        /^linux:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9]+$/.test(start)) ||
+      (process.platform === "darwin" && /^darwin:.+/.test(start)) ||
+      (process.platform === "win32" && /^win32:[0-9]+$/.test(start));
+    const history = await readFile(join(directory, "owners", owner.epoch + ".json"), "utf8");
+    if (!valid || !isDeepStrictEqual(owner, ownerClaimSchema.parse(JSON.parse(history))))
+      throw new Error("Owner identity is incomplete or inconsistent");
+  } catch (cause) {
+    throw new StorageError("owner_unconfirmed", "Cannot verify the original ownership record", {
+      cause,
+    });
   }
 }
 

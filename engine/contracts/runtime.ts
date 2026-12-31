@@ -58,6 +58,7 @@ export const waitResultSchema = z.strictObject({
 export type WaitResult = z.infer<typeof waitResultSchema>;
 
 export const recoveryRequestSchema = z.strictObject({
+  resumeQueued: z.boolean().optional(),
   targets: z.array(assignmentRefSchema).optional(),
 });
 export type RecoveryRequest = z.infer<typeof recoveryRequestSchema>;
@@ -202,6 +203,7 @@ export const queryResultSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("status"),
     state: coreStateSchema,
+    dispatchHeld: z.boolean().optional(),
     inspection: z
       .strictObject({
         code: textSchema.optional(),

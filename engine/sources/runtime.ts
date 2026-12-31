@@ -41,6 +41,7 @@ export type RuntimeSource = {
   readonly readOnlyCode?: SurfaceError["code"];
   readonly readOnlyReason?: string;
   readonly readOnlyDetail?: string;
+  dispatchHeld?(): boolean;
   canContinue?(ref: AssignmentRef): Promise<boolean>;
   reconnect?(): Promise<RuntimeSource | void>;
 };

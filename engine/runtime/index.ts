@@ -167,6 +167,7 @@ function unsubscribe(subscriber: Subscriber): void {
 type ConfigResolution = Config | { config: Config; modelLayers: ModelLayers };
 
 export type RuntimeOptions = {
+  recovery?: boolean;
   directory: string;
   manifest?: Manifest;
   fault?: FaultHook;
@@ -377,6 +378,7 @@ export class Runtime {
     const store = await DurableStore.open(options);
     try {
       const runtime = new Runtime(store, options, await store.resume());
+      if (options.recovery) runtime.execution?.holdDispatch();
       runtime.execution?.wake();
       return runtime;
     } catch (error) {
@@ -1008,7 +1010,11 @@ export class Runtime {
         case "status": {
           const steps = this.snapshots.prepareRecovered(this.state);
           if (steps) await finishReplay(steps);
-          return Object.freeze({ kind: "status", state: this.snapshot() });
+          return Object.freeze({
+            kind: "status",
+            state: this.snapshot(),
+            ...(this.execution?.dispatchHeld ? { dispatchHeld: true } : {}),
+          });
         }
         case "messages":
           return immutable(this.messages.query(this.state, request));
@@ -1340,6 +1346,10 @@ export class Runtime {
     if (this.subscribers.size) this.publish(freezeOwned(event));
   }
 
+  dispatchHeld(): boolean {
+    return this.execution?.dispatchHeld ?? false;
+  }
+
   diagnostics(): readonly RuntimeDiagnostic[] {
     return immutable(this.failures);
   }
@@ -1350,7 +1360,19 @@ export class Runtime {
     const request = recoveryRequestSchema.parse(input);
     if (!this.execution) throw new DomainError("unsupported", "No execution backend is configured");
     await this.store.assertOwner();
-    return this.execution.recover(request.targets);
+    if (caller.kind !== "coordinator")
+      throw new DomainError("capability_denied", "Recovery requires coordinator control");
+    if (request.resumeQueued && request.targets)
+      throw new DomainError("invalid_input", "Resume the entire queue without targets");
+    const receipts = await this.execution.recover(request.targets);
+    if (request.resumeQueued) {
+      await this.serialize(async () => {
+        if (this.closing) throw new DomainError("conflict", "Runtime is closing");
+        await this.store.assertOwner();
+        this.execution?.resumeDispatch();
+      });
+    }
+    return receipts;
   }
 
   async deliverNotifications(

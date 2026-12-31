@@ -732,21 +732,22 @@ function list(
     // identity the space left by its own status and keep the ordinal.
     const interrupted = router.interruptedCleanup(assignment);
     const rowStatus = interrupted
-      ? compact && !double && width >= 40
+      ? !compact || width >= 40
         ? "Cleanup unconfirmed"
         : "Cleanup !"
       : question?.decision === "wait"
         ? "Waiting"
         : status(assignment);
-    const statusCells = compact ? Math.min(rowStatus.length, Math.floor(width / 2)) : statusWidth;
+    const statusCells = compact
+      ? Math.min(rowStatus.length, Math.floor(width / 2))
+      : Math.max(statusWidth, rowStatus.length);
     const nameCells = compact ? Math.max(1, width - statusCells - 1) : identityWidth;
     const nameWidth = Math.max(1, nameCells - visibleWidth(identity));
     const name = paint(color, workerLabel(assignment.ref, nameWidth, ascii));
-    const context =
-      double || infoWidth >= 8
-        ? interrupted
-          ? "Can't continue until confirmed"
-          : activityLabel(router, assignment, options.now, question, ascii)
+    const context = interrupted
+      ? "Can't continue"
+      : double || infoWidth >= 8
+        ? activityLabel(router, assignment, options.now, question, ascii)
         : "";
     const text =
       padded(identity + (selected ? paint("strong", name) : name), nameCells, router) +
@@ -755,7 +756,7 @@ function list(
         interrupted ? "error" : (questionColor ?? statusColor(assignment)),
         padded(rowStatus, statusCells),
       ) +
-      (infoWidth >= 8
+      (!interrupted && infoWidth >= 8
         ? "  " + paint(questionColor ?? "text", ellipsis(context, infoWidth, ascii))
         : "");
     const line = fit(text, width, router);
@@ -831,6 +832,13 @@ export function renderFleet(router: ScreenRouter, settings: FleetOptions): strin
       width,
     ),
   ];
+  if (router.source.dispatchHeld?.() && height >= 2)
+    output.push(
+      paint(
+        "warning",
+        ellipsis("Dispatch paused" + sep + "Resume queued work with pinata_recover", width, ascii),
+      ),
+    );
   if (router.source.readOnlyReason && height >= 2)
     output.push(
       paint(

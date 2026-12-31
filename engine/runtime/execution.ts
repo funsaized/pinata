@@ -128,6 +128,20 @@ export class ExecutionCoordinator {
   private pumping = false;
   private closing = false;
   private halted = false;
+  private held = false;
+
+  get dispatchHeld(): boolean {
+    return this.held;
+  }
+
+  holdDispatch(): void {
+    this.held = this.host.read((state) => hasQueuedAssignments(state) || occupiedCount(state) > 0);
+  }
+
+  resumeDispatch(): void {
+    this.held = false;
+    this.wake();
+  }
 
   constructor(host: ExecutionHost, options: ExecutionOptions) {
     this.host = host;
@@ -274,6 +288,7 @@ export class ExecutionCoordinator {
       const parent = state.workers[transition.result.ref.worker].parentAssignment;
       if (parent) this.deliverInputs(this.active.get(assignmentKey(parent)));
     }
+    if (this.held && !hasQueuedAssignments(state) && !occupiedCount(state)) this.held = false;
     // A replayed in-flight assignment has no live handle here. Its persisted phase
     // continues to occupy capacity until explicit backend reconciliation.
     if (
@@ -384,6 +399,9 @@ export class ExecutionCoordinator {
           const state = transaction.state();
           const cancelled = this.queuedCancellations(state);
           if (cancelled.length) return { cancelled };
+          // Every launch, including nested requests and dependency wakeups, passes
+          // this check inside the transaction that records its reservation.
+          if (this.held) return [];
           // Start the first worker without waiting on its peers. Subsequent
           // groups amortize the barrier and recheck capacity and cancellation
           // at each turn. This bounds reservation work, not running workers.
@@ -505,9 +523,24 @@ export class ExecutionCoordinator {
   }
 
   async recover(targets?: AssignmentRef[]): Promise<RecoveryReceipt[]> {
+    const recovery = this.reconcile(targets);
+    const settled = recovery.then(
+      () => {},
+      () => {},
+    );
+    this.tasks.add(settled);
+    try {
+      return await recovery;
+    } finally {
+      this.tasks.delete(settled);
+    }
+  }
+
+  private async reconcile(targets?: AssignmentRef[]): Promise<RecoveryReceipt[]> {
     if (this.closing || this.halted)
       throw new DomainError("conflict", "Runtime execution is closing or halted");
     const selected = await this.host.transaction(async (transaction) => {
+      if (this.closing) throw new DomainError("conflict", "Runtime execution is closing");
       const refs =
         targets ?? occupiedAssignments(transaction.state()).map((assignment) => assignment.ref);
       if (refs.some((ref) => !Object.hasOwn(transaction.state().assignments, assignmentKey(ref))))
@@ -570,7 +603,11 @@ export class ExecutionCoordinator {
           sending: new Set(),
           launchInvoked: !preparation,
         };
-        if (Object.hasOwn(state.cancelled, key) || assignment.execution.phase === "ended")
+        if (
+          Object.hasOwn(state.cancelled, key) ||
+          assignment.execution.phase === "ended" ||
+          assignment.execution.phase === "stopping"
+        )
           active.controller.abort(new Error("Recovering stopped or cancelled assignment"));
         this.active.set(key, active);
         return { active, entry: immutable(entry), recoverWorkspace };
@@ -654,7 +691,9 @@ export class ExecutionCoordinator {
               artifacts: this.host.artifacts,
             },
             (event, source) => this.observe(active, event, source),
-            active.controller.signal,
+            // Even a cancelled attempt must authenticate before it can be stopped.
+            // The assignment controller suppresses input and invokes handle.stop.
+            new AbortController().signal,
           );
           if (
             active.handle.identity.ownerEpoch !== active.ownerEpoch ||

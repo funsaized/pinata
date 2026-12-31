@@ -140,7 +140,7 @@ export function createPinataExtension(options: PiExtensionOptions = {}): Extensi
           created = await (options.open ?? openHost)({
             ...options.host,
             workspace: saved?.workspace ?? options.host?.workspace ?? context.cwd,
-            ...(saved ? { directory: saved.store, run: saved.run } : {}),
+            ...(saved ? { directory: saved.store, run: saved.run, recovery: true } : {}),
             agentDir,
             grants: configuredGrants ?? (await readPersonalGrants(agentDir)),
             modelRuntime: options.host?.modelRuntime ?? (await modelRuntime(context, agentDir)),

@@ -1,3 +1,4 @@
+import { reconcileSession } from "./recovery.ts";
 import { worktreePreviews } from "./patch.ts";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath } from "node:fs/promises";
@@ -44,6 +45,7 @@ import { processArtifacts } from "../backends/process-transport.ts";
 import { loadBootstrap } from "../definitions/typed.ts";
 
 export type HostOptions = {
+  recovery?: boolean;
   workspace?: string;
   directory?: string;
   run?: string;
@@ -85,6 +87,11 @@ export async function bindHost(options: HostOptions): Promise<Host> {
       if (!isMissing(error)) throw error;
     }
   }
+  if (options.recovery && (!existing || !options.run || !options.workspace))
+    throw new DomainError(
+      "conflict",
+      "Recovery requires a matching saved run, directory and workspace",
+    );
   const workspace = await realpath(options.workspace ?? existing?.workspace ?? process.cwd());
   if (
     existing &&
@@ -258,7 +265,13 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     join(workspace, ".pi", "pinata", "agents"),
   ];
   if (bootstrap?.agents.size) await availableDefinitions(definitions, bootstrap);
+  if (options.recovery && existing) {
+    if (existing.store !== directory)
+      throw new DomainError("conflict", "Saved store directory changed");
+    await reconcileSession(existing);
+  }
   runtime = await Runtime.open({
+    recovery: options.recovery,
     directory,
     resolveConfig: (runConfig) => resolveRunConfig(configLayers, runConfig),
     application: createApplicationPort(),
@@ -272,7 +285,7 @@ export async function bindHost(options: HostOptions): Promise<Host> {
         }),
       ),
     ...(existing
-      ? {}
+      ? { manifest: existing }
       : {
           manifest: {
             schemaVersion: 1,
@@ -323,6 +336,14 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     notifications: options.notifications,
     onDiagnostic: options.onDiagnostic,
   });
+  if (options.recovery) {
+    try {
+      await runtime.recover({}, caller);
+    } catch (error) {
+      await runtime.close({ reason: "Session recovery failed" });
+      throw error;
+    }
+  }
   const source = bindRuntime(runtime, caller);
   const previews = worktreePreviews(source, directory, options.nodeCommand);
   return {
@@ -333,6 +354,7 @@ export async function bindHost(options: HostOptions): Promise<Host> {
     config,
     source: {
       ...source,
+      dispatchHeld: () => runtime.dispatchHeld(),
       async canContinue(ref) {
         const state = source.snapshot().snapshot;
         const worker = state.workers[ref.worker];

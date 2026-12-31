@@ -134,7 +134,7 @@ export const coordinatorTools: readonly ToolOperation[] = [
   {
     name: "pinata_recover",
     description:
-      "Explicitly reattach original owned attempts or reconcile stopped work from retained evidence. Recovery never blindly relaunches an uncertain attempt.",
+      "Explicitly reattach original owned attempts or reconcile stopped work from retained evidence. Set resumeQueued:true without targets to release all held work.",
     schema: recoveryRequestSchema,
     request: (value) => ({ method: "recover", input: value }),
   },

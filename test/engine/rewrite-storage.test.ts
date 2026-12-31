@@ -37,6 +37,7 @@ import {
   recheckSavedStore,
   verifyChunkReferences,
 } from "../../engine/storage/journal.ts";
+import { reconcileSession } from "../../engine/host/recovery.ts";
 import { assertNoReconciliation } from "../../engine/storage/owner.ts";
 import { DurableStore, inspectStore, reconcileStore } from "../../engine/storage/index.ts";
 
@@ -157,6 +158,137 @@ async function retainedOwner(directory: string) {
   assert(inspection.owner);
   return inspection.owner;
 }
+
+test(
+  "session recovery races real host loss without fencing a live writer or deleting evidence",
+  { timeout: 30_000 },
+  async (t) => {
+    const directory = await temporaryStore(t);
+    const saved = manifest(directory);
+    const actor = launch(t, "claim", directory);
+    await actor.phase("ready");
+    actor.child.send("go");
+    await actor.phase("claimed");
+    const owner = await retainedOwner(directory);
+    const original = await readFile(join(directory, "owner", "claim.json"));
+    const history = join(directory, "owners", owner.epoch + ".json");
+    await assert.rejects(reconcileSession(saved), { code: "owner_unconfirmed" });
+    await assertNoReconciliation(directory);
+    actor.child.kill("SIGKILL");
+    await actor.exited;
+    await assert.rejects(DurableStore.open({ directory }), { code: "owner_unconfirmed" });
+    const contestants = await Promise.allSettled(
+      Array.from({ length: 8 }, async () => {
+        await reconcileSession(saved);
+        return DurableStore.open({ directory, manifest: saved });
+      }),
+    );
+    const controllers = contestants.filter((entry) => entry.status === "fulfilled");
+    assert.equal(controllers.length, 1);
+    const store = controllers[0].value;
+    try {
+      const [name, ...rest] = await readdir(join(directory, "evidence"));
+      assert.deepEqual(rest, []);
+      const archive = join(directory, "evidence", name);
+      assert.deepEqual(await readFile(join(archive, "owner", "claim.json")), original);
+      assert.match(
+        await readFile(join(archive, "reconciliation.json"), "utf8"),
+        /Resume matching session/,
+      );
+      assert.deepEqual(await readFile(history), original);
+      assert.notEqual(store.owner.epoch, owner.epoch);
+      const stale = reconcileStore({
+        directory,
+        expectedOwnerToken: owner.token,
+        reason: "Late contender",
+      });
+      await Promise.all([
+        assert.rejects(stale, { code: "owner_unconfirmed" }),
+        ...Array.from({ length: 12 }, async () =>
+          assert.rejects(reconcileSession(saved), { code: "owner_unconfirmed" }),
+        ),
+        store.append({
+          requestId: "capacity",
+          payloadDigest: digestValue(1),
+          transition: { kind: "capacity_changed", maxConcurrent: 1 },
+        }),
+      ]);
+      await store.assertOwner();
+    } finally {
+      await store.close();
+    }
+    await reconcileSession(saved);
+    assert.equal((await inspectStore(directory)).owner, undefined);
+  },
+);
+
+test(
+  "session recovery preserves altered, incomplete and uncertain claims, torn journals and interrupted fences",
+  { timeout: 30_000 },
+  async (t) => {
+    const directory = await temporaryStore(t);
+    const saved = manifest(directory);
+    const child = launch(t, "claim", directory);
+    await child.phase("ready");
+    child.child.send("go");
+    await child.phase("claimed");
+    child.child.kill("SIGKILL");
+    await child.exited;
+    const owner = await retainedOwner(directory);
+    const path = join(directory, "owner", "claim.json");
+    const history = join(directory, "owners", owner.epoch + ".json");
+    const original = await readFile(path);
+    for (const changed of [
+      '{"token":',
+      JSON.stringify({ ...owner, token: randomUUID() }),
+      JSON.stringify({ ...owner, epoch: randomUUID() }),
+      JSON.stringify({ ...owner, host: "remote.invalid" }),
+      JSON.stringify({ ...owner, pid: process.pid }),
+      JSON.stringify({ ...owner, startIdentity: "unknown" }),
+    ]) {
+      await writeFile(path, changed);
+      await assert.rejects(reconcileSession(saved), { code: "owner_unconfirmed" });
+      assert.equal(await readFile(path, "utf8"), changed);
+    }
+    await rename(path, path + ".partial");
+    await assert.rejects(reconcileSession(saved), { code: "owner_unconfirmed" });
+    await writeFile(path, original);
+    await rename(history, history + ".partial");
+    await assert.rejects(reconcileSession(saved), { code: "owner_unconfirmed" });
+    await rename(history + ".partial", history);
+    await assert.rejects(reconcileSession({ ...saved, run: "other" }), { code: "conflict" });
+    const journal = join(directory, "journal.jsonl");
+    await writeFile(journal, '{"torn":');
+    await assert.rejects(reconcileSession(saved), { code: "conflict" });
+    assert.equal(await readFile(journal, "utf8"), '{"torn":');
+    await writeFile(journal, "");
+    await mkdir(join(directory, "reconciling"));
+    await assert.rejects(reconcileSession(saved), { code: "owner_unconfirmed" });
+    await assert.rejects(assertNoReconciliation(directory), { code: "owner_unconfirmed" });
+    assert.deepEqual(await readFile(path), original);
+    assert.deepEqual(await readFile(history), original);
+    assert(!(await readdir(directory)).includes("evidence"));
+  },
+);
+
+test(
+  "session recovery requires semantic replay before retiring an abandoned claim",
+  { timeout: 30_000 },
+  async (t) => {
+    const directory = await temporaryStore(t);
+    const child = launch(t, "append", directory);
+    await child.phase("ready");
+    child.child.send("go");
+    await child.phase("receipt");
+    child.child.kill("SIGKILL");
+    await child.exited;
+    // This storage fixture commits a valid frame for a nonexistent assignment.
+    const owner = await retainedOwner(directory);
+    await assert.rejects(reconcileSession(manifest(directory)), /unknown|assignment/i);
+    assert.deepEqual(await retainedOwner(directory), owner);
+    assert(!(await readdir(directory)).includes("evidence"));
+  },
+);
 
 test(
   "rewrite store: independent claim contenders admit one owner and dead ownership needs explicit reconciliation",

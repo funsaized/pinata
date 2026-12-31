@@ -21,6 +21,8 @@ import { terminalColorMode } from "../ui/palette.ts";
 import {
   assignmentRefSchema,
   idSchema,
+  waitRequestSchema,
+  assignmentKey,
   type AssignmentRef,
   canonicalJson,
   surfaceReplySchema,
@@ -86,6 +88,23 @@ export async function invokeCoordinatorTool(
           message: "Read only · " + source.readOnlyReason,
         },
       };
+    if (name === "pinata_wait" && source.dispatchHeld?.() && parsed.timeoutMs === undefined) {
+      const { assignments } = source.snapshot().snapshot;
+      const waiting = waitRequestSchema.parse(parsed);
+      if (
+        Object.values(assignments).some(
+          ({ execution, ref }) =>
+            execution.phase === "queued" &&
+            (waiting.targets
+              ? waiting.targets.some((target) => assignmentKey(target) === assignmentKey(ref))
+              : !waiting.workers || waiting.workers.includes(ref.worker)),
+        )
+      )
+        throw new DomainError(
+          "conflict",
+          "Dispatch paused · Use pinata_recover with resumeQueued:true or wait with a timeout",
+        );
+    }
     if (name === "pinata_wait" && typeof parsed.timeoutMs === "number") {
       const { timeoutMs, ...input } = parsed;
       const controller = new AbortController();
@@ -248,7 +267,18 @@ export function registerCoordinatorTools(
             }
           }
           const content = coordinatorContent(tool.name, value, reply);
-          text = pages ? await pages.format(content) : canonicalJson(content);
+          const held =
+            active.dispatchHeld?.() &&
+            reply.status === "ok" &&
+            (reply.response.method === "execute" || reply.response.method === "recover");
+          const message = held
+            ? {
+                reply: content,
+                dispatchHeld: true,
+                next: "Use pinata_recover with resumeQueued:true to release queued work",
+              }
+            : content;
+          text = pages ? await pages.format(message) : canonicalJson(message);
           if (Buffer.byteLength(text) > toolContentBytes)
             text =
               "Saved reply exceeds the display limit. Expand details or query a single assignment with pinata_status.";
@@ -269,7 +299,8 @@ export function registerCoordinatorTools(
 function coordinatorContent(name: string, value: unknown, reply: SurfaceReply): unknown {
   if (reply.status !== "ok" || reply.response.method !== "query") return reply;
   const { result } = reply.response;
-  if (result.kind === "status" && result.inspection) return { summary: toolSummary(reply) };
+  if (result.kind === "status" && (result.inspection || result.dispatchHeld))
+    return { summary: toolSummary(reply) };
   if (name === "pinata_agents" && result.kind === "definitions") {
     const delegation = delegationAvailability(result.definitions, result.launch);
     return {
@@ -416,6 +447,10 @@ export function toolSummary(reply: SurfaceReply | ToolPageReply, action?: string
       case "status": {
         if (result.inspection) return savedSummary(result.state, result.inspection.reason);
         const rows = Object.values(result.state.assignments);
+        if (result.dispatchHeld) {
+          const queued = rows.filter((row) => row.execution.phase === "queued");
+          return `${queued.length} queued · Dispatch paused · Use pinata_recover with resumeQueued:true`;
+        }
         return (["working", "queued", "attention", "finished"] as const)
           .map((filter) => {
             const count = rows.filter((row) =>
