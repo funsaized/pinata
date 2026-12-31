@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Resume a Pi session to reconnect supervised workers and inspect interrupted
+  conversations, including when another host still controls the run. Review
+  held work before releasing the queue with `pinata_recover`.
+- Fleet’s **Leave running** action lets you confirm which supervised workers
+  may continue spending tokens after you disconnect. Ordinary quit still
+  stops workers.
+- Recovery checks in-process cleanup evidence before settling a retained
+  outcome. Older attempts with incomplete evidence remain unconfirmed.
+
 ## 0.2.4
 
 - Blocking questions now interrupt `pinata_wait` by default. In Pi, a watched

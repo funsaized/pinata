@@ -77,7 +77,11 @@ Workers ask with `pinata_message`. Use `decision: "wait"` when blocked or
 Use `pinata_run` with `send`, a worker ID and text. It steers queued or active work
 and starts a follow-up after successful completion. Use `continue` to resume
 stopped work with recoverable context. `pinata_recover` checks the original
-attempt. After a lost reply, inspect the receipt and retry with the same request
+attempt. If dispatch is paused, inspect `pinata_status` before deciding whether
+to release the entire queue with `pinata_recover({"resumeQueued":true})`.
+Omit targets when resuming the queue.
+
+After a lost reply, inspect the receipt and retry with the same request
 ID and payload. Durable acceptance, transport delivery and consumption are
 different facts. Inspect uncertain effects before reconciliation or replacement.
 
